@@ -345,7 +345,7 @@ fn schedule_apply(root: &Path, zip_path: &Path) -> Result<(), String> {
         r#"$ErrorActionPreference = 'SilentlyContinue'
 $log = Join-Path {root_s} 'data\update.log'
 function Log($m) {{ Add-Content -LiteralPath $log -Value ((Get-Date -Format 'HH:mm:ss') + '  ' + $m) -Encoding utf8 }}
-Log '=== 开始更新 ==='
+Log '=== start update ==='
 
 # 等旧进程真正退出（进程句柄释放后才能覆盖 exe）
 $target = {cur_s}
@@ -354,7 +354,7 @@ for ($i = 0; $i -lt 60; $i++) {{
   if (-not $p) {{ break }}
   Start-Sleep -Milliseconds 400
 }}
-Log ('等待结束，残留进程数=' + ((Get-Process -Name 'itm-workben' -ErrorAction SilentlyContinue | Measure-Object).Count))
+Log ('wait done, remaining processes=' + ((Get-Process -Name 'itm-workben' -ErrorAction SilentlyContinue | Measure-Object).Count))
 
 $stage = {dest_s}
 if (Test-Path -LiteralPath $stage) {{ Remove-Item -LiteralPath $stage -Recurse -Force }}
@@ -362,15 +362,15 @@ New-Item -ItemType Directory -Force -Path $stage | Out-Null
 try {{
   Expand-Archive -LiteralPath {zip_s} -DestinationPath $stage -Force
 }} catch {{
-  Log ('解压失败: ' + $_.Exception.Message)
+  Log ('unzip failed: ' + $_.Exception.Message)
   exit 1
 }}
 $src = $stage
 $exeProbe = Get-ChildItem -LiteralPath $stage -Filter 'itm-workben.exe' -Recurse -File | Select-Object -First 1
 if ($exeProbe) {{ $src = $exeProbe.DirectoryName }}
 $newExe = Join-Path $src 'itm-workben.exe'
-if (-not (Test-Path -LiteralPath $newExe)) {{ Log '更新包里没有 exe'; exit 1 }}
-Log ('新 exe 大小=' + (Get-Item -LiteralPath $newExe).Length)
+if (-not (Test-Path -LiteralPath $newExe)) {{ Log 'no exe in package'; exit 1 }}
+Log ('new exe size=' + (Get-Item -LiteralPath $newExe).Length)
 
 # 覆盖 exe：目标可能在退出瞬间仍被占用，重试若干次
 $replaced = $false
@@ -380,17 +380,17 @@ for ($i = 0; $i -lt 20; $i++) {{
     $replaced = $true
     break
   }} catch {{
-    Log ('替换失败第' + ($i+1) + '次: ' + $_.Exception.Message)
+    Log ('replace attempt ' + ($i+1) + ' failed: ' + $_.Exception.Message)
     Start-Sleep -Milliseconds 500
   }}
 }}
 if (-not $replaced) {{
-  Log '替换 exe 最终失败，放弃更新'
+  Log 'replace exe failed, giving up'
   Remove-Item -LiteralPath $stage -Recurse -Force
   Start-Process -FilePath $target -WorkingDirectory {root_s}
   exit 1
 }}
-Log ('替换后目标大小=' + (Get-Item -LiteralPath $target).Length)
+Log ('target size after replace=' + (Get-Item -LiteralPath $target).Length)
 
 # 其余文档：有就覆盖，没有也不影响
 foreach ($f in @('itm-workben.ico','README.md','USER-GUIDE.md','启动说明.txt')) {{
@@ -402,7 +402,7 @@ foreach ($f in @('itm-workben.ico','README.md','USER-GUIDE.md','启动说明.txt
 
 Remove-Item -LiteralPath $stage -Recurse -Force
 Remove-Item -LiteralPath {zip_s} -Force
-Log '=== 更新完成，启动新版本 ==='
+Log '=== update done, starting new version ==='
 Start-Process -FilePath $target -WorkingDirectory {root_s}
 "#,
         root_s = root_s,
@@ -412,7 +412,12 @@ Start-Process -FilePath $target -WorkingDirectory {root_s}
     );
 
     let script_path = root.join("data").join("apply_update.ps1");
-    std::fs::write(&script_path, ps).map_err(|e| format!("写入更新脚本失败：{e}"))?;
+    // 必须写 UTF-8 BOM：Windows PowerShell 5.1 对无 BOM 的脚本按系统 ANSI 代码页解析，
+    // 脚本里的中文（日志文案）会被拆成乱码字节，直接把语法搞崩、脚本根本跑不起来。
+    let mut bytes = Vec::with_capacity(ps.len() + 3);
+    bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    bytes.extend_from_slice(ps.as_bytes());
+    std::fs::write(&script_path, bytes).map_err(|e| format!("写入更新脚本失败：{e}"))?;
     std::process::Command::new("powershell.exe")
         .args([
             "-NoProfile",
