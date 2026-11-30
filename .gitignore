@@ -16,6 +16,11 @@ itm-workben.ico
 data/update-new.exe
 data/apply_update.ps1
 .convert_pdf.ps1
+.backup_*.zip
+.restore_upload_*.zip
+
+# 程序首次运行时自动生成的说明文件（不需要入库）
+启动说明.txt
 
 # ===== 构建产物 =====
 weibao-rs/target/
