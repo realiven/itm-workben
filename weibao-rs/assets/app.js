@@ -3348,8 +3348,13 @@ async function renderDataPage(main) {
 
       <!-- 拉取方 -->
       <div id="syncPanePull" style="margin-top:14px">
-        <div class="muted" style="margin-bottom:8px">在「提供数据」的那台电脑上开启通道，把显示的 IP、端口、配对码填到这里。</div>
+        <div class="muted" style="margin-bottom:8px">在「提供数据」的那台电脑上开启通道。可以点「自动扫描」一键找到它，也可以手动填 IP、端口、配对码。</div>
         <div class="card-row" style="flex-wrap:wrap;gap:8px">
+          <button class="btn" id="syncDiscoverBtn">📡 自动扫描局域网</button>
+          <span class="muted" id="syncDiscoverHint">对方开启通道后，点这里自动找</span>
+        </div>
+        <div id="syncFound" style="margin-top:10px"></div>
+        <div class="card-row" style="flex-wrap:wrap;gap:8px;margin-top:6px">
           <input type="text" id="syncIp" class="inp" placeholder="对方 IP，如 192.168.1.10" style="max-width:210px">
           <input type="text" id="syncPort" class="inp" placeholder="端口" style="max-width:90px">
           <input type="text" id="syncCode" class="inp" placeholder="6 位配对码" maxlength="6" style="max-width:120px">
@@ -3400,6 +3405,7 @@ async function renderDataPage(main) {
   $('#syncTabPull').onclick = () => switchSyncTab('pull');
   $('#syncTabHost').onclick = () => switchSyncTab('host');
   $('#syncProbeBtn').onclick = () => doSyncProbe();
+  $('#syncDiscoverBtn').onclick = () => doSyncDiscover();
   $('#syncHostBtn').onclick = () => doSyncHostStart();
   // 拉取方若上次留下未结束的任务，进来先恢复进度显示
   refreshSyncProgress();
@@ -3562,6 +3568,55 @@ const KIND_LABEL = {
   same: '两边一致',
   conflict: '内容不同（冲突）',
 };
+
+// 自动扫描局域网里正在「提供数据」的电脑。找到后点一下即可自动填好 IP/端口/配对码。
+async function doSyncDiscover() {
+  const btn = $('#syncDiscoverBtn');
+  const found = $('#syncFound');
+  if (!btn || !found) return;
+  btn.disabled = true;
+  btn.textContent = '📡 正在扫描…';
+  found.innerHTML = '';
+  const op = beginOperation('正在扫描同一局域网');
+  op.set('正在探测网段内的电脑…', 20, '同一网络的电脑请先开启「提供数据」通道');
+  let p = 20;
+  const tick = setInterval(() => { p = Math.min(88, p + 4); op.set(undefined, p); }, 400);
+  try {
+    const r = await api('/api/sync/discover', {});
+    clearInterval(tick);
+    if (!r.ok) { op.done(); toast(r.error || '扫描失败', true); return; }
+    const list = r.data || [];
+    op.set('扫描完成', 100, `✓ 找到 ${list.length} 台正在提供数据的电脑`);
+    op.done();
+    if (!list.length) {
+      found.innerHTML = `<div class="alert info">没找到正在提供数据的电脑。<br>请确认：① 对方已点「开启提供数据通道」；② 两台电脑连的是同一个网络；③ Windows 防火墙第一次弹窗时点了「允许访问」。</div>`;
+      return;
+    }
+    found.innerHTML = `<div class="alert info" style="padding:8px 12px">找到 ${list.length} 台，点「使用这台」自动填好 IP、端口、配对码：</div>`
+      + list.map((x, i) => `<div class="sync-found-item">
+          <div><b>${esc(x.ip)}</b> · 端口 ${x.port} · 配对码 <b class="sync-code">${esc(x.code)}</b></div>
+          <button class="btn sm primary" data-found="${i}">使用这台</button>
+        </div>`).join('');
+    found.querySelectorAll('[data-found]').forEach((b) => {
+      b.onclick = () => {
+        const item = list[parseInt(b.dataset.found, 10)];
+        $('#syncIp').value = item.ip;
+        $('#syncPort').value = item.port;
+        $('#syncCode').value = item.code;
+        const hint = $('#syncDiscoverHint');
+        if (hint) hint.textContent = `已选用 ${item.ip}，可以点「对比清单」了`;
+        toast('已自动填好，点「🔍 对比清单」继续');
+      };
+    });
+  } catch (e) {
+    clearInterval(tick);
+    op.done();
+    toast('扫描失败：' + e.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '📡 自动扫描局域网';
+  }
+}
 
 async function doSyncProbe() {
   const ip = ($('#syncIp').value || '').trim();

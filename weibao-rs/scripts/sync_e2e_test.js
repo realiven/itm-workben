@@ -80,6 +80,16 @@ function check(name, cond, extra) {
   const { code, port } = host.json.data;
   check('配对码为 6 位数字', /^\d{6}$/.test(code), code);
 
+  // B 自动扫描局域网，应发现 A 的提供服务，且端口/配对码一致
+  const disc = await api(PORT_B, '/api/sync/discover', {}, tB);
+  check('自动扫描接口成功', disc.json.ok, disc.json);
+  const foundList = disc.json.data || [];
+  const hit = foundList.find(x => x.code === code && x.port === port);
+  check('自动扫描发现提供数据的电脑', !!hit, foundList.slice(0, 3));
+  if (hit) {
+    check('扫描结果的 IP 是局域网地址', /^\d+\.\d+\.\d+\.\d+$/.test(hit.ip), hit.ip);
+  }
+
   // B 用 A 的 IP(127.0.0.1)+端口+码 对比清单
   const probe = await api(PORT_B, '/api/sync/probe', { ip: '127.0.0.1', port, code }, tB);
   check('对比清单成功', probe.json.ok, probe.json);
@@ -87,6 +97,13 @@ function check(name, cond, extra) {
   const remoteOnly = diff.filter(x => x.kind === 'remote_only');
   check('识别出对方独有的文件', remoteOnly.length > 0, remoteOnly.slice(0, 3));
   check('仅对方有项默认被选中', remoteOnly.every(x => x.selected), remoteOnly.slice(0, 3));
+
+  // 账号/会话/版本戳/更新日志/运行日志等本机状态文件绝不出现在同步清单里
+  const LOCAL_ONLY = ['accounts.json', 'login_sessions.json', 'schema.json', 'update.log',
+    'apply_update.ps1', '.shortcut-version'];
+  const leaked = diff.filter(x => LOCAL_ONLY.some(n => x.path === n || x.path.endsWith('/' + n))
+    || x.path.startsWith('logs/') || x.path.includes('.bak-'));
+  check('本机状态文件不进入同步清单', leaked.length === 0, leaked.map(x => x.path));
 
   // 配错码应被拒绝
   const wrong = await api(PORT_B, '/api/sync/probe', { ip: '127.0.0.1', port, code: '000000' }, tB);

@@ -117,6 +117,10 @@ check('restore wrapped with progress', /beginOperation\('正在恢复备份/.tes
 check('version number not hardcoded in frontend', !/版本 <span id="verNum">\d+\.\d+\.\d+</.test(appJs));
 check('version fetched from backend', /\/api\/version[\s\S]{0,300}verNum/.test(appJs));
 
+// 13) 局域网自动扫描：一键发现提供数据的电脑，自动填 IP/端口/配对码（配对码仍保留）
+check('sync auto discover button', /id="syncDiscoverBtn"/.test(appJs) && /\/api\/sync\/discover/.test(appJs));
+check('discover fills ip/port/code', /syncIp'\)\.value\s*=\s*item\.ip/.test(appJs) && /syncCode'\)\.value\s*=\s*item\.code/.test(appJs));
+
 console.log(`\n${'='.repeat(46)}`);
 console.log(`TOTAL PASS ${pass}  FAIL ${fail}`);
 if (failures.length) {

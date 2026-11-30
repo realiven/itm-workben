@@ -28,6 +28,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CODE_LEN: usize = 6;
+/// 局域网发现端口：只在"提供数据"通道开着时监听，供同一网络的另一台电脑一键发现。
+/// 选一个不易冲突的固定值；若被占用则跳过发现，手动填写仍可用。
+const DISCOVERY_PORT: u16 = 18501;
 /// 提供数据的临时通道有效期（长一点，方便用户对照清单勾选）。
 const HOST_TTL: Duration = Duration::from_secs(900);
 const MAX_SYNC_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -123,22 +126,51 @@ struct Manifest {
     files: Vec<ManifestEntry>,
 }
 
+/// 每台电脑各自维护的状态/日志/账号文件：不属于业务数据，绝不参与同步。
+/// 同步它们会把对方账号密码覆盖过来、把自己踢下线、或用对方的更新日志/版本戳
+/// 污染本机状态；这些文件随程序各自生成即可。
+fn is_local_only_name(name: &std::ffi::OsStr) -> bool {
+    let s = name.to_string_lossy();
+    matches!(
+        s.as_ref(),
+        "accounts.json"
+            | "login_sessions.json"
+            | "schema.json"
+            | "update.log"
+            | "apply_update.ps1"
+            | ".shortcut-version"
+    )
+        // 账号备份 accounts.json.bak-YYYYMMDD 之类
+        || s.contains(".bak-")
+        // 更新/恢复过程留下的临时 zip
+        || s.starts_with(".backup_")
+        || s.starts_with(".restore_upload_")
+}
+
 fn is_cache_dir(name: &std::ffi::OsStr) -> bool {
-    name == ".thumbs" || name == ".browser-profile"
+    let s = name.to_string_lossy();
+    s == ".thumbs"
+        || s == ".browser-profile"
+        || s == "logs" // 运行日志，每台电脑各自一份
 }
 
 fn push_entry(p: &Path, data: &Path, out: &mut Vec<ManifestEntry>) {
     if out.len() >= MAX_ENTRIES {
         return;
     }
+    // 再兜一次底：只收录 data 下的文件，且文件名不属于本机状态文件。
+    let Some(name) = p.file_name() else { return };
+    if is_local_only_name(name) {
+        return;
+    }
     let Ok(rel) = p.strip_prefix(data) else { return };
-    let name = rel.to_string_lossy().replace('\\', "/");
+    let name_str = rel.to_string_lossy().replace('\\', "/");
     let size = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
     let hash = fs::read(p)
         .map(|b| hash_bytes(&b))
         .unwrap_or_else(|_| "unreadable".to_string());
     out.push(ManifestEntry {
-        path: name,
+        path: name_str,
         size,
         hash,
     });
@@ -148,8 +180,12 @@ fn walk_dir(dir: &Path, data: &Path, out: &mut Vec<ManifestEntry>) {
     let Ok(rd) = fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         let p = e.path();
+        let Some(name) = p.file_name() else { continue };
+        if is_local_only_name(name) {
+            continue;
+        }
         if p.is_dir() {
-            if p.file_name().map(is_cache_dir).unwrap_or(false) {
+            if is_cache_dir(name) {
                 continue;
             }
             walk_dir(&p, data, out);
@@ -317,6 +353,41 @@ pub fn host(st: &Arc<AppState>) -> Result<Value, String> {
         }
     });
 
+    // 发现服务：在固定端口回答"本机正在提供同步，端口 X，配对码 Y"，
+    // 让同一网络的另一台电脑能一键自动发现，不用手输 IP/端口/配对码。
+    // 端口被占用就跳过（自动发现不可用，但手动填写仍然可用）。
+    let disc_code = code.clone();
+    let disc_port = port;
+    let disc_stop = stop.clone();
+    let disc_expires = sess.expires_at;
+    std::thread::spawn(move || {
+        let listener = match TcpListener::bind((Ipv4Addr::UNSPECIFIED, DISCOVERY_PORT)) {
+            Ok(l) => l,
+            Err(_) => return, // 端口占用：静默跳过发现
+        };
+        let _ = listener.set_nonblocking(true);
+        while !disc_stop.load(Ordering::Relaxed) && now_secs() < disc_expires {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let body = json!({
+                        "code": disc_code,
+                        "port": disc_port,
+                        "expires_at": disc_expires,
+                    }).to_string();
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(), body
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
     let mut g = host_slot().lock().unwrap_or_else(|e| e.into_inner());
     *g = Some(sess);
     Ok(json!({
@@ -324,6 +395,7 @@ pub fn host(st: &Arc<AppState>) -> Result<Value, String> {
         "port": port,
         "ips": ips,
         "expires_in": HOST_TTL.as_secs(),
+        "discovery": true,
     }))
 }
 
@@ -473,6 +545,15 @@ fn build_fetch_zip(root: &Path, paths: &[String]) -> Result<Vec<u8>, String> {
         {
             return Err(format!("非法路径：{rel}"));
         }
+        // 拒绝同步本机状态/日志文件（即使对方清单里出现过）。
+        if p.components().any(|c| {
+            c.as_os_str()
+                .to_str()
+                .map(|s| is_local_only_name(std::ffi::OsStr::new(s)) || is_cache_dir(std::ffi::OsStr::new(s)))
+                .unwrap_or(false)
+        }) {
+            return Err(format!("该文件不参与同步：{rel}"));
+        }
         let full = data.join(p);
         if !full.exists() || !full.is_file() {
             continue;
@@ -551,6 +632,15 @@ fn validate_target(rel: &str) -> Result<PathBuf, String> {
     if p.components().any(|c| !matches!(c, Component::Normal(_))) {
         return Err(format!("非法路径：{rel}"));
     }
+    // 本机状态/日志文件即便出现在对方清单里也拒绝写入。
+    if p.components().any(|c| {
+        c.as_os_str()
+            .to_str()
+            .map(|s| is_local_only_name(std::ffi::OsStr::new(s)) || is_cache_dir(std::ffi::OsStr::new(s)))
+            .unwrap_or(false)
+    }) {
+        return Err(format!("该文件不参与同步：{rel}"));
+    }
     Ok(p.to_path_buf())
 }
 
@@ -561,8 +651,23 @@ pub fn probe(ip: &str, port: u16, code: &str, root: &Path) -> Result<Value, Stri
     if status != 200 {
         return Err(format!("获取对方清单失败（对方返回 {status}）"));
     }
-    let remote: Manifest = serde_json::from_slice(&body)
+    let mut remote: Manifest = serde_json::from_slice(&body)
         .map_err(|e| format!("对方清单格式不对：{e}"))?;
+    // 对方可能是旧版本，清单里仍含账号/日志等本机状态文件；这里再过滤一遍，
+    // 保证界面上永远不出现这些不该同步的项。
+    remote.files.retain(|e| {
+        Path::new(&e.path)
+            .components()
+            .all(|c| {
+                c.as_os_str()
+                    .to_str()
+                    .map(|s| {
+                        !is_local_only_name(std::ffi::OsStr::new(s))
+                            && !is_cache_dir(std::ffi::OsStr::new(s))
+                    })
+                    .unwrap_or(false)
+            })
+    });
     let local = build_manifest(root);
     let diff = compare(&local, &remote);
     Ok(json!({
@@ -775,6 +880,80 @@ pub fn pull_cancel() -> Value {
     }
     *g = None;
     json!({"ok": true, "data": "已清除同步状态"})
+}
+
+/// 自动扫描同一局域网里正在「提供数据」的电脑。
+/// 原理：提供方开通道时会在固定端口 DISCOVERY_PORT 应答；这里并发探测本机
+/// 所在网段（/24）的所有地址，收集应答里的 IP/端口/配对码，自动填好，免手输。
+/// 配对码仍然存在——它是安全锁，扫描只是把它自动带出来，不是取消它。
+pub fn discover() -> Value {
+    // 取本机局域网 IP，推算 /24 网段前缀。
+    let own = lan_ips()
+        .into_iter()
+        .find_map(|s| s.parse::<Ipv4Addr>().ok())
+        .or_else(|| {
+            std::net::UdpSocket::bind("0.0.0.0:0")
+                .ok()
+                .and_then(|s| {
+                    s.connect("8.8.8.8:80").ok()?;
+                    s.local_addr().ok()?.ip().to_string().parse::<Ipv4Addr>().ok()
+                })
+        });
+    let Some(own) = own else {
+        return json!({"ok": false, "error": "无法获取本机局域网地址，请手动填写 IP/端口/配对码"});
+    };
+    let oct = own.octets();
+    let prefix = format!("{}.{}.{}", oct[0], oct[1], oct[2]);
+
+    let found = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let mut threads = Vec::new();
+    for last in 1u8..=254 {
+        let ip = format!("{prefix}.{last}");
+        let found = found.clone();
+        threads.push(std::thread::spawn(move || {
+            let addr = SocketAddr::new(
+                std::net::IpAddr::V4(ip.parse().unwrap()),
+                DISCOVERY_PORT,
+            );
+            let mut stream = match TcpStream::connect_timeout(&addr, Duration::from_millis(400)) {
+                Ok(s) => s,
+                Err(_) => return,
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(600)));
+            let req = b"GET /discover HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n";
+            if stream.write_all(req).is_err() {
+                return;
+            }
+            let mut buf = [0u8; 2048];
+            let n = match stream.read(&mut buf) {
+                Ok(n) => n,
+                Err(_) => return,
+            };
+            let text = String::from_utf8_lossy(&buf[..n]);
+            if !text.contains(" 200 ") {
+                return;
+            }
+            let body = text.split("\r\n\r\n").nth(1).unwrap_or("");
+            let v: Value = match serde_json::from_str(body) {
+                Ok(v) => v,
+                Err(_) => return,
+            };
+            let code = v.get("code").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let port = v.get("port").and_then(|x| x.as_u64()).unwrap_or(0) as u16;
+            let expires = v.get("expires_at").and_then(|x| x.as_u64()).unwrap_or(0);
+            if code.len() == CODE_LEN && port > 0 && expires >= now_secs() {
+                if let Ok(mut f) = found.lock() {
+                    f.push(json!({"ip": ip, "port": port, "code": code}));
+                }
+            }
+        }));
+    }
+    for t in threads {
+        let _ = t.join();
+    }
+    let mut list = found.lock().map(|g| g.clone()).unwrap_or_default();
+    list.sort_by(|a, b| a["ip"].as_str().cmp(&b["ip"].as_str()));
+    json!({"ok": true, "data": list})
 }
 
 /// 客户端 HTTP 请求，可选进度回调（bytes_received, content_length）。

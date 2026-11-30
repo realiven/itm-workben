@@ -831,3 +831,11 @@ hr.sep { border: none; border-top: 1px solid var(--border); margin: 16px 0; }
   overflow-y: auto; flex: 1; min-height: 0;
   font-family: ui-monospace, Menlo, Consolas, monospace;
 }
+
+/* 自动扫描的发现结果项 */
+.sync-found-item {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 10px 12px; margin-top: 8px;
+  background: var(--surface-2, #f8fafc); border: 1px solid var(--border); border-radius: var(--radius-sm);
+}
+.sync-found-item .sync-code { color: #0f766e; font-family: ui-monospace, Menlo, Consolas, monospace; letter-spacing: 2px; }

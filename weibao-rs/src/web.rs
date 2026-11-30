@@ -595,6 +595,8 @@ fn handle_sync(mut req: Request, st: &Arc<AppState>) {
             serde_json::json!({"ok": true, "data": crate::sync::host_status()}),
         ),
         "/api/sync/host-cancel" => respond_json(req, 200, crate::sync::host_cancel()),
+        // 拉取方：一键扫描同一局域网正在提供数据的电脑
+        "/api/sync/discover" => respond_json(req, 200, crate::sync::discover()),
         // 拉取方：对比清单 / 发起合并 / 查进度 / 清状态
         "/api/sync/probe" => match crate::sync::probe(&ip, port, &code, &st.root) {
             Ok(data) => respond_json(req, 200, serde_json::json!({"ok": true, "data": data})),
