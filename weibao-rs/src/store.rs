@@ -191,6 +191,7 @@ impl AppState {
                 return Err("备份内文件过多".into());
             }
             let mut total: u64 = 0;
+            let mut actual: u64 = 0;
             for i in 0..archive.len() {
                 let mut entry = archive
                     .by_index(i)
@@ -222,6 +223,8 @@ impl AppState {
                         return Err("备份内包含符号链接".into());
                     }
                 }
+                // 按“声明大小”先拦一道；后面还会按实际写出的字节再算，
+                // 防止 zip 头伪造小尺寸、实际解压成超大文件把磁盘写满。
                 total = total.saturating_add(entry.size());
                 if total > MAX_TOTAL {
                     return Err("备份解压后超过 8GB".into());
@@ -237,8 +240,12 @@ impl AppState {
                     }
                     let mut out =
                         fs::File::create(&target).map_err(|e| format!("写入文件失败：{e}"))?;
-                    std::io::copy(&mut entry, &mut out)
+                    let written = std::io::copy(&mut entry, &mut out)
                         .map_err(|e| format!("解压文件失败：{e}"))?;
+                    actual = actual.saturating_add(written);
+                    if actual > MAX_TOTAL {
+                        return Err("备份解压后超过 8GB".into());
+                    }
                     out.sync_all().map_err(|e| format!("写入文件失败：{e}"))?;
                 }
             }
@@ -310,7 +317,7 @@ impl AppState {
                     .collect()
             })
             .unwrap_or_default();
-        names.sort_by(|a, b| natural_cmp(a, b));
+        names.sort_by(|a, b| name_cmp(a, b));
         names
     }
 
@@ -329,8 +336,11 @@ impl AppState {
             }
             Err(e) => return Err(format!("读取项目失败：{e}")),
         };
-        serde_json::from_str(&text)
-            .map_err(|e| format!("项目数据损坏（{}）：{e}", p.display()))
+        let mut v: Value = serde_json::from_str(&text)
+            .map_err(|e| format!("项目数据损坏（{}）：{e}", p.display()))?;
+        // 楼栋统一按名称排序（资源管理器同款），新增/删除后顺序不跳来跳去
+        sort_project_buildings(&mut v);
+        Ok(v)
     }
 
     pub fn save_project(&self, name: &str, data: &Value) -> std::io::Result<()> {
@@ -402,7 +412,10 @@ impl AppState {
                         .iter()
                         .any(|m| fname.starts_with(&format!("{p}{m}")))
                 });
-                if is_report && fname.to_lowercase().ends_with(".docx") {
+                if is_report
+                    && (fname.to_lowercase().ends_with(".docx")
+                        || fname.to_lowercase().ends_with(".pdf"))
+                {
                     items.push((e.path(), format!("输出件/{fname}")));
                 }
             }
@@ -650,7 +663,7 @@ impl AppState {
                     .collect()
             })
             .unwrap_or_default();
-        files.sort_by(|a, b| natural_cmp(a, b));
+        files.sort_by(|a, b| name_cmp(a, b));
         files
     }
 
@@ -686,13 +699,28 @@ impl AppState {
             .extension()
             .map(|s| s.to_string_lossy().to_lowercase())
             .unwrap_or_else(|| "jpg".into());
+        // 文件名同样走 safe()：避免 a:b.jpg 在 NTFS 上写成备用数据流、列表里看不到
+        let stem = Self::safe(&stem);
         let mut target = dir.join(format!("{stem}.{ext}"));
         let mut n = 1;
         while target.exists() {
             target = dir.join(format!("{stem} ({n}).{ext}"));
             n += 1;
         }
-        fs::write(&target, data)?;
+        // 先写临时文件再改名：中途失败不会留下截断的 JPEG
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp = dir.join(format!(".{stem}.{ext}.tmp-{}-{unique}", std::process::id()));
+        if let Err(e) = fs::write(&tmp, data) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = fs::rename(&tmp, &target) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
         Ok(target)
     }
 
@@ -963,7 +991,14 @@ impl AppState {
             }
             return Err(format!("保存失败：{e}"));
         }
-        let _ = fs::remove_file(old_json);
+        // 旧文件删不掉（被占用/杀软锁）时必须回滚，否则项目列表会出现新旧两份
+        if let Err(e) = fs::remove_file(&old_json) {
+            let _ = fs::remove_file(&new_json);
+            for (f, t) in moved.iter().rev() {
+                let _ = fs::rename(t, f);
+            }
+            return Err(format!("重命名失败（旧项目文件被占用）：{e}"));
+        }
         Ok(())
     }
 
@@ -1057,7 +1092,7 @@ impl AppState {
                     .collect()
             })
             .unwrap_or_default();
-        files.sort_by(|a, b| natural_cmp(a, b));
+        files.sort_by(|a, b| name_cmp(a, b));
         files
     }
 
@@ -1085,32 +1120,55 @@ impl AppState {
         let base = Path::new(filename);
         let stem = base.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         let ext = base.extension().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+        // 文件名同样走 safe()：避免 a:b.jpg 在 NTFS 上写成备用数据流、列表里看不到
+        let stem = Self::safe(&stem);
         let mut target = dir.join(format!("{stem}.{ext}"));
         let mut n = 1;
         while target.exists() {
             target = dir.join(format!("{stem} ({n}).{ext}"));
             n += 1;
         }
-        fs::write(&target, data)?;
+        // 先写临时文件再改名：中途失败不会留下截断的 JPEG
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp = dir.join(format!(".{stem}.{ext}.tmp-{}-{unique}", std::process::id()));
+        if let Err(e) = fs::write(&tmp, data) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = fs::rename(&tmp, &target) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
         Ok(target)
     }
 
     /// 清空某楼栋某月的全部照片（含 .thumbs 缩略图缓存），返回删除的张数。
     /// 只删照片目录本身，目录外的任何东西都不碰；目录不存在就当 0 张。
-    pub fn clear_photos(&self, project: &str, month: &str, building: &str) -> usize {
+    pub fn clear_photos(&self, project: &str, month: &str, building: &str) -> Result<usize, String> {
         let files = self.list_photos(project, month, building);
         if files.is_empty() {
-            return 0;
+            return Ok(0);
         }
         let dir = self.photo_dir(project, month, building);
+        let mut failed = 0usize;
         for f in &files {
-            let _ = fs::remove_file(dir.join(f));
+            if fs::remove_file(dir.join(f)).is_err() {
+                failed += 1;
+            }
+        }
+        if failed > 0 {
+            // 文件被预览程序/杀软占用时会删不掉，不能假装成功，
+            // 否则记录里的「照片」字段被清空、文件却还躺在目录里。
+            return Err(format!("有 {failed} 张照片删除失败（可能正被其他程序打开），请关闭预览后重试"));
         }
         let _ = fs::remove_dir_all(dir.join(".thumbs"));
-        files.len()
+        Ok(files.len())
     }
 
-    pub fn delete_photo(&self, project: &str, month: &str, building: &str, filename: &str) {
+    pub fn delete_photo(&self, project: &str, month: &str, building: &str, filename: &str) -> Result<(), String> {
         let src = self.photo_abs_path(project, month, building, filename);
         // 同步清理缩略图缓存，避免删图后重新上传同名文件时继续用旧缩略图。
         if let (Some(parent), Some(stem)) = (
@@ -1127,7 +1185,7 @@ impl AppState {
                 }
             }
         }
-        let _ = fs::remove_file(src);
+        fs::remove_file(&src).map_err(|e| format!("删除照片失败（可能正被其他程序打开）：{e}"))
     }
 
     /// 缩略图（3:4 居中裁剪 + LANCZOS，缓存到 .thumbs/<name>_w{width}c34v2.jpg）
@@ -1349,6 +1407,43 @@ fn is_windows_reserved(name: &str) -> bool {
     false
 }
 
+/// 名称排序：与 Windows 资源管理器里按名称排文件夹的顺序一致。
+///
+/// 用户习惯先把照片按楼栋分文件夹（"1#公寓""7#公寓""10#公寓"），
+/// 希望工作台和报告里的楼栋顺序跟资源管理器看到的一样。
+/// Windows 用 StrCmpLogicalW 做“逻辑排序”：数字按数值比、文字按系统语言习惯比。
+/// 非 Windows 平台（仅测试用）退回内置自然排序。
+pub fn name_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let wa: Vec<u16> = std::ffi::OsStr::new(a)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let wb: Vec<u16> = std::ffi::OsStr::new(b)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let r = unsafe { windows_sys::Win32::UI::Shell::StrCmpLogicalW(wa.as_ptr(), wb.as_ptr()) };
+        return r.cmp(&0);
+    }
+    #[cfg(not(windows))]
+    natural_cmp(a, b)
+}
+
+/// 把项目里的楼栋按名称排好序（资源管理器同款顺序）。
+/// 只在读取时排序：用户已有数据不用迁移，下次保存自然落到新顺序。
+pub fn sort_project_buildings(proj: &mut serde_json::Value) {
+    let Some(arr) = proj.get_mut("楼栋").and_then(|v| v.as_array_mut()) else {
+        return;
+    };
+    fn bname(v: &serde_json::Value) -> &str {
+        v.get("名称").and_then(|x| x.as_str()).unwrap_or("")
+    }
+    arr.sort_by(|a, b| name_cmp(bname(a), bname(b)));
+}
+
 /// 自然排序（数字段按数值比较："(9)" 在 "(14)" 前）
 pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     let ta = tokenize(a);
@@ -1484,6 +1579,40 @@ mod tests {
         assert_eq!(natural_cmp("a2", "a2"), Ordering::Equal);
     }
 
+    #[test]
+    fn name_sort_matches_explorer_numbering() {
+        use std::cmp::Ordering;
+        // 资源管理器同款：数字按数值比，1 < 2 < 10；大小写不敏感
+        assert_eq!(name_cmp("1#公寓", "2#公寓"), Ordering::Less);
+        assert_eq!(name_cmp("2#公寓", "10#公寓"), Ordering::Less);
+        assert_eq!(name_cmp("7#公寓", "7#公寓"), Ordering::Equal);
+        assert_eq!(name_cmp("a栋", "A栋"), Ordering::Equal);
+    }
+
+    #[test]
+    fn project_buildings_are_sorted_by_name() {
+        let mut proj = json!({
+            "项目名称": "P",
+            "楼栋": [
+                { "名称": "10#公寓", "系统": [] },
+                { "名称": "2#公寓", "系统": [] },
+                { "名称": "1#公寓", "系统": [] }
+            ]
+        });
+        sort_project_buildings(&mut proj);
+        let names: Vec<&str> = proj["楼栋"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["名称"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["1#公寓", "2#公寓", "10#公寓"]);
+        // 没有楼栋字段也不能 panic
+        let mut empty = json!({ "项目名称": "P" });
+        sort_project_buildings(&mut empty);
+        assert!(empty.get("楼栋").is_none());
+    }
+
     fn put_photo(st: &AppState, p: &str, m: &str, b: &str, name: &str) -> PathBuf {
         let dir = st.photo_dir(p, m, b);
         fs::create_dir_all(dir.join(".thumbs")).unwrap();
@@ -1501,7 +1630,7 @@ mod tests {
         put_photo(&st, "P", "2026-11", "A栋", "2.jpg");
         put_photo(&st, "P", "2026-11", "B栋", "keep1.jpg");
         put_photo(&st, "P", "2026-10", "A栋", "keep2.jpg");
-        assert_eq!(st.clear_photos("P", "2026-11", "A栋"), 2);
+        assert_eq!(st.clear_photos("P", "2026-11", "A栋"), Ok(2));
         assert!(st.list_photos("P", "2026-11", "A栋").is_empty());
         // 缩略图缓存也要一起清掉，否则重新上传同名文件会继续用旧缩略图
         assert!(!st.photo_dir("P", "2026-11", "A栋").join(".thumbs").exists());
@@ -1509,7 +1638,7 @@ mod tests {
         assert_eq!(st.list_photos("P", "2026-11", "B栋"), vec!["keep1.jpg".to_string()]);
         assert_eq!(st.list_photos("P", "2026-10", "A栋"), vec!["keep2.jpg".to_string()]);
         // 目录不存在时返回 0 而不是报错
-        assert_eq!(st.clear_photos("P", "2026-11", "不存在的楼栋"), 0);
+        assert_eq!(st.clear_photos("P", "2026-11", "不存在的楼栋"), Ok(0));
     }
 
     fn temp_state(tag: &str) -> (AppState, PathBuf) {

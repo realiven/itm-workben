@@ -36,9 +36,13 @@ const bindPos = bootBody.indexOf('bindLogin()');
 const ensurePos = bootBody.indexOf('ensureSession()');
 check('bindLogin() runs before ensureSession()', bindPos >= 0 && bindPos < ensurePos,
   { bindPos, ensurePos });
-check('boot() switches to app after valid session',
-  /const ready = await ensureSession\(\)[\s\S]{0,260}showApp\(\)/.test(bootBody),
-  { snippet: bootBody.slice(0, 500) });
+check('boot() switches to app after valid or local auto session',
+  /let ready = await ensureSession\(\)[\s\S]{0,400}showApp\(\)/.test(bootBody)
+    && /autoLogin\(\)/.test(bootBody),
+  { snippet: bootBody.slice(0, 600) });
+// 本机自动登录：接口必须存在，且 401 时先自动登录再重试，不再把人挡在登录页
+check('local auto-login endpoint exists', /\/api\/auth\/auto/.test(appJs));
+check('api() retries after auto-login on 401', /autoLogin\(\)[\s\S]{0,80}return api\(path, body, true\)/.test(appJs));
 
 // 2) 密码框必须有样式（曾漏 input[type=password]）
 check('style.css styles input[type=password]',
@@ -119,7 +123,7 @@ check('version fetched from backend', /\/api\/version[\s\S]{0,300}verNum/.test(a
 
 // 13) 局域网自动扫描：一键发现提供数据的电脑，自动填 IP/端口/配对码（配对码仍保留）
 check('sync auto discover button', /id="syncDiscoverBtn"/.test(appJs) && /\/api\/sync\/discover/.test(appJs));
-check('discover fills ip/port/code', /syncIp'\)\.value\s*=\s*item\.ip/.test(appJs) && /syncCode'\)\.value\s*=\s*item\.code/.test(appJs));
+check('discover fills ip/port but not pairing code', /syncIp'\)\.value\s*=\s*item\.ip/.test(appJs) && !/syncCode'\)\.value\s*=\s*item\.code/.test(appJs) && /配对码/.test(appJs));
 
 console.log(`\n${'='.repeat(46)}`);
 console.log(`TOTAL PASS ${pass}  FAIL ${fail}`);

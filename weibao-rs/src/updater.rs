@@ -280,17 +280,22 @@ fn latest_via_redirect() -> Option<String> {
     Some(v.to_string())
 }
 
-fn ver_tuple(s: &str) -> (u64, u64, u64) {
-    let mut it = s.split('.').map(|x| x.parse::<u64>().unwrap_or(0));
-    (
-        it.next().unwrap_or(0),
-        it.next().unwrap_or(0),
-        it.next().unwrap_or(0),
-    )
+/// 版本号按段比较，支持任意段数（1.0.16.1 这种补丁号也会被识别）。
+fn ver_parts(s: &str) -> Vec<u64> {
+    s.split('.').map(|x| x.trim().parse::<u64>().unwrap_or(0)).collect()
 }
 
 pub fn is_newer(latest: &str, current: &str) -> bool {
-    ver_tuple(latest) > ver_tuple(current)
+    let a = ver_parts(latest);
+    let b = ver_parts(current);
+    for i in 0..a.len().max(b.len()) {
+        let x = *a.get(i).unwrap_or(&0);
+        let y = *b.get(i).unwrap_or(&0);
+        if x != y {
+            return x > y;
+        }
+    }
+    false
 }
 
 /// 下载该版本的便携包到 `dest`。
@@ -363,13 +368,19 @@ try {{
   Expand-Archive -LiteralPath {zip_s} -DestinationPath $stage -Force
 }} catch {{
   Log ('unzip failed: ' + $_.Exception.Message)
+  # 更新没成功也要把原来的程序拉起来，不能把用户晾在“程序已关闭”上
+  Start-Process -FilePath $target -WorkingDirectory {root_s}
   exit 1
 }}
 $src = $stage
 $exeProbe = Get-ChildItem -LiteralPath $stage -Filter 'itm-workben.exe' -Recurse -File | Select-Object -First 1
 if ($exeProbe) {{ $src = $exeProbe.DirectoryName }}
 $newExe = Join-Path $src 'itm-workben.exe'
-if (-not (Test-Path -LiteralPath $newExe)) {{ Log 'no exe in package'; exit 1 }}
+if (-not (Test-Path -LiteralPath $newExe)) {{
+  Log 'no exe in package'
+  Start-Process -FilePath $target -WorkingDirectory {root_s}
+  exit 1
+}}
 Log ('new exe size=' + (Get-Item -LiteralPath $newExe).Length)
 
 # 覆盖 exe：目标可能在退出瞬间仍被占用，重试若干次
@@ -512,6 +523,8 @@ mod tests {
         assert!(is_newer("2.0.0", "1.99.99"));
         assert!(!is_newer("1.3.0", "1.3.0"));
         assert!(!is_newer("1.2.9", "1.3.0"));
+        assert!(is_newer("1.0.16.1", "1.0.16"));
+        assert!(!is_newer("1.0.16", "1.0.16.1"));
     }
 
     #[test]

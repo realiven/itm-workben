@@ -99,7 +99,7 @@ pub fn export_word(
         return ApiResult::err("本月还没有录入记录");
     }
 
-    // 楼栋顺序 = 基础信息配置顺序，末尾补记录里有基础信息没有的
+    // 楼栋顺序 = 名称顺序（load_project 已按资源管理器同款规则排好），末尾补记录里有的遗留楼栋
     let order: Vec<String> = proj
         .get("楼栋")
         .and_then(|v| v.as_array())
@@ -116,9 +116,17 @@ pub fn export_word(
             buildings.push((name.clone(), r.clone()));
         }
     }
-    for (name, r) in &recs {
-        if !order.contains(name) {
-            buildings.push((name.clone(), r.clone()));
+    // 配置里已经删掉、但记录还在的楼栋：追加到末尾，同样按名称排，
+    // 这样报告顺序与工作台、资源管理器里的文件夹顺序一致。
+    let mut orphans: Vec<String> = recs
+        .keys()
+        .filter(|name| !order.contains(name))
+        .cloned()
+        .collect();
+    orphans.sort_by(|a, b| crate::store::name_cmp(a, b));
+    for name in orphans {
+        if let Some(r) = recs.get(&name) {
+            buildings.push((name, r.clone()));
         }
     }
 
@@ -197,29 +205,44 @@ pub fn export_word(
     }
 }
 
-/// 实测日期显示文本：主日期 + 补测日期。
-/// 例：`2026-11-03` / `2026-11-03、2026-11-07（补测）` / 空串。
-/// 老记录没有「补测日期」字段，天然返回单日期。
-pub(crate) fn record_date_text(rec: &Value) -> String {
-    let main = rec.get("日期").and_then(|v| v.as_str()).unwrap_or("").trim();
-    let mut parts: Vec<String> = Vec::new();
-    if !main.is_empty() {
-        parts.push(main.to_string());
-    }
-    if let Some(extras) = rec.get("补测日期").and_then(|v| v.as_array()) {
-        for d in extras {
+/// 实测日期的两段式展示：主日期 + 补测日期说明。
+///
+/// 汇总/明细卡片的日期栏只占三分之一宽度，把
+/// `2026-11-02、2026-12-04、2026-12-08（补测）` 塞进一行会折成两行、
+/// 还容易断在年份中间，很难看。改成主日期占标题行，补测日期另起一行小字：
+/// 主日期 `2026-11-03`，补测说明 `补测：11-07、11-12`。
+/// 补测日期与主日期同年时省略年份（栏窄、更整齐），跨年时保留年份避免歧义。
+/// 老记录没有「补测日期」字段，返回 (主日期, "")。
+pub(crate) fn record_date_parts(rec: &Value) -> (String, String) {
+    let main = rec.get("日期").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let mut extras: Vec<String> = Vec::new();
+    if let Some(arr) = rec.get("补测日期").and_then(|v| v.as_array()) {
+        for d in arr {
             if let Some(s) = d.as_str().map(|x| x.trim()).filter(|x| !x.is_empty()) {
-                if s != main && !parts.iter().any(|p| p == s) {
-                    parts.push(s.to_string());
+                if s != main && !extras.iter().any(|p| p == s) {
+                    extras.push(s.to_string());
                 }
             }
         }
     }
-    match parts.len() {
-        0 => String::new(),
-        1 => parts.remove(0),
-        _ => format!("{}（补测）", parts.join("、")),
+    if extras.is_empty() {
+        return (main, String::new());
     }
+    // 同年只写 MM-DD；跨年或格式异常时保留完整日期
+    let main_year = main.get(0..4).unwrap_or("");
+    let same_year = main_year.len() == 4 && main_year.bytes().all(|b| b.is_ascii_digit());
+    let shown: Vec<String> = extras
+        .iter()
+        .map(|d| {
+            let same = same_year
+                && d.len() == 10
+                && d.as_bytes()[4] == b'-'
+                && d.get(0..4) == Some(main_year)
+                && d.is_ascii();
+            if same { d[5..].to_string() } else { d.clone() }
+        })
+        .collect();
+    (main, format!("补测：{}", shown.join("、")))
 }
 
 /// 部分章节导出时给文件名加后缀，避免覆盖同月的完整报告。
@@ -729,7 +752,6 @@ fn build_summary(doc: &mut DocBuilder, buildings: &[(String, Value)], proj: &Val
             continue;
         }
 
-        let date = record_date_text(rec);
         let handle = rec.get("处理情况").and_then(|v| v.as_str()).unwrap_or("").trim();
 
         // 结论栏：有条目写「异常 N 项」，否则写「部分异常」（标了异常但没填描述）
@@ -740,6 +762,8 @@ fn build_summary(doc: &mut DocBuilder, buildings: &[(String, Value)], proj: &Val
         };
 
         // 标题三段：日期 | 楼栋 | 结论。日期在首栏（用户要求「日期在前」）。
+        // 补测日期单独放第二行小字，避免主日期被挤得折行。
+        let (date, date_note) = record_date_parts(rec);
         let header_date = if date.is_empty() {
             "—".to_string()
         } else {
@@ -750,6 +774,7 @@ fn build_summary(doc: &mut DocBuilder, buildings: &[(String, Value)], proj: &Val
             date: header_date,
             name: bname.clone(),
             name_note: String::new(),
+            date_note,
             verdict: count_txt,
             verdict_color: "B42318",
             // 汇总/明细正文统一用「·」表示异常条目；▲ 只保留在总览图例里
@@ -930,6 +955,8 @@ pub(crate) struct SummaryRow {
     pub date: String,
     pub name: String,
     pub name_note: String,
+    /// 日期下方的补测说明（灰色小字）；没有补测就为空串。
+    pub date_note: String,
     pub verdict: String,
     pub verdict_color: &'static str,
     pub verdict_icon: &'static str,
@@ -1003,8 +1030,19 @@ fn card_block(doc: &mut DocBuilder, row: &SummaryRow, sections: &[CardSection]) 
         let para = match i {
             // 左栏日期与下一行的「检查情况：/发现问题：」同一起点左对齐；
             // 名称、结论仍在各自栏内居中。
-            0 => cell_para(&row.date, 21, true, INK, "left", 40, 40)
-                .replace("<w:pPr>", "<w:pPr><w:keepNext/>"),
+            // 有补测日期时，主日期一行、补测说明另起一行小字，避免在窄栏里折行断在年份中间。
+            0 => {
+                if row.date_note.is_empty() {
+                    cell_para(&row.date, 21, true, INK, "left", 40, 40)
+                        .replace("<w:pPr>", "<w:pPr><w:keepNext/>")
+                } else {
+                    format!(
+                        r#"<w:p><w:pPr><w:keepNext/><w:spacing w:before="40" w:after="0" w:line="240" w:lineRule="auto"/><w:jc w:val="left"/></w:pPr>{date}</w:p><w:p><w:pPr><w:keepNext/><w:spacing w:before="0" w:after="40" w:line="240" w:lineRule="auto"/><w:jc w:val="left"/></w:pPr>{note}</w:p>"#,
+                        date = run_xml_with_size(&row.date, 21, true, INK),
+                        note = run_xml_with_size(&row.date_note, 18, false, "6B7280"),
+                    )
+                }
+            }
             1 => {
                 let mut name_xml = run_xml_with_size(&row.name, 21, true, "");
                 if !row.name_note.is_empty() {
@@ -1179,7 +1217,7 @@ fn build_detail(doc: &mut DocBuilder, buildings: &[(String, Value)]) {
         if bi > 0 {
             card_gap(doc);
         }
-        let date = record_date_text(rec);
+        let (date, date_note) = record_date_parts(rec);
         let handle = rec.get("处理情况").and_then(|v| v.as_str()).unwrap_or("").trim();
 
         // 系统状态（保持配置顺序）+ 异常明细（按系统归并）
@@ -1218,6 +1256,7 @@ fn build_detail(doc: &mut DocBuilder, buildings: &[(String, Value)]) {
             },
             name: bname.clone(),
             name_note: String::new(),
+            date_note,
             verdict: status_text,
             verdict_color: status_color,
             verdict_icon: if any_abn { "·" } else { "✓" },
@@ -1694,7 +1733,12 @@ pub(crate) fn write_package(
             let cell = &body[cell_start..cell_end];
             let has_para = cell.contains("<w:p>") || cell.contains("<w:p ") || cell.contains("<w:p/>");
             if !has_para {
-                let snippet = &cell[..cell.len().min(400)];
+                // 按字符边界截断，避免恰好切在多字节字符中间 panic
+                let mut cut = cell.len().min(400);
+                while cut > 0 && !cell.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                let snippet = &cell[..cut];
                 return Err(format!("生成失败：表格单元格缺少段落（Word 会判定文件损坏）\n{snippet}").into());
             }
             pos = cell_end + "</w:tc>".len();
@@ -1704,7 +1748,9 @@ pub(crate) fn write_package(
     if let Some(parent) = out_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let file = std::fs::File::create(out_path)?;
+    // 先写临时文件再整体替换：导出中途失败不会把上一次的完好报告截断。
+    let tmp_path = out_path.with_extension("docx.tmp");
+    let file = std::fs::File::create(&tmp_path)?;
     let mut zip = zip::ZipWriter::new(file);
     let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
 
@@ -1811,24 +1857,37 @@ pub(crate) fn write_package(
     zip.start_file("word/_rels/document.xml.rels", opts)?;
     zip.write_all(rels.as_bytes())?;
 
-    // 图片
+    // 图片：关系已在上面按 media 顺序全部写好，这里每张都必须真的写进包，
+    // 读不到就用 1x1 占位图顶上——否则 document.xml 指向不存在的 rId，Word 会报“需修复”。
     for (name, path) in media {
-        if let Ok(data) = std::fs::read(path) {
-            zip.start_file(format!("word/media/{name}"), opts)?;
-            zip.write_all(&data)?;
-            // ⚠️ 只删临时文件；.thumbs 里的缓存图必须保留（下次导出靠它提速）
-            if path
-                .file_name()
-                .map(|n| n.to_string_lossy().starts_with("wb_embed_"))
-                .unwrap_or(false)
-            {
-                let _ = std::fs::remove_file(path);
-            }
+        let data = std::fs::read(path).unwrap_or_else(|_| placeholder_jpeg());
+        zip.start_file(format!("word/media/{name}"), opts)?;
+        zip.write_all(&data)?;
+        // ⚠️ 只删临时文件；.thumbs 里的缓存图必须保留（下次导出靠它提速）
+        if path
+            .file_name()
+            .map(|n| n.to_string_lossy().starts_with("wb_embed_"))
+            .unwrap_or(false)
+        {
+            let _ = std::fs::remove_file(path);
         }
     }
 
     zip.finish()?;
+    // 完成后再替换正式报告；失败只会留下 .docx.tmp
+    std::fs::rename(&tmp_path, out_path)?;
     Ok(())
+}
+
+/// 1x1 白色 JPEG：导出瞬间照片被删/被占用时顶上，
+/// 保证 document.xml 里引用的每个 rId 都真实存在，Word 不会提示文件损坏。
+fn placeholder_jpeg() -> Vec<u8> {
+    use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
+    use std::io::Cursor;
+    let img = DynamicImage::ImageRgb8(RgbImage::from_pixel(1, 1, Rgb([255, 255, 255])));
+    let mut buf = Cursor::new(Vec::new());
+    let _ = img.write_to(&mut buf, ImageFormat::Jpeg);
+    buf.into_inner()
 }
 
 fn styles_xml() -> String {
@@ -1895,26 +1954,31 @@ mod tests {
     }
 
     #[test]
-    fn record_date_text_supports_extra_dates() {
-        // 老记录：只有主日期
-        assert_eq!(record_date_text(&json!({"日期": "2026-11-03"})), "2026-11-03");
+    fn record_date_parts_put_extra_dates_on_their_own_line() {
+        // 老记录：只有主日期，没有补测说明
+        assert_eq!(record_date_parts(&json!({"日期": "2026-11-03"})), ("2026-11-03".to_string(), String::new()));
         // 没填日期
-        assert_eq!(record_date_text(&json!({})), "");
-        // 有补测日期：主日期在前，标注（补测）
+        assert_eq!(record_date_parts(&json!({})), (String::new(), String::new()));
+        // 有补测日期：主日期一行，补测另起一行；同年省略年份
         assert_eq!(
-            record_date_text(&json!({"日期": "2026-11-03", "补测日期": ["2026-11-07", "2026-11-12"]})),
-            "2026-11-03、2026-11-07、2026-11-12（补测）"
+            record_date_parts(&json!({"日期": "2026-11-03", "补测日期": ["2026-11-07", "2026-11-12"]})),
+            ("2026-11-03".to_string(), "补测：11-07、11-12".to_string())
         );
         // 补测与主日期相同 / 重复：不重复显示
         assert_eq!(
-            record_date_text(&json!({"日期": "2026-11-03", "补测日期": ["2026-11-03", "2026-11-07"]})),
-            "2026-11-03、2026-11-07（补测）"
+            record_date_parts(&json!({"日期": "2026-11-03", "补测日期": ["2026-11-03", "2026-11-07"]})),
+            ("2026-11-03".to_string(), "补测：11-07".to_string())
+        );
+        // 跨年补测保留年份，避免歧义
+        assert_eq!(
+            record_date_parts(&json!({"日期": "2026-12-30", "补测日期": ["2027-01-02"]})),
+            ("2026-12-30".to_string(), "补测：2027-01-02".to_string())
         );
         // 补测数组为空 / 脏数据：忽略
-        assert_eq!(record_date_text(&json!({"日期": "2026-11-03", "补测日期": []})), "2026-11-03");
+        assert_eq!(record_date_parts(&json!({"日期": "2026-11-03", "补测日期": []})), ("2026-11-03".to_string(), String::new()));
         assert_eq!(
-            record_date_text(&json!({"日期": "2026-11-03", "补测日期": ["", "  "]})),
-            "2026-11-03"
+            record_date_parts(&json!({"日期": "2026-11-03", "补测日期": ["", "  "]})),
+            ("2026-11-03".to_string(), String::new())
         );
     }
 
@@ -2012,6 +2076,7 @@ mod tests {
             date: "实测日期：2026-10-23".to_string(),
             name: "1#公寓".to_string(),
             name_note: String::new(),
+            date_note: String::new(),
             verdict: "异常 2 项".to_string(),
             verdict_color: "B42318",
             verdict_icon: "·",

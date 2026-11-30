@@ -1,6 +1,6 @@
 // 局域网同步端到端测试：两个独立目录模拟两台电脑。
 // A = 提供方（有数据），B = 拉取方（空数据），B 对比清单后勾选合并。
-const { spawn } = require('child_process');
+const { spawn, execFileSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
@@ -28,6 +28,9 @@ async function login(port) {
   if (!r.json.ok) throw new Error('登录失败 ' + JSON.stringify(r.json));
   return r.json.data.token;
 }
+// 测试自己拉起的进程必须收尾时关掉，否则下次跑测试端口被占用，
+// 会出现“拉取方初始为空”之类的假失败（上一次的实例还占着 8711/8712）。
+const spawned = [];
 function startInstance(dir, port) {
   fs.mkdirSync(dir, { recursive: true });
   // app_root() 取的是 exe 所在目录，必须把 exe 复制进各自目录才能真正隔离数据。
@@ -37,7 +40,17 @@ function startInstance(dir, port) {
     cwd: dir, detached: true, stdio: 'ignore',
   });
   proc.unref();
+  spawned.push(proc);
   return proc;
+}
+
+function stopInstances() {
+  // Windows 上 detached 子进程对 process.kill 不一定生效，用 taskkill 强杀，
+  // 否则残留实例会继续占着 8711/8712，让下一次测试连到旧进程上假失败。
+  for (const p of spawned) {
+    try { execFileSync('taskkill', ['/PID', String(p.pid), '/T', '/F'], { stdio: 'ignore' }); } catch (e) {}
+  }
+  spawned.length = 0;
 }
 async function ready(port) {
   for (let i = 0; i < 60; i++) {
@@ -80,12 +93,13 @@ function check(name, cond, extra) {
   const { code, port } = host.json.data;
   check('配对码为 6 位数字', /^\d{6}$/.test(code), code);
 
-  // B 自动扫描局域网，应发现 A 的提供服务，且端口/配对码一致
+  // B 自动扫描局域网，应发现 A 的提供服务；只带端口，配对码必须手输
   const disc = await api(PORT_B, '/api/sync/discover', {}, tB);
   check('自动扫描接口成功', disc.json.ok, disc.json);
   const foundList = disc.json.data || [];
-  const hit = foundList.find(x => x.code === code && x.port === port);
+  const hit = foundList.find(x => x.port === port);
   check('自动扫描发现提供数据的电脑', !!hit, foundList.slice(0, 3));
+  check('扫描结果不广播配对码', foundList.every(x => !x.code), foundList.slice(0, 3));
   if (hit) {
     check('扫描结果的 IP 是局域网地址', /^\d+\.\d+\.\d+\.\d+$/.test(hit.ip), hit.ip);
   }
@@ -191,9 +205,11 @@ function check(name, cond, extra) {
   // 关闭通道
   await api(PORT_A, '/api/sync/host-cancel', {}, tA);
 
+  stopInstances();
   console.log('\n========== ' + (failures === 0 ? 'ALL PASS' : failures + ' FAILED') + ' ==========');
   process.exit(failures === 0 ? 0 : 1);
 })().catch(e => {
+  stopInstances();
   console.error('测试异常:', e);
   process.exit(1);
 });

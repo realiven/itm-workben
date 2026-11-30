@@ -362,6 +362,8 @@ pub fn host(st: &Arc<AppState>) -> Result<Value, String> {
             if !old.stop.load(Ordering::Relaxed) && now_secs() < old.expires_at {
                 return Err("已有一个同步通道开着，请先关闭它".into());
             }
+            // 旧通道已停止/过期：通知它的线程退出，释放发现端口，避免新通道扫不到
+            old.stop.store(true, Ordering::Relaxed);
         }
         *g = None;
     }
@@ -421,7 +423,6 @@ pub fn host(st: &Arc<AppState>) -> Result<Value, String> {
     // 发现服务：在固定端口回答"本机正在提供同步，端口 X，配对码 Y"，
     // 让同一网络的另一台电脑能一键自动发现，不用手输 IP/端口/配对码。
     // 端口被占用就跳过（自动发现不可用，但手动填写仍然可用）。
-    let disc_code = code.clone();
     let disc_port = port;
     let disc_stop = stop.clone();
     let disc_expires = sess.expires_at;
@@ -434,8 +435,9 @@ pub fn host(st: &Arc<AppState>) -> Result<Value, String> {
         while !disc_stop.load(Ordering::Relaxed) && now_secs() < disc_expires {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    // 只告诉对方“我在提供数据、端口是多少”，配对码必须由对方看本机屏幕后手输。
+                    // 以前把配对码一起广播出去，同网段任何人都能直接拉走全部数据，配对码形同虚设。
                     let body = json!({
-                        "code": disc_code,
                         "port": disc_port,
                         "expires_at": disc_expires,
                     }).to_string();
@@ -1003,12 +1005,11 @@ pub fn discover() -> Value {
                 Ok(v) => v,
                 Err(_) => return,
             };
-            let code = v.get("code").and_then(|x| x.as_str()).unwrap_or("").to_string();
             let port = v.get("port").and_then(|x| x.as_u64()).unwrap_or(0) as u16;
             let expires = v.get("expires_at").and_then(|x| x.as_u64()).unwrap_or(0);
-            if code.len() == CODE_LEN && port > 0 && expires >= now_secs() {
+            if port > 0 && expires >= now_secs() {
                 if let Ok(mut f) = found.lock() {
-                    f.push(json!({"ip": ip, "port": port, "code": code}));
+                    f.push(json!({"ip": ip, "port": port}));
                 }
             }
         }));

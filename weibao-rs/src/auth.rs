@@ -167,9 +167,21 @@ impl Sessions {
         }
     }
 
+    /// 会话表最多保留的令牌数。正常使用远达不到；
+    /// 本机自动登录每次页面加载可能补一个令牌，设上限防止长期运行无限增长。
+    const MAX_SESSIONS: usize = 2000;
+
+    fn evict_if_full(m: &mut BTreeMap<String, String>) {
+        while m.len() >= Self::MAX_SESSIONS {
+            let Some(first) = m.keys().next().cloned() else { break };
+            m.remove(&first);
+        }
+    }
+
     pub fn create(&self, username: &str) -> String {
         let token = new_token();
         if let Ok(mut m) = self.map.lock() {
+            Self::evict_if_full(&mut m);
             m.insert(token.clone(), username.to_string());
         }
         token
@@ -199,6 +211,7 @@ impl Sessions {
                 m.remove(t);
                 r.remove(t);
             }
+            Self::evict_if_full(&mut m);
             m.insert(token.clone(), username.to_string());
             r.insert(token.clone());
         }

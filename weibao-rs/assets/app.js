@@ -31,6 +31,10 @@ const $ = (sel) => document.querySelector(sel);
 const esc = (s) => String(s == null ? '' : s)
   .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
   .replace(/"/g, '&quot;');
+// 楼栋等名称排序：与 Windows 资源管理器“按名称”一致（数字按数值、中文按系统习惯）。
+// 后端 store::name_cmp 用的也是系统比较函数，两边顺序保持一致。
+const NAME_COLLATOR = new Intl.Collator('zh-Hans-CN', { numeric: true, sensitivity: 'base' });
+const nameCmp = (a, b) => NAME_COLLATOR.compare(String(a), String(b));
 
 function todayStr() {
   const now = new Date();
@@ -735,7 +739,7 @@ async function ensureSession() {
   }
 }
 
-async function api(path, body) {
+async function api(path, body, retried) {
   const opts = body === undefined
     ? { method: 'GET' }
     : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
@@ -745,9 +749,10 @@ async function api(path, body) {
     const text = await r.text();
     let j;
     try { j = JSON.parse(text); } catch (e) { return { ok: false, error: '返回异常' }; }
-    // 登录过期：回到登录页，且不再让调用方弹「读取失败」——
-    // 真正的原因只有一个（未登录），弹一串业务错误只会掩盖它。
+    // 会话失效（如程序重启后旧标签页）：先本机自动登录再重试一次，
+    // 不再把用户挡在登录页；自动登录失败才回登录页。
     if (r.status === 401 && j && j.need_login) {
+      if (!retried && await autoLogin()) return api(path, body, true);
       setSession('');
       showLogin('登录已过期，请重新登录');
       return { ok: false, error: j.error || '未登录', need_login: true, silent: true };
@@ -756,6 +761,21 @@ async function api(path, body) {
   } catch (e) {
     // 服务被关闭/网络中断时给出明确提示，而不是让按钮一直卡在禁用状态
     return { ok: false, error: '无法连接工作台：' + (e && e.message ? e.message : e) };
+  }
+}
+
+// 本机自动登录：程序只监听 127.0.0.1，数据就在程序目录里，
+// 再让用户记一个起不到保护作用的口令只剩麻烦。令牌仍然走正常会话机制。
+async function autoLogin() {
+  try {
+    const r = await fetch('/api/auth/auto', { method: 'POST' });
+    if (!r.ok) return false;
+    const j = await r.json();
+    if (!j || !j.ok || !j.data || !j.data.token) return false;
+    setSession(j.data.token);
+    return true;
+  } catch (e) {
+    return false;
   }
 }
 
@@ -775,6 +795,7 @@ function confirmTenantLeave(msg) {
 
 function go(page) {
   if (S.page === 'tenant' && !confirmTenantLeave('离开或刷新承租页会丢失未保存的检查数据，确定继续？')) return;
+  if (S.page === 'fire' && S.editing && S.editorDirty && !confirm('楼栋实测还没保存，离开会丢弃已添加的异常项，确定继续？')) return;
   if (page !== 'tenant') T = null;
   S.page = page;
   S.editing = null;
@@ -1016,6 +1037,8 @@ async function renderFire(main) {
   const orphanNames = Object.keys(S.records).filter(n => !order.includes(n));
   const recNames = Object.keys(S.records).sort((a, b) => {
     const ia = order.indexOf(a), ib = order.indexOf(b);
+    // 配置里没有的遗留楼栋排在末尾，彼此之间也按名称排
+    if (ia < 0 && ib < 0) return nameCmp(a, b);
     return (ia < 0 ? 999 : ia) - (ib < 0 ? 999 : ib);
   });
   // 进度只按配置里的楼栋算（删除楼栋后残留的旧记录不算“已录”，否则会超过 100%）
@@ -1058,7 +1081,7 @@ async function renderFire(main) {
       <div class="card-head">
         <div>
           <div class="card-title">${esc(S.month)} 楼栋录入</div>
-          <div class="muted">已录 ${doneCount} / ${buildings.length} 栋 · 按基础信息楼栋顺序生成文档</div>
+          <div class="muted">已录 ${doneCount} / ${buildings.length} 栋 · 按楼栋名称顺序生成文档</div>
         </div>
         <button class="btn primary" id="addBld">➕ 新增楼栋实测</button>
       </div>
@@ -1269,6 +1292,9 @@ async function renderEditor(main, proj, buildings) {
     return;
   }
   const draft = isNew ? {} : (S.editing.draft || S.records[bname] || {});
+  // 未保存标记：加了/改了异常项、动了日期或补测日期就算脏数据，
+  // 离开录入页前提醒一次，避免辛苦录的条目被「返回/切换楼栋」静默丢掉。
+  S.editorDirty = false;
   // 补测日期：一次没测完、过几天又去补测的记录有多个实测日期。
   // 「日期」仍是主日期（首次），「补测日期」是追加的日期列表；老记录没有这个字段就是没有补测。
   const extraDates = Array.isArray(draft['补测日期']) ? draft['补测日期'].filter(d => typeof d === 'string' && d) : [];
@@ -1521,6 +1547,7 @@ async function renderEditor(main, proj, buildings) {
           设备: devs.length ? s._dev : (s._dev || ''),
           描述: desc,
         });
+        S.editorDirty = true;
         // 保留已选设备，方便连续登记同一设备的多个问题；清掉本条描述
         s._desc = '';
         renderSystems();
@@ -1530,6 +1557,7 @@ async function renderEditor(main, proj, buildings) {
       el.onclick = () => {
         const [si, ai] = el.dataset.rmabn.split(':').map(Number);
         state[si].异常.splice(ai, 1);
+        S.editorDirty = true;
         if (state[si]._editingIdx === ai) state[si]._editingIdx = -1;
         renderSystems();
       };
@@ -1567,6 +1595,7 @@ async function renderEditor(main, proj, buildings) {
           描述: desc,
         };
         s._editingIdx = -1;
+        S.editorDirty = true;
         renderSystems();
         toast('已修改这条异常');
       };
@@ -1680,6 +1709,7 @@ async function renderEditor(main, proj, buildings) {
     box.querySelectorAll('[data-rmextra]').forEach(el => {
       el.onclick = () => {
         extraDatesLive.splice(+el.dataset.rmextra, 1);
+        S.editorDirty = true;
         renderExtraDates();
       };
     });
@@ -1694,11 +1724,14 @@ async function renderEditor(main, proj, buildings) {
       if (extraDatesLive.includes(d)) { toast('这个补测日期已经加过了', true); return; }
       extraDatesLive.push(d);
       extraDatesLive.sort();
+      S.editorDirty = true;
       inp.value = '';
       renderExtraDates();
     };
   }
   renderExtraDates();
+  const dateInputEl = $('#dateInput');
+  if (dateInputEl) dateInputEl.onchange = () => { S.editorDirty = true; };
 
   // 保存
   $('#saveBtn').onclick = async () => {
@@ -1727,6 +1760,7 @@ async function renderEditor(main, proj, buildings) {
     });
     if (r.ok) {
       toast(`已保存「${bname}」的实测记录`);
+      S.editorDirty = false;
       S.editing = null;
       render();
     } else {
@@ -1734,11 +1768,20 @@ async function renderEditor(main, proj, buildings) {
     }
   };
 
-  const cancel = () => { S.editing = null; render(); };
+  const leaveEditor = (msg) => !S.editorDirty || confirm(msg || '录入内容还没保存，确定离开并丢弃？');
+  const cancel = () => {
+    if (!leaveEditor('这个楼栋的录入还没保存，返回会丢弃已添加的异常项，确定返回？')) return;
+    S.editing = null;
+    render();
+  };
   $('#cancelTop').onclick = cancel;
   $('#cancelBottom').onclick = cancel;
   $('#bldSel').onchange = (e) => {
     const name = e.target.value;
+    if (!leaveEditor('当前楼栋的录入还没保存，切换楼栋会丢弃已添加的异常项，确定切换？')) {
+      e.target.value = bname;
+      return;
+    }
     if (S.records[name]) {
       // 已录楼栋绝不静默覆盖：直接切换为编辑模式并载入原记录。
       S.editing = { building: name, draft: S.records[name], isNew: false };
@@ -3813,7 +3856,7 @@ const KIND_LABEL = {
   conflict: '内容不同（冲突）',
 };
 
-// 自动扫描局域网里正在「提供数据」的电脑。找到后点一下即可自动填好 IP/端口/配对码。
+// 自动扫描局域网里正在「提供数据」的电脑。找到后点一下自动填好 IP/端口；配对码照对方屏幕手输。
 async function doSyncDiscover() {
   const btn = $('#syncDiscoverBtn');
   const found = $('#syncFound');
@@ -3836,9 +3879,11 @@ async function doSyncDiscover() {
       found.innerHTML = `<div class="alert info">没找到正在提供数据的电脑。<br>请确认：① 对方已点「开启提供数据通道」；② 两台电脑连的是同一个网络；③ Windows 防火墙第一次弹窗时点了「允许访问」。</div>`;
       return;
     }
-    found.innerHTML = `<div class="alert info" style="padding:8px 12px">找到 ${list.length} 台，点「使用这台」自动填好 IP、端口、配对码：</div>`
+    // 只自动填 IP 和端口；配对码必须照对方屏幕手输。
+    // 让扫描结果直接带回配对码，同网络任何人都能拉走全部数据，码就失去意义了。
+    found.innerHTML = `<div class="alert info" style="padding:8px 12px">找到 ${list.length} 台。点「使用这台」自动填好 IP 和端口，再输入对方屏幕上的<b>配对码</b>：</div>`
       + list.map((x, i) => `<div class="sync-found-item">
-          <div><b>${esc(x.ip)}</b> · 端口 ${x.port} · 配对码 <b class="sync-code">${esc(x.code)}</b></div>
+          <div><b>${esc(x.ip)}</b> · 端口 ${x.port}</div>
           <button class="btn sm primary" data-found="${i}">使用这台</button>
         </div>`).join('');
     found.querySelectorAll('[data-found]').forEach((b) => {
@@ -3846,10 +3891,11 @@ async function doSyncDiscover() {
         const item = list[parseInt(b.dataset.found, 10)];
         $('#syncIp').value = item.ip;
         $('#syncPort').value = item.port;
-        $('#syncCode').value = item.code;
+        const codeEl = $('#syncCode');
+        if (codeEl) { codeEl.value = ''; codeEl.focus(); }
         const hint = $('#syncDiscoverHint');
-        if (hint) hint.textContent = `已选用 ${item.ip}，可以点「对比清单」了`;
-        toast('已自动填好，点「🔍 对比清单」继续');
+        if (hint) hint.textContent = `已填好 ${item.ip} 和端口，请输入对方屏幕上的 6 位配对码`;
+        toast('已填好 IP 和端口，请输入对方屏幕上的配对码');
       };
     });
   } catch (e) {
@@ -4258,7 +4304,8 @@ async function showAnomalyTypes() {
   const r = await api('/api/anomaly-types');
   if (!r.ok) { toast(r.error || '读取异常类型库失败', true); return; }
   const lib = r.data || {};
-  const sysNames = Object.keys(lib);
+  // 系统和设备分组都按名称排（资源管理器同款），和别处顺序一致
+  const sysNames = Object.keys(lib).sort(nameCmp);
   const groupsOf = (sys) => {
     const v = lib[sys];
     return Array.isArray(v) ? { '*': v } : (v || {});
@@ -4267,7 +4314,7 @@ async function showAnomalyTypes() {
   const devLabel = (dev) => (dev === '*' ? '通用（没指定设备时显示）' : dev);
   const body = sysNames.length ? sysNames.map(sys => {
     const groups = groupsOf(sys);
-    const devNames = Object.keys(groups);
+    const devNames = Object.keys(groups).sort((a, b) => (a === '*' ? -1 : b === '*' ? 1 : nameCmp(a, b)));
     const inner = devNames.map(dev => `
       <div class="atype-dev">
         <div class="atype-dev-name">${esc(devLabel(dev))}</div>
@@ -4434,6 +4481,14 @@ function bindLogin() {
     if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); document.getElementById('loginPass').focus(); }
   };
 
+  // 本机自动登录后，密码相关入口没有意义（口令挡不住任何本机访问），
+  // 侧边栏的「修改密码 / 退出登录」不再展示。
+  // 登录页本身保留：自动登录接口万一失败，仍可用默认账号进去排查。
+  ['changePwdBtn', 'logoutBtn'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.style.display = 'none';
+  });
+
   const logoutBtn = document.getElementById('logoutBtn');
   if (logoutBtn) logoutBtn.onclick = async () => {
     await api('/api/auth/logout', { token: sessionToken() });
@@ -4509,8 +4564,9 @@ async function boot() {
     el.onclick = () => go(el.dataset.page);
   });
   // 先确认会话有效，再加载业务数据。
-  // 否则登录已过期时会连着弹一串「xxx 读取失败：未登录」，用户看到的是噪音而非原因。
-  const ready = await ensureSession();
+  // 没有会话就本机自动登录（默认路径）；连自动登录都失败才回登录页。
+  let ready = await ensureSession();
+  if (!ready) ready = await autoLogin();
   if (!ready) {
     showLogin('登录已过期，请重新登录');
     return;
@@ -4751,7 +4807,7 @@ function initVersionBox() {
 
 // 关标签页/刷新前提示未保存的承租检查数据
 window.addEventListener('beforeunload', (e) => {
-  if (T && T.dirty) {
+  if ((T && T.dirty) || (S.page === 'fire' && S.editing && S.editorDirty)) {
     e.preventDefault();
     e.returnValue = '';
   }

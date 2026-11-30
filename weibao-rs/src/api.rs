@@ -265,6 +265,9 @@ pub fn dispatch(
                     if !crate::docgen::valid_month(m) {
                         return fail("月份格式不正确（应为 YYYY-MM）");
                     }
+                    // 与备份/删除串行：避免备份把写到一半的照片打进去，
+                    // 同时防止两个同名上传互相截断。
+                    let _guard = st.lock_writes();
                     let mut n = 0;
                     let mut errs = Vec::new();
                     for f in files {
@@ -312,8 +315,12 @@ pub fn dispatch(
                     if !crate::docgen::valid_month(m) {
                         return fail("月份格式不正确（应为 YYYY-MM）");
                     }
-                    st.delete_photo(p, m, bld, f);
-                    ApiResult::ok()
+                    let _guard = st.lock_writes();
+                    let _export_guard = st.lock_exports();
+                    match st.delete_photo(p, m, bld, f) {
+                        Ok(()) => ApiResult::ok(),
+                        Err(e) => ApiResult::err(e),
+                    }
                 }
                 _ => ApiResult::err("缺少参数"),
             }
@@ -334,7 +341,11 @@ pub fn dispatch(
                         return fail("楼栋不能为空");
                     }
                     let _guard = st.lock_writes();
-                    let n = st.clear_photos(p, m, bld);
+                    let _export_guard = st.lock_exports();
+                    let n = match st.clear_photos(p, m, bld) {
+                        Ok(n) => n,
+                        Err(e) => return fail(e),
+                    };
                     // 记录里的「照片」字段同步清掉，避免残留指向已删文件的文件名
                     let mut recs = match st.load_record(p, m) {
                         Ok(v) => v,
@@ -1064,6 +1075,8 @@ pub fn dispatch(
                 .and_then(|b| b.get("file"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
+            // 转换会写固定脚本并读同名 docx；与导出/删图串行，避免两边同时动同一份文件
+            let _export_guard = st.lock_exports();
             match crate::pdf::convert(st, file) {
                 Ok((name, size)) => {
                     let path = st.outputs_dir().join(&name);
@@ -1121,6 +1134,25 @@ pub fn dispatch(
                 "has_accounts": !accs.is_empty(),
                 "count": accs.len(),
             }))
+        }
+        // 本机自动登录：程序只监听 127.0.0.1，数据就放在程序目录里，
+        // 打开工作台的人本来就能直接看到 data/ 下的文件，再让用户记一个
+        // 起不到保护作用的口令只剩麻烦。这里直接发一个正常会话令牌，
+        // 后续接口的鉴权逻辑完全不变（令牌丢了页面刷新会再拿一个）。
+        "/api/auth/auto" => {
+            let accs = crate::auth::accounts(&st.root).unwrap_or_default();
+            let user = accs
+                .iter()
+                .find(|a| a.admin)
+                .or_else(|| accs.first())
+                .map(|a| a.username.clone());
+            match user {
+                Some(u) => ApiResult::data(json!({
+                    "token": st.sessions.create(&u),
+                    "username": u,
+                })),
+                None => ApiResult::err("本机还没有账号，请重新启动工作台"),
+            }
         }
         "/api/auth/login" => {
             let u = body_json.as_ref().and_then(|b| b.get("username")).and_then(|v| v.as_str()).unwrap_or("");
@@ -1198,16 +1230,28 @@ pub fn dispatch(
             let src = body_json.as_ref().and_then(|b| b.get("src")).and_then(|v| v.as_str());
             let dst = body_json.as_ref().and_then(|b| b.get("dst")).and_then(|v| v.as_str());
             // months：只合并这些月份的记录和照片；不传或传空数组 = 全部月份（兼容旧调用）。
-            let months: Option<Vec<String>> = body_json
+            // 传了月份就必须每个都合法：以前会把非法项过滤掉，过滤空了再当“全部月份”，
+            // 用户少填一个字符就可能误触发整栋楼的大合并。
+            let months: Option<Vec<String>> = match body_json
                 .as_ref()
                 .and_then(|b| b.get("months"))
                 .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                        .filter(|m| crate::docgen::valid_month(m))
-                        .collect()
-                });
+            {
+                Some(arr) if !arr.is_empty() => {
+                    let mut list = Vec::new();
+                    for v in arr {
+                        let m = v.as_str().unwrap_or("").trim();
+                        if !crate::docgen::valid_month(m) {
+                            return fail("月份格式不正确（应为 YYYY-MM）");
+                        }
+                        if !list.contains(&m.to_string()) {
+                            list.push(m.to_string());
+                        }
+                    }
+                    Some(list)
+                }
+                _ => None,
+            };
             match (p, src, dst) {
                 (Some(p), Some(src), Some(dst)) => {
                     let _guard = st.lock_writes();
@@ -1848,6 +1892,9 @@ fn normalize_anomaly_types(v: &Value) -> Value {
 }
 
 pub fn log(st: &AppState, msg: &str) {
+    // 客户端可以直接调 /api/log：把换行压平，避免伪造出额外的日志行
+    let msg = msg.replace(['\r', '\n'], " ");
+    let msg = msg.trim();
     let dir = st.data_dir().join("logs");
     let _ = std::fs::create_dir_all(&dir);
     let p = dir.join("运行日志.log");

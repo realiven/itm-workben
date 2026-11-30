@@ -232,10 +232,11 @@ fn handle(mut req: Request, st: &Arc<AppState>) {
             }
         };
         // ---------- 登录鉴权 ----------
-        // 不需要登录的接口：登录、账号状态、版本号、健康检查
+        // 不需要登录的接口：登录/本机自动登录、账号状态、版本号、健康检查
         let open_api = matches!(
             path.as_str(),
             "/api/auth/login"
+                | "/api/auth/auto"
                 | "/api/auth/status"
                 | "/api/version"
         );
@@ -420,12 +421,19 @@ pub(crate) fn build_backup_zip(st: &AppState) -> Result<std::path::PathBuf, Stri
         .root
         .join(format!(".backup_{stamp}_{}_{unique}.zip", std::process::id()));
     let write_result = (|| -> Result<(), String> {
+        // 备份要拿到一致的快照：与保存记录/上传删除照片串行，
+        // 避免把正在写的 JSON 或传了一半的照片打进包里。
+        let _guard = st.lock_writes();
         let file = std::fs::File::create(&tmp)
             .map_err(|e| format!("创建备份临时文件失败：{e}"))?;
         let mut zip = zip::ZipWriter::new(file);
-        zip_add_dir(&mut zip, &data_dir, &st.root);
+        let mut entries = 0usize;
+        zip_add_dir(&mut zip, &data_dir, &st.root, &mut entries)?;
         zip.finish()
             .map_err(|e| format!("生成备份失败：{e}"))?;
+        if entries == 0 {
+            return Err("数据目录里没有可备份的文件".into());
+        }
         Ok(())
     })();
     if let Err(e) = write_result {
@@ -489,7 +497,13 @@ fn serve_restore(mut req: Request, st: &AppState) {
         return;
     }
     let stamp = super::api_now_stamp();
-    let tmp = st.root.join(format!(".restore_upload_{stamp}.zip"));
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp = st
+        .root
+        .join(format!(".restore_upload_{stamp}_{}_{unique}.zip", std::process::id()));
     let mut out = match std::fs::File::create(&tmp) {
         Ok(f) => f,
         Err(e) => {
@@ -640,11 +654,14 @@ fn zip_add_dir<W: std::io::Write + std::io::Seek>(
     zip: &mut zip::ZipWriter<W>,
     dir: &std::path::Path,
     root: &std::path::Path,
-) {
+    entries: &mut usize,
+) -> Result<(), String> {
     let opts = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    for e in rd.filter_map(|e| e.ok()) {
+    // 读不到目录必须报错：否则备份会静默缺一整块，用户还以为备份成功。
+    let rd = std::fs::read_dir(dir).map_err(|e| format!("读取目录失败（{}）：{e}", dir.display()))?;
+    for e in rd {
+        let e = e.map_err(|e| format!("读取目录项失败（{}）：{e}", dir.display()))?;
         let p = e.path();
         if p.is_dir() {
             // 跳过纯缓存目录：`.thumbs` 是照片缩略图、`.browser-profile` 是浏览器缓存。
@@ -655,19 +672,32 @@ fn zip_add_dir<W: std::io::Write + std::io::Seek>(
             {
                 continue;
             }
-            zip_add_dir(zip, &p, root);
-        } else if p.is_file() {
+            // 写目录条目：空项目（只剩空 data/projects 等）也能恢复出正确结构
             if let Ok(rel) = p.strip_prefix(root) {
-                let name = rel.to_string_lossy().replace('\\', "/");
-                if zip.start_file(name, opts).is_ok() {
-                    if let Ok(bytes) = std::fs::read(&p) {
-                        use std::io::Write;
-                        let _ = zip.write_all(&bytes);
-                    }
+                let name = format!("{}/", rel.to_string_lossy().replace('\\', "/"));
+                match zip.add_directory(name, opts) {
+                    Ok(_) => {}
+                    Err(zip::result::ZipError::FileNotFound) => {}
+                    Err(e) => return Err(format!("写入备份目录条目失败：{e}")),
                 }
             }
+            zip_add_dir(zip, &p, root, entries)?;
+        } else if p.is_file() {
+            let rel = p
+                .strip_prefix(root)
+                .map_err(|_| format!("文件不在数据目录内：{}", p.display()))?;
+            let name = rel.to_string_lossy().replace('\\', "/");
+            zip.start_file(name, opts)
+                .map_err(|e| format!("写入备份条目失败（{}）：{e}", p.display()))?;
+            let bytes = std::fs::read(&p)
+                .map_err(|e| format!("读取文件失败（{}）：{e}", p.display()))?;
+            use std::io::Write;
+            zip.write_all(&bytes)
+                .map_err(|e| format!("写入备份内容失败（{}）：{e}", p.display()))?;
+            *entries += 1;
         }
     }
+    Ok(())
 }
 
 fn serve_download(req: Request, st: &AppState, path: &str) {

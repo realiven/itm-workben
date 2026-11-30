@@ -1100,6 +1100,7 @@ fn build_summary(
             date: header_date,
             name: name.clone(),
             name_note: if is_removed { "（已移除）".to_string() } else { String::new() },
+            date_note: String::new(),
             verdict,
             verdict_color: color,
             verdict_icon: icon,
@@ -1131,7 +1132,7 @@ fn prepare_tenant_thumbnails(
                 .file_stem()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_default();
-            let out = dir.join(".thumbs").join(format!("{stem}_fit2400v1.jpg"));
+            let out = dir.join(".thumbs").join(format!("{stem}_fit2400v2.jpg"));
             if !out.exists() || !crate::store::thumb_fresh(&src, &out) {
                 jobs.push((name.clone(), fname));
             }
