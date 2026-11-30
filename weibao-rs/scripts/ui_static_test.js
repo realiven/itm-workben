@@ -113,6 +113,10 @@ check('pdf convert wrapped with progress', /beginOperation\('正在转换成 PDF
 check('backup wrapped with progress', /beginOperation\('正在生成备份/.test(appJs));
 check('restore wrapped with progress', /beginOperation\('正在恢复备份/.test(appJs));
 
+// 12) 版本号不得硬编码在前端（曾写死 1.0.8，发版漏改会显示旧版本）
+check('version number not hardcoded in frontend', !/版本 <span id="verNum">\d+\.\d+\.\d+</.test(appJs));
+check('version fetched from backend', /\/api\/version[\s\S]{0,300}verNum/.test(appJs));
+
 console.log(`\n${'='.repeat(46)}`);
 console.log(`TOTAL PASS ${pass}  FAIL ${fail}`);
 if (failures.length) {
