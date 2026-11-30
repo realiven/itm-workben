@@ -62,20 +62,154 @@ fn is_valid_repo(r: &str) -> bool {
     }
 }
 
+/// 读取 Windows 系统代理（IE/系统设置里那个），形如 `http://127.0.0.1:7877`。
+///
+/// 为什么要自己读：curl 只认 `HTTP_PROXY`/`HTTPS_PROXY` 环境变量，**不读系统代理**。
+/// 用户通常只在系统设置里开了代理（Clash/V2Ray 之类），于是浏览器能上网、
+/// 程序内「检查更新」却一直超时——这正是之前“点了没反应”“误报已是最新”的根因之一。
+#[cfg(windows)]
+fn system_proxy() -> Option<String> {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
+        REG_SZ,
+    };
+    let sub = crate::instance::wide(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
+    let mut hkey: HKEY = std::ptr::null_mut();
+    let rc = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            sub.as_ptr(),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+
+    let read_str = |name: &str| -> Option<String> {
+        let n = crate::instance::wide(name);
+        let mut ty: u32 = 0;
+        let mut size: u32 = 0;
+        let rc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                n.as_ptr(),
+                std::ptr::null(),
+                &mut ty,
+                std::ptr::null_mut(),
+                &mut size,
+            )
+        };
+        if rc != 0 || ty != REG_SZ || size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        let rc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                n.as_ptr(),
+                std::ptr::null(),
+                &mut ty,
+                buf.as_mut_ptr(),
+                &mut size,
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        let u16s: Vec<u16> = buf
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .take_while(|&c| c != 0)
+            .collect();
+        Some(String::from_utf16_lossy(&u16s))
+    };
+
+    let enabled = {
+        let n = crate::instance::wide("ProxyEnable");
+        let mut ty: u32 = 0;
+        let mut val: u32 = 0;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        let rc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                n.as_ptr(),
+                std::ptr::null(),
+                &mut ty,
+                &mut val as *mut u32 as *mut u8,
+                &mut size,
+            )
+        };
+        rc == 0 && ty == REG_DWORD && val != 0
+    };
+
+    let server = read_str("ProxyServer");
+    unsafe { RegCloseKey(hkey) };
+
+    if !enabled {
+        return None;
+    }
+    let mut s = server?;
+    // 有些配置写成 `http=host:port;https=host:port`
+    if s.contains('=') {
+        let for_https = s
+            .split(';')
+            .find(|p| p.trim_start().to_ascii_lowercase().starts_with("https="))
+            .map(|p| p.splitn(2, '=').nth(1).unwrap_or("").trim().to_string())
+            .or_else(|| {
+                s.split(';')
+                    .find(|p| p.trim_start().to_ascii_lowercase().starts_with("http="))
+                    .map(|p| p.splitn(2, '=').nth(1).unwrap_or("").trim().to_string())
+            });
+        s = for_https?;
+    }
+    if s.is_empty() {
+        return None;
+    }
+    if !s.contains("://") {
+        s = format!("http://{s}");
+    }
+    Some(s)
+}
+
+#[cfg(not(windows))]
+fn system_proxy() -> Option<String> {
+    None
+}
+
+/// 给 curl 拼上代理参数（显式环境变量优先，其次系统代理）。
+fn proxy_args() -> Vec<String> {
+    let env = std::env::var("HTTPS_PROXY")
+        .or_else(|_| std::env::var("https_proxy"))
+        .or_else(|_| std::env::var("HTTP_PROXY"))
+        .or_else(|_| std::env::var("http_proxy"))
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    match env.or_else(system_proxy) {
+        Some(p) => vec!["--proxy".to_string(), p],
+        None => Vec::new(),
+    }
+}
+
 fn http_get(url: &str, accept: &str) -> Result<Vec<u8>, String> {
+    let mut args: Vec<String> = vec![
+        "-sSL".into(),
+        "--connect-timeout".into(),
+        "8".into(),
+        "--max-time".into(),
+        "180".into(),
+        "-H".into(),
+        format!("Accept: {accept}"),
+        "-H".into(),
+        "User-Agent: itm-hub-updater".into(),
+    ];
+    args.extend(proxy_args());
+    args.push(url.to_string());
+
     let out = std::process::Command::new("curl")
-        .args([
-            "-sSL",
-            "--connect-timeout",
-            "8",
-            "--max-time",
-            "180",
-            "-H",
-            &format!("Accept: {accept}"),
-            "-H",
-            "User-Agent: itm-hub-updater",
-            url,
-        ])
+        .args(&args)
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| format!("调用 curl 失败：{e}"))?;
@@ -115,20 +249,22 @@ fn latest_via_api() -> Option<String> {
 /// 从 `https://github.com/OWNER/REPO/releases/latest` 的最终跳转地址里取 tag。
 fn latest_via_redirect() -> Option<String> {
     let url = format!("https://github.com/{}/releases/latest", repo());
+    let mut args: Vec<String> = vec![
+        "-sS".into(),
+        "--connect-timeout".into(),
+        "8".into(),
+        "--max-time".into(),
+        "30".into(),
+        "-o".into(),
+        if cfg!(windows) { "NUL".into() } else { "/dev/null".into() },
+        "-w".into(),
+        "%{url_effective}".into(),
+        "-L".into(),
+    ];
+    args.extend(proxy_args());
+    args.push(url);
     let out = std::process::Command::new("curl")
-        .args([
-            "-sS",
-            "--connect-timeout",
-            "8",
-            "--max-time",
-            "30",
-            "-o",
-            if cfg!(windows) { "NUL" } else { "/dev/null" },
-            "-w",
-            "%{url_effective}",
-            "-L",
-            &url,
-        ])
+        .args(&args)
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .ok()?;

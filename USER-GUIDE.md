@@ -449,11 +449,11 @@ cargo build --release
   ```
 - 发布：`.github/workflows/release.yml` 校验 `Cargo.toml` 版本与 tag 一致 → 单测 → 构建 → 附 SHA256 → 发 Release。
   ```powershell
-  git tag v1.0.3      # 必须与 weibao-rs/Cargo.toml 的 version 相同
-  git push origin v1.0.3
+  git tag v1.0.4      # 必须与 weibao-rs/Cargo.toml 的 version 相同
+  git push origin v1.0.4
   ```
   CI 会把仓库地址编译进程序（`ITM_UPDATE_REPO`），因此 **Releases 版本**的「检查更新」开箱可用。
 
 ---
 
-*本文档随程序版本更新，当前对应 v1.0.3。*
+*本文档随程序版本更新，当前对应 v1.0.4。*
