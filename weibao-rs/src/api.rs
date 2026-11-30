@@ -292,6 +292,39 @@ pub fn dispatch(
             }
         }
 
+        // 一键清空某楼栋某月的全部照片（选错楼栋时用，免得一张张点）。
+        // 范围严格限定在 项目/月份/楼栋 三个参数确定的那个目录内。
+        "/api/photo/clear" => {
+            let p = body_json.as_ref().and_then(|b| b.get("project")).and_then(|v| v.as_str());
+            let m = body_json.as_ref().and_then(|b| b.get("month")).and_then(|v| v.as_str());
+            let bld = body_json.as_ref().and_then(|b| b.get("building")).and_then(|v| v.as_str());
+            match (p, m, bld) {
+                (Some(p), Some(m), Some(bld)) => {
+                    if !crate::docgen::valid_month(m) {
+                        return fail("月份格式不正确（应为 YYYY-MM）");
+                    }
+                    if bld.trim().is_empty() {
+                        return fail("楼栋不能为空");
+                    }
+                    let _guard = st.lock_writes();
+                    let n = st.clear_photos(p, m, bld);
+                    // 记录里的「照片」字段同步清掉，避免残留指向已删文件的文件名
+                    let mut recs = match st.load_record(p, m) {
+                        Ok(v) => v,
+                        Err(e) => return fail(e),
+                    };
+                    if let Some(rec) = recs.get_mut(bld) {
+                        rec["照片"] = json!([]);
+                        if let Err(e) = st.save_record(p, m, &recs) {
+                            return fail(format!("照片已清空，但保存记录失败：{e}"));
+                        }
+                    }
+                    ApiResult::data(json!({ "deleted": n }))
+                }
+                _ => ApiResult::err("缺少参数"),
+            }
+        }
+
         // ---------- 承租单位月检查 ----------
         "/api/tenant/base" => match q.get("project") {
             Some(p) => {
@@ -959,6 +992,34 @@ pub fn dispatch(
             None => ApiResult::err("缺少 phrases"),
         },
 
+        // ---------- 异常类型库（按系统分类，录入时点选） ----------
+        "/api/anomaly-types" => match load_anomaly_types(st) {
+            Ok(v) => ApiResult::data(v),
+            Err(e) => ApiResult::err(e),
+        },
+        "/api/anomaly-types/save" => match body_json.as_ref().and_then(|b| b.get("data")) {
+            Some(data) if data.is_object() => {
+                let p = st.data_dir().join("anomaly_types.json");
+                let _guard = st.lock_writes();
+                match AppState::write_json_atomic(&p, &normalize_anomaly_types(data)) {
+                    Ok(_) => ApiResult::data(normalize_anomaly_types(data)),
+                    Err(e) => ApiResult::err(format!("保存失败：{e}")),
+                }
+            }
+            Some(_) => ApiResult::err("类型库格式应为 { 系统: [类型] }"),
+            None => ApiResult::err("缺少 data"),
+        },
+        // 恢复内置库（删掉用户自定义文件）
+        "/api/anomaly-types/reset" => {
+            let p = st.data_dir().join("anomaly_types.json");
+            let _guard = st.lock_writes();
+            let _ = std::fs::remove_file(&p);
+            match load_anomaly_types(st) {
+                Ok(v) => ApiResult::data(v),
+                Err(e) => ApiResult::err(e),
+            }
+        },
+
         // ---------- 导出 ----------
         "/api/export/word" => {
             let p = body_json.as_ref().and_then(|b| b.get("project")).and_then(|v| v.as_str());
@@ -1109,13 +1170,28 @@ pub fn dispatch(
             let p = body_json.as_ref().and_then(|b| b.get("project")).and_then(|v| v.as_str());
             let src = body_json.as_ref().and_then(|b| b.get("src")).and_then(|v| v.as_str());
             let dst = body_json.as_ref().and_then(|b| b.get("dst")).and_then(|v| v.as_str());
+            // months：只合并这些月份的记录和照片；不传或传空数组 = 全部月份（兼容旧调用）。
+            let months: Option<Vec<String>> = body_json
+                .as_ref()
+                .and_then(|b| b.get("months"))
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .filter(|m| crate::docgen::valid_month(m))
+                        .collect()
+                });
             match (p, src, dst) {
                 (Some(p), Some(src), Some(dst)) => {
                     let _guard = st.lock_writes();
                     // 合并会移动照片文件；必须等正在进行的导出结束，
                     // 否则导出可能读到“照片已搬走、记录还没更新”的半套数据。
                     let _export_guard = st.lock_exports();
-                    match merge_buildings(st, p, src, dst) {
+                    let scope = months
+                        .as_ref()
+                        .map(|v| v.as_slice())
+                        .filter(|v| !v.is_empty());
+                    match merge_buildings(st, p, src, dst, scope) {
                         Ok(n) => ApiResult::data(json!({"moved": n})),
                         Err(e) => ApiResult::err(e),
                     }
@@ -1324,10 +1400,23 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn merge_buildings(st: &AppState, project: &str, src: &str, dst: &str) -> Result<usize, String> {
+/// 合并楼栋。
+///
+/// * `months == None`：全部月份。源楼栋的配置、所有月份的记录和照片并入目标，然后删除源楼栋。
+/// * `months == Some([...])`：只合并列出的月份。源楼栋**保留**（配置也不动），
+///   其他月份的记录和照片原样留着——否则它们会变成“记录里有、配置里没有”的孤儿。
+///   这种模式正是“11 月选错了楼栋，只想把这个月的数据挪过去”的场景。
+fn merge_buildings(
+    st: &AppState,
+    project: &str,
+    src: &str,
+    dst: &str,
+    months: Option<&[String]>,
+) -> Result<usize, String> {
     if src == dst {
         return Err("源和目标不能相同".into());
     }
+    let whole_building = months.is_none();
 
     let mut proj = st.load_project(project)?;
     let arr = proj
@@ -1376,19 +1465,23 @@ fn merge_buildings(st: &AppState, project: &str, src: &str, dst: &str) -> Result
             }
         }
     }
-    arr.remove(src_idx);
+    if whole_building {
+        arr.remove(src_idx);
+    }
 
     // 先把所有月份记录读入内存；任何一个月损坏都在改动前终止。
-    let months = st.record_months(project);
+    let all_months = st.record_months(project);
     let mut originals: Vec<(String, BTreeMap<String, Value>)> = Vec::new();
-    for m in &months {
+    for m in &all_months {
         originals.push((m.clone(), st.load_record(project, m)?));
     }
+    // 只处理范围内的月份：范围外的记录原样保留，不进 merged（也就不会被重写）。
+    let in_scope = |m: &str| months.map(|ms| ms.iter().any(|x| x == m)).unwrap_or(true);
 
     // 在内存中合并记录；照片稍后按磁盘实际文件移动并回填。
     let mut merged: Vec<(String, BTreeMap<String, Value>)> = Vec::new();
     for (m, recs) in &originals {
-        if !recs.contains_key(src) {
+        if !in_scope(m) || !recs.contains_key(src) {
             continue;
         }
         let mut nr = recs.clone();
@@ -1460,26 +1553,35 @@ fn merge_buildings(st: &AppState, project: &str, src: &str, dst: &str) -> Result
     // 照片月份来源：记录月份 ∪ 磁盘上实际存在的照片月份。
     // 源楼栋可能“只传了照片没保存记录”（或记录后来被删），
     // 只遍历记录月份会把这些照片漏在原地，合并后既搬不过去也清理不掉。
-    let mut all_months: Vec<String> = months.clone();
-    let photos_root = st
-        .data_dir()
-        .join("photos")
-        .join(AppState::safe(project));
-    if let Ok(rd) = std::fs::read_dir(&photos_root) {
-        for e in rd.filter_map(|e| e.ok()) {
-            if e.path().is_dir() {
-                if let Some(name) = e.file_name().to_str() {
-                    if !all_months.iter().any(|m| m == name) {
-                        all_months.push(name.to_string());
+    // 指定了月份范围时，只看范围内的（照片目录名就是月份）。
+    let mut photo_months: Vec<String> = Vec::new();
+    {
+        let photos_root = st
+            .data_dir()
+            .join("photos")
+            .join(AppState::safe(project));
+        let mut candidates: Vec<String> = all_months.clone();
+        if let Ok(rd) = std::fs::read_dir(&photos_root) {
+            for e in rd.filter_map(|e| e.ok()) {
+                if e.path().is_dir() {
+                    if let Some(name) = e.file_name().to_str() {
+                        if !candidates.iter().any(|m| m == name) {
+                            candidates.push(name.to_string());
+                        }
                     }
                 }
+            }
+        }
+        for m in candidates {
+            if in_scope(&m) {
+                photo_months.push(m);
             }
         }
     }
 
     // 规划并移动照片（重名自动编号，失败时回滚已移动文件）。
     let mut planned: Vec<(PathBuf, PathBuf)> = Vec::new();
-    for m in &all_months {
+    for m in &photo_months {
         let ph_src = st
             .data_dir()
             .join("photos")
@@ -1542,7 +1644,8 @@ fn merge_buildings(st: &AppState, project: &str, src: &str, dst: &str) -> Result
     }
 
     // 成功后再清理源楼栋照片目录（含 .thumbs）。
-    for m in &all_months {
+    // 部分合并时只清理搬空的那些月份目录；没搬空（范围外）的目录原样保留。
+    for m in &photo_months {
         let ph_src = st
             .data_dir()
             .join("photos")
@@ -1608,6 +1711,76 @@ fn load_phrases(st: &AppState) -> Result<Vec<String>, String> {
     }
     serde_json::from_str(include_str!("../assets/phrases.json"))
         .map_err(|e| format!("内置常用短语异常：{e}"))
+}
+
+/// 异常类型库：{ 系统名: [异常类型...] }。
+///
+/// 读取优先级：用户在页面上加/删过的 `data/anomaly_types.json` → 内置库。
+/// 第一次读取且用户以前自定义过「常用短语」时，把短语迁到「其他」分类下（不落盘，只读合并），
+/// 避免升级后用户自己加的短语凭空消失。
+fn load_anomaly_types(st: &AppState) -> Result<Value, String> {
+    let p = st.data_dir().join("anomaly_types.json");
+    if p.exists() {
+        let text = std::fs::read_to_string(&p)
+            .map_err(|e| format!("读取异常类型库失败：{e}"))?;
+        let v: Value = serde_json::from_str(&text)
+            .map_err(|e| format!("异常类型库数据损坏（{}）：{e}", p.display()))?;
+        return Ok(normalize_anomaly_types(&v));
+    }
+    let mut lib: Value = serde_json::from_str(include_str!("../assets/anomaly_types.json"))
+        .map_err(|e| format!("内置异常类型库异常：{e}"))?;
+    // 旧版「常用短语」只对用户自定义过的（文件存在）迁移；内置那 14 条已被新库覆盖，不要重复。
+    let old = st.data_dir().join("abnormal_phrases.json");
+    if old.exists() {
+        let builtin: Vec<String> = serde_json::from_str(include_str!("../assets/phrases.json"))
+            .unwrap_or_default();
+        if let Some(phrases) = std::fs::read_to_string(&old)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Vec<String>>(&t).ok())
+        {
+            let other = lib
+                .as_object_mut()
+                .ok_or("内置异常类型库格式错误")?
+                .entry("其他".to_string())
+                .or_insert_with(|| json!([]));
+            if let Some(arr) = other.as_array_mut() {
+                for ph in phrases {
+                    let ph = ph.trim();
+                    if !ph.is_empty() && !builtin.iter().any(|b| b == ph) && !arr.iter().any(|x| x == ph) {
+                        arr.push(json!(ph));
+                    }
+                }
+            }
+        }
+    }
+    Ok(normalize_anomaly_types(&lib))
+}
+
+/// 清洗：去空、去重、单系统最多 200 条；非对象返回空对象。
+fn normalize_anomaly_types(v: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    if let Some(obj) = v.as_object() {
+        for (sys, list) in obj {
+            let sys = sys.trim();
+            if sys.is_empty() || sys.chars().count() > 80 {
+                continue;
+            }
+            if let Some(arr) = list.as_array() {
+                let mut seen = Vec::new();
+                for t in arr.iter().filter_map(|x| x.as_str()).map(|s| s.trim()) {
+                    if t.is_empty() || t.chars().count() > 100 || seen.iter().any(|x| x == t) {
+                        continue;
+                    }
+                    seen.push(t.to_string());
+                    if seen.len() >= 200 {
+                        break;
+                    }
+                }
+                out.insert(sys.to_string(), json!(seen));
+            }
+        }
+    }
+    Value::Object(out)
 }
 
 pub fn log(st: &AppState, msg: &str) {
@@ -1738,5 +1911,128 @@ mod tests {
         assert_eq!(clean_controls("甲\n乙", false), "甲乙");
         assert_eq!(text_of(Some(&json!("  标题\u{1}  ")), 10, false), "标题");
         assert_eq!(text_of(Some(&json!("说明\n第二行")), 20, true), "说明\n第二行");
+    }
+
+    fn temp_state(tag: &str) -> (AppState, PathBuf) {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("wb_api_{tag}_{}_{}", std::process::id(), stamp));
+        let _ = std::fs::remove_dir_all(&dir);
+        (AppState::new(dir.clone()), dir)
+    }
+
+    fn put_photo(st: &AppState, p: &str, m: &str, b: &str, name: &str) {
+        let dir = st.photo_dir(p, m, b);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(name), b"x").unwrap();
+    }
+
+    fn seed_merge_project(st: &AppState) {
+        st.save_project(
+            "P",
+            &json!({
+                "项目名称": "P",
+                "楼栋": [
+                    {"名称": "消防水泵房", "系统": [{"名称": "消火栓系统", "设备": ["水泵"]}]},
+                    {"名称": "报警阀组间", "系统": [{"名称": "自动喷水灭火系统", "设备": ["报警阀"]}]}
+                ]
+            }),
+        )
+        .unwrap();
+        let rec = |date: &str, sys: &str| {
+            json!({"日期": date, "照片": [], "系统": [{"名称": sys, "设备": [], "状态": "正常", "异常": []}], "处理情况": ""})
+        };
+        let mut oct = BTreeMap::new();
+        oct.insert("消防水泵房".to_string(), rec("2026-10-09", "消火栓系统"));
+        st.save_record("P", "2026-10", &oct).unwrap();
+        let mut nov = BTreeMap::new();
+        nov.insert("消防水泵房".to_string(), rec("2026-11-09", "消火栓系统"));
+        nov.insert("报警阀组间".to_string(), rec("2026-11-10", "自动喷水灭火系统"));
+        st.save_record("P", "2026-11", &nov).unwrap();
+        put_photo(st, "P", "2026-10", "消防水泵房", "oct.jpg");
+        put_photo(st, "P", "2026-11", "消防水泵房", "nov.jpg");
+    }
+
+    /// 指定月份合并：只动那个月，源楼栋保留，其他月份的记录和照片原样不动。
+    /// 这正是“11 月选错了楼栋，只想把这个月的数据挪过去”的场景。
+    #[test]
+    fn merge_single_month_keeps_source_building_and_other_months() {
+        let (st, _dir) = temp_state("merge_month");
+        seed_merge_project(&st);
+
+        let months = vec!["2026-11".to_string()];
+        merge_buildings(&st, "P", "消防水泵房", "报警阀组间", Some(&months)).unwrap();
+
+        // 源楼栋还在配置里
+        let proj = st.load_project("P").unwrap();
+        let names: Vec<&str> = proj["楼栋"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["名称"].as_str().unwrap())
+            .collect();
+        assert!(names.contains(&"消防水泵房"));
+        assert!(names.contains(&"报警阀组间"));
+
+        // 11 月：源楼栋记录已并入目标，照片也搬过去了
+        let nov = st.load_record("P", "2026-11").unwrap();
+        assert!(!nov.contains_key("消防水泵房"));
+        let tgt = &nov["报警阀组间"];
+        assert_eq!(tgt["系统"].as_array().unwrap().len(), 2);
+        assert_eq!(tgt["照片"], json!(["nov.jpg"]));
+        assert!(st.list_photos("P", "2026-11", "报警阀组间").contains(&"nov.jpg".to_string()));
+        assert!(st.list_photos("P", "2026-11", "消防水泵房").is_empty());
+
+        // 10 月：记录和照片完全不动
+        let oct = st.load_record("P", "2026-10").unwrap();
+        assert!(oct.contains_key("消防水泵房"));
+        assert!(!oct.contains_key("报警阀组间"));
+        assert_eq!(st.list_photos("P", "2026-10", "消防水泵房"), vec!["oct.jpg".to_string()]);
+    }
+
+    /// 不传月份 = 全部月份合并（旧行为）：源楼栋被删除，所有月份记录都并入。
+    #[test]
+    fn merge_all_months_removes_source_building() {
+        let (st, _dir) = temp_state("merge_all");
+        seed_merge_project(&st);
+
+        merge_buildings(&st, "P", "消防水泵房", "报警阀组间", None).unwrap();
+
+        let proj = st.load_project("P").unwrap();
+        let names: Vec<&str> = proj["楼栋"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["名称"].as_str().unwrap())
+            .collect();
+        assert!(!names.contains(&"消防水泵房"));
+        for m in ["2026-10", "2026-11"] {
+            let recs = st.load_record("P", m).unwrap();
+            assert!(!recs.contains_key("消防水泵房"), "{m} 源记录应已并入");
+            assert!(recs.contains_key("报警阀组间"), "{m} 目标应有记录");
+        }
+        assert_eq!(st.list_photos("P", "2026-10", "报警阀组间"), vec!["oct.jpg".to_string()]);
+        assert_eq!(st.list_photos("P", "2026-11", "报警阀组间"), vec!["nov.jpg".to_string()]);
+    }
+
+    #[test]
+    fn anomaly_types_normalized_and_builtin_loads() {
+        // 清洗：去空、去重、去首尾空格
+        let v = json!({"消火栓系统": [" 栓口水压不足 ", "", "栓口水压不足", 3], "": ["x"]});
+        let n = normalize_anomaly_types(&v);
+        assert_eq!(n["消火栓系统"], json!(["栓口水压不足"]));
+        assert!(n.get("").is_none());
+        // 内置库非空且按系统分类
+        let st_dir = std::env::temp_dir().join(format!("wb_at_{}_{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()));
+        let st = AppState::new(st_dir.clone());
+        let lib = load_anomaly_types(&st).unwrap();
+        let obj = lib.as_object().unwrap();
+        assert!(obj.len() >= 10);
+        assert!(obj.iter().all(|(_, v)| v.as_array().map(|a| !a.is_empty()).unwrap_or(true)));
+        // 每个系统都有类型；「其他」分类存在（灭火器等非系统隐患挂这里）
+        assert!(obj.contains_key("其他"));
+        let _ = std::fs::remove_dir_all(st_dir);
     }
 }

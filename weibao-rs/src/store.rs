@@ -1095,6 +1095,21 @@ impl AppState {
         Ok(target)
     }
 
+    /// 清空某楼栋某月的全部照片（含 .thumbs 缩略图缓存），返回删除的张数。
+    /// 只删照片目录本身，目录外的任何东西都不碰；目录不存在就当 0 张。
+    pub fn clear_photos(&self, project: &str, month: &str, building: &str) -> usize {
+        let files = self.list_photos(project, month, building);
+        if files.is_empty() {
+            return 0;
+        }
+        let dir = self.photo_dir(project, month, building);
+        for f in &files {
+            let _ = fs::remove_file(dir.join(f));
+        }
+        let _ = fs::remove_dir_all(dir.join(".thumbs"));
+        files.len()
+    }
+
     pub fn delete_photo(&self, project: &str, month: &str, building: &str, filename: &str) {
         let src = self.photo_abs_path(project, month, building, filename);
         // 同步清理缩略图缓存，避免删图后重新上传同名文件时继续用旧缩略图。
@@ -1467,6 +1482,34 @@ mod tests {
         assert_eq!(natural_cmp("(9)", "(14)"), Ordering::Less);
         assert_eq!(natural_cmp("图 2", "图 10"), Ordering::Less);
         assert_eq!(natural_cmp("a2", "a2"), Ordering::Equal);
+    }
+
+    fn put_photo(st: &AppState, p: &str, m: &str, b: &str, name: &str) -> PathBuf {
+        let dir = st.photo_dir(p, m, b);
+        fs::create_dir_all(dir.join(".thumbs")).unwrap();
+        fs::write(dir.join(".thumbs").join(format!("{name}_w450c34v2.jpg")), b"thumb").unwrap();
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(4, 4, image::Rgb([1, 2, 3])));
+        let path = dir.join(name);
+        img.save_with_format(&path, image::ImageFormat::Jpeg).unwrap();
+        path
+    }
+
+    #[test]
+    fn clear_photos_only_touches_that_building_and_month() {
+        let (st, _dir) = temp_state("clearphotos");
+        put_photo(&st, "P", "2026-11", "A栋", "1.jpg");
+        put_photo(&st, "P", "2026-11", "A栋", "2.jpg");
+        put_photo(&st, "P", "2026-11", "B栋", "keep1.jpg");
+        put_photo(&st, "P", "2026-10", "A栋", "keep2.jpg");
+        assert_eq!(st.clear_photos("P", "2026-11", "A栋"), 2);
+        assert!(st.list_photos("P", "2026-11", "A栋").is_empty());
+        // 缩略图缓存也要一起清掉，否则重新上传同名文件会继续用旧缩略图
+        assert!(!st.photo_dir("P", "2026-11", "A栋").join(".thumbs").exists());
+        // 其他楼栋、其他月份不受影响
+        assert_eq!(st.list_photos("P", "2026-11", "B栋"), vec!["keep1.jpg".to_string()]);
+        assert_eq!(st.list_photos("P", "2026-10", "A栋"), vec!["keep2.jpg".to_string()]);
+        // 目录不存在时返回 0 而不是报错
+        assert_eq!(st.clear_photos("P", "2026-11", "不存在的楼栋"), 0);
     }
 
     fn temp_state(tag: &str) -> (AppState, PathBuf) {

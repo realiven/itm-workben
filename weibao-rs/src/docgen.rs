@@ -635,7 +635,10 @@ fn build_summary(doc: &mut DocBuilder, buildings: &[(String, Value)], proj: &Val
                 }
                 if let Some(abn) = s.get("异常").and_then(|v| v.as_array()) {
                     for a in abn {
-                        if a.get("描述").and_then(|v| v.as_str()).map(|x| !x.trim().is_empty()).unwrap_or(false) {
+                        // 新条目必有「类型」；旧条目只有「描述」。两者有其一就算一条异常。
+                        let has_type = a.get("类型").and_then(|v| v.as_str()).map(|x| !x.trim().is_empty()).unwrap_or(false);
+                        let has_desc = a.get("描述").and_then(|v| v.as_str()).map(|x| !x.trim().is_empty()).unwrap_or(false);
+                        if has_type || has_desc {
                             total_abn += 1;
                             has = true;
                             let sn = s.get("名称").and_then(|v| v.as_str()).unwrap_or("");
@@ -842,10 +845,25 @@ pub(crate) fn download_url(out_path: &std::path::Path, root: &std::path::Path) -
 /// 异常条目的展示文本：[楼层 · 位置] 设备——描述。
 /// 楼层/位置是新增字段，旧记录没有这两项，缺省为空、不显示方括号。
 pub(crate) fn anomaly_label(a: &Value) -> Option<String> {
+    // 新条目：类型（点选，必填）+ 补充描述（可选）；旧条目：只有描述。
+    // 正文 = 类型，补充描述非空且不同于类型时用「类型（补充）」。
     let d = a.get("描述").and_then(|v| v.as_str()).unwrap_or("").trim();
-    if d.is_empty() {
-        return None;
-    }
+    let t = a
+        .get("类型")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .unwrap_or("");
+    let body_text = if t.is_empty() {
+        // 旧数据或手工数据：只有描述
+        if d.is_empty() {
+            return None;
+        }
+        d.to_string()
+    } else if !d.is_empty() && d != t {
+        format!("{t}（{d}）")
+    } else {
+        t.to_string()
+    };
     let dev = a.get("设备").and_then(|v| v.as_str()).unwrap_or("").trim();
     let floor = a.get("楼层").and_then(|v| v.as_str()).unwrap_or("").trim();
     let loc = a.get("位置").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -856,9 +874,9 @@ pub(crate) fn anomaly_label(a: &Value) -> Option<String> {
         (false, false) => format!("[{floor} · {loc}] "),
     };
     let body = if dev.is_empty() {
-        d.to_string()
+        body_text
     } else {
-        format!("{dev}——{d}")
+        format!("{dev}——{body_text}")
     };
     Some(format!("{head}{body}"))
 }
@@ -1849,6 +1867,27 @@ mod tests {
         // 非法输入不能被切片 panic，原样返回即可
         assert_eq!(month_label("2026-1中"), "2026-1中");
         assert_eq!(month_compact("abc"), "abc");
+    }
+
+    #[test]
+    fn anomaly_label_supports_typed_and_legacy_entries() {
+        // 新条目：类型 + 补充描述 + 楼层/位置 + 设备
+        let a = json!({"设备": "消防水泵", "类型": "栓口水压不足", "描述": "测压 0.12MPa", "楼层": "B1", "位置": "泵房"});
+        assert_eq!(
+            anomaly_label(&a).unwrap(),
+            "[B1 · 泵房] 消防水泵——栓口水压不足（测压 0.12MPa）"
+        );
+        // 补充为空：只输出类型
+        let a = json!({"设备": "消防水泵", "类型": "栓口水压不足", "描述": ""});
+        assert_eq!(anomaly_label(&a).unwrap(), "消防水泵——栓口水压不足");
+        // 补充与类型相同：不重复
+        let a = json!({"类型": "风机故障", "描述": "风机故障"});
+        assert_eq!(anomaly_label(&a).unwrap(), "风机故障");
+        // 旧条目：只有描述
+        let a = json!({"设备": "防火卷帘", "描述": "导轨卡阻"});
+        assert_eq!(anomaly_label(&a).unwrap(), "防火卷帘——导轨卡阻");
+        // 两者都空：不算异常
+        assert_eq!(anomaly_label(&json!({"设备": "x"})), None);
     }
 
     #[test]

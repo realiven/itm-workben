@@ -153,6 +153,8 @@ h2.section::before {
   background: var(--primary); display: inline-block;
 }
 .section-sub { font-size: 12px; font-weight: 500; color: var(--muted); }
+/* 标题行右侧的动作按钮（如「清空本楼栋照片」）靠右贴边 */
+h2.section > .btn { margin-left: auto; }
 
 /* ---------------- 卡片 ---------------- */
 .card {
@@ -307,6 +309,9 @@ table.tbl tbody tr:hover td { background: #fbfbfc; }
 }
 .bld-row:last-child { border-bottom: none; }
 .bld-row:hover { background: #fbfbfc; }
+/* 基础信息里已删掉、但本月记录还在的楼栋：整行淡化 + 虚线边，和正常楼栋区分开 */
+.bld-row.is-orphan { background: #fafafa; border-left: 3px dashed #d1d5db; padding-left: 9px; }
+.bld-row.is-orphan .bld-name { color: var(--muted); }
 .bld-name { font-weight: 700; color: var(--text); display: flex; align-items: center; gap: 6px; }
 .bld-meta { color: var(--text-2); font-size: 13px; display: flex; align-items: center; gap: 5px; }
 .bld-row .btns { display: flex; gap: 6px; justify-content: flex-end; }
@@ -498,6 +503,27 @@ hr.sep { border: none; border-top: 1px solid var(--border); margin: 16px 0; }
 }
 .check-item:hover { background: var(--surface-2); }
 .check-item input { width: 15px; height: 15px; accent-color: var(--primary); }
+.check-item > span { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+
+/* 异常类型点选：选中高亮、添加按钮虚线弱化 */
+.type-chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.type-chip.is-selected {
+  background: var(--primary); border-color: var(--primary); color: #fff; font-weight: 600;
+}
+.type-chip.is-selected:hover { background: var(--primary); color: #fff; opacity: .9; }
+.type-add { border-style: dashed; color: var(--muted); }
+
+/* 异常类型库管理弹窗里的类型条目 */
+.atype-chip {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 5px 10px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--surface); font-size: 13px;
+}
+.atype-del {
+  border: none; background: none; cursor: pointer; color: var(--muted);
+  font-size: 12px; padding: 0 2px; line-height: 1;
+}
+.atype-del:hover { color: var(--danger); }
 .tool-card { display: flex; flex-direction: column; }
 .tool-card .btn { margin-top: auto; }
 
