@@ -1075,23 +1075,54 @@ function bldCard(name, rec) {
   </div>`;
 }
 
-// 导出结果里的「转成 PDF」：转换中显示进度文字，成功后按钮变成下载链接。
+// 导出结果里的「转成 PDF」：转换中显示进度条，成功后按钮变成下载链接。
 function bindPdfButtons(scope) {
   (scope || document).querySelectorAll('[data-pdf]').forEach((btn) => {
     btn.onclick = async () => {
       const file = btn.dataset.pdf;
       const original = btn.textContent;
+      const card = btn.closest('.export-result') || btn.parentElement;
       btn.disabled = true;
       btn.textContent = '⏳ 正在转换 PDF…';
+
+      // 转换本身拿不到真实百分比，用先快后慢的模拟进度，收尾时补到 100%。
+      const box = document.createElement('div');
+      box.className = 'pdf-progress';
+      box.innerHTML = `<div class="pp-text"><span>正在转换 PDF…</span><span class="pp-pct">0%</span></div>
+        <div class="pp-bar"><i></i></div>`;
+      if (card) card.appendChild(box);
+      const fill = box.querySelector('.pp-bar > i');
+      const pct = box.querySelector('.pp-pct');
+      const label = box.querySelector('.pp-text span');
+      let p = 0;
+      const tick = setInterval(() => {
+        p = Math.min(92, p + Math.max(1, (100 - p) * 0.07));
+        if (fill) fill.style.width = p + '%';
+        if (pct) pct.textContent = Math.round(p) + '%';
+      }, 220);
+      const finish = (ok, text) => {
+        clearInterval(tick);
+        if (fill) fill.style.width = '100%';
+        if (pct) pct.textContent = '100%';
+        box.classList.toggle('done', !!ok);
+        if (label && text) label.textContent = text;
+      };
+
       try {
         const r = await api('/api/convert/pdf', { file });
-        if (!r.ok) { toast(r.error || 'PDF 转换失败', true); return; }
+        if (!r.ok) {
+          finish(false, '转换失败');
+          toast(r.error || 'PDF 转换失败', true);
+          return;
+        }
+        finish(true, 'PDF 已生成');
         const kb = (r.data.size || 0) / 1024;
         const txt = kb >= 1024 ? `${(kb / 1024).toFixed(1)} MB` : `${kb.toFixed(0)} KB`;
         btn.outerHTML = `<a class="btn primary" href="${esc(r.data.path)}" download>⬇️ 下载 PDF（${txt}）</a>`;
         toast('PDF 已生成');
         return;
       } catch (e) {
+        finish(false, '转换失败');
         toast('PDF 转换失败：' + (e && e.message ? e.message : e), true);
       } finally {
         if (btn.isConnected) { btn.disabled = false; btn.textContent = original; }
@@ -3641,6 +3672,17 @@ async function checkUpdate(manual) {
       if (manual) toast('当前为本地版本 v' + cur + '，尚未接入自动更新');
       return;
     }
+    // 查不到线上版本（网络不通/被限流）时，明确说“检查失败”，不能报“已是最新”
+    if (v.data.update_reachable === false) {
+      if (manual) toast('检查更新失败：无法获取线上版本（网络不通或被 GitHub 限流），请稍后再试', true);
+      const bar = $('#updateBar');
+      if (bar && !document.getElementById('chkFill')) {
+        bar.classList.remove('hidden');
+        bar.innerHTML = '⚠️ 检查更新失败：暂时无法获取线上版本，请稍后再试'
+          + '<button class="btn sm" style="margin-left:10px" onclick="document.getElementById(\'updateBar\').classList.add(\'hidden\')">知道了</button>';
+      }
+      return;
+    }
     if (latest && latest !== cur) {
       if (manual) toast(`发现新版本 v${latest}，当前 v${cur}`);
       if (bar) {
@@ -3723,7 +3765,7 @@ async function watchServer() {
 function initVersionBox() {
   const box = document.getElementById('versionText');
   if (!box) return;
-  box.innerHTML = '⚙️ 版本 <span id="verNum">1.0.1</span> · <button class="link-btn" id="checkUpdateBtn" style="font-size:12px">检查更新</button>';
+  box.innerHTML = '⚙️ 版本 <span id="verNum">1.0.2</span> · <button class="link-btn" id="checkUpdateBtn" style="font-size:12px">检查更新</button>';
   const b = document.getElementById('checkUpdateBtn');
   if (b) b.onclick = () => checkUpdate(true);
   fetch('/api/version', { headers: { 'X-Session': sessionToken() } })

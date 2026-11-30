@@ -1231,7 +1231,17 @@ impl AppState {
             .unwrap_or_default()
             .as_nanos();
         let tmp = out.with_file_name(format!(".thumb-{}-{stamp}.jpg", std::process::id()));
-        if img.to_rgb8().save(&tmp).is_err() {
+        // 质量 86：这些图会嵌进 Word/PDF 用于举证。默认 75 在打印尺寸下发糊，
+// 90 又让整份报告偏大（266 张会到 89MB），86 在清晰度和体积间更均衡。
+        let rgb = img.to_rgb8();
+        let write_ok = (|| -> Result<(), String> {
+            let mut f = fs::File::create(&tmp).map_err(|e| e.to_string())?;
+            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut f, 86);
+            enc.encode(&rgb, rgb.width(), rgb.height(), image::ExtendedColorType::Rgb8)
+                .map_err(|e| e.to_string())
+        })()
+        .is_ok();
+        if !write_ok {
             let _ = fs::remove_file(&tmp);
             return None;
         }

@@ -1028,13 +1028,19 @@ pub fn dispatch(
         "/api/version" => {
             let current = env!("CARGO_PKG_VERSION").to_string();
             let update_configured = crate::updater::is_configured();
-            let latest = crate::updater::latest_version().unwrap_or_else(|| current.clone());
+            let latest_real = crate::updater::latest_version();
+            // 查不到线上版本（网络/限流）时不能谎称“已是最新”——单独标记出来，
+            // 前端据此提示“检查失败/无法获取”，而不是误导用户。
+            let reachable = latest_real.is_some();
+            let latest = latest_real.unwrap_or_else(|| current.clone());
             ApiResult::data(json!({
                 "current": current,
                 "latest": latest,
                 "channel": "stable",
                 // 未接入更新仓库时前端要提示「本地版本」，不能谎称已是最新。
                 "update_configured": update_configured,
+                // 是否真的拿到了线上版本号
+                "update_reachable": reachable,
                 // 数据目录结构版本，排障时可直接看到当前数据处于哪一代结构。
                 "data_version": crate::schema::data_version(&st.root),
                 "data_version_supported": crate::schema::CURRENT_DATA_VERSION,

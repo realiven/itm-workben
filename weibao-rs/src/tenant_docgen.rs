@@ -807,7 +807,7 @@ fn compute_stats(
         if include_photos {
             for fname in st.list_tenant_photos(project, month, name) {
                 if st
-                    .tenant_fit_thumb(project, month, name, &fname, 1200)
+                    .tenant_fit_thumb(project, month, name, &fname, 2400)
                     .is_some()
                 {
                     s.photos += 1;
@@ -1131,7 +1131,7 @@ fn prepare_tenant_thumbnails(
                 .file_stem()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_default();
-            let out = dir.join(".thumbs").join(format!("{stem}_fit1200v3.jpg"));
+            let out = dir.join(".thumbs").join(format!("{stem}_fit2400v1.jpg"));
             if !out.exists() || !crate::store::thumb_fresh(&src, &out) {
                 jobs.push((name.clone(), fname));
             }
@@ -1146,7 +1146,7 @@ fn prepare_tenant_thumbnails(
         for part in jobs.chunks(chunk.max(1)) {
             s.spawn(move || {
                 for (tenant, fname) in part {
-                    let _ = st.tenant_fit_thumb(project, month, tenant, fname, 1200);
+                    let _ = st.tenant_fit_thumb(project, month, tenant, fname, 2400);
                 }
             });
         }
@@ -1249,7 +1249,7 @@ fn build_inspection_photos(
         // 只保留能成功生成缩略图的照片，避免出现空白格。
         let mut thumbs: Vec<(String, PathBuf)> = Vec::new();
         for fname in &photos {
-            if let Some(thumb) = st.tenant_fit_thumb(project, month, name, fname, 1200) {
+            if let Some(thumb) = st.tenant_fit_thumb(project, month, name, fname, 2400) {
                 thumbs.push((fname.clone(), thumb));
             }
         }

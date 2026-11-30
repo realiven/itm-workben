@@ -39,6 +39,16 @@ pub(crate) const FONT_HEI: &str = "宋体";
 // 表头统一底色（汇总/明细/影像一致）
 pub(crate) const HEAD_BG: &str = "E8EEF6";
 
+// ---------- 报告内嵌照片 ----------
+/// 报告里每张照片的显示宽度（EMU）。4cm ≈ 1440000 EMU。
+/// 要在这 4cm 里印得清楚：按 200ppi 需约 315px 宽，300ppi 需约 472px。
+/// 取 450（产出 900px）已超过 300ppi，肉眼与截图对比都清晰；再高会让 Word 膨胀。
+/// 早先用 480 时实际嵌入只有 240px 宽，打印明显发糊。
+pub(crate) const IMG_W: u32 = 1440000;
+/// 内嵌照片宽（3:4 缓存按 width*2 生成，故实际产出 900×1200）。
+pub(crate) const EMBED_THUMB_WIDTH: u32 = 450;
+pub(crate) const EMBED_CACHE_SUFFIX: &str = "_w450c34v4";
+
 // ---------- 版式令牌（两份报告共用，保证视觉一致） ----------
 pub(crate) const INK: &str = "1F2328";       // 正文主色
 pub(crate) const RULE: &str = "D6DCE4";      // 常规边框
@@ -1467,7 +1477,6 @@ fn build_photos(
                                 let media_name = format!("image{rid}.jpeg");
                                 media.push((media_name.clone(), thumb));
                                 // 图片尺寸：4.0cm × 5.33cm（EMU，1cm=360000）；去掉图注后行距更宽松
-                                const IMG_W: u32 = 1440000;
                                 const IMG_H: u32 = 1920000;
                                 doc.body.push_str(&format!(
                                     r#"<w:tc><w:tcPr><w:tcW w:w="{cell_w}" w:type="dxa"/><w:tcMar><w:top w:w="0" w:type="dxa"/><w:left w:w="28" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/><w:right w:w="28" w:type="dxa"/></w:tcMar><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:spacing w:before="71" w:after="71"/><w:jc w:val="center"/></w:pPr><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{iw}" cy="{ih}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="{rid}" name="Picture {rid}"/><wp:cNvGraphicFramePr><a:graphicFrameLocks xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="{rid}" name="{media_name}"/><pic:cNvPicPr><a:picLocks noChangeAspect="1"/></pic:cNvPicPr></pic:nvPicPr><pic:blipFill><a:blip r:embed="rIdPic{rid}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{iw}" cy="{ih}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p></w:tc>"#,
@@ -1511,7 +1520,7 @@ fn prepare_thumbnails(
             if let Some(parent) = src.parent() {
                 let thumb = parent
                     .join(".thumbs")
-                    .join(format!("{stem}_w480c34v2.jpg"));
+                    .join(format!("{stem}{EMBED_CACHE_SUFFIX}.jpg"));
                 // 原图被同名替换后 mtime 会变，缓存必须跟着重建
                 if !thumb.exists() || !crate::store::thumb_fresh(&src, &thumb) {
                     jobs.push((src, thumb));
@@ -1528,7 +1537,7 @@ fn prepare_thumbnails(
         for part in jobs.chunks(chunk.max(1)) {
             s.spawn(move || {
                 for (src, thumb) in part {
-                    let _ = make_thumb_file(src, thumb, 480);
+                    let _ = make_thumb_file(src, thumb, EMBED_THUMB_WIDTH);
                 }
             });
         }
@@ -1568,7 +1577,7 @@ fn embed_image_path(src: &std::path::Path) -> Option<PathBuf> {
     let cache = src
         .parent()?
         .join(".thumbs")
-        .join(format!("{stem}_w480c34v2.jpg"));
+        .join(format!("{stem}{EMBED_CACHE_SUFFIX}.jpg"));
     if cache.exists() {
         return Some(cache);
     }
@@ -1580,7 +1589,7 @@ fn embed_image_path(src: &std::path::Path) -> Option<PathBuf> {
             .map(|d| d.as_nanos())
             .unwrap_or(0)
     ));
-    make_thumb_file(src, &tmp, 480)?;
+    make_thumb_file(src, &tmp, EMBED_THUMB_WIDTH)?;
     Some(tmp)
 }
 

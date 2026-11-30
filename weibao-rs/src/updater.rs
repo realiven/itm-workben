@@ -69,11 +69,56 @@ pub fn latest_version() -> Option<String> {
     if !is_configured() {
         return None;
     }
+    // 两条路：先走 API（信息全），失败再走 releases/latest 的重定向。
+    // 为什么要第二条：GitHub API 对匿名请求按 IP 限流（每小时 60 次），
+    // 同一网络下多台电脑/多次点“检查更新”很容易被限，返回 403；
+    // 而 releases/latest 是普通网页跳转，不限流，从跳转后的地址就能读出 tag。
+    if let Some(v) = latest_via_api() {
+        return Some(v);
+    }
+    latest_via_redirect()
+}
+
+fn latest_via_api() -> Option<String> {
     let url = format!("https://api.github.com/repos/{}/releases/latest", repo());
     let body = http_get(&url, "application/vnd.github+json").ok()?;
     let v: Value = serde_json::from_slice(&body).ok()?;
     let tag = v.get("tag_name").and_then(|x| x.as_str())?;
     Some(tag.trim_start_matches('v').to_string())
+}
+
+/// 从 `https://github.com/OWNER/REPO/releases/latest` 的最终跳转地址里取 tag。
+/// 跳转后形如 `.../releases/tag/v1.0.1`，取最后一段去掉开头的 v。
+fn latest_via_redirect() -> Option<String> {
+    let url = format!("https://github.com/{}/releases/latest", repo());
+    let out = std::process::Command::new("curl")
+        .args([
+            "-sS",
+            "--connect-timeout",
+            "8",
+            "--max-time",
+            "30",
+            "-o",
+            // Windows 上写 NUL 走空设备；非 Windows 用 /dev/null
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+            "-w",
+            "%{url_effective}",
+            "-L",
+            &url,
+        ])
+        .creation_flags(crate::browser::CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let final_url = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let tag = final_url.rsplit('/').find(|s| !s.is_empty())?;
+    let v = tag.trim_start_matches('v');
+    if v.is_empty() || !v.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+        return None;
+    }
+    Some(v.to_string())
 }
 
 fn ver_tuple(s: &str) -> (u64, u64, u64) {
@@ -105,6 +150,20 @@ fn pick_exe_asset<'a>(assets: &'a [Value], cur_name: Option<&str>) -> Option<&'a
 }
 
 pub fn download_latest(dest: &Path) -> Result<(), String> {
+    // 首选：直接从 releases/latest/download/<文件名> 下载（普通下载跳转，不受 API 限流）。
+    let ver = latest_version().ok_or("无法获取最新版本号（网络不通或被 GitHub 限流）")?;
+    let direct = format!(
+        "https://github.com/{}/releases/download/v{ver}/itm-workben.exe",
+        repo()
+    );
+    if let Ok(data) = http_get(&direct, "application/octet-stream") {
+        if data.len() > 100_000 {
+            std::fs::write(dest, &data).map_err(|e| format!("写入新版本失败：{e}"))?;
+            return Ok(());
+        }
+    }
+
+    // 兜底：走 API 列表挑资产（万一直接地址的名字变了）。
     let url = format!("https://api.github.com/repos/{}/releases/latest", repo());
     let body = http_get(&url, "application/vnd.github+json")?;
     let v: Value = serde_json::from_slice(&body).map_err(|e| format!("解析发布信息失败：{e}"))?;
