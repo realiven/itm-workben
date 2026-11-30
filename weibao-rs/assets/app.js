@@ -3807,7 +3807,7 @@ async function watchServer() {
 function initVersionBox() {
   const box = document.getElementById('versionText');
   if (!box) return;
-  box.innerHTML = '⚙️ 版本 <span id="verNum">1.0.7</span> · <button class="link-btn" id="checkUpdateBtn" style="font-size:12px">检查更新</button>';
+  box.innerHTML = '⚙️ 版本 <span id="verNum">1.0.8</span> · <button class="link-btn" id="checkUpdateBtn" style="font-size:12px">检查更新</button>';
   const b = document.getElementById('checkUpdateBtn');
   if (b) b.onclick = () => checkUpdate(true);
   fetch('/api/version', { headers: { 'X-Session': sessionToken() } })
