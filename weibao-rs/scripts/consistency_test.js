@@ -149,6 +149,21 @@ const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwA
   const e2 = await call('/api/export/word', { project: PROJ, month: '2026-11', sections: ['summary', 'overview'] });
   check('新条目：导出成功', e2.json.ok, e2.json);
 
+  // ---------- 8. 补测日期 ----------
+  const badExtra = await call('/api/record/save', { project: PROJ, month: '2026-11', building: '报警阀组间', record: { 日期: '2026-11-03', 补测日期: ['2026-13-99'], 照片: [], 系统: [{ 名称: '消火栓系统', 设备: [], 状态: '正常', 异常: [] }], 处理情况: '' } });
+  check('补测：非法日期被拒绝', badExtra.json.ok === false, badExtra.json);
+  const dupExtra = await call('/api/record/save', { project: PROJ, month: '2026-11', building: '报警阀组间', record: { 日期: '2026-11-03', 补测日期: ['2026-11-03', '2026-11-07', '2026-11-07', ''], 照片: [], 系统: [{ 名称: '消火栓系统', 设备: [], 状态: '正常', 异常: [] }], 处理情况: '' } });
+  check('补测：保存时去重去空', dupExtra.json.ok, dupExtra.json);
+  const recDup = await records('2026-11');
+  check('补测：存储为主日期+1个补测', JSON.stringify(recDup['报警阀组间']['补测日期']) === JSON.stringify(['2026-11-07']), recDup['报警阀组间']['补测日期']);
+  const e3 = await call('/api/export/word', { project: PROJ, month: '2026-11', sections: ['summary', 'overview'] });
+  check('补测：多日期记录导出成功', e3.json.ok, e3.json);
+  // 旧格式兼容：不带补测日期字段的记录照常保存导出
+  const legacy = await call('/api/record/save', { project: PROJ, month: '2026-11', building: '消防水泵房', record: { 日期: '2026-11-01', 照片: [], 系统: [{ 名称: '消火栓系统', 设备: [], 状态: '正常', 异常: [] }], 处理情况: '' } });
+  check('补测：老格式（无补测字段）保存成功', legacy.json.ok, legacy.json);
+  const e4 = await call('/api/export/word', { project: PROJ, month: '2026-11', sections: ['summary', 'overview'] });
+  check('补测：老格式导出成功', e4.json.ok, e4.json);
+
   await call('/api/project/delete', { name: PROJ });
   console.log(`\n${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);

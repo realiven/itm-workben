@@ -524,6 +524,20 @@ hr.sep { border: none; border-top: 1px solid var(--border); margin: 16px 0; }
   font-size: 12px; padding: 0 2px; line-height: 1;
 }
 .atype-del:hover { color: var(--danger); }
+
+/* 补测日期小条：录入页日期输入下方 */
+.extra-dates { display: flex; flex-wrap: wrap; gap: 6px; }
+.extra-dates:empty { display: none; }
+.extra-date-chip {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 3px 9px; border: 1px solid var(--border); border-radius: 999px;
+  background: var(--surface-2); font-size: 12px;
+}
+.extra-date-chip button {
+  border: none; background: none; cursor: pointer; color: var(--muted);
+  font-size: 12px; padding: 0; line-height: 1;
+}
+.extra-date-chip button:hover { color: var(--danger); }
 .tool-card { display: flex; flex-direction: column; }
 .tool-card .btn { margin-top: auto; }
 

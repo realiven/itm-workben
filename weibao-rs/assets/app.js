@@ -1109,10 +1109,16 @@ function bldCard(name, rec, orphan = false) {
   const status = abnSys.length
     ? `<span class="pill pill-warn">▲ ${abnSys.length} 个系统异常 · ${abnCount} 条</span>`
     : '<span class="pill pill-ok">✓ 全部正常</span>';
+  // 主日期 + 补测日期一起显示（如「2026-11-03 +1」），悬停看全部
+  const extras = Array.isArray(rec['补测日期']) ? rec['补测日期'].filter(Boolean) : [];
+  const allDates = [rec['日期']].filter(Boolean).concat(extras);
+  const dateTxt = allDates.length
+    ? `${esc(allDates[0])}${extras.length ? ` <span class="pill pill-muted" title="${esc(allDates.join('、'))}">+${extras.length} 补测</span>` : ''}`
+    : '未填';
   // 基础信息里已删掉该楼栋：整行标灰并加标签，提醒用户这条记录导出时仍会出现
   return `<div class="bld-row ${orphan ? 'is-orphan' : ''}">
     <div class="bld-name">🏢 ${esc(name)}${orphan ? ' <span class="pill pill-muted" title="已从楼栋名单移除，只影响以后新录入；本月记录和照片原样保留，导出照常包含">已从名单移除</span>' : ''}</div>
-    <div class="bld-meta">📅 ${esc(rec['日期'] || '未填')}</div>
+    <div class="bld-meta">📅 ${dateTxt}</div>
     <div class="bld-meta photos">📷 ${photos} 张</div>
     <div>${status}</div>
     <div class="btns">
@@ -1258,6 +1264,9 @@ async function renderEditor(main, proj, buildings) {
     return;
   }
   const draft = isNew ? {} : (S.editing.draft || S.records[bname] || {});
+  // 补测日期：一次没测完、过几天又去补测的记录有多个实测日期。
+  // 「日期」仍是主日期（首次），「补测日期」是追加的日期列表；老记录没有这个字段就是没有补测。
+  const extraDates = Array.isArray(draft['补测日期']) ? draft['补测日期'].filter(d => typeof d === 'string' && d) : [];
   // 楼栋下拉以名单为准；编辑“已从名单移除”的楼栋时，把它补进下拉，否则下拉会显示错误的名字
   const selNames = names.includes(bname) ? names : [bname, ...names];
   const binfo = buildings.find(b => b['名称'] === bname) || { 系统: [] };
@@ -1305,6 +1314,15 @@ async function renderEditor(main, proj, buildings) {
         <div>
           <label class="field">实测日期</label>
           <input type="date" id="dateInput" value="${esc(draft['日期'] || today)}">
+          <div id="extraDatesBox" class="extra-dates" style="margin-top:6px">
+            ${extraDates.map((d, i) => `
+              <span class="extra-date-chip">📅 ${esc(d)} <button type="button" data-rmextra="${i}" title="删除这个补测日期">✕</button></span>`).join('')}
+          </div>
+          <div style="margin-top:6px;display:flex;gap:6px;align-items:center">
+            <input type="date" id="extraDateInput" style="width:auto">
+            <button type="button" class="btn sm" id="addExtraDate">➕ 添加补测日期</button>
+          </div>
+          <div class="muted" style="margin-top:4px">一次没测完、过几天补测的，把补测那天也加上；报告里会一起显示。</div>
         </div>
       </div>
       <div class="muted" style="margin-top:8px" title="系统清单在录入时随记录一起保存，之后改基础信息不影响已录月份；导出报告以记录里存的为准">系统：${systems.map(s => esc(s['名称'])).join('、') || '（该楼栋未配置系统）'}${!isNew && recSystems && recSystems.length ? '　<span class="muted">（本月录入时的系统清单）</span>' : ''}</div>
@@ -1707,6 +1725,37 @@ async function renderEditor(main, proj, buildings) {
     };
   }
 
+  // 补测日期：页面内存里维护一个列表（从 draft 带出来的初值），添加/删除只重画小片区域；
+  // 保存时随记录一起提交。
+  let extraDatesLive = [...extraDates];
+  const renderExtraDates = () => {
+    const box = $('#extraDatesBox');
+    if (!box) return;
+    box.innerHTML = extraDatesLive.map((d, i) => `
+      <span class="extra-date-chip">📅 ${esc(d)} <button type="button" data-rmextra="${i}" title="删除这个补测日期">✕</button></span>`).join('');
+    box.querySelectorAll('[data-rmextra]').forEach(el => {
+      el.onclick = () => {
+        extraDatesLive.splice(+el.dataset.rmextra, 1);
+        renderExtraDates();
+      };
+    });
+  };
+  const addExtraBtn = $('#addExtraDate');
+  if (addExtraBtn) {
+    addExtraBtn.onclick = () => {
+      const inp = $('#extraDateInput');
+      const d = (inp.value || '').trim();
+      if (!d) { toast('先选补测日期', true); return; }
+      if (d === ($('#dateInput').value || '')) { toast('这个日期和实测日期相同，不用重复添加', true); return; }
+      if (extraDatesLive.includes(d)) { toast('这个补测日期已经加过了', true); return; }
+      extraDatesLive.push(d);
+      extraDatesLive.sort();
+      inp.value = '';
+      renderExtraDates();
+    };
+  }
+  renderExtraDates();
+
   // 保存
   $('#saveBtn').onclick = async () => {
     if (!bname) { toast('没有可保存的楼栋', true); return; }
@@ -1725,6 +1774,8 @@ async function renderEditor(main, proj, buildings) {
       系统: sys,
       处理情况: $('#handleInput').value.trim(),
     };
+    // 有补测日期才写这个字段；没有就不写，保持老记录的字段结构不变
+    if (extraDatesLive.length) record['补测日期'] = extraDatesLive.slice();
     const r = await api('/api/record/save', {
       project: S.project, month: S.month, building: bname, record, create_only: isNew,
     });

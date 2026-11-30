@@ -161,9 +161,36 @@ pub fn dispatch(
                             return fail("实测日期格式不正确（应为 YYYY-MM-DD）");
                         }
                     }
+                    // 补测日期（可选）：没测完过几天补测的，每个日期都要合法且不与主日期重复
+                    let mut rec_norm = r.clone();
+                    let main_date = rec_norm
+                        .get("日期")
+                        .and_then(|v| v.as_str())
+                        .map(|x| x.trim())
+                        .unwrap_or("")
+                        .to_string();
+                    if let Some(extras) = rec_norm.get_mut("补测日期") {
+                        let mut cleaned: Vec<Value> = Vec::new();
+                        if let Some(arr) = extras.as_array() {
+                            for d in arr {
+                                let s = d.as_str().map(|x| clean_controls(x, false)).unwrap_or_default();
+                                let s = s.trim();
+                                if s.is_empty() {
+                                    continue;
+                                }
+                                if !valid_date(s) {
+                                    return fail(format!("补测日期 {s} 格式不正确（应为 YYYY-MM-DD）"));
+                                }
+                                if s == main_date || cleaned.iter().any(|x| x.as_str() == Some(s)) {
+                                    continue;
+                                }
+                                cleaned.push(json!(s));
+                            }
+                        }
+                        *extras = json!(cleaned);
+                    }
                     // 状态与数据一致性兜底：有没有异常只由异常条数决定。
                     // 新前端已按此规则传状态，这里再纠正一次，旧版前端或手工调用也不会写出矛盾数据。
-                    let mut rec_norm = r.clone();
                     if let Some(sys) = rec_norm.get_mut("系统").and_then(|v| v.as_array_mut()) {
                         for s in sys.iter_mut() {
                             let has_abn = s

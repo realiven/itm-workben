@@ -197,6 +197,31 @@ pub fn export_word(
     }
 }
 
+/// 实测日期显示文本：主日期 + 补测日期。
+/// 例：`2026-11-03` / `2026-11-03、2026-11-07（补测）` / 空串。
+/// 老记录没有「补测日期」字段，天然返回单日期。
+pub(crate) fn record_date_text(rec: &Value) -> String {
+    let main = rec.get("日期").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let mut parts: Vec<String> = Vec::new();
+    if !main.is_empty() {
+        parts.push(main.to_string());
+    }
+    if let Some(extras) = rec.get("补测日期").and_then(|v| v.as_array()) {
+        for d in extras {
+            if let Some(s) = d.as_str().map(|x| x.trim()).filter(|x| !x.is_empty()) {
+                if s != main && !parts.iter().any(|p| p == s) {
+                    parts.push(s.to_string());
+                }
+            }
+        }
+    }
+    match parts.len() {
+        0 => String::new(),
+        1 => parts.remove(0),
+        _ => format!("{}（补测）", parts.join("、")),
+    }
+}
+
 /// 部分章节导出时给文件名加后缀，避免覆盖同月的完整报告。
 /// 返回空串表示导出的是完整报告，沿用原文件名。
 pub(crate) fn sections_suffix(secs: &[String]) -> &'static str {
@@ -704,7 +729,7 @@ fn build_summary(doc: &mut DocBuilder, buildings: &[(String, Value)], proj: &Val
             continue;
         }
 
-        let date = rec.get("日期").and_then(|v| v.as_str()).unwrap_or("");
+        let date = record_date_text(rec);
         let handle = rec.get("处理情况").and_then(|v| v.as_str()).unwrap_or("").trim();
 
         // 结论栏：有条目写「异常 N 项」，否则写「部分异常」（标了异常但没填描述）
@@ -1154,7 +1179,7 @@ fn build_detail(doc: &mut DocBuilder, buildings: &[(String, Value)]) {
         if bi > 0 {
             card_gap(doc);
         }
-        let date = rec.get("日期").and_then(|v| v.as_str()).unwrap_or("");
+        let date = record_date_text(rec);
         let handle = rec.get("处理情况").and_then(|v| v.as_str()).unwrap_or("").trim();
 
         // 系统状态（保持配置顺序）+ 异常明细（按系统归并）
@@ -1867,6 +1892,30 @@ mod tests {
         // 非法输入不能被切片 panic，原样返回即可
         assert_eq!(month_label("2026-1中"), "2026-1中");
         assert_eq!(month_compact("abc"), "abc");
+    }
+
+    #[test]
+    fn record_date_text_supports_extra_dates() {
+        // 老记录：只有主日期
+        assert_eq!(record_date_text(&json!({"日期": "2026-11-03"})), "2026-11-03");
+        // 没填日期
+        assert_eq!(record_date_text(&json!({})), "");
+        // 有补测日期：主日期在前，标注（补测）
+        assert_eq!(
+            record_date_text(&json!({"日期": "2026-11-03", "补测日期": ["2026-11-07", "2026-11-12"]})),
+            "2026-11-03、2026-11-07、2026-11-12（补测）"
+        );
+        // 补测与主日期相同 / 重复：不重复显示
+        assert_eq!(
+            record_date_text(&json!({"日期": "2026-11-03", "补测日期": ["2026-11-03", "2026-11-07"]})),
+            "2026-11-03、2026-11-07（补测）"
+        );
+        // 补测数组为空 / 脏数据：忽略
+        assert_eq!(record_date_text(&json!({"日期": "2026-11-03", "补测日期": []})), "2026-11-03");
+        assert_eq!(
+            record_date_text(&json!({"日期": "2026-11-03", "补测日期": ["", "  "]})),
+            "2026-11-03"
+        );
     }
 
     #[test]
