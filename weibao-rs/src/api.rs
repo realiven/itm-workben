@@ -1510,7 +1510,7 @@ fn merge_buildings(
         .cloned()
         .unwrap_or_default();
 
-    // 系统按名称合并（设备并集去重）
+    // 系统按名称合并（设备层已移除，配置里只有系统名）
     {
         let dst_bld = &mut arr[dst_idx];
         let dst_systems = dst_bld
@@ -1519,19 +1519,10 @@ fn merge_buildings(
             .ok_or("目标楼栋数据异常")?;
         for s in src_systems {
             let sname = s.get("名称").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let devs: Vec<Value> = s.get("设备").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-            if let Some(exist) = dst_systems
-                .iter_mut()
-                .find(|x| x.get("名称").and_then(|v| v.as_str()) == Some(sname.as_str()))
+            if !dst_systems
+                .iter()
+                .any(|x| x.get("名称").and_then(|v| v.as_str()) == Some(sname.as_str()))
             {
-                if let Some(ea) = exist.get_mut("设备").and_then(|v| v.as_array_mut()) {
-                    for d in devs {
-                        if !ea.contains(&d) {
-                            ea.push(d);
-                        }
-                    }
-                }
-            } else {
                 dst_systems.push(s);
             }
         }
@@ -1784,13 +1775,13 @@ fn load_phrases(st: &AppState) -> Result<Vec<String>, String> {
         .map_err(|e| format!("内置常用短语异常：{e}"))
 }
 
-/// 异常类型库：{ 系统名: { 设备名: [异常类型...] } }。
+/// 异常类型库：{ 系统名: [异常类型...] }。
 ///
-/// 录入时先点设备、再点这个设备自己的异常类型，所以库里按「系统 → 设备」两级存放。
-/// 旧的平铺格式 `{ 系统: [类型...] }` 仍然兼容，读入时归到该系统的 `*`（通用）分组，
-/// 这类类型对所有设备可见，老用户自定义的类型不会丢。
+/// 设备层已移除，录入时直接按系统选类型、或手写描述。
+/// 兼容旧格式：`{ 系统: { 设备: [类型...] } }` 读入时按出现顺序展平进系统列表，
+/// 老用户自定义的类型不会丢。
 /// 读取优先级：用户在页面上加/删过的 `data/anomaly_types.json` → 内置库。
-/// 第一次读取且用户以前自定义过「常用短语」时，把短语迁到「其他 · 通用」下（不落盘，只读合并），
+/// 第一次读取且用户以前自定义过「常用短语」时，把短语迁到「其他」下（不落盘，只读合并），
 /// 避免升级后用户自己加的短语凭空消失。
 fn load_anomaly_types(st: &AppState) -> Result<Value, String> {
     let p = st.data_dir().join("anomaly_types.json");
@@ -1801,8 +1792,9 @@ fn load_anomaly_types(st: &AppState) -> Result<Value, String> {
             .map_err(|e| format!("异常类型库数据损坏（{}）：{e}", p.display()))?;
         return Ok(normalize_anomaly_types(&v));
     }
-    let mut lib: Value = serde_json::from_str(include_str!("../assets/anomaly_types.json"))
+    let raw: Value = serde_json::from_str(include_str!("../assets/anomaly_types.json"))
         .map_err(|e| format!("内置异常类型库异常：{e}"))?;
+    let mut lib = normalize_anomaly_types(&raw);
     // 旧版「常用短语」只对用户自定义过的（文件存在）迁移；内置那 14 条已被新库覆盖，不要重复。
     let old = st.data_dir().join("abnormal_phrases.json");
     if old.exists() {
@@ -1816,44 +1808,33 @@ fn load_anomaly_types(st: &AppState) -> Result<Value, String> {
                 .as_object_mut()
                 .ok_or("内置异常类型库格式错误")?
                 .entry("其他".to_string())
-                .or_insert_with(|| json!({ "*": [] }));
-            // 内置库已按设备分组；万一将来「其他」写成平铺数组，也接得住
-            if !other.is_object() {
-                let inner = other.take();
-                *other = json!({ "*": inner });
-            }
-            let arr = other
-                .as_object_mut()
-                .and_then(|g| g.get_mut("*"))
-                .and_then(|v| v.as_array_mut());
-            if let Some(arr) = arr {
-                for ph in phrases {
-                    let ph = ph.trim();
-                    if !ph.is_empty() && !builtin.iter().any(|b| b == ph) && !arr.iter().any(|x| x == ph) {
-                        arr.push(json!(ph));
-                    }
+                .or_insert_with(|| json!([]));
+            let arr = other.as_array_mut().ok_or("内置异常类型库「其他」格式错误")?;
+            for ph in phrases {
+                let ph = ph.trim();
+                if !ph.is_empty() && !builtin.iter().any(|b| b == ph) && !arr.iter().any(|x| x == ph) {
+                    arr.push(json!(ph));
                 }
             }
         }
     }
-    Ok(normalize_anomaly_types(&lib))
+    Ok(lib)
 }
 
-/// 清洗：去空、去重、去首尾空格；单个设备最多 200 条、单个系统最多 60 个设备分组。
-/// 兼容旧格式：数组视为该系统的 `*`（通用）分组。非对象返回空对象。
-fn normalize_anomaly_types(v: &Value) -> Value {
-    fn clean_list(arr: &[Value]) -> Vec<Value> {
-        let mut seen: Vec<String> = Vec::new();
+/// 清洗：去空、去重、去首尾空格；单个系统最多 200 条。
+/// 兼容旧格式 `{系统: {设备: [类型]}}`：把各设备分组下的类型展平进系统列表。
+/// 也兼容 `{系统: [类型]}`。非数组/对象返回空系统。
+pub(crate) fn normalize_anomaly_types(v: &Value) -> Value {
+    fn collect(merged: &mut Vec<String>, arr: &[Value]) {
         for t in arr.iter().filter_map(|x| x.as_str()).map(|s| s.trim()) {
-            if t.is_empty() || t.chars().count() > 100 || seen.iter().any(|x| x == t) {
+            if t.is_empty() || t.chars().count() > 100 || merged.iter().any(|x| x == t) {
                 continue;
             }
-            seen.push(t.to_string());
-            if seen.len() >= 200 {
+            merged.push(t.to_string());
+            if merged.len() >= 200 {
                 break;
             }
         }
-        seen.into_iter().map(Value::String).collect()
     }
     let mut out = serde_json::Map::new();
     if let Some(obj) = v.as_object() {
@@ -1862,30 +1843,20 @@ fn normalize_anomaly_types(v: &Value) -> Value {
             if sys.is_empty() || sys.chars().count() > 80 {
                 continue;
             }
-            let mut groups = serde_json::Map::new();
+            let mut merged: Vec<String> = Vec::new();
             match val {
-                Value::Array(arr) => {
-                    groups.insert("*".to_string(), Value::Array(clean_list(arr)));
-                }
-                Value::Object(g) => {
-                    for (dev, arr) in g {
-                        let dev = dev.trim();
-                        // 空设备名等同于「通用」分组，老数据里偶尔会有
-                        let dev = if dev.is_empty() { "*" } else { dev };
-                        if dev.chars().count() > 80 {
-                            continue;
-                        }
+                Value::Array(arr) => collect(&mut merged, arr),
+                // 旧结构：设备名 → 类型数组。设备名不再保留，类型按出现顺序进系统列表。
+                Value::Object(groups) => {
+                    for arr in groups.values() {
                         if let Some(arr) = arr.as_array() {
-                            groups.insert(dev.to_string(), Value::Array(clean_list(arr)));
-                        }
-                        if groups.len() >= 60 {
-                            break;
+                            collect(&mut merged, arr);
                         }
                     }
                 }
                 _ => continue,
             }
-            out.insert(sys.to_string(), Value::Object(groups));
+            out.insert(sys.to_string(), json!(merged));
         }
     }
     Value::Object(out)
@@ -2046,14 +2017,14 @@ mod tests {
             &json!({
                 "项目名称": "P",
                 "楼栋": [
-                    {"名称": "消防水泵房", "系统": [{"名称": "消火栓系统", "设备": ["水泵"]}]},
-                    {"名称": "报警阀组间", "系统": [{"名称": "自动喷水灭火系统", "设备": ["报警阀"]}]}
+                    {"名称": "消防水泵房", "系统": [{"名称": "消火栓系统"}]},
+                    {"名称": "报警阀组间", "系统": [{"名称": "自动喷水灭火系统"}]}
                 ]
             }),
         )
         .unwrap();
         let rec = |date: &str, sys: &str| {
-            json!({"日期": date, "照片": [], "系统": [{"名称": sys, "设备": [], "状态": "正常", "异常": []}], "处理情况": ""})
+            json!({"日期": date, "照片": [], "系统": [{"名称": sys, "状态": "正常", "异常": []}], "处理情况": ""})
         };
         let mut oct = BTreeMap::new();
         oct.insert("消防水泵房".to_string(), rec("2026-10-09", "消火栓系统"));
@@ -2130,26 +2101,33 @@ mod tests {
 
     #[test]
     fn anomaly_types_normalized_and_builtin_loads() {
-        // 清洗：去空、去重、去首尾空格；旧平铺格式归到「*」通用分组
+        // 清洗：去空、去重、去首尾空格；旧「系统 → 设备」结构展平进系统列表
         let v = json!({
             "消火栓系统": [" 栓口水压不足 ", "", "栓口水压不足", 3],
             "火灾自动报警系统": { "火灾探测器": ["探测器故障或误报", " 探测器故障或误报 "], "": ["x"], "坏值": 1 },
             "": ["x"]
         });
         let n = normalize_anomaly_types(&v);
-        assert_eq!(n["消火栓系统"], json!({ "*": ["栓口水压不足"] }));
-        assert_eq!(n["火灾自动报警系统"], json!({ "火灾探测器": ["探测器故障或误报"], "*": ["x"] }));
+        assert_eq!(n["消火栓系统"], json!(["栓口水压不足"]));
+        let alarm: Vec<&str> = n["火灾自动报警系统"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|x| x.as_str())
+            .collect();
+        assert_eq!(alarm.len(), 2, "旧设备分组下的类型应全部展平：{alarm:?}");
+        assert!(alarm.contains(&"探测器故障或误报"));
+        assert!(alarm.contains(&"x"));
         assert!(n.get("").is_none());
-        // 内置库非空，且按「系统 → 设备 → 类型」两级存放；「其他」分类存在（灭火器等非系统隐患挂这里）
+        // 内置库非空，且为「系统 → 类型」扁平结构；「其他」分类存在（灭火器等非系统隐患挂这里）
         let st_dir = std::env::temp_dir().join(format!("wb_at_{}_{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()));
         let st = AppState::new(st_dir.clone());
         let lib = load_anomaly_types(&st).unwrap();
         let obj = lib.as_object().unwrap();
         assert!(obj.len() >= 10);
-        assert!(obj.iter().all(|(_, v)| v.as_object().map(|g| !g.is_empty()).unwrap_or(false)));
+        assert!(obj.iter().all(|(_, v)| v.as_array().map(|a| !a.is_empty()).unwrap_or(false)));
         assert!(obj.contains_key("其他"));
-        // 火灾探测器下面必须有它自己的类型，不能把全系统的类型都摆出来
-        let fds = lib["火灾自动报警系统"]["火灾探测器"].as_array().unwrap();
+        let fds = lib["火灾自动报警系统"].as_array().unwrap();
         assert!(fds.iter().any(|t| t == "探测器故障或误报"));
         let _ = std::fs::remove_dir_all(st_dir);
     }

@@ -39,17 +39,17 @@ const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwA
   const proj = {
     项目名称: PROJ, 维保单位: '', 维保人员: '', 技术负责人: '',
     楼栋: [
-      { 名称: '消防水泵房', 系统: [{ 名称: '消火栓系统', 设备: ['水泵'] }, { 名称: '泵房排水', 设备: [] }] },
-      { 名称: '报警阀组间', 系统: [{ 名称: '自动喷水灭火系统', 设备: ['报警阀'] }] },
+      { 名称: '消防水泵房', 系统: [{ 名称: '消火栓系统' }, { 名称: '泵房排水' }] },
+      { 名称: '报警阀组间', 系统: [{ 名称: '自动喷水灭火系统' }] },
     ],
   };
   await call('/api/project/save', { name: PROJ, data: proj });
   const rec = (date, sysName, abn) => ({
     日期: date, 照片: [], 处理情况: '',
-    系统: [{ 名称: sysName, 设备: [], 状态: abn ? '部分异常' : '正常', 异常: abn || [] }],
+    系统: [{ 名称: sysName, 状态: abn ? '部分异常' : '正常', 异常: abn || [] }],
   });
   // 10 月：水泵房有「泵房排水」系统的异常记录；11 月：水泵房 + 阀组间都有记录
-  await call('/api/record/save', { project: PROJ, month: '2026-10', building: '消防水泵房', record: rec('2026-10-09', '泵房排水', [{ 设备: '', 描述: '集水坑有积水' }]) });
+  await call('/api/record/save', { project: PROJ, month: '2026-10', building: '消防水泵房', record: rec('2026-10-09', '泵房排水', [{ 描述: '集水坑有积水' }]) });
   await call('/api/record/save', { project: PROJ, month: '2026-11', building: '消防水泵房', record: rec('2026-11-09', '消火栓系统') });
   await call('/api/record/save', { project: PROJ, month: '2026-11', building: '报警阀组间', record: rec('2026-11-10', '自动喷水灭火系统') });
   // 照片：10 月水泵房 1 张；11 月水泵房 3 张；11 月阀组间 1 张
@@ -92,7 +92,7 @@ const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwA
   const oct2 = await records('2026-10');
   check('按月合并：10月记录不动（仍在源楼栋）', oct2['消防水泵房'] && !oct2['报警阀组间'], Object.keys(oct2));
   check('按月合并：10月照片不动', (await photos('2026-10', '消防水泵房')).length === 1 && (await photos('2026-10', '报警阀组间')).length === 0);
-  check('按月合并：目标楼栋配置并入了源的系统设备', proj1['楼栋'].find(b => b['名称'] === '报警阀组间')['系统'].some(s => s['名称'] === '消火栓系统'));
+  check('按月合并：目标楼栋配置并入了源的系统', proj1['楼栋'].find(b => b['名称'] === '报警阀组间')['系统'].some(s => s['名称'] === '消火栓系统'));
 
   // ---------- 3. 合并：全部月份（旧行为） ----------
   const m2 = await call('/api/merge', { project: PROJ, src: '消防水泵房', dst: '报警阀组间' });
@@ -105,7 +105,7 @@ const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwA
 
   // ---------- 4. 历史记录不随配置变化 ----------
   // 现在基础信息里把报警阀组间的「泵房排水」「消火栓系统」都删掉（模拟用户在基础信息里精简系统）
-  const proj3 = { ...proj2, 楼栋: [{ 名称: '报警阀组间', 系统: [{ 名称: '自动喷水灭火系统', 设备: ['报警阀'] }] }] };
+  const proj3 = { ...proj2, 楼栋: [{ 名称: '报警阀组间', 系统: [{ 名称: '自动喷水灭火系统' }] }] };
   await call('/api/project/save', { name: PROJ, data: proj3 });
   const oct4 = await records('2026-10');
   check('历史记录：配置删系统后，10月记录里的「泵房排水」及其异常仍在',
@@ -125,19 +125,18 @@ const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwA
 
   // ---------- 6. 异常类型库 ----------
   const at1 = await call('/api/anomaly-types');
-  const at1sum = (sys) => Object.values(at1.json.data?.[sys] || {}).flat().length;
-  check('类型库：内置库可读且按系统、设备分组', at1.json.ok && at1sum('消火栓系统') > 3 && at1sum('其他') > 0,
+  const at1sum = (sys) => (Array.isArray(at1.json.data?.[sys]) ? at1.json.data[sys].length : 0);
+  check('类型库：内置库可读且按系统扁平存放', at1.json.ok && at1sum('消火栓系统') > 3 && at1sum('其他') > 0,
     { keys: Object.keys(at1.json.data || {}), 消火栓系统: at1.json.data?.['消火栓系统'] });
   const at2 = await call('/api/anomaly-types/save', { data: { 消火栓系统: ['栓口水压不足', ' 栓口水压不足 ', '', '自定义新类型'], 其他: [] } });
-  // 旧的平铺格式自动落到该系统的「*」通用分组，老数据不会丢
-  check('类型库：旧平铺格式保存时清洗（去空/去重/去空格）',
-    at2.json.ok && JSON.stringify(at2.json.data['消火栓系统']) === JSON.stringify({ '*': ['栓口水压不足', '自定义新类型'] }), at2.json.data);
+  check('类型库：保存时清洗（去空/去重/去空格）',
+    at2.json.ok && JSON.stringify(at2.json.data['消火栓系统']) === JSON.stringify(['栓口水压不足', '自定义新类型']), at2.json.data);
   const at3 = await call('/api/anomaly-types');
   check('类型库：保存后读取一致',
-    JSON.stringify(at3.json.data['消火栓系统']) === JSON.stringify({ '*': ['栓口水压不足', '自定义新类型'] }), at3.json.data);
+    JSON.stringify(at3.json.data['消火栓系统']) === JSON.stringify(['栓口水压不足', '自定义新类型']), at3.json.data);
   const at4 = await call('/api/anomaly-types/reset', {});
   check('类型库：恢复内置库',
-    at4.json.ok && Object.values(at4.json.data['消火栓系统'] || {}).flat().length > 3, at4.json.data?.['消火栓系统']);
+    at4.json.ok && Array.isArray(at4.json.data['消火栓系统']) && at4.json.data['消火栓系统'].length > 3, at4.json.data?.['消火栓系统']);
 
   // ---------- 7. 新格式异常条目：类型 + 补充描述，导出照常 ----------
   await call('/api/project/create', { name: PROJ });
@@ -145,8 +144,8 @@ const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwA
   const typedRec = {
     日期: '2026-11-20', 照片: [], 处理情况: '',
     系统: [{
-      名称: '消火栓系统', 设备: ['消防水泵及控制柜'], 状态: '部分异常',
-      异常: [{ 设备: '消防水泵及控制柜', 类型: '消防泵不能启动或启动异常', 描述: '手动启动无反应', 楼层: 'B1', 位置: '泵房' }],
+      名称: '消火栓系统', 状态: '部分异常',
+      异常: [{ 类型: '消防泵不能启动或启动异常', 描述: '手动启动无反应', 楼层: 'B1', 位置: '泵房' }],
     }],
   };
   await call('/api/record/save', { project: PROJ, month: '2026-11', building: '报警阀组间', record: typedRec });
@@ -156,16 +155,16 @@ const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwA
   check('新条目：导出成功', e2.json.ok, e2.json);
 
   // ---------- 8. 补测日期 ----------
-  const badExtra = await call('/api/record/save', { project: PROJ, month: '2026-11', building: '报警阀组间', record: { 日期: '2026-11-03', 补测日期: ['2026-13-99'], 照片: [], 系统: [{ 名称: '消火栓系统', 设备: [], 状态: '正常', 异常: [] }], 处理情况: '' } });
+  const badExtra = await call('/api/record/save', { project: PROJ, month: '2026-11', building: '报警阀组间', record: { 日期: '2026-11-03', 补测日期: ['2026-13-99'], 照片: [], 系统: [{ 名称: '消火栓系统', 状态: '正常', 异常: [] }], 处理情况: '' } });
   check('补测：非法日期被拒绝', badExtra.json.ok === false, badExtra.json);
-  const dupExtra = await call('/api/record/save', { project: PROJ, month: '2026-11', building: '报警阀组间', record: { 日期: '2026-11-03', 补测日期: ['2026-11-03', '2026-11-07', '2026-11-07', ''], 照片: [], 系统: [{ 名称: '消火栓系统', 设备: [], 状态: '正常', 异常: [] }], 处理情况: '' } });
+  const dupExtra = await call('/api/record/save', { project: PROJ, month: '2026-11', building: '报警阀组间', record: { 日期: '2026-11-03', 补测日期: ['2026-11-03', '2026-11-07', '2026-11-07', ''], 照片: [], 系统: [{ 名称: '消火栓系统', 状态: '正常', 异常: [] }], 处理情况: '' } });
   check('补测：保存时去重去空', dupExtra.json.ok, dupExtra.json);
   const recDup = await records('2026-11');
   check('补测：存储为主日期+1个补测', JSON.stringify(recDup['报警阀组间']['补测日期']) === JSON.stringify(['2026-11-07']), recDup['报警阀组间']['补测日期']);
   const e3 = await call('/api/export/word', { project: PROJ, month: '2026-11', sections: ['summary', 'overview'] });
   check('补测：多日期记录导出成功', e3.json.ok, e3.json);
   // 旧格式兼容：不带补测日期字段的记录照常保存导出
-  const legacy = await call('/api/record/save', { project: PROJ, month: '2026-11', building: '消防水泵房', record: { 日期: '2026-11-01', 照片: [], 系统: [{ 名称: '消火栓系统', 设备: [], 状态: '正常', 异常: [] }], 处理情况: '' } });
+  const legacy = await call('/api/record/save', { project: PROJ, month: '2026-11', building: '消防水泵房', record: { 日期: '2026-11-01', 照片: [], 系统: [{ 名称: '消火栓系统', 状态: '正常', 异常: [] }], 处理情况: '' } });
   check('补测：老格式（无补测字段）保存成功', legacy.json.ok, legacy.json);
   const e4 = await call('/api/export/word', { project: PROJ, month: '2026-11', sections: ['summary', 'overview'] });
   check('补测：老格式导出成功', e4.json.ok, e4.json);

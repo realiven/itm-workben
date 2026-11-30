@@ -966,7 +966,7 @@ async function renderHome(main) {
           </button>
           <button class="quick-item" data-go="baseinfo">
             <span class="quick-ico">🗂️</span>
-            <span><b>维护基础信息</b><small>管理项目、楼栋、系统和设备清单</small></span>
+            <span><b>维护基础信息</b><small>管理项目、楼栋和系统清单</small></span>
           </button>
         </div>
       </div>
@@ -1316,7 +1316,7 @@ async function renderEditor(main, proj, buildings) {
     : (isNew ? (binfo['系统'] || []) : (recSystems || []));
   const systems = cfgSystems.some(s => s['名称'] === OTHER_SYS)
     ? cfgSystems
-    : [...cfgSystems, { '名称': OTHER_SYS, '设备': [], '状态': '正常', '异常': [] }];
+    : [...cfgSystems, { '名称': OTHER_SYS, '状态': '正常', '异常': [] }];
   const photos = draft['_photos'] || [];
   // 用本地日期：toISOString() 是 UTC，东八区凌晨会变成前一天
   const now = new Date();
@@ -1400,82 +1400,45 @@ async function renderEditor(main, proj, buildings) {
   // _editingIdx：正在行内编辑的异常条目下标（-1 = 无）。
   const state = systems.map(s => ({
     名称: s['名称'],
-    设备: s['设备'] || [],
     异常: (s['异常'] || []).map(a => ({ ...a })),
     正常: (s['异常'] || []).length === 0,
     _open: (s['异常'] || []).length > 0,
     _editingIdx: -1,
-    _dev: '',    // 当前点选的设备
-    _desc: '',   // 录入中的异常项描述，点选重绘时不丢
+    _desc: '',   // 录入中的异常项描述
   }));
 
-  // 录入行：点选有问题的设备 → 直接手写这一条的异常项描述 → 确认添加。
-  // 不再选异常类型/楼层/位置：现场写清楚是什么问题最直接，楼层位置写在描述里即可。
-  // 系统没配设备（如「其他」）时不显示设备点选，直接写描述。
-  const NO_DEVICE = '（未配置设备，直接填描述）';
-  const devOf = (sel) => (sel && sel.value && sel.value !== NO_DEVICE ? sel.value : '');
-
+  // 录入行：直接手写这一条的异常项描述 → 确认添加。
+  // 设备层已移除：报告直接显示「系统：问题」，不再选设备/类型/楼层/位置。
   function entryRowHtml(si) {
     const s = state[si];
-    const devs = s_devices(s);
-    const chosen = s._dev || '';
-    const devChips = devs.length
-      ? `<div class="type-chips" data-devchips="${si}">
-          ${devs.map((d, di) => `<button type="button" class="btn sm type-chip dev-chip ${d === chosen ? 'is-selected' : ''}" data-dev="${si}:${di}">${esc(d)}</button>`).join('')}
-        </div>`
-      : `<input type="text" class="inp" data-devfree="${si}" value="${esc(chosen)}" placeholder="设备/部位名称（可不填）">`;
-    const needDev = devs.length && !chosen;
     return `
-      ${devs.length ? '' : '<label class="field">设备/部位</label>'}
-      ${devChips}
-      <label class="field" style="margin-top:10px">异常项描述（必填）</label>
+      <label class="field">异常项描述（必填）</label>
       <div class="entry-line">
         <div class="entry-grow">
           <input type="text" class="inp" data-desc="${si}" value="${esc(s._desc)}" placeholder="写清具体问题，如：3F 东侧走廊消火栓箱门无法打开">
         </div>
         <button type="button" class="btn primary entry-add" data-addabn="${si}">✔ 确认添加异常项</button>
-      </div>
-      ${needDev ? '<div class="muted" style="margin-top:6px">先点选上面的设备，再写异常项描述。</div>' : ''}`;
+      </div>`;
   }
 
-  // 点选设备会重绘录入区，先把已写的描述收进 state，避免重绘后丢失
+  // 重绘录入区前，先把已写的描述收进 state，避免重绘后丢失
   function snapshotEntry(si) {
     const area = $('#sysArea');
     const s = state[si];
     const desc = area.querySelector(`[data-desc="${si}"]`);
-    const free = area.querySelector(`[data-devfree="${si}"]`);
     if (desc) s._desc = desc.value;
-    if (free) s._dev = free.value.trim();
   }
-
-  function s_devices(s) { return s.设备; }
 
   // 异常条目行：展示态 / 编辑态
   function anomalyRowHtml(s, si, a, ai) {
-    const locText = [a['楼层'], a['位置']].filter(Boolean).join(' · ');
-    const prefix = locText ? `<span class="muted">[${esc(locText)}]</span> ` : '';
     if (s._editingIdx === ai) {
-      // 「其他」等没配设备的系统：设备格换成自由填写的文本框
-      const devs = s_devices(s);
-      const devField = devs.length
-        ? `<select class="inp" data-edit-dev="${ai}">
-            ${(() => {
-              const opts = devs.slice();
-              if (a['设备'] && !opts.includes(a['设备'])) opts.unshift(a['设备']);
-              return opts.map(d => `<option ${d === (a['设备'] || '') ? 'selected' : ''}>${esc(d)}</option>`).join('');
-            })()}
-          </select>`
-        : `<input type="text" class="inp" data-edit-devfree="${ai}" value="${esc(a['设备'] || '')}" placeholder="设备/部位名称（可不填）">`;
-      // 编辑态：设备 + 异常项描述。旧条目的类型/楼层/位置不在这里改，
+      // 编辑态：只改异常项描述。旧条目的类型/楼层/位置不在这里改，
       // 保存时把原文字（类型、补充描述）合成一段描述，其他字段原样保留。
       const oldText = a['描述']
         ? (a['类型'] && a['描述'] !== a['类型'] ? `${a['类型']}：${a['描述']}` : a['描述'])
         : (a['类型'] || '');
       return `<div class="anomaly-row is-editing">
-        <div class="anomaly-edit-grid">
-          ${devField}
-          <input type="text" class="inp" data-edit-desc="${ai}" value="${esc(oldText)}" placeholder="异常项描述，如：3F 东侧走廊消火栓箱门无法打开">
-        </div>
+        <input type="text" class="inp" data-edit-desc="${ai}" value="${esc(oldText)}" placeholder="异常项描述，如：3F 东侧走廊消火栓箱门无法打开">
         <div class="toolbar" style="margin-top:6px">
           <button type="button" class="btn sm primary" data-saveabn="${si}:${ai}">✔ 保存修改</button>
           <button type="button" class="btn sm" data-canceledit="${si}:${ai}">✖ 取消</button>
@@ -1483,7 +1446,7 @@ async function renderEditor(main, proj, buildings) {
       </div>`;
     }
     return `<div class="anomaly-row">
-      <span class="grow">${prefix}${a['设备'] ? `<b>${esc(a['设备'])}</b>：` : ''}${esc(a['类型'] || a['描述'] || '')}${(a['描述'] && a['类型'] && a['描述'] !== a['类型']) ? `<span class="muted">（${esc(a['描述'])}）</span>` : ''}</span>
+      <span class="grow">${esc(a['类型'] || a['描述'] || '')}${(a['描述'] && a['类型'] && a['描述'] !== a['类型']) ? `<span class="muted">（${esc(a['描述'])}）</span>` : ''}</span>
       <button type="button" class="btn sm" data-editabn="${si}:${ai}" title="编辑这条异常">✏️ 编辑</button>
       <button type="button" class="btn sm danger" data-rmabn="${si}:${ai}">删除</button>
     </div>`;
@@ -1522,33 +1485,15 @@ async function renderEditor(main, proj, buildings) {
         renderSystems();
       };
     });
-    // 点选设备：换设备不影响已写的描述
-    area.querySelectorAll('[data-dev]').forEach(el => {
-      el.onclick = () => {
-        const [si, di] = el.dataset.dev.split(':').map(Number);
-        snapshotEntry(si);
-        const s = state[si];
-        const d = s_devices(s)[di] || '';
-        if (!d || s._dev === d) return;
-        s._dev = d;
-        renderSystems();
-      };
-    });
     area.querySelectorAll('[data-addabn]').forEach(el => {
       el.onclick = () => {
         const si = +el.dataset.addabn;
         snapshotEntry(si);
         const s = state[si];
-        const devs = s_devices(s);
-        if (devs.length && !s._dev) { toast('请先点选有问题的设备', true); return; }
         const desc = (s._desc || '').trim();
         if (!desc) { toast('请先写一下具体是什么异常', true); return; }
-        s.异常.push({
-          设备: devs.length ? s._dev : (s._dev || ''),
-          描述: desc,
-        });
+        s.异常.push({ 描述: desc });
         S.editorDirty = true;
-        // 保留已选设备，方便连续登记同一设备的多个问题；清掉本条描述
         s._desc = '';
         renderSystems();
       };
@@ -1582,18 +1527,16 @@ async function renderEditor(main, proj, buildings) {
       el.onclick = () => {
         const [si, ai] = el.dataset.saveabn.split(':').map(Number);
         const s = state[si];
-        const devSel = area.querySelector(`[data-edit-dev="${ai}"]`);
-        const devFree = area.querySelector(`[data-edit-devfree="${ai}"]`);
         const descInp = area.querySelector(`[data-edit-desc="${ai}"]`);
         const desc = ((descInp && descInp.value) || '').trim();
         if (!desc) { toast('异常项描述不能为空', true); return; }
-        // 旧条目可能还有类型字段，编辑后统一折进描述，避免同一条文字显示两遍
+        // 旧条目可能还有类型/设备字段，编辑后统一折进描述并清掉冗余字段
         s.异常[ai] = {
           ...s.异常[ai],
-          设备: devFree ? devFree.value.trim() : devOf(devSel),
           类型: '',
           描述: desc,
         };
+        delete s.异常[ai]['设备'];
         s._editingIdx = -1;
         S.editorDirty = true;
         renderSystems();
@@ -1737,14 +1680,17 @@ async function renderEditor(main, proj, buildings) {
   $('#saveBtn').onclick = async () => {
     if (!bname) { toast('没有可保存的楼栋', true); return; }
     const list = (await api(`/api/photos?project=${encodeURIComponent(S.project)}&month=${encodeURIComponent(S.month)}&building=${encodeURIComponent(bname)}`)).data || [];
-    const sys = state.map(s => ({
-      名称: s.名称,
-      设备: s.设备,
-      // 有没有异常只看已登记的异常条数：录了就是“部分异常”，一条没录就是“正常”。
-      // 没有勾选框，也就没有“误点一下全没了”的可能。
-      状态: s.异常.length ? '部分异常' : '正常',
-      异常: s.异常,
-    }));
+    const sys = state.map(s => {
+      // 设备层已移除：顺手清掉旧记录里可能残留的「设备」字段
+      const abn = s.异常.map(a => { const b = { ...a }; delete b['设备']; return b; });
+      return {
+        名称: s.名称,
+        // 有没有异常只看已登记的异常条数：录了就是“部分异常”，一条没录就是“正常”。
+        // 没有勾选框，也就没有“误点一下全没了”的可能。
+        状态: s.异常.length ? '部分异常' : '正常',
+        异常: abn,
+      };
+    });
     const record = {
       日期: $('#dateInput').value || today,
       照片: list,
@@ -3059,7 +3005,7 @@ async function renderBaseinfo(main) {
     <div class="page-head">
       <div>
         <h1 class="page-title">基础信息管理</h1>
-        <div class="page-desc">维护项目和楼栋的系统、设备清单，录一次，每月实测直接复用。</div>
+        <div class="page-desc">维护项目和楼栋的系统清单，录一次，每月实测直接复用。</div>
       </div>
     </div>
 
@@ -3134,8 +3080,8 @@ async function renderBaseinfo(main) {
     <div class="card">
       <div class="card-row">
         <div>
-          <div class="card-title" style="margin:0">🧩 楼栋系统与设备清单</div>
-          <div class="muted" style="margin:4px 0 0">默认收起。需要修改某栋楼的系统或设备时，点右侧“编辑”展开。</div>
+          <div class="card-title" style="margin:0">🧩 楼栋系统清单</div>
+          <div class="muted" style="margin:4px 0 0">默认收起。需要修改某栋楼的系统时，点右侧“编辑”展开。</div>
         </div>
         <div class="spacer"></div>
         <button class="btn sm" id="editBldCfg" aria-expanded="${S._bldEditing ? 'true' : 'false'}">${S._bldEditing ? '▾ 收起编辑' : '✏️ 编辑'}</button>
@@ -3180,7 +3126,7 @@ async function renderBaseinfo(main) {
       </div>
       <div class="card tool-card">
         <div class="card-title">🏷️ 异常类型库</div>
-        <div class="muted" style="margin:6px 0 12px">按系统、设备整理的常用异常问题清单，可添加、删除，写描述时参考用。</div>
+        <div class="muted" style="margin:6px 0 12px">按系统整理的常用异常问题清单，可添加、删除，写描述时参考用。</div>
         <button class="btn block" id="atypesBtn">🏷️ 管理异常类型</button>
       </div>
       <div class="card tool-card">
@@ -4111,61 +4057,25 @@ async function renderBldConfig(bname, buildings, proj, target) {
   const oldMap = {};
   (b['系统'] || []).forEach(s => { oldMap[s['名称']] = s; });
   const stdKeys = Object.keys(S.standard);
+  // 项目里以前自定义过、但不在标准库里的系统也要列出来，避免保存时被删掉
+  const extraKeys = (b['系统'] || []).map(s => s['名称']).filter(n => n && !stdKeys.includes(n));
+  const systemKeys = [...stdKeys, ...extraKeys];
   const area = $(target || '#bldConfig');
   if (!area) return;
   area.innerHTML = `
     <div class="card">
       <div class="card-title" style="margin-bottom:10px">勾选该楼栋包含的系统</div>
       <div class="check-grid">
-        ${stdKeys.map(k => `<label class="check-item">
+        ${systemKeys.map(k => `<label class="check-item">
           <input type="checkbox" data-sname="${esc(k)}" ${oldMap[k] ? 'checked' : ''}>
           <span>${esc(k)}</span></label>`).join('')}
       </div>
       <div class="toolbar"><button class="btn primary" id="saveBldCfg">💾 保存「${esc(bname)}」的系统配置</button></div>
-    </div>
-    <div id="devArea"></div>`;
-
-  // 记住用户当前（尚未保存）的设备勾选：切换系统勾选后重新渲染时不能把它们丢掉
-  const devSel = {}; // sname -> 已勾选设备数组
-  const captureDev = () => {
-    area.querySelectorAll('[data-dev]').forEach(el => {
-      const parts = el.dataset.dev.split('|');
-      const sname = parts[0];
-      const dev = parts.slice(1).join('|');
-      const list = devSel[sname] || (devSel[sname] = []);
-      const i = list.indexOf(dev);
-      if (el.checked && i < 0) list.push(dev);
-      if (!el.checked && i >= 0) list.splice(i, 1);
-    });
-  };
-  const renderDev = () => {
-    captureDev();
-    const checked = Array.from(area.querySelectorAll('[data-sname]:checked')).map(el => el.dataset.sname);
-    const devBox = $('#devArea');
-    devBox.innerHTML = checked.map(sname => {
-      const stdList = S.standard[sname] || [];
-      const saved = oldMap[sname] && Array.isArray(oldMap[sname]['设备']) ? oldMap[sname]['设备'] : stdList;
-      const chosen = devSel[sname] || saved;
-      return `<div class="card">
-        <div class="card-title" style="margin-bottom:8px">${esc(sname)}</div>
-        <div class="check-grid">
-          ${stdList.map(d => `<label class="check-item">
-            <input type="checkbox" data-dev="${esc(sname)}|${esc(d)}" ${chosen.includes(d) ? 'checked' : ''}>
-            <span>${esc(d)}</span></label>`).join('')}
-        </div>
-      </div>`;
-    }).join('');
-  };
-  renderDev();
-  area.querySelectorAll('[data-sname]').forEach(el => { el.onchange = renderDev; });
+    </div>`;
 
   $('#saveBldCfg').onclick = async () => {
     const checked = Array.from(area.querySelectorAll('[data-sname]:checked')).map(el => el.dataset.sname);
-    const newSystems = checked.map(sname => {
-      const devs = Array.from(area.querySelectorAll(`[data-dev^="${sname}|"]:checked`))
-        .map(el => el.dataset.dev.split('|')[1]);
-      return { '名称': sname, '设备': devs };
-    });
+    const newSystems = checked.map(sname => ({ '名称': sname }));
     const data = {
       ...proj,
       '楼栋': buildings.map(x => x['名称'] === bname ? { ...x, '系统': newSystems } : x),
@@ -4298,41 +4208,35 @@ function showMerge(buildings, proj) {
   };
 }
 
-// 异常类型库统一管理：系统 → 设备 → 类型。每个设备分组下列出类型、行内删除、就地添加；
-// 保存是整份提交，任何一次增删都立即持久化。设备分组要和基础信息里的设备名一致，录入时才能对上。
+// 异常类型库统一管理：系统 → 类型。每个系统直接列出类型、行内删除、就地添加；
+// 保存是整份提交，任何一次增删都立即持久化。设备层已移除。
 async function showAnomalyTypes() {
   const r = await api('/api/anomaly-types');
   if (!r.ok) { toast(r.error || '读取异常类型库失败', true); return; }
   const lib = r.data || {};
-  // 系统和设备分组都按名称排（资源管理器同款），和别处顺序一致
+  // 系统按名称排（资源管理器同款），和别处顺序一致
   const sysNames = Object.keys(lib).sort(nameCmp);
-  const groupsOf = (sys) => {
+  // 后端已归一化为扁平数组；这里再兜底一次旧「系统→设备→类型」结构
+  const typesOf = (sys) => {
     const v = lib[sys];
-    return Array.isArray(v) ? { '*': v } : (v || {});
+    if (Array.isArray(v)) return v;
+    if (v && typeof v === 'object') return Object.values(v).flat();
+    return [];
   };
-  const countOf = (sys) => Object.values(groupsOf(sys)).reduce((n, a) => n + (a || []).length, 0);
-  const devLabel = (dev) => (dev === '*' ? '通用（没指定设备时显示）' : dev);
   const body = sysNames.length ? sysNames.map(sys => {
-    const groups = groupsOf(sys);
-    const devNames = Object.keys(groups).sort((a, b) => (a === '*' ? -1 : b === '*' ? 1 : nameCmp(a, b)));
-    const inner = devNames.map(dev => `
-      <div class="atype-dev">
-        <div class="atype-dev-name">${esc(devLabel(dev))}</div>
-        <div class="phrase-list">
-          ${(groups[dev] || []).map(t => `<span class="atype-chip">${esc(t)}<button type="button" class="atype-del" data-atdel="${esc(sys)}|${esc(dev)}|${esc(t)}" title="删除这个类型">✕</button></span>`).join('')}
-          <button type="button" class="btn sm type-add" data-atadd="${esc(sys)}|${esc(dev)}">＋ 添加类型</button>
-        </div>
-      </div>`).join('');
+    const types = typesOf(sys);
     return `
     <div class="atype-sys">
-      <div class="card-title" style="margin:14px 0 6px">${esc(sys)} <span class="muted">（${countOf(sys)} 项）</span></div>
-      ${inner || '<div class="muted">这个系统还没有类型，先点下面「＋ 添加设备分类」。</div>'}
-      <button type="button" class="btn sm type-add" data-atadddev="${esc(sys)}">＋ 添加设备分类</button>
+      <div class="card-title" style="margin:14px 0 6px">${esc(sys)} <span class="muted">（${types.length} 项）</span></div>
+      <div class="phrase-list">
+        ${types.map(t => `<span class="atype-chip">${esc(t)}<button type="button" class="atype-del" data-atdel="${esc(sys)}|${esc(t)}" title="删除这个类型">✕</button></span>`).join('')}
+        <button type="button" class="btn sm type-add" data-atadd="${esc(sys)}">＋ 添加类型</button>
+      </div>
     </div>`;
   }).join('') : '<div class="muted">类型库是空的，点下面「添加系统」开始。</div>';
   showModal(`
     <h3>🏷️ 异常类型库</h3>
-    <div class="alert info">按「系统 → 设备」整理的常用异常问题清单，写现场描述时参考用。删除/添加立即生效，对所有项目通用。</div>
+    <div class="alert info">按系统整理的常用异常问题清单，写现场描述时参考用。删除/添加立即生效，对所有项目通用。</div>
     <div style="max-height:50vh;overflow:auto" id="atypeBody">${body}</div>
     <div class="toolbar" style="margin-top:12px">
       <button class="btn sm" id="atypeAddSys">➕ 添加系统分类</button>
@@ -4350,39 +4254,22 @@ async function showAnomalyTypes() {
   $('#atypeBody').addEventListener('click', async (e) => {
     const del = e.target.closest('[data-atdel]');
     if (del) {
-      const [sys, dev, ...rest] = del.dataset.atdel.split('|');
+      const [sys, ...rest] = del.dataset.atdel.split('|');
       const t = rest.join('|');
-      const next = JSON.parse(JSON.stringify(groupsOf(sys)));
-      const group = sysNames.includes(sys) ? next : {};
-      const sysNext = { ...JSON.parse(JSON.stringify(lib)), [sys]: group };
-      if (sysNext[sys]) sysNext[sys] = next;
-      next[dev] = (next[dev] || []).filter(x => x !== t);
-      if (!next[dev].length) delete next[dev];
-      if (await save(sysNext)) { toast('已删除'); showAnomalyTypes(); }
-      return;
-    }
-    const adddev = e.target.closest('[data-atadddev]');
-    if (adddev) {
-      const sys = adddev.dataset.atadddev;
-      const dev = (prompt(`给「${sys}」添加设备分类（要和基础信息里的设备名一致，如：防火卷帘）：`) || '').trim();
-      if (!dev) return;
       const next = JSON.parse(JSON.stringify(lib));
-      next[sys] = groupsOf(sys);
-      if (next[sys][dev]) { toast('这个设备分类已存在', true); return; }
-      next[sys][dev] = [];
-      if (await save(next)) { toast('已添加，继续往里加类型'); showAnomalyTypes(); }
+      next[sys] = typesOf(sys).filter(x => x !== t);
+      if (await save(next)) { toast('已删除'); showAnomalyTypes(); }
       return;
     }
     const add = e.target.closest('[data-atadd]');
     if (add) {
-      const [sys, dev] = add.dataset.atadd.split('|');
-      const name = (prompt(`给「${sys} · ${devLabel(dev)}」添加异常类型：`) || '').trim();
+      const sys = add.dataset.atadd;
+      const name = (prompt(`给「${sys}」添加异常类型：`) || '').trim();
       if (!name) return;
       const next = JSON.parse(JSON.stringify(lib));
-      next[sys] = groupsOf(sys);
-      const list = next[sys][dev] || [];
+      const list = typesOf(sys);
       if (list.includes(name)) { toast('这个类型已存在', true); return; }
-      next[sys][dev] = [...list, name];
+      next[sys] = [...list, name];
       if (await save(next)) { toast('已添加'); showAnomalyTypes(); }
     }
   });
@@ -4390,7 +4277,7 @@ async function showAnomalyTypes() {
     const sys = (prompt('新的系统分类名称（如：细水雾灭火系统）：') || '').trim();
     if (!sys) return;
     if (S.anomalyTypes[sys]) { toast('这个系统已存在', true); return; }
-    const next = { ...JSON.parse(JSON.stringify(S.anomalyTypes)), [sys]: { '*': [] } };
+    const next = { ...JSON.parse(JSON.stringify(S.anomalyTypes)), [sys]: [] };
     if (await save(next)) { toast('已添加，继续往里加类型'); showAnomalyTypes(); }
   };
   $('#atypeReset').onclick = async () => {

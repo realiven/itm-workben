@@ -12,7 +12,7 @@ use std::fs;
 use std::path::Path;
 
 /// 当前数据版本。每次改数据结构都要 +1，并在 `MIGRATIONS` 里补上一步。
-pub const CURRENT_DATA_VERSION: u32 = 1;
+pub const CURRENT_DATA_VERSION: u32 = 2;
 
 const SCHEMA_FILE: &str = "schema.json";
 
@@ -141,6 +141,7 @@ pub fn ensure_current(root: &Path) -> MigrationReport {
 fn migrate_to(root: &Path, target: u32) -> Result<String, String> {
     match target {
         1 => migrate_v0_to_v1(root),
+        2 => migrate_v1_to_v2(root),
         other => Err(format!("没有版本 {other} 的迁移实现")),
     }
 }
@@ -189,6 +190,180 @@ fn scan_json(dir: &Path, broken: &mut Vec<String>) {
     }
 }
 
+/// v1 → v2：移除「设备」层。用户要求报告与录入直接显示「系统：问题」。
+///
+/// - 项目文件：楼栋.系统[].设备 删除
+/// - 记录文件：记录.系统[].设备、系统[].异常[].设备 删除
+/// - 异常类型库：旧「系统 → 设备 → 类型」展平为「系统 → 类型」
+/// - 标准系统库：设备清单清空，只保留系统名
+///
+/// 可重复执行：字段不存在时文件保持原样。损坏文件只记录、不覆盖。
+fn migrate_v1_to_v2(root: &Path) -> Result<String, String> {
+    let data = root.join("data");
+    let mut changed = 0usize;
+    let mut skipped: Vec<String> = Vec::new();
+
+    let mut project_files = Vec::new();
+    collect_json_files(&data.join("projects"), &mut project_files);
+    for path in project_files {
+        match fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        {
+            Some(mut v) => {
+                if strip_project_devices(&mut v) {
+                    if let Err(e) = crate::store::AppState::write_json_atomic(&path, &v) {
+                        skipped.push(format!("{}（{e}）", path.display()));
+                    } else {
+                        changed += 1;
+                    }
+                }
+            }
+            None => skipped.push(path.display().to_string()),
+        }
+    }
+
+    let mut record_files = Vec::new();
+    collect_json_files(&data.join("records"), &mut record_files);
+    for path in record_files {
+        match fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        {
+            Some(mut v) => {
+                if strip_record_devices(&mut v) {
+                    if let Err(e) = crate::store::AppState::write_json_atomic(&path, &v) {
+                        skipped.push(format!("{}（{e}）", path.display()));
+                    } else {
+                        changed += 1;
+                    }
+                }
+            }
+            None => skipped.push(path.display().to_string()),
+        }
+    }
+
+    // 旧「系统 → 设备 → 类型」展平；normalize 同时去空、去重。
+    let at = data.join("anomaly_types.json");
+    if at.exists() {
+        match fs::read_to_string(&at)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        {
+            Some(v) => {
+                let flat = crate::api::normalize_anomaly_types(&v);
+                if flat != v {
+                    if let Err(e) = crate::store::AppState::write_json_atomic(&at, &flat) {
+                        skipped.push(format!("{}（{e}）", at.display()));
+                    } else {
+                        changed += 1;
+                    }
+                }
+            }
+            None => skipped.push(at.display().to_string()),
+        }
+    }
+
+    // 标准系统库只保留系统名；设备清单不再需要。
+    let std = data.join("standard_systems.json");
+    if std.exists() {
+        match fs::read_to_string(&std)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        {
+            Some(mut v) => {
+                let mut dirty = false;
+                if let Some(map) = v.as_object_mut() {
+                    for val in map.values_mut() {
+                        if val.as_array().map(|a| !a.is_empty()).unwrap_or(false) {
+                            *val = json!([]);
+                            dirty = true;
+                        }
+                    }
+                }
+                if dirty {
+                    if let Err(e) = crate::store::AppState::write_json_atomic(&std, &v) {
+                        skipped.push(format!("{}（{e}）", std.display()));
+                    } else {
+                        changed += 1;
+                    }
+                }
+            }
+            None => skipped.push(std.display().to_string()),
+        }
+    }
+
+    let mut note = format!("移除设备层，更新 {changed} 个文件");
+    if !skipped.is_empty() {
+        note.push_str(&format!(
+            "；{} 个文件未处理（下次启动重试）：{}",
+            skipped.len(),
+            skipped.join("、")
+        ));
+    }
+    Ok(note)
+}
+
+fn collect_json_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(_) => return,
+    };
+    for entry in rd.filter_map(|e| e.ok()) {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_json_files(&path, out);
+        } else if path.extension().map(|x| x == "json").unwrap_or(false) {
+            out.push(path);
+        }
+    }
+}
+
+fn strip_project_devices(v: &mut Value) -> bool {
+    let mut dirty = false;
+    if let Some(arr) = v.get_mut("楼栋").and_then(|x| x.as_array_mut()) {
+        for b in arr {
+            if let Some(sys) = b.get_mut("系统").and_then(|x| x.as_array_mut()) {
+                for s in sys {
+                    if let Some(o) = s.as_object_mut() {
+                        if o.remove("设备").is_some() {
+                            dirty = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    dirty
+}
+
+fn strip_record_devices(v: &mut Value) -> bool {
+    let mut dirty = false;
+    if let Some(map) = v.as_object_mut() {
+        for rec in map.values_mut() {
+            if let Some(sys) = rec.get_mut("系统").and_then(|x| x.as_array_mut()) {
+                for s in sys {
+                    if let Some(o) = s.as_object_mut() {
+                        if o.remove("设备").is_some() {
+                            dirty = true;
+                        }
+                    }
+                    if let Some(abn) = s.get_mut("异常").and_then(|x| x.as_array_mut()) {
+                        for a in abn {
+                            if let Some(o) = a.as_object_mut() {
+                                if o.remove("设备").is_some() {
+                                    dirty = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    dirty
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -231,12 +406,79 @@ mod tests {
         assert!(rep.changed());
         assert_eq!(rep.original, 0);
         assert_eq!(rep.current, CURRENT_DATA_VERSION);
-        assert_eq!(rep.applied.len(), 1);
+        assert_eq!(rep.applied.len(), CURRENT_DATA_VERSION as usize);
         assert!(rep.warnings.is_empty());
         assert_eq!(data_version(&root), CURRENT_DATA_VERSION);
         // 业务文件原样保留
         let text = fs::read_to_string(projects.join("项目.json")).unwrap();
         assert_eq!(text, r#"{"楼栋":[]}"#);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn v1_data_drops_device_layer_and_flattens_type_library() {
+        let root = temp_root("v1_to_v2");
+        let data = root.join("data");
+        fs::create_dir_all(data.join("projects")).unwrap();
+        fs::create_dir_all(data.join("records").join("项目")).unwrap();
+        fs::write(
+            data.join("schema.json"),
+            r#"{"data_version": 1, "app_version": "1.0.17"}"#,
+        )
+        .unwrap();
+        fs::write(
+            data.join("projects").join("项目.json"),
+            r#"{"楼栋":[{"名称":"1#楼","系统":[{"名称":"消火栓系统","设备":["室内消火栓"]}]}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            data.join("records").join("项目").join("2026-11.json"),
+            r#"{"1#楼":{"系统":[{"名称":"消火栓系统","设备":["室内消火栓"],"状态":"部分异常","异常":[{"设备":"室内消火栓","描述":"栓口漏水"}]}]}}"#,
+        )
+        .unwrap();
+        fs::write(
+            data.join("anomaly_types.json"),
+            r#"{"消火栓系统":{"室内消火栓":["栓口漏水"],"管网":["管网渗漏"]}}"#,
+        )
+        .unwrap();
+        fs::write(
+            data.join("standard_systems.json"),
+            r#"{"消火栓系统":["室内消火栓"]}"#,
+        )
+        .unwrap();
+
+        let rep = ensure_current(&root);
+        assert_eq!(rep.current, 2);
+        assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+
+        let proj: Value = serde_json::from_str(
+            &fs::read_to_string(data.join("projects").join("项目.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(proj["楼栋"][0]["系统"][0].get("设备").is_none());
+        assert_eq!(proj["楼栋"][0]["系统"][0]["名称"], "消火栓系统");
+
+        let rec: Value = serde_json::from_str(
+            &fs::read_to_string(data.join("records").join("项目").join("2026-11.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(rec["1#楼"]["系统"][0].get("设备").is_none());
+        assert!(rec["1#楼"]["系统"][0]["异常"][0].get("设备").is_none());
+        assert_eq!(rec["1#楼"]["系统"][0]["异常"][0]["描述"], "栓口漏水");
+
+        let at: Value =
+            serde_json::from_str(&fs::read_to_string(data.join("anomaly_types.json")).unwrap())
+                .unwrap();
+        assert_eq!(at["消火栓系统"], json!(["栓口漏水", "管网渗漏"]));
+
+        let std: Value =
+            serde_json::from_str(&fs::read_to_string(data.join("standard_systems.json")).unwrap())
+                .unwrap();
+        assert_eq!(std["消火栓系统"], json!([]));
+
+        // 再跑一次：已无设备字段，保持可重复执行
+        let again = ensure_current(&root);
+        assert!(again.applied.is_empty());
         let _ = fs::remove_dir_all(&root);
     }
 
