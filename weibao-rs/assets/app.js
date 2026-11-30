@@ -528,6 +528,44 @@ async function filesToUploadPayload(files) {
   return out;
 }
 
+/**
+ * 逐张上传照片，带详细进度条（第 x/N 张、文件名、成功/失败明细）。
+ * 照片多、图大时一次大请求会长时间无响应，用户不知道是在传还是卡死；
+ * 改为一张一个请求，每完成一张就推进度，单张失败也不影响其他照片。
+ * @returns {Promise<{saved:number, failed:string[], cancelled:boolean}>}
+ */
+async function uploadPhotosWithProgress(prefix, files, endpoint, buildBody) {
+  const imgs = Array.from(files || []).filter(isImageFile);
+  if (!imgs.length) return { saved: 0, failed: [], cancelled: false };
+  const op = beginOperation(`${prefix}：准备上传 0/${imgs.length}`);
+  const failed = [];
+  let saved = 0;
+  for (let i = 0; i < imgs.length; i++) {
+    const f = imgs[i];
+    const label = f.name || `图片${i + 1}`;
+    op.set(`正在上传第 ${i + 1} / ${imgs.length} 张`, Math.round(i / imgs.length * 100), `${prefix}：${label}`);
+    let r;
+    try {
+      const data = await fileToBase64(f);
+      r = await api(endpoint, buildBody({ name: label, data }));
+    } catch (err) {
+      r = { ok: false, error: err && err.message ? err.message : String(err) };
+    }
+    if (r && r.ok) {
+      saved += (r.data && r.data.saved) || 1;
+      op.set(`第 ${i + 1} / ${imgs.length} 张完成`, Math.round((i + 1) / imgs.length * 100), `✓ ${label}`);
+    } else {
+      failed.push(label);
+      op.set(`第 ${i + 1} / ${imgs.length} 张失败`, Math.round((i + 1) / imgs.length * 100), `✗ ${label}：${(r && r.error) || '上传失败'}`);
+    }
+  }
+  op.set('上传结束', 100, `共 ${imgs.length} 张，成功 ${saved} 张${failed.length ? `，失败 ${failed.length} 张` : ''}`);
+  await new Promise(res => setTimeout(res, 600)); // 让用户看到 100% 和汇总
+  op.done();
+  if (failed.length) toast(`${prefix}完成：成功 ${saved} 张，失败 ${failed.length} 张`, true);
+  return { saved, failed, cancelled: false };
+}
+
 const PHOTO_PASTE_HINT = '点“粘贴照片”选中位置后，按 Ctrl+V 完成粘贴（也可直接拖入图片）';
 
 function clipboardFilesFromEvent(e) {
@@ -1213,7 +1251,14 @@ async function renderEditor(main, proj, buildings) {
   }
   const draft = isNew ? {} : (S.editing.draft || S.records[bname] || {});
   const binfo = buildings.find(b => b['名称'] === bname) || { 系统: [] };
-  const systems = draft['系统'] && draft['系统'].length ? draft['系统'] : (binfo['系统'] || []);
+  // 系统清单 = 配置的系统 + 固定的「其他」：不属于任何系统的隐患（如外墙、
+  // 院区道路、非消防设施旁的杂物等）录到这里。「其他」不出现在基础信息配置里，
+  // 保存时随记录一起写入；没登记异常时它就是正常，不产生噪音。
+  const OTHER_SYS = '其他';
+  const cfgSystems = draft['系统'] && draft['系统'].length ? draft['系统'] : (binfo['系统'] || []);
+  const systems = cfgSystems.some(s => s['名称'] === OTHER_SYS)
+    ? cfgSystems
+    : [...cfgSystems, { '名称': OTHER_SYS, '设备': [], '状态': '正常', '异常': [] }];
   const photos = draft['_photos'] || [];
   // 用本地日期：toISOString() 是 UTC，东八区凌晨会变成前一天
   const now = new Date();
@@ -1261,15 +1306,6 @@ async function renderEditor(main, proj, buildings) {
         </div>
         <div class="photo-paste-hint" id="firePasteHint" data-paste-hint="fire">先点“粘贴照片”或点此区域选中楼栋，再按 Ctrl+V 完成粘贴</div>
       </div>
-      <div class="grid2" style="margin-top:14px">
-        <div>
-          <label class="field">或粘贴照片文件夹路径</label>
-          <input type="text" id="folderPath" placeholder="D:\\照片\\1#公寓">
-        </div>
-        <div class="toolbar" style="margin-top:20px">
-          <button class="btn" id="addFolder">➕ 添加文件夹里的照片</button>
-        </div>
-      </div>
       <div class="photo-grid" id="photoGrid">
         ${photos.map(f => `
           <div class="photo-item" data-photo="${esc(f)}">
@@ -1280,7 +1316,7 @@ async function renderEditor(main, proj, buildings) {
       </div>
     </div>
 
-    <h2 class="section">系统状态确认 <span class="section-sub">勾选 = 全部正常；取消勾选可登记异常</span></h2>
+    <h2 class="section">系统状态确认 <span class="section-sub">展开录入异常项；录了异常就是异常系统，没录就是正常</span></h2>
     <div id="sysArea"></div>
 
     <div class="card">
@@ -1296,65 +1332,142 @@ async function renderEditor(main, proj, buildings) {
     <div id="editorMsg"></div>
   `;
 
-  // 状态：systems 副本
+  // 状态：systems 副本。_open 控制面板展开/收起；
+  // 有没有异常只看「异常」数组——不再有勾选框，也就没有“勾一下全没了”的风险。
+  // _editingIdx：正在行内编辑的异常条目下标（-1 = 无）。
   const state = systems.map(s => ({
     名称: s['名称'],
     设备: s['设备'] || [],
-    正常: (s['状态'] || '正常') === '正常',
     异常: (s['异常'] || []).map(a => ({ ...a })),
+    正常: (s['异常'] || []).length === 0,
+    _open: (s['异常'] || []).length > 0,
+    _editingIdx: -1,
   }));
+  // 楼层选项：默认空 + 地下与常用楼层
+  const FLOOR_OPTIONS = ['B2', 'B1', ...Array.from({ length: 20 }, (_, i) => `${i + 1}F`)];
 
   // 系统没配设备时，下拉里只有一个占位项；不能把它当真实设备名写进记录
   const NO_DEVICE = '（未配置设备，直接填描述）';
   const devOf = (sel) => (sel && sel.value && sel.value !== NO_DEVICE ? sel.value : '');
 
+  // 录入行（登记用）：设备下拉 + 楼层下拉 + 位置输入 + 描述输入。
+  // 系统没配设备（如「其他」）时设备换成自由填写的文本框。
+  function entryRowHtml(si) {
+    const devs = s_devices(state[si]);
+    const deviceField = devs.length
+      ? `<select class="inp" data-devsel="${si}">${devs.map(d => `<option>${esc(d)}</option>`).join('')}</select>`
+      : `<input type="text" class="inp" data-devfree="${si}" placeholder="设备/部位名称（可不填）">`;
+    return `
+      <div class="grid2">
+        <div>
+          <label class="field">哪个设备有问题</label>
+          ${deviceField}
+        </div>
+        <div>
+          <label class="field">异常描述</label>
+          <input type="text" data-desc="${si}" placeholder="手打，或点下方常用短语">
+        </div>
+      </div>
+      <div class="grid2" style="margin-top:8px">
+        <div>
+          <label class="field">楼层（可选）</label>
+          <select class="inp" data-floor="${si}">
+            <option value="">（不填）</option>
+            ${FLOOR_OPTIONS.map(f => `<option value="${f}">${f}</option>`).join('')}
+          </select>
+        </div>
+        <div>
+          <label class="field">位置（可选，自行填写）</label>
+          <input type="text" data-loc="${si}" placeholder="如：东侧走廊、泵房内">
+        </div>
+      </div>`;
+  }
+
+  function s_devices(s) { return s.设备; }
+
+  // 异常条目行：展示态 / 编辑态
+  function anomalyRowHtml(s, si, a, ai) {
+    const locText = [a['楼层'], a['位置']].filter(Boolean).join(' · ');
+    const prefix = locText ? `<span class="muted">[${esc(locText)}]</span> ` : '';
+    if (s._editingIdx === ai) {
+      // 「其他」等没配设备的系统：设备格换成自由填写的文本框
+      const devs = s_devices(s);
+      const devField = devs.length
+        ? `<select class="inp" data-edit-dev="${ai}">
+            ${(() => {
+              const opts = devs.slice();
+              if (a['设备'] && !opts.includes(a['设备'])) opts.unshift(a['设备']);
+              return opts.map(d => `<option ${d === (a['设备'] || '') ? 'selected' : ''}>${esc(d)}</option>`).join('');
+            })()}
+          </select>`
+        : `<input type="text" class="inp" data-edit-devfree="${ai}" value="${esc(a['设备'] || '')}" placeholder="设备/部位名称（可不填）">`;
+      return `<div class="anomaly-row is-editing">
+        <div class="anomaly-edit-grid">
+          ${devField}
+          <select class="inp" data-edit-floor="${ai}">
+            <option value="">（不填）</option>
+            ${FLOOR_OPTIONS.map(f => `<option value="${f}" ${a['楼层'] === f ? 'selected' : ''}>${f}</option>`).join('')}
+          </select>
+          <input type="text" class="inp" data-edit-loc="${ai}" value="${esc(a['位置'] || '')}" placeholder="位置（可选）">
+          <input type="text" class="inp" data-edit-desc="${ai}" value="${esc(a['描述'] || '')}" placeholder="异常描述">
+        </div>
+        <div class="toolbar" style="margin-top:6px">
+          <button type="button" class="btn sm primary" data-saveabn="${si}:${ai}">✔ 保存修改</button>
+          <button type="button" class="btn sm" data-canceledit="${si}:${ai}">✖ 取消</button>
+        </div>
+      </div>`;
+    }
+    return `<div class="anomaly-row">
+      <span class="grow">${prefix}<b>${esc(a['设备'] || '')}</b>：${esc(a['描述'] || '')}</span>
+      <button type="button" class="btn sm" data-editabn="${si}:${ai}" title="编辑这条异常">✏️ 编辑</button>
+      <button type="button" class="btn sm danger" data-rmabn="${si}:${ai}">删除</button>
+    </div>`;
+  }
+
   renderSystems();
 
   function renderSystems() {
     const area = $('#sysArea');
-    area.innerHTML = state.map((s, si) => `
-      <div class="card system-card ${s.正常 ? 'is-ok' : 'is-bad'}">
-        <label class="system-head">
-          <input type="checkbox" ${s.正常 ? 'checked' : ''} data-sys="${si}">
+    area.innerHTML = state.map((s, si) => {
+      const abnCount = s.异常.length;
+      const ok = abnCount === 0;
+      return `
+      <div class="card system-card ${ok ? 'is-ok' : 'is-bad'}">
+        <div class="system-head">
+          <button type="button" class="system-toggle" data-toggle="${si}" aria-expanded="${s._open}" title="${s._open ? '收起' : '展开'}录入面板">${s._open ? '▾' : '▸'}</button>
           <span class="system-name">${esc(s.名称)}</span>
-          <span class="pill ${s.正常 ? 'pill-ok' : 'pill-warn'}">${s.正常 ? '正常' : '部分异常'}</span>
-        </label>
-        ${s.正常 ? '' : `
+          <span class="pill ${ok ? 'pill-ok' : 'pill-warn'}">${ok ? '正常' : `异常 ${abnCount} 项`}</span>
+        </div>
+        ${s._open ? `
           <div class="anomaly-panel">
-            <div class="grid2">
-              <div>
-                <label class="field">哪个设备有问题</label>
-                <select class="inp" data-devsel="${si}">
-                  ${(s.设备.length ? s.设备 : [NO_DEVICE]).map(d => `<option>${esc(d)}</option>`).join('')}
-                </select>
-              </div>
-              <div>
-                <label class="field">异常描述</label>
-                <input type="text" data-desc="${si}" placeholder="手打，或点下方常用短语">
-              </div>
-            </div>
+            ${entryRowHtml(si)}
             ${S.phrases.length ? `<div class="phrase-wrap"><label class="field">常用短语（点一下直接登记）</label>
               <div class="phrase-list">
                 ${S.phrases.map((p, pi) => `<button class="btn sm phrase-chip" data-phrase="${si}:${pi}">${esc(p)}</button>`).join('')}
               </div></div>` : ''}
+            ${(S.standard && Array.isArray(S.standard[s.名称]) && S.standard[s.名称].length) ? `
+              <div class="phrase-wrap"><label class="field">规则库设备（点一下选为问题设备）</label>
+                <div class="phrase-list">
+                  ${S.standard[s.名称].map((d, di) => `<button type="button" class="btn sm phrase-chip" data-stddev="${si}:${di}">${esc(d)}</button>`).join('')}
+                </div>
+                <div class="muted" style="margin-top:4px">先点设备，再点常用短语或手写描述，最后点「登记该异常」。</div>
+              </div>` : ''}
             <div class="toolbar">
               <button class="btn sm" data-addabn="${si}">➕ 登记该异常</button>
             </div>
             <div class="anomaly-list">
-              ${s.异常.map((a, ai) => `<div class="anomaly-row">
-                <span class="grow"><b>${esc(a['设备'] || '')}</b>：${esc(a['描述'] || '')}</span>
-                <button class="btn sm danger" data-rmabn="${si}:${ai}">删除</button>
-              </div>`).join('')}
+              ${s.异常.map((a, ai) => anomalyRowHtml(s, si, a, ai)).join('') || '<div class="muted">还没有登记异常；不登记就是「正常」。</div>'}
             </div>
-          </div>`}
-      </div>`).join('');
+          </div>` : ''}
+      </div>`;
+    }).join('');
 
-    area.querySelectorAll('[data-sys]').forEach(el => {
-      el.onchange = () => {
-        const s = state[+el.dataset.sys];
-        s.正常 = el.checked;
-        // 勾回“正常”表示放弃该系统的已登记异常，避免保存时又变回“部分异常”
-        if (s.正常) s.异常 = [];
+    // 展开/收起：纯界面动作，不动异常数据
+    area.querySelectorAll('[data-toggle]').forEach(el => {
+      el.onclick = () => {
+        const s = state[+el.dataset.toggle];
+        s._open = !s._open;
+        s._editingIdx = -1;
         renderSystems();
       };
     });
@@ -1362,11 +1475,22 @@ async function renderEditor(main, proj, buildings) {
       el.onclick = () => {
         const si = +el.dataset.addabn;
         const sel = area.querySelector(`[data-devsel="${si}"]`);
+        const free = area.querySelector(`[data-devfree="${si}"]`);
         const inp = area.querySelector(`[data-desc="${si}"]`);
+        const floorSel = area.querySelector(`[data-floor="${si}"]`);
+        const locInp = area.querySelector(`[data-loc="${si}"]`);
         const desc = (inp.value || '').trim();
         if (!desc) { toast('请先填写异常描述', true); return; }
-        state[si].异常.push({ 设备: devOf(sel), 描述: desc });
+        state[si].异常.push({
+          设备: free ? free.value.trim() : devOf(sel),
+          描述: desc,
+          楼层: floorSel ? floorSel.value : '',
+          位置: locInp ? locInp.value.trim() : '',
+        });
         inp.value = '';
+        if (free) free.value = '';
+        if (locInp) locInp.value = '';
+        if (floorSel) floorSel.value = '';
         renderSystems();
       };
     });
@@ -1374,16 +1498,91 @@ async function renderEditor(main, proj, buildings) {
       el.onclick = () => {
         const [si, ai] = el.dataset.rmabn.split(':').map(Number);
         state[si].异常.splice(ai, 1);
+        if (state[si]._editingIdx === ai) state[si]._editingIdx = -1;
         renderSystems();
+      };
+    });
+    // 行内编辑
+    area.querySelectorAll('[data-editabn]').forEach(el => {
+      el.onclick = () => {
+        const [si, ai] = el.dataset.editabn.split(':').map(Number);
+        state[si]._open = true;
+        state[si]._editingIdx = ai;
+        renderSystems();
+      };
+    });
+    area.querySelectorAll('[data-canceledit]').forEach(el => {
+      el.onclick = () => {
+        const [si] = el.dataset.canceledit.split(':').map(Number);
+        state[si]._editingIdx = -1;
+        renderSystems();
+      };
+    });
+    area.querySelectorAll('[data-saveabn]').forEach(el => {
+      el.onclick = () => {
+        const [si, ai] = el.dataset.saveabn.split(':').map(Number);
+        const s = state[si];
+        const devSel = area.querySelector(`[data-edit-dev="${ai}"]`);
+        const devFree = area.querySelector(`[data-edit-devfree="${ai}"]`);
+        const floorSel = area.querySelector(`[data-edit-floor="${ai}"]`);
+        const locInp = area.querySelector(`[data-edit-loc="${ai}"]`);
+        const descInp = area.querySelector(`[data-edit-desc="${ai}"]`);
+        const desc = (descInp.value || '').trim();
+        if (!desc) { toast('异常描述不能为空', true); return; }
+        s.异常[ai] = {
+          设备: devFree ? devFree.value.trim() : devOf(devSel),
+          描述: desc,
+          楼层: floorSel ? floorSel.value : '',
+          位置: locInp ? locInp.value.trim() : '',
+        };
+        s._editingIdx = -1;
+        renderSystems();
+        toast('已修改这条异常');
       };
     });
     area.querySelectorAll('[data-phrase]').forEach(el => {
       el.onclick = () => {
         const [si, pi] = el.dataset.phrase.split(':').map(Number);
         const sel = area.querySelector(`[data-devsel="${si}"]`);
-        state[si].异常.push({ 设备: devOf(sel), 描述: S.phrases[pi] });
+        const free = area.querySelector(`[data-devfree="${si}"]`);
+        const floorSel = area.querySelector(`[data-floor="${si}"]`);
+        const locInp = area.querySelector(`[data-loc="${si}"]`);
+        state[si].异常.push({
+          设备: free ? free.value.trim() : devOf(sel),
+          描述: S.phrases[pi],
+          楼层: floorSel ? floorSel.value : '',
+          位置: locInp ? locInp.value.trim() : '',
+        });
+        if (free) free.value = '';
+        if (locInp) locInp.value = '';
+        if (floorSel) floorSel.value = '';
         renderSystems();
         toast('已登记一条异常');
+      };
+    });
+    // 规则库设备点选：直接把设备名选进“哪个设备有问题”，不自动登记，
+    // 留给用户继续挑描述（与常用短语配合两步出一条异常）。
+    area.querySelectorAll('[data-stddev]').forEach(el => {
+      el.onclick = () => {
+        const [si, di] = el.dataset.stddev.split(':').map(Number);
+        const sel = area.querySelector(`[data-devsel="${si}"]`);
+        const dev = S.standard[state[si].名称]?.[di] || '';
+        if (!sel || !dev) return;
+        // 下拉里没有这个设备时补一个选项（楼栋只配了部分设备、或没配设备时都会发生）
+        if (!Array.from(sel.options).some(o => o.value === dev)) {
+          const opt = document.createElement('option');
+          opt.textContent = dev;
+          opt.value = dev;
+          // 占位项（未配置设备）放最前，其余追加到最后
+          const placeholder = Array.from(sel.options).find(o => o.value === NO_DEVICE || o.text === NO_DEVICE);
+          if (placeholder) {
+            sel.insertBefore(opt, placeholder.nextSibling);
+          } else {
+            sel.appendChild(opt);
+          }
+        }
+        sel.value = dev;
+        toast(`已选择设备「${dev}」，请继续填异常描述`);
       };
     });
   }
@@ -1411,18 +1610,13 @@ async function renderEditor(main, proj, buildings) {
   async function uploadFirePhotos(files) {
     if (!files || !files.length) return;
     clearPhotoPasteTarget();
-    const payload = await filesToUploadPayload(files);
-    if (!payload.length) { toast('没有可上传的图片文件', true); return; }
-    const r = await api('/api/photo/upload', {
-      project: S.project, month: S.month, building: bname, files: payload,
-    });
-    if (r.ok) {
-      const failed = (r.data && r.data.failed) || [];
-      toast(`已添加 ${r.data.saved} 张` + (failed.length ? `，${failed.length} 个未添加：${failed.slice(0, 3).join('、')}` : ''));
-      refreshPhotos();
-    } else {
-      toast(r.error || '上传失败', true);
-    }
+    const r = await uploadPhotosWithProgress(
+      '上传现场照片',
+      files,
+      '/api/photo/upload',
+      (file) => ({ project: S.project, month: S.month, building: bname, files: [file] }),
+    );
+    if (r.saved > 0) refreshPhotos();
   }
 
   const photoInput = $('#photoFiles');
@@ -1463,17 +1657,6 @@ async function renderEditor(main, proj, buildings) {
     };
   }
 
-  $('#addFolder').onclick = async () => {
-    const folder = $('#folderPath').value.trim();
-    if (!folder) { toast('请先填写文件夹路径', true); return; }
-    const r = await api('/api/photo/archive_folder', { project: S.project, month: S.month, building: bname, folder });
-    if (r.ok) {
-      const extra = r.data.skipped ? `，跳过 ${r.data.skipped} 个非图片文件` : '';
-      toast(`已添加 ${r.data.saved} 张${extra}`);
-      refreshPhotos();
-    } else toast(r.error, true);
-  };
-
   // 保存
   $('#saveBtn').onclick = async () => {
     if (!bname) { toast('没有可保存的楼栋', true); return; }
@@ -1481,9 +1664,10 @@ async function renderEditor(main, proj, buildings) {
     const sys = state.map(s => ({
       名称: s.名称,
       设备: s.设备,
-      // 以勾选状态为准：取消勾选=部分异常（即使还没填异常明细），勾选=正常
-      状态: s.正常 ? '正常' : '部分异常',
-      异常: s.正常 ? [] : s.异常,
+      // 有没有异常只看已登记的异常条数：录了就是“部分异常”，一条没录就是“正常”。
+      // 没有勾选框，也就没有“误点一下全没了”的可能。
+      状态: s.异常.length ? '部分异常' : '正常',
+      异常: s.异常,
     }));
     const record = {
       日期: $('#dateInput').value || today,
@@ -2261,24 +2445,26 @@ async function uploadTenantPhotoFiles(rowIdx, files) {
   const project = T.project;
   const month = T.month;
   const name = row.name;
-  const payload = await filesToUploadPayload(files);
-  if (!payload.length) { toast('没有可上传的图片文件', true); return; }
-  const r = await api('/api/tenant/photo/upload', {
-    project, month, tenant: name, files: payload,
-  });
+  const r = await uploadPhotosWithProgress(
+    `上传「${name}」照片`,
+    files,
+    '/api/tenant/photo/upload',
+    (file) => ({ project, month, tenant: name, files: [file] }),
+  );
   // 上传期间如果切了月份/项目，不要拿旧数据覆盖新页面
   if (!T || T.project !== project || T.month !== month) return;
-  if (r.ok) {
+  if (r.saved > 0) {
     const current = T.rows.find((x) => x.name === name);
     if (!current) return;
-    current.rec._photos = (r.data && r.data.photos) || [];
-    current.saved = false;
-    T.dirty = true;
+    const listResp = await api(`/api/tenant/photos?project=${encodeURIComponent(project)}&month=${encodeURIComponent(month)}&tenant=${encodeURIComponent(name)}`);
+    if (listResp.ok && Array.isArray(listResp.data)) {
+      current.rec._photos = listResp.data;
+    } else {
+      current.rec._photos = [...(current.rec._photos || [])];
+      current.saved = false;
+      T.dirty = true;
+    }
     updateTenantRow(T.rows.indexOf(current));
-    const failed = (r.data && r.data.failed) || [];
-    toast(`已添加 ${r.data.saved} 张` + (failed.length ? `，${failed.length} 个未添加：${failed.slice(0, 3).join('、')}` : ''));
-  } else {
-    toast(r.error || '上传失败', true);
   }
 }
 
@@ -3643,6 +3829,35 @@ async function doSyncProbe() {
   }
 }
 
+function fmtSyncTime(ts) {
+  if (!ts) return '未知';
+  const d = new Date(ts * 1000);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+// 文件路径 → 中文用途说明（与后端 describe_path 对应，前端本地翻译即可）
+function syncFileDesc(path) {
+  const parts = String(path).replace(/\\/g, '/').split('/');
+  if (parts.length < 2) return '其他数据文件';
+  const last = parts[parts.length - 1].replace(/\.json$/, '');
+  if (parts[0] === 'projects') return `项目基础信息 · ${last}`;
+  if (parts[0] === 'records' && parts.length >= 3) return `实测记录 · ${parts[1]} · ${last}`;
+  if (parts[0] === 'photos') return `现场照片 · ${parts[parts.length - 1]}`;
+  if (parts[0] === 'tenant_base') return `承租单位基础信息 · ${last}`;
+  if (parts[0] === 'tenant_records' && parts.length >= 3) return `承租单位检查记录 · ${parts[1]} · ${last}`;
+  if (parts[0] === 'tenant_photos') return `承租单位照片 · ${parts[parts.length - 1]}`;
+  if (parts[0] === 'tenant_report_templates') return `承租单位报告模板 · ${last}`;
+  return '其他数据文件';
+}
+
+const SUGGEST_LABEL = {
+  remote_newer: '对方较新，建议采用对方',
+  local_newer: '本机较新，建议保留本机（不必勾选）',
+  same_time: '修改时间相同但内容不同，请人工确认',
+  unknown: '无法比较修改时间，请人工确认',
+};
+
 function renderDiffList(diff, localVer, remoteVer) {
   const out = $('#syncDiff');
   const counts = { remote_only: 0, local_only: 0, same: 0, conflict: 0 };
@@ -3654,28 +3869,42 @@ function renderDiffList(diff, localVer, remoteVer) {
       ? `<input type="checkbox" class="sync-pick" data-i="${i}" ${x.selected ? 'checked' : ''}>`
       : '<span class="muted">—</span>';
     const kindCls = 'diff-' + x.kind;
+    // 冲突项：给出“谁新”的判断参考，帮用户决定要不要用对方覆盖
+    let suggestHtml = '';
+    if (x.kind === 'conflict') {
+      const s = SUGGEST_LABEL[x.suggest] || '';
+      const strong = x.suggest === 'remote_newer' || x.suggest === 'local_newer';
+      suggestHtml = `<div class="muted" style="margin-top:2px">${strong ? '⏱ ' : '⚠️ '}${esc(s)}（对方 ${fmtSyncTime(x.mtime_remote)} / 本机 ${fmtSyncTime(x.mtime_local)}）</div>`;
+    }
     return `<tr>
       <td style="width:34px">${chk}</td>
       <td><span class="diff-tag ${kindCls}">${KIND_LABEL[x.kind] || x.kind}</span></td>
-      <td class="diff-path">${esc(x.path)}</td>
+      <td class="diff-path">
+        ${esc(x.path)}
+        <div class="muted" style="margin-top:2px">${esc(syncFileDesc(x.path))}</div>
+        ${suggestHtml}
+      </td>
       <td style="text-align:right;white-space:nowrap">对方 ${fmtSize(x.size_remote)} / 本机 ${fmtSize(x.size_local)}</td>
     </tr>`;
   }).join('');
+  const conflictCount = counts.conflict;
   out.innerHTML = `
     <div class="alert info" style="padding:8px 12px">
       数据版本：本机 ${localVer} / 对方 ${remoteVer}。
-      <b>仅对方有 ${counts.remote_only}</b> · 仅本机有 ${counts.local_only} · 两边一致 ${counts.same} · 内容不同 ${counts.conflict}。
-      <div class="muted" style="margin-top:4px">默认选中「仅对方有」的；「内容不同」的需要你自己勾选，勾了就用对方覆盖本机的同名文件（本机旧文件会留底）。</div>
+      <b>仅对方有 ${counts.remote_only}</b> · 仅本机有 ${counts.local_only} · 两边一致 ${counts.same} · 内容不同 ${conflictCount}。
+      <div class="muted" style="margin-top:4px">勾选 = 把对方那份拿过来覆盖本机（本机旧文件自动留底）。「内容不同」的行会提示哪边更新：一般<b>采用较新的一份</b>即可；两边各改过不同内容时需要你自己判断。</div>
+      ${conflictCount ? '<div class="muted" style="margin-top:2px">💡 点「按修改时间采纳建议」可一键勾上“对方较新”的项、取消“本机较新”的项。</div>' : ''}
     </div>
     <div class="diff-wrap" style="max-height:340px;overflow:auto;border:1px solid var(--border);border-radius:var(--radius-sm)">
       <table class="diff-table">
-        <thead><tr><th>选</th><th>状态</th><th>文件</th><th>大小</th></tr></thead>
+        <thead><tr><th>选</th><th>状态</th><th>文件（含用途说明）</th><th>大小</th></tr></thead>
         <tbody>${rows || '<tr><td colspan="4" class="muted">没有差异</td></tr>'}</tbody>
       </table>
     </div>
     <div class="card-row" style="margin-top:12px">
       <button class="btn sm" id="syncPickAll">全选可同步项</button>
       <button class="btn sm" id="syncPickNone">清空选择</button>
+      ${conflictCount ? '<button class="btn sm" id="syncPickSuggest">按修改时间采纳建议</button>' : ''}
       <div class="spacer"></div>
       <button class="btn danger" id="syncPullBtn">✅ 确认同步（<span id="syncSelCount">${selected}</span> 项）</button>
     </div>`;
@@ -3691,6 +3920,17 @@ function renderDiffList(diff, localVer, remoteVer) {
   $('#syncPickNone').onclick = () => {
     out.querySelectorAll('.sync-pick').forEach(cb => { cb.checked = false; });
     updateCount();
+  };
+  const sug = $('#syncPickSuggest');
+  if (sug) sug.onclick = () => {
+    out.querySelectorAll('.sync-pick').forEach(cb => {
+      const item = _syncDiff.diff[parseInt(cb.dataset.i, 10)];
+      if (!item) return;
+      if (item.kind === 'remote_only') cb.checked = true;
+      else if (item.kind === 'conflict') cb.checked = item.suggest === 'remote_newer';
+    });
+    updateCount();
+    toast('已按修改时间建议勾选，请确认后点「确认同步」');
   };
   $('#syncPullBtn').onclick = () => doSyncPull();
 }
@@ -4127,6 +4367,12 @@ async function boot() {
   // 后台查更新（不阻塞）
   checkUpdate();
   initVersionBox();
+  // 定时自动检测新版本：只提醒，绝不自动升级。
+  // 升级必须用户点「立即更新」确认，避免正在录入数据时被擅自重启、没来得及保存。
+  setInterval(() => {
+    if (S.page === 'login') return; // 未登录时不检测
+    checkUpdate();
+  }, 2 * 60 * 60 * 1000);
   setInterval(watchServer, 4000);
 }
 

@@ -161,6 +161,23 @@ pub fn dispatch(
                             return fail("实测日期格式不正确（应为 YYYY-MM-DD）");
                         }
                     }
+                    // 状态与数据一致性兜底：有没有异常只由异常条数决定。
+                    // 新前端已按此规则传状态，这里再纠正一次，旧版前端或手工调用也不会写出矛盾数据。
+                    let mut rec_norm = r.clone();
+                    if let Some(sys) = rec_norm.get_mut("系统").and_then(|v| v.as_array_mut()) {
+                        for s in sys.iter_mut() {
+                            let has_abn = s
+                                .get("异常")
+                                .and_then(|v| v.as_array())
+                                .map(|a| !a.is_empty())
+                                .unwrap_or(false);
+                            let want = if has_abn { "部分异常" } else { "正常" };
+                            if s.get("状态").and_then(|v| v.as_str()) != Some(want) {
+                                s["状态"] = json!(want);
+                            }
+                        }
+                    }
+                    let r = &rec_norm;
                     let _guard = st.lock_writes();
                     let mut recs = match st.load_record(p, m) {
                         Ok(v) => v,
@@ -253,58 +270,6 @@ pub fn dispatch(
                         }
                     }
                     ApiResult::data(json!({"saved": n, "failed": errs}))
-                }
-                _ => ApiResult::err("缺少参数"),
-            }
-        }
-
-        "/api/photo/archive_folder" => {
-            let p = body_json.as_ref().and_then(|b| b.get("project")).and_then(|v| v.as_str());
-            let m = body_json.as_ref().and_then(|b| b.get("month")).and_then(|v| v.as_str());
-            let bld = body_json.as_ref().and_then(|b| b.get("building")).and_then(|v| v.as_str());
-            let folder = body_json.as_ref().and_then(|b| b.get("folder")).and_then(|v| v.as_str());
-            match (p, m, bld, folder) {
-                (Some(p), Some(m), Some(bld), Some(folder)) => {
-                    if !crate::docgen::valid_month(m) {
-                        return fail("月份格式不正确（应为 YYYY-MM）");
-                    }
-                    let dir = std::path::Path::new(folder.trim().trim_matches('"'));
-                    if !dir.is_dir() {
-                        return (200, serde_json::to_string(&ApiResult::err("文件夹不存在")).unwrap());
-                    }
-                    let mut n = 0;
-                    let mut skipped = 0;
-                    let mut names: Vec<_> = std::fs::read_dir(dir)
-                        .map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.path()).collect())
-                        .unwrap_or_default();
-                    names.sort();
-                    for path in names {
-                        if !path.is_file() {
-                            continue;
-                        }
-                        let ext = path
-                            .extension()
-                            .map(|e| e.to_string_lossy().to_lowercase())
-                            .unwrap_or_default();
-                        if !matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "bmp") {
-                            skipped += 1;
-                            continue;
-                        }
-                        if let Ok(bytes) = std::fs::read(&path) {
-                            if !AppState::valid_image_bytes(&bytes) {
-                                skipped += 1;
-                                continue;
-                            }
-                            let fname = path
-                                .file_name()
-                                .map(|n| n.to_string_lossy().to_string())
-                                .unwrap_or_default();
-                            if st.save_photo_bytes(p, m, bld, &fname, &bytes).is_ok() {
-                                n += 1;
-                            }
-                        }
-                    }
-                    ApiResult::data(json!({"saved": n, "skipped": skipped}))
                 }
                 _ => ApiResult::err("缺少参数"),
             }
@@ -1464,6 +1429,10 @@ fn merge_buildings(st: &AppState, project: &str, src: &str, dst: &str) -> Result
                                         ea.push(a.clone());
                                     }
                                 }
+                            }
+                            // 有异常条目的系统，状态必须同步为部分异常（新版由异常条数决定状态）
+                            if !sa.is_empty() {
+                                ex["状态"] = json!("部分异常");
                             }
                         }
                     } else {

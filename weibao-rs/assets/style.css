@@ -450,9 +450,23 @@ hr.sep { border: none; border-top: 1px solid var(--border); margin: 16px 0; }
 .system-card { border-left: 3px solid var(--border); padding: 14px 16px; }
 .system-card.is-ok { border-left-color: #10b981; }
 .system-card.is-bad { border-left-color: #ef4444; }
-.system-head { display: flex; align-items: center; gap: 9px; cursor: pointer; font-weight: 700; color: var(--text); }
+.system-head { display: flex; align-items: center; gap: 9px; font-weight: 700; color: var(--text); }
+/* 展开/收起按钮代替旧的勾选框：纯界面动作，绝不会动异常数据 */
+.system-toggle {
+  border: none; background: var(--surface-2); border-radius: 6px;
+  width: 26px; height: 26px; cursor: pointer; font-size: 13px;
+  color: var(--text-2); display: inline-flex; align-items: center; justify-content: center;
+}
+.system-toggle:hover { background: var(--border); }
 .system-head input[type=checkbox] { width: 16px; height: 16px; accent-color: var(--primary); cursor: pointer; }
 .system-head .pill { margin-left: auto; }
+/* 勾回“正常”后可撤销的提示条：黄底醒目，按钮一键还原被收起的异常 */
+.undo-clear-bar {
+  margin-top: 10px; padding: 8px 12px;
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  background: #fef3c7; border: 1px solid #fcd34d; border-radius: 8px;
+  font-size: 13px; color: #92400e;
+}
 .anomaly-panel { margin-top: 12px; padding-top: 12px; border-top: 1px dashed var(--border); }
 .phrase-wrap { margin-top: 10px; }
 .phrase-list { display: flex; flex-wrap: wrap; gap: 6px; }
@@ -463,6 +477,11 @@ hr.sep { border: none; border-top: 1px solid var(--border); margin: 16px 0; }
   padding: 8px 10px; background: var(--danger-soft);
   border: 1px solid #fecaca; border-radius: 8px;
   font-size: 13px; color: #7f1d1d;
+}
+/* 异常条目行内编辑态：设备/楼层/位置/描述四格 */
+.anomaly-row.is-editing { display: block; background: #fffbeb; border-color: #fcd34d; }
+.anomaly-edit-grid {
+  display: grid; grid-template-columns: 1.2fr .6fr 1fr 1.6fr; gap: 6px;
 }
 .editor-actions {
   position: sticky; bottom: 0; z-index: 5;

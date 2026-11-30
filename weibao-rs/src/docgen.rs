@@ -685,9 +685,10 @@ fn build_summary(doc: &mut DocBuilder, buildings: &[(String, Value)], proj: &Val
                 let mut descs: Vec<String> = Vec::new();
                 if let Some(abn) = s.get("异常").and_then(|v| v.as_array()) {
                     for a in abn {
-                        let d = a.get("描述").and_then(|v| v.as_str()).unwrap_or("").trim();
-                        if !d.is_empty() && !descs.iter().any(|x| x == d) {
-                            descs.push(d.to_string());
+                        if let Some(label) = anomaly_label(a) {
+                            if !descs.iter().any(|x| x == &label) {
+                                descs.push(label);
+                            }
                         }
                     }
                 }
@@ -836,6 +837,30 @@ pub(crate) fn download_url(out_path: &std::path::Path, root: &std::path::Path) -
         .collect::<Vec<_>>()
         .join("/");
     format!("/download/{encoded}")
+}
+
+/// 异常条目的展示文本：[楼层 · 位置] 设备——描述。
+/// 楼层/位置是新增字段，旧记录没有这两项，缺省为空、不显示方括号。
+pub(crate) fn anomaly_label(a: &Value) -> Option<String> {
+    let d = a.get("描述").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if d.is_empty() {
+        return None;
+    }
+    let dev = a.get("设备").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let floor = a.get("楼层").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let loc = a.get("位置").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let head = match (floor.is_empty(), loc.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => format!("[{floor}] "),
+        (true, false) => format!("[{loc}] "),
+        (false, false) => format!("[{floor} · {loc}] "),
+    };
+    let body = if dev.is_empty() {
+        d.to_string()
+    } else {
+        format!("{dev}——{d}")
+    };
+    Some(format!("{head}{body}"))
 }
 
 /// 明细标题条的状态文案：只要有一个系统不是“正常”，标题就不能写“正常”。
@@ -1127,16 +1152,9 @@ fn build_detail(doc: &mut DocBuilder, buildings: &[(String, Value)]) {
                     let mut parts: Vec<String> = Vec::new();
                     if let Some(abn) = s.get("异常").and_then(|v| v.as_array()) {
                         for a in abn {
-                            let dev = a.get("设备").and_then(|v| v.as_str()).unwrap_or("").trim();
-                            let d = a.get("描述").and_then(|v| v.as_str()).unwrap_or("").trim();
-                            if d.is_empty() {
-                                continue;
-                            }
-                            abn_count += 1;
-                            if dev.is_empty() {
-                                parts.push(d.to_string());
-                            } else {
-                                parts.push(format!("{dev}——{d}"));
+                            if let Some(label) = anomaly_label(a) {
+                                abn_count += 1;
+                                parts.push(label);
                             }
                         }
                     }

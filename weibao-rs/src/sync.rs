@@ -118,6 +118,11 @@ struct ManifestEntry {
     path: String,
     size: u64,
     hash: String,
+    /// 文件最后修改时间（Unix 秒）。用来在「两边都有但内容不同」时
+    /// 判断哪边更新，给用户一个“建议用对方/建议保留本机”的参考。
+    /// 旧版程序发来的清单可能没有这个字段，反序列化时缺省为 0（视为未知）。
+    #[serde(default)]
+    mtime: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -165,7 +170,15 @@ fn push_entry(p: &Path, data: &Path, out: &mut Vec<ManifestEntry>) {
     }
     let Ok(rel) = p.strip_prefix(data) else { return };
     let name_str = rel.to_string_lossy().replace('\\', "/");
-    let size = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    let meta = fs::metadata(p);
+    let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    let mtime = meta
+        .as_ref()
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     let hash = fs::read(p)
         .map(|b| hash_bytes(&b))
         .unwrap_or_else(|_| "unreadable".to_string());
@@ -173,6 +186,7 @@ fn push_entry(p: &Path, data: &Path, out: &mut Vec<ManifestEntry>) {
         path: name_str,
         size,
         hash,
+        mtime,
     });
 }
 
@@ -217,7 +231,32 @@ struct DiffItem {
     kind: String,
     size_remote: u64,
     size_local: u64,
+    /// 双方文件修改时间（Unix 秒；0 = 未知，对方是旧版程序时可能缺）。
+    mtime_remote: u64,
+    mtime_local: u64,
+    /// 冲突时的参考建议：remote_newer（对方较新，建议用对方）
+    /// / local_newer（本机较新，建议保留本机）/ same_time（时间相同但内容不同，需人工判断）/ unknown。
+    suggest: String,
     selected: bool,
+}
+
+/// 文件级别的中文说明：让用户在勾选清单里看得懂每一项是什么、
+/// 同步了会发生什么。（前端在 syncFileDesc 里本地翻译；此函数留作
+/// 后端测试与将来后端直出说明用。）
+#[allow(dead_code)]
+fn describe_path(path: &str) -> String {
+    let p = path.replace('\\', "/");
+    let parts: Vec<&str> = p.split('/').collect();
+    match parts.as_slice() {
+        ["projects", f] => format!("项目基础信息：{}", f.trim_end_matches(".json")),
+        ["records", name, f] => format!("实测记录 · {} · {} 月", name, f.trim_end_matches(".json")),
+        ["photos", ..] => format!("现场照片 · {}", parts[parts.len() - 1]),
+        ["tenant_base", f] => format!("承租单位基础信息：{}", f.trim_end_matches(".json")),
+        ["tenant_records", name, f] => format!("承租单位检查记录 · {} · {} 月", name, f.trim_end_matches(".json")),
+        ["tenant_photos", ..] => format!("承租单位照片 · {}", parts[parts.len() - 1]),
+        ["tenant_report_templates", f] => format!("承租单位报告模板：{}", f.trim_end_matches(".json")),
+        _ => "其他数据文件".to_string(),
+    }
 }
 
 fn compare(local: &Manifest, remote: &Manifest) -> Vec<DiffItem> {
@@ -239,6 +278,9 @@ fn compare(local: &Manifest, remote: &Manifest) -> Vec<DiffItem> {
                 kind: "remote_only".into(),
                 size_remote: re.size,
                 size_local: 0,
+                mtime_remote: re.mtime,
+                mtime_local: 0,
+                suggest: String::new(),
                 selected: true,
             }),
             Some(le) if le.hash == re.hash => out.push(DiffItem {
@@ -246,15 +288,35 @@ fn compare(local: &Manifest, remote: &Manifest) -> Vec<DiffItem> {
                 kind: "same".into(),
                 size_remote: re.size,
                 size_local: le.size,
+                mtime_remote: re.mtime,
+                mtime_local: le.mtime,
+                suggest: String::new(),
                 selected: false,
             }),
-            Some(le) => out.push(DiffItem {
-                path: path.to_string(),
-                kind: "conflict".into(),
-                size_remote: re.size,
-                size_local: le.size,
-                selected: false,
-            }),
+            Some(le) => {
+                // 内容不同：按修改时间给个参考建议，最终仍由用户勾选决定。
+                // 时间相同却内容不同（如两台机器同时改）→ 标记为需人工判断。
+                let suggest = if re.mtime == 0 || le.mtime == 0 {
+                    "unknown"
+                } else if re.mtime > le.mtime {
+                    "remote_newer"
+                } else if re.mtime < le.mtime {
+                    "local_newer"
+                } else {
+                    "same_time"
+                };
+                out.push(DiffItem {
+                    path: path.to_string(),
+                    kind: "conflict".into(),
+                    size_remote: re.size,
+                    size_local: le.size,
+                    mtime_remote: re.mtime,
+                    mtime_local: le.mtime,
+                    suggest: suggest.into(),
+                    // 对方明显较新时默认替用户勾上（仍可取消）；其余情况不默认勾。
+                    selected: suggest == "remote_newer",
+                });
+            }
         }
     }
     for (path, le) in &lm {
@@ -264,6 +326,9 @@ fn compare(local: &Manifest, remote: &Manifest) -> Vec<DiffItem> {
                 kind: "local_only".into(),
                 size_remote: 0,
                 size_local: le.size,
+                mtime_remote: 0,
+                mtime_local: le.mtime,
+                suggest: String::new(),
                 selected: false,
             });
         }
