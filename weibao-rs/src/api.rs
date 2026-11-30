@@ -1004,6 +1004,25 @@ pub fn dispatch(
                 _ => ApiResult::err("缺少参数"),
             }
         }
+        // 把 outputs/ 下已导出的 Word 转成 PDF，返回可下载的 pdf 文件名。
+        "/api/convert/pdf" => {
+            let file = body_json
+                .as_ref()
+                .and_then(|b| b.get("file"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            match crate::pdf::convert(st, file) {
+                Ok((name, size)) => {
+                    let path = st.outputs_dir().join(&name);
+                    ApiResult::data(json!({
+                        "filename": name,
+                        "size": size,
+                        "path": crate::docgen::download_url(&path, &st.root),
+                    }))
+                }
+                Err(e) => ApiResult::err(e),
+            }
+        }
 
         // ---------- 备份 / 合并 / 版本 ----------
         "/api/version" => {

@@ -16,6 +16,7 @@ mod browser;
 mod docgen;
 #[cfg(windows)]
 mod instance;
+mod pdf;
 mod schema;
 mod store;
 mod tenant_docgen;

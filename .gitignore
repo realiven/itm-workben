@@ -10,6 +10,7 @@ itm-workben.ico
 # 恢复/更新过程中的临时产物
 data/update-new.exe
 data/apply_update.ps1
+.convert_pdf.ps1
 
 # ===== 构建产物 =====
 weibao-rs/target/

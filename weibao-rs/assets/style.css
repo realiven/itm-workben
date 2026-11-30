@@ -100,8 +100,33 @@ html, body {
 .local-note { font-size: 11px; color: #9ca3af; margin-top: 4px; }
 
 /* ---------------- 主区 ---------------- */
-.main { flex: 1; overflow-y: auto; padding: 26px 34px 90px; }
-.main > * { max-width: 1160px; margin-left: auto; margin-right: auto; }
+/* 用 flex 列 + align-items:center 居中内容，而不是靠子元素的 margin:auto。
+   原因：.alert / .card 等自带 `margin: 10px 0` 这类简写，会覆盖 margin-left/right:auto，
+   导致宽屏上内容贴左边、右边留一大片空白。 */
+.main {
+  flex: 1;
+  min-width: 0;
+  overflow-y: auto;
+  padding: 26px 34px 90px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+.main > * { width: 100%; max-width: 1160px; }
+
+/* 大屏（2K 及以上）适当放宽内容区，避免中间一窄条、两边全空 */
+@media (min-width: 1700px) {
+  .main > * { max-width: 1320px; }
+}
+
+/* 窄屏/小窗口：收窄侧栏和内边距，避免主区被挤成一条 */
+@media (max-width: 980px) {
+  .sidebar { width: 196px; padding: 16px 10px 12px; }
+  .main { padding: 18px 16px 70px; }
+  .brand-title { font-size: 13.5px; }
+  .nav-item { font-size: 12.5px; padding: 8px 9px; }
+}
+
 .loading { color: var(--muted); padding: 48px; text-align: center; }
 
 .page-title {

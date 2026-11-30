@@ -56,7 +56,7 @@ fn is_valid_repo(r: &str) -> bool {
 
 fn http_get(url: &str, accept: &str) -> Result<Vec<u8>, String> {
     let out = std::process::Command::new("curl")
-        .args(["-sSL", "--max-time", "90", "-H", &format!("Accept: {accept}"), "-H", "User-Agent: itm-hub-updater", url])
+        .args(["-sSL", "--connect-timeout", "8", "--max-time", "30", "-H", &format!("Accept: {accept}"), "-H", "User-Agent: itm-hub-updater", url])
         .creation_flags(crate::browser::CREATE_NO_WINDOW)
         .output()
         .map_err(|e| format!("调用 curl 失败：{e}"))?;

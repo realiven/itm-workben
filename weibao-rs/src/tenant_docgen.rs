@@ -877,11 +877,6 @@ pub fn export_word(st: &AppState, project: &str, month: &str, sort_key: &str) ->
     }
     let mut stats = compute_stats(st, project, month, &tenants, &recs, template.include_photos);
     stats.removed = removed;
-    let has_photo_files = template.include_photos
-        && tenants.iter().any(|n| {
-            status_of(recs.get(n)) != "未检查"
-                && !st.list_tenant_photos(project, month, n).is_empty()
-        });
     let month_label = docgen::month_label(month);
     let pname = text_of(&proj, "项目名称");
     let pname = if pname.is_empty() { project } else { &pname };
@@ -915,7 +910,11 @@ pub fn export_word(st: &AppState, project: &str, month: &str, sort_key: &str) ->
         &configured,
         &recs,
     );
-    if template.include_photos && (stats.photos > 0 || has_photo_files) {
+    // 只要有已检查的承租单位，明细段就要生成——问题项/整改建议不能因为没照片而整段消失。
+    let has_checked = tenants
+        .iter()
+        .any(|n| status_of(recs.get(n)) != "未检查");
+    if has_checked {
         build_inspection_photos(
             &mut doc,
             st,
@@ -1168,16 +1167,12 @@ fn build_inspection_photos(
 ) {
     page_break(doc);
     section_title(doc, "检查内容、现场照片及整改建议");
-    para_first_line(
-        doc,
-        "以下按承租单位列示检查内容、现场照片及整改建议；正常户照片用于留存检查记录。",
-        21,
-        "left",
-        FONT,
-        285,
-        0,
-        100,
-    );
+    let intro = if template.include_photos {
+        "以下按承租单位列示检查内容、现场照片及整改建议；正常户照片用于留存检查记录。"
+    } else {
+        "以下按承租单位列示检查结果、发现问题及整改建议。"
+    };
+    para_first_line(doc, intro, 21, "left", FONT, 285, 0, 100);
 
     const PER_ROW: usize = 4;
     let cell_w = TABLE_W / PER_ROW as u32;
@@ -1191,11 +1186,16 @@ fn build_inspection_photos(
         if status == "未检查" {
             continue;
         }
-        let photos = st.list_tenant_photos(project, month, name);
-        if photos.is_empty() {
-            continue;
+        let photos = if template.include_photos {
+            st.list_tenant_photos(project, month, name)
+        } else {
+            Vec::new()
+        };
+        if !photos.is_empty() {
+            had_photo_files = true;
         }
-        had_photo_files = true;
+        // 异常户即使没有照片也必须出现在报告里——有问题项不能因为缺照片被漏掉。
+        let keep_without_photo = status == "异常";
         let problems = problems_of(rec);
         let advice = if status == "异常" {
             advice_of(rec, &template.default_advice, library)
@@ -1253,7 +1253,7 @@ fn build_inspection_photos(
                 thumbs.push((fname.clone(), thumb));
             }
         }
-        if thumbs.is_empty() {
+        if thumbs.is_empty() && !keep_without_photo {
             continue;
         }
         emitted = true;
@@ -1265,7 +1265,17 @@ fn build_inspection_photos(
             name.clone()
         };
         let suffix = if status == "异常" {
-            format!("（问题 {} 项 · 照片 {} 张）", problems.len(), thumbs.len())
+            if !template.include_photos {
+                format!("（问题 {} 项）", problems.len())
+            } else if thumbs.is_empty() {
+                format!("（问题 {} 项 · 未上传照片）", problems.len())
+            } else {
+                format!("（问题 {} 项 · 照片 {} 张）", problems.len(), thumbs.len())
+            }
+        } else if !template.include_photos {
+            "（检查正常）".to_string()
+        } else if thumbs.is_empty() {
+            "（检查正常 · 未上传照片）".to_string()
         } else {
             format!("（检查正常 · 照片 {} 张）", thumbs.len())
         };
@@ -1322,10 +1332,12 @@ fn build_inspection_photos(
     }
 
     if !emitted {
-        let msg = if had_photo_files {
+        let msg = if !template.include_photos {
+            "（本月没有需要列示的异常项）"
+        } else if had_photo_files {
             "（本月现场照片无法读取，请重新上传有效的 JPG/PNG 图片）"
         } else {
-            "（本月已检查的承租单位未上传现场照片）"
+            "（本月已检查的承租单位均正常，且未上传现场照片）"
         };
         para(
             doc,

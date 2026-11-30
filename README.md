@@ -31,7 +31,7 @@ Windows 10 / 11（64 位）。无需 .NET、Java、Python 等任何运行环境�
 - **隐患规则库**：内置高频隐患短语与匹配规则；短语和默认建议可增删改，匹配规则只读。
 - **数据工具**：一键备份、从备份恢复、回收站、合并楼栋、运行日志。
 - **登录与权限**：全接口鉴权、自助改密、本机「记住密码」。
-- **自动更新**：侧边栏「检查更新」可下载并重启。
+- **转成 PDF**：导出 Word 后可一键转 PDF（按打印质量，图片清晰）。自动更新：侧边栏「检查更新」可下载并重启。
 
 完整操作步骤见 **[USER-GUIDE.md](USER-GUIDE.md)**。
 
@@ -64,8 +64,8 @@ cargo test --release           # 单元测试
 发布：改 `weibao-rs/Cargo.toml` 的版本号 → 打同名 tag 推送，CI 自动跑测试、构建 exe 与便携 zip 并发布到 Releases。
 
 ```powershell
-git tag v1.0.0
-git push origin v1.0.0
+git tag v1.0.1
+git push origin v1.0.1
 ```
 
 自动化测试脚本在 `weibao-rs/scripts/`：`ui_static_test.js`（前端静态）、`restore_e2e_test.js`（备份→恢复）、`e2e_test.js`（API）、`write_test.js`（增删改）。

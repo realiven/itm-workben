@@ -1075,6 +1075,31 @@ function bldCard(name, rec) {
   </div>`;
 }
 
+// 导出结果里的「转成 PDF」：转换中显示进度文字，成功后按钮变成下载链接。
+function bindPdfButtons(scope) {
+  (scope || document).querySelectorAll('[data-pdf]').forEach((btn) => {
+    btn.onclick = async () => {
+      const file = btn.dataset.pdf;
+      const original = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = '⏳ 正在转换 PDF…';
+      try {
+        const r = await api('/api/convert/pdf', { file });
+        if (!r.ok) { toast(r.error || 'PDF 转换失败', true); return; }
+        const kb = (r.data.size || 0) / 1024;
+        const txt = kb >= 1024 ? `${(kb / 1024).toFixed(1)} MB` : `${kb.toFixed(0)} KB`;
+        btn.outerHTML = `<a class="btn primary" href="${esc(r.data.path)}" download>⬇️ 下载 PDF（${txt}）</a>`;
+        toast('PDF 已生成');
+        return;
+      } catch (e) {
+        toast('PDF 转换失败：' + (e && e.message ? e.message : e), true);
+      } finally {
+        if (btn.isConnected) { btn.disabled = false; btn.textContent = original; }
+      }
+    };
+  });
+}
+
 async function doExport() {
   const btn = $('#exportBtn');
   const area = $('#exportArea');
@@ -1122,9 +1147,11 @@ async function doExport() {
       </div>
       <div class="er-btns">
         <a class="btn primary" id="dlBtn" href="${esc(r.data.path)}" download>⬇️ 下载</a>
+        <button class="btn" data-pdf="${esc(r.data.filename)}">📄 转成 PDF</button>
         <button class="btn" id="againBtn">↻ 再导一次</button>
       </div>
     </div>`;
+  bindPdfButtons(area);
   $('#againBtn').onclick = () => doExport();
   btn.disabled = false;
   toast('导出完成');
@@ -2366,9 +2393,11 @@ async function doTenantExport() {
       </div>
       <div class="er-btns">
         <a class="btn primary" href="${esc(r.data.path)}" download>⬇️ 下载</a>
+        <button class="btn" data-pdf="${esc(r.data.filename)}">📄 转成 PDF</button>
         <button class="btn" id="tExpAgain">↻ 再导一次</button>
       </div>
     </div>`;
+  bindPdfButtons(area);
   document.querySelector('#tExpAgain').onclick = () => doTenantExport();
   toast('Word 报告已生成');
 }
@@ -3585,9 +3614,25 @@ async function boot() {
 }
 
 async function checkUpdate(manual) {
+  const bar = $('#updateBar');
+  let ticker = null;
+  // 手动检查时立刻给出反馈：顶部出现“正在检查更新…”和一条走动的进度条。
+  if (manual && bar) {
+    bar.classList.remove('hidden');
+    bar.innerHTML = '<span>正在检查更新…</span><span class="update-progress"><i id="chkFill" style="width:6%"></i></span>';
+    ticker = setInterval(() => {
+      const f = document.getElementById('chkFill');
+      if (!f) return;
+      const w = parseFloat(f.style.width) || 6;
+      f.style.width = Math.min(92, w + (92 - w) * 0.12) + '%';
+    }, 180);
+  }
   try {
     const r = await fetch('/api/version', { headers: { 'X-Session': sessionToken() } });
-    if (!r.ok) return;
+    if (!r.ok) {
+      if (manual) toast('检查更新失败：服务没有响应', true);
+      return;
+    }
     const v = await r.json();
     if (!v || !v.data) return;
     const cur = v.data.current, latest = v.data.latest;
@@ -3598,7 +3643,6 @@ async function checkUpdate(manual) {
     }
     if (latest && latest !== cur) {
       if (manual) toast(`发现新版本 v${latest}，当前 v${cur}`);
-      const bar = $('#updateBar');
       if (bar) {
         bar.classList.remove('hidden');
         bar.innerHTML = `🎉 发现新版本 v${esc(latest)}（当前 v${esc(cur)}）
@@ -3609,7 +3653,16 @@ async function checkUpdate(manual) {
     } else if (manual) {
       toast('已是最新版本 v' + cur);
     }
-  } catch (e) { if (manual) toast('检查更新失败：无法连接服务', true); }
+  } catch (e) {
+    if (manual) toast('检查更新失败：无法连接服务', true);
+  } finally {
+    if (ticker) clearInterval(ticker);
+    // 没发现新版本（进度条还在）就把提示条收起；发现新版本时它已被替换成更新按钮。
+    if (manual && document.getElementById('chkFill') && bar) {
+      bar.classList.add('hidden');
+      bar.innerHTML = '';
+    }
+  }
 }
 
 // 自动更新：显示进度条、锁住页面，完成后重载
@@ -3670,7 +3723,7 @@ async function watchServer() {
 function initVersionBox() {
   const box = document.getElementById('versionText');
   if (!box) return;
-  box.innerHTML = '⚙️ 版本 <span id="verNum">1.0.0</span> · <button class="link-btn" id="checkUpdateBtn" style="font-size:12px">检查更新</button>';
+  box.innerHTML = '⚙️ 版本 <span id="verNum">1.0.1</span> · <button class="link-btn" id="checkUpdateBtn" style="font-size:12px">检查更新</button>';
   const b = document.getElementById('checkUpdateBtn');
   if (b) b.onclick = () => checkUpdate(true);
   fetch('/api/version', { headers: { 'X-Session': sessionToken() } })
