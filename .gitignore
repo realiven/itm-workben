@@ -1,0 +1,36 @@
+# ===== 运行时数据（含客户照片与台账，敏感，绝不入库）=====
+data/
+outputs/
+backups/
+.browser-profile/
+itm-workben.ico
+.instance.json
+.browser.json
+
+# 恢复/更新过程中的临时产物
+data/update-new.exe
+data/apply_update.ps1
+
+# ===== 构建产物 =====
+weibao-rs/target/
+weibao-rs/build/
+weibao-rs/_preview/
+weibao-rs/_verify_*/
+weibao-rs/_*_crop.png
+dist/
+
+# ===== 临时 / 缓存 =====
+*.log
+*.tmp
+*.bak
+*.old
+*.new.exe
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+
+# ===== 敏感信息 =====
+.env
+*.key
+*.pem

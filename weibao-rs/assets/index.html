@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>联齐消防工作台</title>
+<!-- 图标文件名带版本：浏览器对 favicon 的缓存极顽固，
+     不带参数时换了图标用户也看不到，必须靠 URL 变化强制重新拉取。 -->
+<link rel="icon" type="image/x-icon" href="/favicon.ico?v=2">
+<link rel="icon" type="image/png" sizes="192x192" href="/logo.png?v=2">
+<link rel="apple-touch-icon" href="/logo.png?v=2">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<!-- 登录门禁：未登录时只显示这个 -->
+<div class="login-screen" id="loginScreen">
+  <div class="login-card">
+    <div class="login-brand"><img class="brand-mark brand-img" src="/logo.png" alt="联齐消防"><span>联齐消防工作台</span></div>
+    <div class="login-tip" id="loginTip">请登录后使用</div>
+    <div id="loginForm">
+      <label class="field">用户名</label>
+      <input type="text" id="loginUser" class="inp" autocomplete="username" value="admin" placeholder="admin">
+      <label class="field" style="margin-top:10px">密码</label>
+      <input type="password" id="loginPass" class="inp" autocomplete="current-password" placeholder="请输入密码">
+      <label class="login-remember" title="仅保存在本机，下次打开自动登录">
+        <input type="checkbox" id="rememberPwd">
+        <span>记住密码</span>
+      </label>
+      <button class="btn primary block" id="loginBtn" style="margin-top:16px">登 录</button>
+      <div class="login-links"><button type="button" class="link-btn" id="toChangePwd">修改密码</button></div>
+    </div>
+    <div id="changePwdForm" hidden>
+      <label class="field">原密码</label>
+      <input type="password" id="pwdOld" class="inp" autocomplete="current-password" placeholder="当前密码">
+      <label class="field" style="margin-top:10px">新密码</label>
+      <input type="password" id="pwdNew" class="inp" autocomplete="new-password" placeholder="至少 6 位">
+      <label class="field" style="margin-top:10px">确认新密码</label>
+      <input type="password" id="pwdNew2" class="inp" autocomplete="new-password" placeholder="再输入一次">
+      <button class="btn primary block" id="pwdBtn" style="margin-top:16px">修改密码</button>
+      <div class="login-links"><button type="button" class="link-btn" id="toLoginFromPwd">返回登录</button></div>
+    </div>
+    <div class="login-foot">账号保存在本机 · 不联网</div>
+  </div>
+</div>
+
+<div class="app" id="appRoot" hidden>
+  <!-- 侧边栏 -->
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-mark brand-img"><img src="/logo.png" alt="联齐消防"></div>
+      <div>
+        <div class="brand-title">联齐消防工作台</div>
+      </div>
+    </div>
+
+    <div class="nav">
+      <div class="nav-label">工作流</div>
+      <a class="nav-item" data-page="home">
+        <span class="nav-ico"><svg viewBox="0 0 24 24"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M9 21v-6h6v6"/></svg></span>首页
+      </a>
+      <a class="nav-item" data-page="fire">
+        <span class="nav-ico"><svg viewBox="0 0 24 24"><path d="M12 3c1.2 2.6-.8 4-1.8 5.6-.7 1.1-.7 2.4.3 3.3 1 1 2.5.7 3.2-.4.5-.8.6-1.7.5-2.5 2 1.6 3.3 3.8 3.3 6a5.5 5.5 0 0 1-11 0c0-4 3.2-6.2 5.5-12z"/></svg></span>消防维保实测记录
+      </a>
+      <a class="nav-item" data-page="tenant">
+        <span class="nav-ico"><svg viewBox="0 0 24 24"><path d="M4 21V8l8-5 8 5v13"/><path d="M9 21v-6h6v6"/><path d="M8 10h.01M12 10h.01M16 10h.01"/></svg></span>承租单位月检查
+      </a>
+      <a class="nav-item" data-page="baseinfo">
+        <span class="nav-ico"><svg viewBox="0 0 24 24"><path d="M3 7h7l2 2h9v10H3z"/><path d="M3 7V5h7l2 2"/></svg></span>基础信息管理
+      </a>
+      <a class="nav-item" data-page="rules">
+        <span class="nav-ico"><svg viewBox="0 0 24 24"><path d="M4 4h7v16H4z"/><path d="M13 4h7v16h-7z"/><path d="M6.5 8h2M6.5 12h2M15.5 8h2M15.5 12h2"/></svg></span>隐患规则库
+      </a>
+    </div>
+    <div class="nav project-nav">
+      <div class="nav-label">当前项目</div>
+      <select id="projectSelect" class="select"></select>
+    </div>
+    <div class="sidebar-foot">
+      <div class="version" id="versionText">⚙️ 版本 v1.0.0</div>
+      <div class="local-note">本地运行 · 数据保存在本机</div>
+      <button class="link-btn" id="changePwdBtn" style="margin-top:6px;font-size:12px">修改密码</button>
+      <button class="link-btn" id="logoutBtn" style="margin-top:6px;font-size:12px">退出登录</button>
+    </div>
+  </aside>
+
+  <!-- 主区 -->
+  <main class="main" id="main">
+    <div class="loading">加载中……</div>
+  </main>
+</div>
+
+<!-- 更新提示条 -->
+<div id="updateBar" class="update-bar hidden"></div>
+<!-- 全局提示 -->
+<div id="toast" class="toast hidden"></div>
+<!-- 弹窗 -->
+<div id="modalMask" class="modal-mask hidden">
+  <div class="modal" id="modalBox"></div>
+</div>
+
+<script src="/app.js"></script>
+</body>
+</html>

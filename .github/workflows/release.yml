@@ -1,0 +1,126 @@
+name: Release
+
+# 打 tag（如 v1.0.0）即自动构建 Windows 便携版并发布 Release。
+# 产物：
+#   itm-workben.exe                    —— 程序本体（自动更新按此文件名精确匹配）
+#   itm-workben-portable-<ver>.zip     —— 便携包（解压即用；手动更新就解压覆盖程序文件）
+#   SHA256SUMS.txt                     —— 校验值
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要构建的 tag（留空则只构建不发布）'
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify tag matches Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $cargo = (Select-String -Path weibao-rs/Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' |
+            Select-Object -First 1).Matches[0].Groups[1].Value
+          $tag = "${{ github.ref_name }}" -replace '^v', ''
+          Write-Host "Cargo.toml=$cargo  tag=$tag"
+          if ($cargo -ne $tag) {
+            throw "版本不一致：Cargo.toml 是 $cargo，tag 是 $tag。请先改 Cargo.toml 再打 tag。"
+          }
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            weibao-rs/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('weibao-rs/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+
+      - name: Unit tests
+        working-directory: weibao-rs
+        run: cargo test --release
+
+      - name: Build release exe
+        working-directory: weibao-rs
+        # 把当前仓库地址编译进 exe（updater::repo 读取 option_env!），
+        # 这样发布出去的版本自动接入更新，无需再改源码。
+        env:
+          ITM_UPDATE_REPO: ${{ github.repository }}
+        run: cargo build --release
+
+      - name: Stage artifact
+        shell: pwsh
+        run: |
+          $src = 'weibao-rs\target\release\itm-workben.exe'
+          if (-not $src -or -not (Test-Path $src)) { throw "构建产物不存在：$src" }
+          $size = (Get-Item $src).Length
+          Write-Host ("exe 大小：{0:N0} 字节" -f $size)
+          if ($size -lt 500KB) { throw "exe 体积异常（$size 字节），疑似构建失败。" }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item $src 'dist\itm-workben.exe' -Force
+          Get-FileHash 'dist\itm-workben.exe' -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash)  itm-workben.exe" } |
+            Set-Content -Path 'dist\SHA256SUMS.txt' -Encoding utf8
+
+      - name: Build portable zip
+        shell: pwsh
+        run: |
+          $cargo = (Select-String -Path weibao-rs/Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' |
+            Select-Object -First 1).Matches[0].Groups[1].Value
+          $stage = 'portable'
+          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          # 便携包只放程序、图标和文档；data/ 由程序首次运行时自动创建
+          Copy-Item 'dist\itm-workben.exe' "$stage\itm-workben.exe" -Force
+          Copy-Item 'weibao-rs\assets\app.ico' "$stage\itm-workben.ico" -Force
+          Copy-Item 'README.md' "$stage\README.md" -Force
+          Copy-Item 'USER-GUIDE.md' "$stage\USER-GUIDE.md" -Force
+          Set-Content -Path "$stage\启动说明.txt" -Encoding utf8 -Value @(
+            '联齐消防工作台 便携版',
+            '',
+            '1. 把整个文件夹放在固定位置（例如 D:\itm-workben），不要放桌面或下载目录。',
+            '2. 双击 itm-workben.exe 即可使用；首次运行会自动创建桌面快捷方式。',
+            '3. 数据保存在本文件夹的 data 子目录里，换电脑时可整体拷贝。',
+            '4. 手动更新：把新版本便携包解压后覆盖到这里（同名程序文件），data 目录不要删。',
+            '5. 详细说明见 USER-GUIDE.md。'
+          )
+          $zipName = "itm-workben-portable-$cargo.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath "dist\$zipName" -Force
+          $zip = Get-Item "dist\$zipName"
+          Write-Host ("便携包：{0}  {1:N0} 字节" -f $zip.Name, $zip.Length)
+          Add-Content -Path 'dist\SHA256SUMS.txt' -Encoding utf8 -Value (
+            "$((Get-FileHash $zip.FullName -Algorithm SHA256).Hash)  $zipName")
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: workbench-release
+          path: |
+            dist/itm-workben.exe
+            dist/itm-workben-portable-*.zip
+            dist/SHA256SUMS.txt
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/itm-workben.exe
+            dist/itm-workben-portable-*.zip
+            dist/SHA256SUMS.txt
+          generate_release_notes: true
+          fail_on_unmatched_files: true

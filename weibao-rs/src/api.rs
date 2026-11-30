@@ -1,0 +1,1740 @@
+//! JSON API 路由
+
+use crate::store::{ApiResult, AppState};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use tiny_http::Method;
+
+pub fn dispatch(
+    path: &str,
+    query: &str,
+    _method: &Method,
+    body: &[u8],
+    token: Option<&str>,
+    st: &AppState,
+) -> (u16, String) {
+    let q = parse_query(query);
+    let body_json: Option<Value> = if body.is_empty() {
+        None
+    } else {
+        serde_json::from_slice(body).ok()
+    };
+
+    let result = match path {
+        // ---------- 项目 ----------
+        "/api/projects" => ApiResult::data(json!(st.list_projects())),
+
+        "/api/project" => match q.get("name") {
+            Some(name) => match st.load_project(name) {
+                Ok(p) => ApiResult::data(p),
+                Err(e) => ApiResult::err(e),
+            },
+            None => ApiResult::err("缺少 name"),
+        },
+
+        "/api/project/save" => match body_json.as_ref().and_then(|b| b.get("name")).and_then(|v| v.as_str()) {
+            Some(name) => match body_json.as_ref().and_then(|b| b.get("data")) {
+                Some(data) if data.is_object() => {
+                    if let Some(pn) = data.get("项目名称").and_then(|v| v.as_str()) {
+                        if clean_controls(pn, false).trim().chars().count() > 80 {
+                            return fail("项目名称最多 80 字");
+                        }
+                    }
+                    let _guard = st.lock_writes();
+                    match st.save_project(name, data) {
+                        Ok(_) => ApiResult::ok(),
+                        Err(e) => ApiResult::err(format!("保存失败：{e}")),
+                    }
+                }
+                Some(_) => ApiResult::err("项目数据格式不正确（应为对象）"),
+                None => ApiResult::err("缺少 data"),
+            },
+            None => ApiResult::err("缺少 name"),
+        },
+
+        "/api/project/create" => match body_json.as_ref().and_then(|b| b.get("name")).and_then(|v| v.as_str()) {
+            Some(name) => {
+                let name_clean = clean_controls(name, false);
+                let name = name_clean.trim();
+                if name.is_empty() {
+                    ApiResult::err("名称不能为空")
+                } else if name.chars().count() > 80 {
+                    ApiResult::err("项目名称最多 80 字")
+                } else if st.project_path(name).exists() {
+                    // 文件存在但可能损坏时，也不能走“创建”把它覆盖掉。
+                    ApiResult::err("该项目已存在")
+                } else {
+                    let data = json!({
+                        "项目名称": name, "维保单位": "", "维保人员": "",
+                        "技术负责人": "", "楼栋": []
+                    });
+                    let _guard = st.lock_writes();
+                    match st.save_project(name, &data) {
+                        Ok(_) => ApiResult::data(json!(AppState::safe(name))),
+                        Err(e) => ApiResult::err(format!("创建失败：{e}")),
+                    }
+                }
+            }
+            None => ApiResult::err("缺少 name"),
+        },
+
+        "/api/project/rename" => {
+            let old = body_json.as_ref().and_then(|b| b.get("old")).and_then(|v| v.as_str());
+            let new = body_json.as_ref().and_then(|b| b.get("new")).and_then(|v| v.as_str());
+            match (old, new) {
+                (Some(o), Some(n)) => {
+                    let _guard = st.lock_writes();
+                    match st.rename_project(o, n) {
+                        Ok(_) => ApiResult::data(json!(AppState::safe(n.trim()))),
+                        Err(e) => ApiResult::err(e),
+                    }
+                }
+                _ => ApiResult::err("缺少参数"),
+            }
+        }
+
+        "/api/project/delete" => match body_json.as_ref().and_then(|b| b.get("name")).and_then(|v| v.as_str()) {
+            Some(name) => {
+                let _guard = st.lock_writes();
+                let _export_guard = st.lock_exports();
+                match st.delete_project(name) {
+                    Ok(msg) => ApiResult::data(json!(msg)),
+                    Err(e) => ApiResult::err(e),
+                }
+            }
+            None => ApiResult::err("缺少 name"),
+        },
+
+        // ---------- 每月记录 ----------
+        "/api/months" => match q.get("project") {
+            // 只暴露合法的 YYYY-MM：历史误写入的非法月份一旦被前端选中就无法导出。
+            Some(p) => ApiResult::data(json!(
+                st.record_months(p)
+                    .into_iter()
+                    .filter(|m| crate::docgen::valid_month(m))
+                    .collect::<Vec<_>>()
+            )),
+            None => ApiResult::err("缺少 project"),
+        },
+
+        "/api/records" => {
+            let p = q.get("project").cloned().unwrap_or_default();
+            let m = q.get("month").cloned().unwrap_or_default();
+            let recs = match st.load_record(&p, &m) {
+                Ok(r) => r,
+                Err(e) => return fail(e),
+            };
+            // 附带每个楼栋的照片列表
+            let mut out = serde_json::Map::new();
+            for (bname, rec) in recs {
+                let photos = st.list_photos(&p, &m, &bname);
+                let mut v = rec.clone();
+                v["_photos"] = json!(photos);
+                out.insert(bname, v);
+            }
+            ApiResult::data(Value::Object(out))
+        }
+
+        "/api/record/save" => {
+            let p = body_json.as_ref().and_then(|b| b.get("project")).and_then(|v| v.as_str());
+            let m = body_json.as_ref().and_then(|b| b.get("month")).and_then(|v| v.as_str());
+            let building = body_json.as_ref().and_then(|b| b.get("building")).and_then(|v| v.as_str());
+            let rec = body_json.as_ref().and_then(|b| b.get("record"));
+            let create_only = body_json
+                .as_ref()
+                .and_then(|b| b.get("create_only"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            match (p, m, building, rec) {
+                (Some(p), Some(m), Some(b), Some(r)) => {
+                    if !crate::docgen::valid_month(m) {
+                        return fail("月份格式不正确（应为 YYYY-MM）");
+                    }
+                    if !r.is_object() {
+                        return fail("记录格式不正确");
+                    }
+                    if let Some(d) = r.get("日期").and_then(|v| v.as_str()) {
+                        let d = clean_controls(d, false);
+                        let d = d.trim();
+                        if !d.is_empty() && !valid_date(d) {
+                            return fail("实测日期格式不正确（应为 YYYY-MM-DD）");
+                        }
+                    }
+                    let _guard = st.lock_writes();
+                    let mut recs = match st.load_record(p, m) {
+                        Ok(v) => v,
+                        Err(e) => return fail(e),
+                    };
+                    if create_only && recs.contains_key(b) {
+                        return fail("该楼栋本月已有记录，请从列表进入编辑，避免覆盖");
+                    }
+                    recs.insert(b.to_string(), r.clone());
+                    match st.save_record(p, m, &recs) {
+                        Ok(_) => ApiResult::ok(),
+                        Err(e) => ApiResult::err(format!("保存失败：{e}")),
+                    }
+                }
+                _ => ApiResult::err("缺少参数"),
+            }
+        }
+
+        "/api/record/delete" => {
+            let p = body_json.as_ref().and_then(|b| b.get("project")).and_then(|v| v.as_str());
+            let m = body_json.as_ref().and_then(|b| b.get("month")).and_then(|v| v.as_str());
+            let b = body_json.as_ref().and_then(|b| b.get("building")).and_then(|v| v.as_str());
+            match (p, m, b) {
+                (Some(p), Some(m), Some(b)) => {
+                    if !crate::docgen::valid_month(m) {
+                        return fail("月份格式不正确（应为 YYYY-MM）");
+                    }
+                    let _guard = st.lock_writes();
+                    let mut recs = match st.load_record(p, m) {
+                        Ok(v) => v,
+                        Err(e) => return fail(e),
+                    };
+                    recs.remove(b);
+                    match st.save_record(p, m, &recs) {
+                        Ok(_) => ApiResult::ok(),
+                        Err(e) => ApiResult::err(format!("删除失败：{e}")),
+                    }
+                }
+                _ => ApiResult::err("缺少参数"),
+            }
+        }
+
+        // ---------- 照片 ----------
+        "/api/photos" => {
+            let p = q.get("project").cloned().unwrap_or_default();
+            let m = q.get("month").cloned().unwrap_or_default();
+            let b = q.get("building").cloned().unwrap_or_default();
+            ApiResult::data(json!(st.list_photos(&p, &m, &b)))
+        }
+
+        "/api/photo/upload" => {
+            let p = body_json.as_ref().and_then(|b| b.get("project")).and_then(|v| v.as_str());
+            let m = body_json.as_ref().and_then(|b| b.get("month")).and_then(|v| v.as_str());
+            let bld = body_json.as_ref().and_then(|b| b.get("building")).and_then(|v| v.as_str());
+            let files = body_json.as_ref().and_then(|b| b.get("files")).and_then(|v| v.as_array());
+            match (p, m, bld, files) {
+                (Some(p), Some(m), Some(bld), Some(files)) => {
+                    if !crate::docgen::valid_month(m) {
+                        return fail("月份格式不正确（应为 YYYY-MM）");
+                    }
+                    let mut n = 0;
+                    let mut errs = Vec::new();
+                    for f in files {
+                        let name = f.get("name").and_then(|v| v.as_str()).unwrap_or("photo.jpg");
+                        let name = clean_controls(name, false);
+                        let name = name.trim();
+                        let b64 = f.get("data").and_then(|v| v.as_str()).unwrap_or("");
+                        let ext = std::path::Path::new(name)
+                            .extension()
+                            .map(|e| e.to_string_lossy().to_lowercase())
+                            .unwrap_or_default();
+                        if !matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "bmp") {
+                            // 不能静默丢弃：用户选了 HEIC/GIF 却提示“已添加 0 张”会以为程序坏了
+                            errs.push(format!("{name}（不支持的图片格式）"));
+                            continue;
+                        }
+                        match base64_decode(b64) {
+                            Some(bytes) if !bytes.is_empty() => {
+                                if !AppState::valid_image_bytes(&bytes) {
+                                    errs.push(format!("{name}（不是有效图片）"));
+                                    continue;
+                                }
+                                if st.save_photo_bytes(p, m, bld, name, &bytes).is_ok() {
+                                    n += 1;
+                                } else {
+                                    errs.push(name.to_string());
+                                }
+                            }
+                            _ => errs.push(format!("{name}（解码失败或内容为空）")),
+                        }
+                    }
+                    ApiResult::data(json!({"saved": n, "failed": errs}))
+                }
+                _ => ApiResult::err("缺少参数"),
+            }
+        }
+
+        "/api/photo/archive_folder" => {
+            let p = body_json.as_ref().and_then(|b| b.get("project")).and_then(|v| v.as_str());
+            let m = body_json.as_ref().and_then(|b| b.get("month")).and_then(|v| v.as_str());
+            let bld = body_json.as_ref().and_then(|b| b.get("building")).and_then(|v| v.as_str());
+            let folder = body_json.as_ref().and_then(|b| b.get("folder")).and_then(|v| v.as_str());
+            match (p, m, bld, folder) {
+                (Some(p), Some(m), Some(bld), Some(folder)) => {
+                    if !crate::docgen::valid_month(m) {
+                        return fail("月份格式不正确（应为 YYYY-MM）");
+                    }
+                    let dir = std::path::Path::new(folder.trim().trim_matches('"'));
+                    if !dir.is_dir() {
+                        return (200, serde_json::to_string(&ApiResult::err("文件夹不存在")).unwrap());
+                    }
+                    let mut n = 0;
+                    let mut skipped = 0;
+                    let mut names: Vec<_> = std::fs::read_dir(dir)
+                        .map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.path()).collect())
+                        .unwrap_or_default();
+                    names.sort();
+                    for path in names {
+                        if !path.is_file() {
+                            continue;
+                        }
+                        let ext = path
+                            .extension()
+                            .map(|e| e.to_string_lossy().to_lowercase())
+                            .unwrap_or_default();
+                        if !matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "bmp") {
+                            skipped += 1;
+                            continue;
+                        }
+                        if let Ok(bytes) = std::fs::read(&path) {
+                            if !AppState::valid_image_bytes(&bytes) {
+                                skipped += 1;
+                                continue;
+                            }
+                            let fname = path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_default();
+                            if st.save_photo_bytes(p, m, bld, &fname, &bytes).is_ok() {
+                                n += 1;
+                            }
+                        }
+                    }
+                    ApiResult::data(json!({"saved": n, "skipped": skipped}))
+                }
+                _ => ApiResult::err("缺少参数"),
+            }
+        }
+
+        "/api/photo/delete" => {
+            let p = body_json.as_ref().and_then(|b| b.get("project")).and_then(|v| v.as_str());
+            let m = body_json.as_ref().and_then(|b| b.get("month")).and_then(|v| v.as_str());
+            let bld = body_json.as_ref().and_then(|b| b.get("building")).and_then(|v| v.as_str());
+            let f = body_json.as_ref().and_then(|b| b.get("filename")).and_then(|v| v.as_str());
+            match (p, m, bld, f) {
+                (Some(p), Some(m), Some(bld), Some(f)) => {
+                    if !crate::docgen::valid_month(m) {
+                        return fail("月份格式不正确（应为 YYYY-MM）");
+                    }
+                    st.delete_photo(p, m, bld, f);
+                    ApiResult::ok()
+                }
+                _ => ApiResult::err("缺少参数"),
+            }
+        }
+
+        // ---------- 承租单位月检查 ----------
+        "/api/tenant/base" => match q.get("project") {
+            Some(p) => {
+                if let Err(e) = st.load_project(p) {
+                    return fail(e);
+                }
+                match st.load_tenant_base(p) {
+                    // 读取时把内置高频库合并进返回结果（只读，不写盘）：
+                    // - 保留用户已有的顺序和自定义项
+                    // - 只补内置库里新增、项目里还没有的条目
+                    // 这样以后规则库新增短语，老项目会自动看到，不必手动“载入”。
+                    Ok(v) => {
+                        let library = crate::tenant_docgen::load_problem_library(st);
+                        ApiResult::data(merge_builtin_problems(&v, &library))
+                    }
+                    Err(e) => ApiResult::err(e),
+                }
+            }
+            None => ApiResult::err("缺少 project"),
+        },
+
+        "/api/tenant/base/save" => {
+            let p = body_json
+                .as_ref()
+                .and_then(|b| b.get("project"))
+                .and_then(|v| v.as_str());
+            let data = body_json.as_ref().and_then(|b| b.get("data"));
+            match (p, data) {
+                (Some(p), Some(d)) if d.is_object() => {
+                    if let Err(e) = st.load_project(p) {
+                        return fail(e);
+                    }
+                    let raw_units = d
+                        .get("承租单位")
+                        .and_then(|v| v.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    let raw_problems = d
+                        .get("检查问题项")
+                        .and_then(|v| v.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    if raw_units.len() > 300 {
+                        return fail("承租单位最多 300 家");
+                    }
+                    if raw_problems.len() > 300 {
+                        return fail("检查问题项最多 300 个");
+                    }
+                    for item in &raw_units {
+                        if let Some(s) = item.as_str() {
+                            if clean_controls(s, false).trim().chars().count() > 80 {
+                                return fail(format!("承租单位名称过长（最多 80 字）：{s}"));
+                            }
+                        }
+                    }
+                    for item in &raw_problems {
+                        if let Some(s) = item.as_str() {
+                            if clean_controls(s, false).trim().chars().count() > 120 {
+                                return fail(format!("检查问题项过长（最多 120 字）：{s}"));
+                            }
+                        }
+                    }
+                    let units = sanitize_string_list(d.get("承租单位"), 300, 80);
+                    for i in 0..units.len() {
+                        for j in (i + 1)..units.len() {
+                            if AppState::safe(&units[i]) == AppState::safe(&units[j]) {
+                                return fail(format!(
+                                    "「{}」和「{}」会映射到同一照片目录，请修改名称",
+                                    units[i], units[j]
+                                ));
+                            }
+                        }
+                    }
+                    let value = json!({
+                        "承租单位": units,
+                        "检查问题项": sanitize_string_list(d.get("检查问题项"), 300, 120),
+                    });
+                    let _guard = st.lock_writes();
+                    match st.save_tenant_base(p, &value) {
+                        Ok(_) => ApiResult::data(value),
+                        Err(e) => ApiResult::err(format!("保存失败：{e}")),
+                    }
+                }
+                (Some(_), Some(_)) => ApiResult::err("数据格式不正确（应为对象）"),
+                _ => ApiResult::err("缺少参数"),
+            }
+        }
+
+        // ---------- 隐患规则库（短语 + 默认整改建议） ----------
+        "/api/tenant/library" => {
+            let lib = crate::tenant_docgen::load_problem_library(st);
+            ApiResult::data(json!(lib
+                .iter()
+                .map(|(phrase, advice)| json!([phrase, advice]))
+                .collect::<Vec<_>>()))
+        }
+
+        "/api/tenant/library/save" => {
+            let value = match body_json.as_ref() {
+                Some(v) if v.is_array() => v,
+                Some(v) => v.get("rules").or_else(|| v.get("library")).unwrap_or(v),
+                None => return fail("缺少词库数据"),
+            };
+            let _guard = st.lock_writes();
+            match crate::tenant_docgen::save_problem_library(st, value) {
+                Ok(items) => ApiResult::data(json!(items
+                    .iter()
+                    .map(|(phrase, advice)| json!([phrase, advice]))
+                    .collect::<Vec<_>>())),
+                Err(e) => ApiResult::err(e),
+            }
+        }
+
+        "/api/tenant/rename" => {
+            let p = body_json
+                .as_ref()
+                .and_then(|b| b.get("project"))
+                .and_then(|v| v.as_str());
+            let old = body_json
+                .as_ref()
+                .and_then(|b| b.get("old"))
+                .and_then(|v| v.as_str());
+            let new = body_json
+                .as_ref()
+                .and_then(|b| b.get("new"))
+                .and_then(|v| v.as_str());
+            match (p, old, new) {
+                (Some(p), Some(o), Some(n)) => {
+                    let old_clean = clean_controls(o, false);
+                    let new_clean = clean_controls(n, false);
+                    let _guard = st.lock_writes();
+                    let _export_guard = st.lock_exports();
+                    match st.rename_tenant(p, old_clean.trim(), new_clean.trim()) {
+                        Ok(name) => ApiResult::data(json!(name)),
+                        Err(e) => ApiResult::err(e),
+                    }
+                }
+                _ => ApiResult::err("缺少参数"),
+            }
+        }
+
+        "/api/tenant/months" => match q.get("project") {
+            Some(p) => ApiResult::data(json!(
+                st.tenant_record_months(p)
+                    .into_iter()
+                    .filter(|m| crate::docgen::valid_month(m))
+                    .collect::<Vec<_>>()
+            )),
+            None => ApiResult::err("缺少 project"),
+        },
+
+        "/api/tenant/records" => {
+            let p = q.get("project").cloned().unwrap_or_default();
+            let m = q.get("month").cloned().unwrap_or_default();
+            if !crate::docgen::valid_month(&m) {
+                return fail("月份格式不正确（应为 YYYY-MM）");
+            }
+            if let Err(e) = st.load_project(&p) {
+                return fail(e);
+            }
+            let recs = match st.load_tenant_record(&p, &m) {
+                Ok(r) => r,
+                Err(e) => return fail(e),
+            };
+            let mut out = serde_json::Map::new();
+            for (name, rec) in recs {
+                let photos = st.list_tenant_photos(&p, &m, &name);
+                let mut v = rec.clone();
+                v["_photos"] = json!(photos);
+                out.insert(name, v);
+            }
+            ApiResult::data(Value::Object(out))
+        }
+
+        "/api/tenant/records/save" => {
+            let p = body_json
+                .as_ref()
+                .and_then(|b| b.get("project"))
+                .and_then(|v| v.as_str());
+            let m = body_json
+                .as_ref()
+                .and_then(|b| b.get("month"))
+                .and_then(|v| v.as_str());
+            // 顶部批量日期；每户记录可带自己的「日期」覆盖它。
+            let default_date_raw = body_json
+                .as_ref()
+                .and_then(|b| b.get("date"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let default_date = clean_controls(default_date_raw, false);
+            let default_date = default_date.trim();
+            let records = body_json
+                .as_ref()
+                .and_then(|b| b.get("records"))
+                .and_then(|v| v.as_object());
+            match (p, m, records) {
+                (Some(p), Some(m), Some(records)) => {
+                    if !crate::docgen::valid_month(m) {
+                        return fail("月份格式不正确（应为 YYYY-MM）");
+                    }
+                    if !default_date.is_empty() && !valid_date(default_date) {
+                        return fail("检查日期格式不正确（应为 YYYY-MM-DD）");
+                    }
+                    if let Err(e) = st.load_project(p) {
+                        return fail(e);
+                    }
+                    let base = match st.load_tenant_base(p) {
+                        Ok(v) => v,
+                        Err(e) => return fail(e),
+                    };
+                    let base_units: Vec<String> = base
+                        .get("承租单位")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_str())
+                                .map(|s| s.trim().to_string())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let existing = match st.load_tenant_record(p, m) {
+                        Ok(v) => v,
+                        Err(e) => return fail(e),
+                    };
+                    let mut incoming = serde_json::Map::new();
+                    for (name, rec) in records {
+                        let name_clean = clean_controls(name, false);
+                        let name = name_clean.trim();
+                        if name.is_empty() {
+                            continue;
+                        }
+                        if name.chars().count() > 80 {
+                            return fail(format!("承租单位名称过长：{name}"));
+                        }
+                        if !base_units.iter().any(|x| x == name) && !existing.contains_key(name) {
+                            return fail(format!("「{name}」不在承租单位基础信息中"));
+                        }
+                        if !rec.is_object() {
+                            return fail(format!("「{name}」的记录格式不正确"));
+                        }
+                        let status = match rec
+                            .get("状态")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("未检查")
+                        {
+                            "异常" | "有问题" => "异常",
+                            "正常" => "正常",
+                            _ => "未检查",
+                        };
+                        let raw_problems = rec
+                            .get("问题项")
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .unwrap_or_default();
+                        if raw_problems.len() > 50 {
+                            return fail(format!("「{name}」的问题项最多 50 个"));
+                        }
+                        for item in &raw_problems {
+                            if let Some(s) = item.as_str() {
+                                if clean_controls(s, false).trim().chars().count() > 300 {
+                                    return fail(format!(
+                                        "「{name}」的问题项过长（最多 300 字）"
+                                    ));
+                                }
+                            }
+                        }
+                        let mut problems = sanitize_string_list(rec.get("问题项"), 50, 300);
+                        if status != "异常" {
+                            problems.clear();
+                        }
+                        // 检查日期可逐户填写，也可留空；没带日期时沿用批量日期。
+                        let rec_date_raw = rec
+                            .get("日期")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(default_date);
+                        let rec_date = clean_controls(rec_date_raw, false);
+                        let rec_date = rec_date.trim();
+                        if !rec_date.is_empty() && !valid_date(rec_date) {
+                            return fail(format!(
+                                "「{name}」的检查日期格式不正确（应为 YYYY-MM-DD）"
+                            ));
+                        }
+                        let rec_date = if status == "未检查" {
+                            String::new()
+                        } else {
+                            rec_date.to_string()
+                        };
+                        let advice = clean_controls(
+                            rec.get("整改建议")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(""),
+                            true,
+                        )
+                        .trim()
+                        .chars()
+                        .take(1000)
+                        .collect::<String>();
+                        let advice = if status == "异常" {
+                            advice
+                        } else {
+                            String::new()
+                        };
+                        let advice_source = match rec
+                            .get("整改建议来源")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                        {
+                            "manual" => "manual",
+                            "auto" => "auto",
+                            _ => {
+                                if advice.is_empty() {
+                                    "auto"
+                                } else if advice.contains("监督管理部门")
+                                    || advice.contains("建议限期整改")
+                                    || advice.lines().all(|l| {
+                                        let t = l.trim();
+                                        t.is_empty() || t.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)
+                                    })
+                                {
+                                    "auto"
+                                } else {
+                                    "manual"
+                                }
+                            }
+                        };
+                        // 照片以磁盘实际文件为准，防止客户端写入不存在的文件名。
+                        let photos = st.list_tenant_photos(p, m, name);
+                        incoming.insert(
+                            name.to_string(),
+                            json!({
+                                "日期": rec_date,
+                                "状态": status,
+                                "问题项": problems,
+                                "整改建议": advice,
+                                "整改建议来源": advice_source,
+                                "照片": photos,
+                            }),
+                        );
+                    }
+                    let _guard = st.lock_writes();
+                    let mut all = match st.load_tenant_record(p, m) {
+                        Ok(v) => v,
+                        Err(e) => return fail(e),
+                    };
+                    for (k, v) in incoming {
+                        all.insert(k, v);
+                    }
+                    match st.save_tenant_record(p, m, &all) {
+                        Ok(_) => {
+                            let mut out = serde_json::Map::new();
+                            for (k, v) in &all {
+                                let mut rv = v.clone();
+                                rv["_photos"] = json!(st.list_tenant_photos(p, m, k));
+                                out.insert(k.clone(), rv);
+                            }
+                            ApiResult::data(json!({"saved": all.len(), "records": out}))
+                        }
+                        Err(e) => ApiResult::err(format!("保存失败：{e}")),
+                    }
+                }
+                _ => ApiResult::err("缺少参数"),
+            }
+        }
+
+        "/api/tenant/record/delete" => {
+            let p = body_json
+                .as_ref()
+                .and_then(|b| b.get("project"))
+                .and_then(|v| v.as_str());
+            let m = body_json
+                .as_ref()
+                .and_then(|b| b.get("month"))
+                .and_then(|v| v.as_str());
+            let t = body_json
+                .as_ref()
+                .and_then(|b| b.get("tenant"))
+                .and_then(|v| v.as_str());
+            let delete_photos = body_json
+                .as_ref()
+                .and_then(|b| b.get("photos"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            match (p, m, t) {
+                (Some(p), Some(m), Some(t)) => {
+                    if !crate::docgen::valid_month(m) {
+                        return fail("月份格式不正确（应为 YYYY-MM）");
+                    }
+                    let tenant_clean = clean_controls(t, false);
+                    let t = tenant_clean.trim();
+                    if t.is_empty() {
+                        return fail("承租单位名称为空");
+                    }
+                    if let Err(e) = st.load_project(p) {
+                        return fail(e);
+                    }
+                    let _guard = st.lock_writes();
+                    let mut all = match st.load_tenant_record(p, m) {
+                        Ok(v) => v,
+                        Err(e) => return fail(e),
+                    };
+                    all.remove(t);
+                    match st.save_tenant_record(p, m, &all) {
+                        Ok(_) => {
+                            if delete_photos {
+                                for f in st.list_tenant_photos(p, m, t) {
+                                    st.delete_tenant_photo(p, m, t, &f);
+                                }
+                            }
+                            ApiResult::ok()
+                        }
+                        Err(e) => ApiResult::err(format!("删除失败：{e}")),
+                    }
+                }
+                _ => ApiResult::err("缺少参数"),
+            }
+        }
+
+        "/api/tenant/photos" => {
+            let p = q.get("project").cloned().unwrap_or_default();
+            let m = q.get("month").cloned().unwrap_or_default();
+            let t = q.get("tenant").cloned().unwrap_or_default();
+            ApiResult::data(json!(st.list_tenant_photos(&p, &m, &t)))
+        }
+
+        "/api/tenant/photo/upload" => {
+            let p = body_json
+                .as_ref()
+                .and_then(|b| b.get("project"))
+                .and_then(|v| v.as_str());
+            let m = body_json
+                .as_ref()
+                .and_then(|b| b.get("month"))
+                .and_then(|v| v.as_str());
+            let tenant = body_json
+                .as_ref()
+                .and_then(|b| b.get("tenant"))
+                .and_then(|v| v.as_str());
+            let files = body_json
+                .as_ref()
+                .and_then(|b| b.get("files"))
+                .and_then(|v| v.as_array());
+            match (p, m, tenant, files) {
+                (Some(p), Some(m), Some(tenant), Some(files)) => {
+                    if !crate::docgen::valid_month(m) {
+                        return fail("月份格式不正确（应为 YYYY-MM）");
+                    }
+                    let tenant_clean = clean_controls(tenant, false);
+                    let tenant = tenant_clean.trim();
+                    if tenant.is_empty() || tenant.chars().count() > 80 {
+                        return fail("承租单位名称不正确");
+                    }
+                    if let Err(e) = st.load_project(p) {
+                        return fail(e);
+                    }
+                    // 只允许给基础信息中的单位，或本月已有历史记录的单位上传，
+                    // 防止 UI 之外写入无法管理的孤儿照片目录。
+                    let base = st.load_tenant_base(p).unwrap_or_else(|_| json!({}));
+                    let in_base = base
+                        .get("承租单位")
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.iter().any(|x| x.as_str() == Some(tenant)))
+                        .unwrap_or(false);
+                    let has_record = st
+                        .load_tenant_record(p, m)
+                        .map(|r| r.contains_key(tenant))
+                        .unwrap_or(false);
+                    if !in_base && !has_record {
+                        return fail("承租单位不在基础信息或本月记录中");
+                    }
+                    let mut errs = Vec::new();
+                    let mut saved = 0;
+                    for f in files {
+                        let name = f
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("photo.jpg");
+                        let name = clean_controls(name, false);
+                        let name = name.trim();
+                        let b64 = f.get("data").and_then(|v| v.as_str()).unwrap_or("");
+                        let ext = std::path::Path::new(name)
+                            .extension()
+                            .map(|e| e.to_string_lossy().to_lowercase())
+                            .unwrap_or_default();
+                        if !matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "bmp") {
+                            errs.push(format!("{name}（不支持的图片格式）"));
+                            continue;
+                        }
+                        match base64_decode(b64) {
+                            Some(bytes) if !bytes.is_empty() => {
+                                if !AppState::valid_image_bytes(&bytes) {
+                                    errs.push(format!("{name}（不是有效图片）"));
+                                    continue;
+                                }
+                                if st
+                                    .save_tenant_photo_bytes(p, m, tenant, name, &bytes)
+                                    .is_ok()
+                                {
+                                    saved += 1;
+                                } else {
+                                    errs.push(name.to_string());
+                                }
+                            }
+                            _ => errs.push(format!("{name}（解码失败或内容为空）")),
+                        }
+                    }
+                    ApiResult::data(json!({
+                        "saved": saved,
+                        "photos": st.list_tenant_photos(p, m, tenant),
+                        "failed": errs,
+                    }))
+                }
+                _ => ApiResult::err("缺少参数"),
+            }
+        }
+
+        "/api/tenant/photo/delete" => {
+            let p = body_json
+                .as_ref()
+                .and_then(|b| b.get("project"))
+                .and_then(|v| v.as_str());
+            let m = body_json
+                .as_ref()
+                .and_then(|b| b.get("month"))
+                .and_then(|v| v.as_str());
+            let tenant = body_json
+                .as_ref()
+                .and_then(|b| b.get("tenant"))
+                .and_then(|v| v.as_str());
+            let f = body_json
+                .as_ref()
+                .and_then(|b| b.get("filename"))
+                .and_then(|v| v.as_str());
+            match (p, m, tenant, f) {
+                (Some(p), Some(m), Some(tenant), Some(f)) => {
+                    if !crate::docgen::valid_month(m) {
+                        return fail("月份格式不正确（应为 YYYY-MM）");
+                    }
+                    st.delete_tenant_photo(p, m, tenant, f);
+                    ApiResult::data(json!(st.list_tenant_photos(p, m, tenant)))
+                }
+                _ => ApiResult::err("缺少参数"),
+            }
+        }
+
+        "/api/tenant/template" => {
+            let project = q.get("project").map(|s| s.as_str()).unwrap_or("");
+            match crate::tenant_docgen::load_template_json(st, project) {
+                Ok(v) => ApiResult::data(v),
+                Err(e) => ApiResult::err(e),
+            }
+        }
+
+        "/api/tenant/template/save" => match body_json.as_ref() {
+            Some(b) => {
+                let project = b
+                    .get("project")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if !project.is_empty() {
+                    if let Err(e) = st.load_project(&project) {
+                        return fail(e);
+                    }
+                }
+                // 只更新请求里真正出现的字段，其余保留旧值。
+                // 早先是「整份按默认值重建」，导致用户只改一个字段时，
+                // 其它已保存的字段（标题、检查人员等）会被悄悄清空。
+                let existing = crate::tenant_docgen::load_template_json(st, &project)
+                    .unwrap_or_else(|_| json!({}));
+                let pick = |key: &str, max_len: usize, multiline: bool| -> Value {
+                    match b.get(key) {
+                        Some(v) => json!(text_of(Some(v), max_len, multiline)),
+                        None => json!(existing
+                            .get(key)
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")),
+                    }
+                };
+                let photos = match b.get("附现场照片").and_then(|v| v.as_bool()) {
+                    Some(v) => v,
+                    None => existing
+                        .get("附现场照片")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true),
+                };
+                let value = json!({
+                    "报告标题": pick("报告标题", 100, false),
+                    "检查单位": pick("检查单位", 100, false),
+                    "检查人员": pick("检查人员", 100, false),
+                    "报告说明": pick("报告说明", 2000, true),
+                    "默认整改建议": pick("默认整改建议", 1000, true),
+                    "结尾说明": pick("结尾说明", 500, true),
+                    "附现场照片": photos,
+                });
+                let _guard = st.lock_writes();
+                match crate::tenant_docgen::save_template(st, &project, &value) {
+                    Ok(v) => ApiResult::data(v),
+                    Err(e) => ApiResult::err(e),
+                }
+            }
+            None => ApiResult::err("缺少参数"),
+        },
+
+        "/api/tenant/export/word" => {
+            let p = body_json
+                .as_ref()
+                .and_then(|b| b.get("project"))
+                .and_then(|v| v.as_str());
+            let m = body_json
+                .as_ref()
+                .and_then(|b| b.get("month"))
+                .and_then(|v| v.as_str());
+            let sort = body_json
+                .as_ref()
+                .and_then(|b| b.get("sort"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            match (p, m) {
+                (Some(p), Some(m)) => crate::tenant_docgen::export_word(st, p, m, sort),
+                _ => ApiResult::err("缺少参数"),
+            }
+        }
+
+        // ---------- 标准库 / 短语 ----------
+        "/api/standard" => match load_standard(st) {
+            Ok(v) => ApiResult::data(v),
+            Err(e) => ApiResult::err(e),
+        },
+        "/api/standard/save" => match body_json.as_ref().and_then(|b| b.get("data")) {
+            Some(data) => {
+                let p = st.data_dir().join("standard_systems.json");
+                let _guard = st.lock_writes();
+                match AppState::write_json_atomic(&p, data) {
+                    Ok(_) => ApiResult::ok(),
+                    Err(e) => ApiResult::err(format!("保存失败：{e}")),
+                }
+            }
+            None => ApiResult::err("缺少 data"),
+        },
+        "/api/standard/reset" => {
+            let p = st.data_dir().join("standard_systems.json");
+            let _guard = st.lock_writes();
+            let _ = std::fs::remove_file(p);
+            match load_standard(st) {
+                Ok(v) => ApiResult::data(v),
+                Err(e) => ApiResult::err(e),
+            }
+        }
+
+        "/api/phrases" => match load_phrases(st) {
+            Ok(v) => ApiResult::data(json!(v)),
+            Err(e) => ApiResult::err(e),
+        },
+        "/api/phrases/save" => match body_json.as_ref().and_then(|b| b.get("phrases")).and_then(|v| v.as_array()) {
+            Some(arr) => {
+                let p = st.data_dir().join("abnormal_phrases.json");
+                let value = Value::Array(arr.clone());
+                let _guard = st.lock_writes();
+                match AppState::write_json_atomic(&p, &value) {
+                    Ok(_) => ApiResult::ok(),
+                    Err(e) => ApiResult::err(format!("保存失败：{e}")),
+                }
+            }
+            None => ApiResult::err("缺少 phrases"),
+        },
+
+        // ---------- 导出 ----------
+        "/api/export/word" => {
+            let p = body_json.as_ref().and_then(|b| b.get("project")).and_then(|v| v.as_str());
+            let m = body_json.as_ref().and_then(|b| b.get("month")).and_then(|v| v.as_str());
+            let sections = body_json.as_ref().and_then(|b| b.get("sections")).and_then(|v| v.as_array());
+            match (p, m) {
+                (Some(p), Some(m)) => crate::docgen::export_word(st, p, m, sections),
+                _ => ApiResult::err("缺少参数"),
+            }
+        }
+
+        // ---------- 备份 / 合并 / 版本 ----------
+        "/api/version" => {
+            let current = env!("CARGO_PKG_VERSION").to_string();
+            let update_configured = crate::updater::is_configured();
+            let latest = crate::updater::latest_version().unwrap_or_else(|| current.clone());
+            ApiResult::data(json!({
+                "current": current,
+                "latest": latest,
+                "channel": "stable",
+                // 未接入更新仓库时前端要提示「本地版本」，不能谎称已是最新。
+                "update_configured": update_configured,
+                // 数据目录结构版本，排障时可直接看到当前数据处于哪一代结构。
+                "data_version": crate::schema::data_version(&st.root),
+                "data_version_supported": crate::schema::CURRENT_DATA_VERSION,
+            }))
+        }
+
+        "/api/update/apply" => match crate::updater::apply(&st.root) {
+            Ok((cur, latest)) => ApiResult::data(json!({ "current": cur, "latest": latest })),
+            Err(e) => ApiResult::err(e),
+        },
+
+        // ---------- 登录 / 会话 ----------
+        "/api/auth/status" => {
+            let accs = crate::auth::accounts(&st.root).unwrap_or_default();
+            ApiResult::data(json!({
+                "logged_in": false,
+                "has_accounts": !accs.is_empty(),
+                "count": accs.len(),
+            }))
+        }
+        "/api/auth/login" => {
+            let u = body_json.as_ref().and_then(|b| b.get("username")).and_then(|v| v.as_str()).unwrap_or("");
+            let p = body_json.as_ref().and_then(|b| b.get("password")).and_then(|v| v.as_str()).unwrap_or("");
+            let remember = body_json
+                .as_ref()
+                .and_then(|b| b.get("remember"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            match crate::auth::verify(&st.root, u, p) {
+                Ok(acc) => {
+                    let token = if remember {
+                        match st.sessions.create_persistent(&acc.username) {
+                            Ok(t) => t,
+                            Err(e) => return fail(e),
+                        }
+                    } else {
+                        // 未勾选记住密码：清掉该账号以前留下的持久令牌。
+                        st.sessions.forget_remembered(&acc.username);
+                        st.sessions.create(&acc.username)
+                    };
+                    ApiResult::data(json!({
+                        "token": token,
+                        "username": acc.username,
+                        "admin": acc.admin,
+                        "remember": remember,
+                    }))
+                }
+                Err(e) => ApiResult::err(e),
+            }
+        }
+        "/api/auth/logout" => {
+            let tok = body_json
+                .as_ref()
+                .and_then(|b| b.get("token"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            st.sessions.drop_token(tok);
+            ApiResult::ok()
+        }
+        // 改密码：只允许改「当前会话对应的那个账号」，不接受前端指定用户名，
+        // 否则任何登录用户都能改别人的密码。
+        "/api/auth/password" => {
+            let old = body_json
+                .as_ref()
+                .and_then(|b| b.get("old"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let new = body_json
+                .as_ref()
+                .and_then(|b| b.get("new"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if old.is_empty() || new.is_empty() {
+                ApiResult::err("缺少参数")
+            } else {
+                match token.and_then(|t| st.sessions.user_of(t)) {
+                    None => ApiResult::err("登录已过期，请重新登录"),
+                    Some(me) => match crate::auth::change_password(&st.root, &me, old, new) {
+                        // 改密成功后强制下线：其它标签页/窗口的旧会话必须重新登录。
+                        Ok(()) => {
+                            if let Some(t) = token {
+                                st.sessions.drop_token(t);
+                            }
+                            ApiResult::ok()
+                        }
+                        Err(e) => ApiResult::err(e),
+                    },
+                }
+            }
+        }
+
+        "/api/merge" => {
+            let p = body_json.as_ref().and_then(|b| b.get("project")).and_then(|v| v.as_str());
+            let src = body_json.as_ref().and_then(|b| b.get("src")).and_then(|v| v.as_str());
+            let dst = body_json.as_ref().and_then(|b| b.get("dst")).and_then(|v| v.as_str());
+            match (p, src, dst) {
+                (Some(p), Some(src), Some(dst)) => {
+                    let _guard = st.lock_writes();
+                    // 合并会移动照片文件；必须等正在进行的导出结束，
+                    // 否则导出可能读到“照片已搬走、记录还没更新”的半套数据。
+                    let _export_guard = st.lock_exports();
+                    match merge_buildings(st, p, src, dst) {
+                        Ok(n) => ApiResult::data(json!({"moved": n})),
+                        Err(e) => ApiResult::err(e),
+                    }
+                }
+                _ => ApiResult::err("缺少参数"),
+            }
+        }
+
+        "/api/log" => {
+            let msg = body_json.as_ref().and_then(|b| b.get("msg")).and_then(|v| v.as_str()).unwrap_or("");
+            crate::api::log(st, msg);
+            ApiResult::ok()
+        }
+
+        // 回收站：列出 / 永久删除
+        "/api/trash/list" => ApiResult::data(json!(st.list_trash())),
+
+        "/api/trash/purge" => {
+            let entry = body_json
+                .as_ref()
+                .and_then(|b| b.get("entry"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if entry.is_empty() {
+                ApiResult::err("缺少参数")
+            } else {
+                let _guard = st.lock_writes();
+                let _export_guard = st.lock_exports();
+                match st.purge_trash_entry(entry) {
+                    Ok(msg) => ApiResult::data(json!(msg)),
+                    Err(e) => ApiResult::err(e),
+                }
+            }
+        }
+
+        "/api/log/tail" => {
+            let p = st.data_dir().join("logs").join("运行日志.log");
+            let text = std::fs::read_to_string(&p).unwrap_or_default();
+            let lines: Vec<&str> = text.lines().collect();
+            let start = lines.len().saturating_sub(200);
+            ApiResult::data(json!(lines[start..].join("\n")))
+        }
+
+        _ => return (404, "{\"ok\":false,\"error\":\"unknown api\"}".to_string()),
+    };
+
+    let code = if result.ok { 200 } else { 400 };
+    (code, serde_json::to_string(&result).unwrap_or_else(|_| "{\"ok\":false}".to_string()))
+}
+
+fn fail(msg: impl Into<String>) -> (u16, String) {
+    let result = ApiResult::err(msg);
+    (
+        400,
+        serde_json::to_string(&result).unwrap_or_else(|_| "{\"ok\":false}".to_string()),
+    )
+}
+
+/// 清洗字符串数组：去控制字符、去空白、去重、限量、限长（按字符数，避免中文名被截断）。
+/// 把内置高频隐患库合并进项目清单（只读合并，不改磁盘文件）：
+/// - 已有条目顺序与自定义项全部保留
+/// - 只补内置库里新增、清单里还没有的短语
+/// - 返回 `内置库新增` 便于前端提示“还差几条没写入项目”
+fn merge_builtin_problems(v: &Value, library: &[(String, String)]) -> Value {
+    let units = v
+        .get("承租单位")
+        .and_then(|x| x.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut problems: Vec<String> = v
+        .get("检查问题项")
+        .and_then(|x| x.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let before = problems.len();
+    for (phrase, _) in library {
+        if !problems.iter().any(|x| x == phrase) {
+            problems.push(phrase.clone());
+        }
+    }
+    let added = problems.len() - before;
+    json!({
+        "承租单位": units,
+        "检查问题项": problems,
+        "内置库新增": added,
+    })
+}
+fn sanitize_string_list(v: Option<&Value>, max_items: usize, max_len: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let Some(arr) = v.and_then(|x| x.as_array()) else {
+        return out;
+    };
+    for item in arr {
+        let Some(s) = item.as_str() else { continue };
+        let s = clean_controls(s, false);
+        let s = s.trim();
+        if s.is_empty() || s.chars().count() > max_len {
+            continue;
+        }
+        if !out.iter().any(|x| x == s) {
+            out.push(s.to_string());
+        }
+        if out.len() >= max_items {
+            break;
+        }
+    }
+    out
+}
+
+/// XML 1.0 不允许大部分 C0 控制字符；输入阶段先清掉，避免导出后 Word 打不开。
+fn clean_controls(s: &str, allow_newlines: bool) -> String {
+    s.chars()
+        .filter(|c| {
+            if !c.is_control() {
+                true
+            } else if allow_newlines {
+                matches!(c, '\t' | '\n' | '\r')
+            } else {
+                false
+            }
+        })
+        .collect()
+}
+
+/// 单行/多行文本：去控制字符并限制字符数。
+fn text_of(v: Option<&Value>, max_len: usize, allow_newlines: bool) -> String {
+    let s = v.and_then(|x| x.as_str()).unwrap_or("");
+    clean_controls(s, allow_newlines)
+        .trim()
+        .chars()
+        .take(max_len)
+        .collect()
+}
+
+/// 校验 YYYY-MM-DD，并按真实日历校验（含闰年）。
+fn valid_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return false;
+    }
+    if !b[0..4].iter().all(u8::is_ascii_digit)
+        || !b[5..7].iter().all(u8::is_ascii_digit)
+        || !b[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    let y: u32 = s[0..4].parse().unwrap_or(0);
+    let m: u32 = s[5..7].parse().unwrap_or(0);
+    let d: u32 = s[8..10].parse().unwrap_or(0);
+    if y == 0 || !(1..=12).contains(&m) {
+        return false;
+    }
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let days = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return false,
+    };
+    (1..=days).contains(&d)
+}
+
+fn parse_query(q: &str) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            map.insert(crate::web::pct_decode(k), crate::web::pct_decode(v));
+        }
+    }
+    map
+}
+
+fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    // 去掉 data URL 前缀
+    let s = s.split(',').next_back().unwrap_or(s);
+    let mut out = Vec::new();
+    let mut buf: u32 = 0;
+    let mut bits = 0;
+    for ch in s.bytes() {
+        let v = match ch {
+            b'A'..=b'Z' => ch - b'A',
+            b'a'..=b'z' => ch - b'a' + 26,
+            b'0'..=b'9' => ch - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            _ => continue,
+        } as u32;
+        buf = (buf << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn merge_buildings(st: &AppState, project: &str, src: &str, dst: &str) -> Result<usize, String> {
+    if src == dst {
+        return Err("源和目标不能相同".into());
+    }
+
+    let mut proj = st.load_project(project)?;
+    let arr = proj
+        .get_mut("楼栋")
+        .and_then(|v| v.as_array_mut())
+        .ok_or("项目数据异常")?;
+
+    let src_idx = arr
+        .iter()
+        .position(|b| b.get("名称").and_then(|v| v.as_str()) == Some(src))
+        .ok_or("源楼栋不存在")?;
+    let dst_idx = arr
+        .iter()
+        .position(|b| b.get("名称").and_then(|v| v.as_str()) == Some(dst))
+        .ok_or("目标楼栋不存在")?;
+
+    let src_systems = arr[src_idx]
+        .get("系统")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    // 系统按名称合并（设备并集去重）
+    {
+        let dst_bld = &mut arr[dst_idx];
+        let dst_systems = dst_bld
+            .get_mut("系统")
+            .and_then(|v| v.as_array_mut())
+            .ok_or("目标楼栋数据异常")?;
+        for s in src_systems {
+            let sname = s.get("名称").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let devs: Vec<Value> = s.get("设备").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            if let Some(exist) = dst_systems
+                .iter_mut()
+                .find(|x| x.get("名称").and_then(|v| v.as_str()) == Some(sname.as_str()))
+            {
+                if let Some(ea) = exist.get_mut("设备").and_then(|v| v.as_array_mut()) {
+                    for d in devs {
+                        if !ea.contains(&d) {
+                            ea.push(d);
+                        }
+                    }
+                }
+            } else {
+                dst_systems.push(s);
+            }
+        }
+    }
+    arr.remove(src_idx);
+
+    // 先把所有月份记录读入内存；任何一个月损坏都在改动前终止。
+    let months = st.record_months(project);
+    let mut originals: Vec<(String, BTreeMap<String, Value>)> = Vec::new();
+    for m in &months {
+        originals.push((m.clone(), st.load_record(project, m)?));
+    }
+
+    // 在内存中合并记录；照片稍后按磁盘实际文件移动并回填。
+    let mut merged: Vec<(String, BTreeMap<String, Value>)> = Vec::new();
+    for (m, recs) in &originals {
+        if !recs.contains_key(src) {
+            continue;
+        }
+        let mut nr = recs.clone();
+        let srec = nr.remove(src).unwrap_or_else(|| json!({}));
+        let tgt = nr.entry(dst.to_string()).or_insert_with(|| json!({
+            "日期": "", "照片": [], "系统": [], "处理情况": ""
+        }));
+        // 日期：目标为空时沿用源记录
+        if tgt.get("日期").and_then(|v| v.as_str()).unwrap_or("").trim().is_empty() {
+            if let Some(d) = srec.get("日期").and_then(|v| v.as_str()) {
+                if !d.trim().is_empty() {
+                    tgt["日期"] = json!(d);
+                }
+            }
+        }
+        // 系统合并
+        if let Some(ss) = srec.get("系统").and_then(|v| v.as_array()) {
+            if tgt.get("系统").and_then(|v| v.as_array()).is_none() {
+                tgt["系统"] = json!([]);
+            }
+            if let Some(ts) = tgt.get_mut("系统").and_then(|v| v.as_array_mut()) {
+                for s in ss {
+                    let sn = s.get("名称").and_then(|v| v.as_str()).unwrap_or("");
+                    if let Some(ex) = ts
+                        .iter_mut()
+                        .find(|x| x.get("名称").and_then(|v| v.as_str()) == Some(sn))
+                    {
+                        if s.get("状态").and_then(|v| v.as_str()) != Some("正常") {
+                            ex["状态"] = json!("部分异常");
+                        }
+                        if let Some(sa) = s.get("异常").and_then(|v| v.as_array()) {
+                            if ex.get("异常").and_then(|v| v.as_array()).is_none() {
+                                ex["异常"] = json!([]);
+                            }
+                            if let Some(ea) = ex.get_mut("异常").and_then(|v| v.as_array_mut()) {
+                                for a in sa {
+                                    if !ea.contains(a) {
+                                        ea.push(a.clone());
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        ts.push(s.clone());
+                    }
+                }
+            }
+        }
+        // 处理情况拼接
+        let sh = srec.get("处理情况").and_then(|v| v.as_str()).unwrap_or("");
+        if !sh.is_empty() {
+            let th = tgt.get("处理情况").and_then(|v| v.as_str()).unwrap_or("");
+            let joined = if th.is_empty() {
+                sh.to_string()
+            } else if th.contains(sh) {
+                th.to_string()
+            } else {
+                format!("{th}；{sh}")
+            };
+            tgt["处理情况"] = json!(joined);
+        }
+        merged.push((m.clone(), nr));
+    }
+
+    // 照片月份来源：记录月份 ∪ 磁盘上实际存在的照片月份。
+    // 源楼栋可能“只传了照片没保存记录”（或记录后来被删），
+    // 只遍历记录月份会把这些照片漏在原地，合并后既搬不过去也清理不掉。
+    let mut all_months: Vec<String> = months.clone();
+    let photos_root = st
+        .data_dir()
+        .join("photos")
+        .join(AppState::safe(project));
+    if let Ok(rd) = std::fs::read_dir(&photos_root) {
+        for e in rd.filter_map(|e| e.ok()) {
+            if e.path().is_dir() {
+                if let Some(name) = e.file_name().to_str() {
+                    if !all_months.iter().any(|m| m == name) {
+                        all_months.push(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    // 规划并移动照片（重名自动编号，失败时回滚已移动文件）。
+    let mut planned: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for m in &all_months {
+        let ph_src = st
+            .data_dir()
+            .join("photos")
+            .join(AppState::safe(project))
+            .join(AppState::safe(m))
+            .join(AppState::safe(src));
+        let ph_dst = st
+            .data_dir()
+            .join("photos")
+            .join(AppState::safe(project))
+            .join(AppState::safe(m))
+            .join(AppState::safe(dst));
+        if !ph_src.exists() {
+            continue;
+        }
+        std::fs::create_dir_all(&ph_dst).map_err(|e| format!("创建照片目录失败：{e}"))?;
+        for fname in st.list_photos(project, m, src) {
+            let from = ph_src.join(&fname);
+            let to = unique_photo_target(&ph_dst, &fname);
+            planned.push((from, to));
+        }
+    }
+
+    let mut moved_files: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for (from, to) in &planned {
+        match std::fs::rename(from, to) {
+            Ok(_) => moved_files.push((from.clone(), to.clone())),
+            Err(e) => {
+                rollback_photos(&moved_files);
+                return Err(format!("移动照片失败（{}）：{e}", from.display()));
+            }
+        }
+    }
+
+    // 照片落到磁盘后，用实际文件列表回填目标记录，避免记录里出现不存在的文件名。
+    for (m, recs) in &mut merged {
+        if let Some(tgt) = recs.get_mut(dst) {
+            tgt["照片"] = json!(st.list_photos(project, m, dst));
+        }
+    }
+
+    // 保存所有月份记录；任何一步失败就恢复原记录并回滚照片。
+    for (m, recs) in &merged {
+        if let Err(e) = st.save_record(project, m, recs) {
+            for (om, odata) in &originals {
+                let _ = st.save_record(project, om, odata);
+            }
+            rollback_photos(&moved_files);
+            return Err(format!("保存 {m} 记录失败：{e}"));
+        }
+    }
+
+    // 最后保存项目配置；失败则恢复记录和照片。
+    if let Err(e) = st.save_project(project, &proj) {
+        for (om, odata) in &originals {
+            let _ = st.save_record(project, om, odata);
+        }
+        rollback_photos(&moved_files);
+        return Err(format!("保存项目失败：{e}"));
+    }
+
+    // 成功后再清理源楼栋照片目录（含 .thumbs）。
+    for m in &all_months {
+        let ph_src = st
+            .data_dir()
+            .join("photos")
+            .join(AppState::safe(project))
+            .join(AppState::safe(m))
+            .join(AppState::safe(src));
+        if ph_src.exists() {
+            let _ = std::fs::remove_dir_all(&ph_src);
+        }
+    }
+
+    Ok(merged.len())
+}
+
+fn unique_photo_target(dir: &Path, filename: &str) -> PathBuf {
+    let base = Path::new(filename);
+    let stem = base
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let ext = base
+        .extension()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let mut target = dir.join(filename);
+    let mut n = 1;
+    while target.exists() {
+        target = if ext.is_empty() {
+            dir.join(format!("{stem} ({n})"))
+        } else {
+            dir.join(format!("{stem} ({n}).{ext}"))
+        };
+        n += 1;
+    }
+    target
+}
+
+fn rollback_photos(moved: &[(PathBuf, PathBuf)]) {
+    for (from, to) in moved.iter().rev() {
+        let _ = std::fs::rename(to, from);
+    }
+}
+fn load_standard(st: &AppState) -> Result<Value, String> {
+    let custom = st.data_dir().join("standard_systems.json");
+    if custom.exists() {
+        let text = std::fs::read_to_string(&custom)
+            .map_err(|e| format!("读取标准系统库失败：{e}"))?;
+        return serde_json::from_str(&text)
+            .map_err(|e| format!("标准系统库数据损坏（{}）：{e}", custom.display()));
+    }
+    // 内置标准库
+    serde_json::from_str(include_str!("../assets/standards.json"))
+        .map_err(|e| format!("内置标准库异常：{e}"))
+}
+
+fn load_phrases(st: &AppState) -> Result<Vec<String>, String> {
+    let p = st.data_dir().join("abnormal_phrases.json");
+    if p.exists() {
+        let text = std::fs::read_to_string(&p)
+            .map_err(|e| format!("读取常用短语失败：{e}"))?;
+        return serde_json::from_str(&text)
+            .map_err(|e| format!("常用短语数据损坏（{}）：{e}", p.display()));
+    }
+    serde_json::from_str(include_str!("../assets/phrases.json"))
+        .map_err(|e| format!("内置常用短语异常：{e}"))
+}
+
+pub fn log(st: &AppState, msg: &str) {
+    let dir = st.data_dir().join("logs");
+    let _ = std::fs::create_dir_all(&dir);
+    let p = dir.join("运行日志.log");
+    // 简单滚动：超过 2MB 归档为 .1，避免长期使用后日志无限增长
+    const MAX_LOG: u64 = 2 * 1024 * 1024;
+    if let Ok(meta) = std::fs::metadata(&p) {
+        if meta.len() > MAX_LOG {
+            let bak = dir.join("运行日志.1.log");
+            let _ = std::fs::remove_file(&bak);
+            let _ = std::fs::rename(&p, &bak);
+        }
+    }
+    let now = chrono_like_now();
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
+        use std::io::Write;
+        let _ = writeln!(f, "{now} [INFO] {msg}");
+    }
+}
+
+fn chrono_like_now() -> String {
+    // 无第三方 chrono：用系统时间格式化
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    // 转本地时间（东八区）
+    let secs = now + 8 * 3600;
+    let days = secs / 86400;
+    let rem = secs % 86400;
+    let (h, mi, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    let (y, mo, d) = civil_from_days(days as i64);
+    format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}")
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valid_date_checks_calendar() {
+        assert!(valid_date("2026-11-26"));
+        assert!(valid_date("2026-01-01"));
+        assert!(valid_date("2024-02-29"));
+        assert!(!valid_date("2023-02-29"));
+        assert!(!valid_date("2026-11-31"));
+        assert!(!valid_date("2026-04-31"));
+        assert!(!valid_date("2026-13-01"));
+        assert!(!valid_date("2026-00-10"));
+        assert!(!valid_date("2026-11-32"));
+        assert!(!valid_date("2026/11/26"));
+        assert!(!valid_date("2026-1-1"));
+        assert!(!valid_date("2026-11-2中"));
+        assert!(!valid_date("0000-01-01"));
+    }
+
+    #[test]
+    fn merge_builtin_keeps_order_and_only_appends_missing() {
+        // 用户自定义项、顺序都要保留；只补内置库里缺的短语。
+        let stored = json!({
+            "承租单位": ["蜜雪冰城"],
+            "检查问题项": ["我的自定义隐患", "灭火器过期或压力不足"]
+        });
+        let lib = crate::tenant_docgen::builtin_problem_library();
+        let merged = merge_builtin_problems(&stored, &lib);
+        let probs: Vec<&str> = merged["检查问题项"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_str().unwrap())
+            .collect();
+        assert_eq!(probs[0], "我的自定义隐患");
+        assert_eq!(probs[1], "灭火器过期或压力不足");
+        let builtin = crate::tenant_docgen::TENANT_PROBLEM_LIBRARY.len();
+        assert_eq!(probs.len(), builtin + 1);
+        // 全部内置短语都在，且没有重复
+        let mut uniq = probs.clone();
+        uniq.sort_unstable();
+        uniq.dedup();
+        assert_eq!(uniq.len(), probs.len());
+        for (phrase, _) in crate::tenant_docgen::TENANT_PROBLEM_LIBRARY {
+            assert!(probs.contains(phrase));
+        }
+        assert_eq!(merged["内置库新增"], json!(builtin - 1));
+        // 幂等：再合并一次不新增
+        assert_eq!(merge_builtin_problems(&merged, &lib)["内置库新增"], json!(0));
+        // 原始数据不被改动（只读合并）
+        assert_eq!(stored["检查问题项"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn sanitize_list_dedupes_trims_and_limits() {
+        let v = json!([" 灭火器过期 ", "", "疏散通道堵塞", "灭火器过期", 3]);
+        assert_eq!(
+            sanitize_string_list(Some(&v), 10, 20),
+            vec!["灭火器过期", "疏散通道堵塞"]
+        );
+        let v = json!(["1", "2", "3"]);
+        assert_eq!(sanitize_string_list(Some(&v), 2, 20), vec!["1", "2"]);
+        let long = "中".repeat(21);
+        let v = json!([long]);
+        assert!(sanitize_string_list(Some(&v), 10, 20).is_empty());
+        assert!(sanitize_string_list(None, 10, 20).is_empty());
+    }
+
+    #[test]
+    fn control_chars_are_removed_from_names_and_text() {
+        let v = json!(["a\u{1}b", "c\u{0}", " 正常\u{7f}店 "]);
+        assert_eq!(
+            sanitize_string_list(Some(&v), 10, 20),
+            vec!["ab", "c", "正常店"]
+        );
+        assert_eq!(clean_controls("甲\n乙", true), "甲\n乙");
+        assert_eq!(clean_controls("甲\n乙", false), "甲乙");
+        assert_eq!(text_of(Some(&json!("  标题\u{1}  ")), 10, false), "标题");
+        assert_eq!(text_of(Some(&json!("说明\n第二行")), 20, true), "说明\n第二行");
+    }
+}
