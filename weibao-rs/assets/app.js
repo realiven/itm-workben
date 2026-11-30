@@ -750,6 +750,7 @@ async function render() {
     else if (S.page === 'fire') await renderFire(main);
     else if (S.page === 'tenant') await renderTenant(main);
     else if (S.page === 'rules') await renderRules(main);
+    else if (S.page === 'data') await renderDataPage(main);
     else await renderBaseinfo(main);
   } catch (e) {
     main.innerHTML = `<div class="alert err">页面出错：${esc(e.message)}</div>`;
@@ -1085,27 +1086,29 @@ function bindPdfButtons(scope) {
       btn.disabled = true;
       btn.textContent = '⏳ 正在转换 PDF…';
 
-      // 转换本身拿不到真实百分比，用先快后慢的模拟进度，收尾时补到 100%。
-      const box = document.createElement('div');
-      box.className = 'pdf-progress';
-      box.innerHTML = `<div class="pp-text"><span>正在转换 PDF…</span><span class="pp-pct">0%</span></div>
-        <div class="pp-bar"><i></i></div>`;
-      if (card) card.appendChild(box);
-      const fill = box.querySelector('.pp-bar > i');
-      const pct = box.querySelector('.pp-pct');
-      const label = box.querySelector('.pp-text span');
-      let p = 0;
+      // 非瞬时操作：锁界面 + 进度 + 阶段明细。转换拿不到真实百分比，
+      // 用阶段推进 + 先快后慢的模拟进度，收尾补到 100%。
+      const op = beginOperation('正在转换成 PDF');
+      op.set('准备转换', 5, '文件：' + file);
+      let p = 5;
+      const stages = [
+        [30, '正在启动 Word / WPS'],
+        [55, '正在打开文档并排版'],
+        [78, '正在按打印质量输出 PDF'],
+      ];
+      let si = 0;
       const tick = setInterval(() => {
-        p = Math.min(92, p + Math.max(1, (100 - p) * 0.07));
-        if (fill) fill.style.width = p + '%';
-        if (pct) pct.textContent = Math.round(p) + '%';
+        p = Math.min(90, p + Math.max(1, (100 - p) * 0.07));
+        while (si < stages.length && p >= stages[si][0]) {
+          op.set(stages[si][1], stages[si][0], '✓ ' + stages[si][1]);
+          si++;
+        }
+        if (si >= stages.length) op.set(undefined, p);
       }, 220);
       const finish = (ok, text) => {
         clearInterval(tick);
-        if (fill) fill.style.width = '100%';
-        if (pct) pct.textContent = '100%';
-        box.classList.toggle('done', !!ok);
-        if (label && text) label.textContent = text;
+        op.set(text, 100, (ok ? '✓ ' : '✗ ') + text);
+        op.done();
       };
 
       try {
@@ -1139,24 +1142,34 @@ async function doExport() {
   btn.textContent = '⏳ 正在生成…';
   const secMap = { all: null, summary: ['summary', 'overview'], detail: ['detail', 'photos'] };
   const sections = secMap[$('#secSel').value];
-  area.innerHTML = `
-    <div class="alert info">🔄 正在生成 Word 文档（24 栋楼的照片较多，约需 5~20 秒，请稍候）……</div>
-    <div class="progress"><div id="expBar"></div></div>
-    <div class="muted" id="expText" style="margin-top:6px">准备中……</div>`;
-  let p = 0;
+  area.innerHTML = `<div class="alert info">🔄 正在生成 Word 文档，请稍候……</div>`;
+
+  // 非瞬时操作：锁界面 + 进度 + 阶段明细。后端是同步接口，用阶段推进体现进度。
+  const op = beginOperation('正在导出 Word 文档');
+  op.set('准备导出参数', 5, '项目：' + (S.project || '') + '　月份：' + (S.month || ''));
+  let p = 5;
+  const stages = [
+    [25, '正在排版汇总表和总览'],
+    [50, '正在写入每月明细'],
+    [72, '正在嵌入现场照片（照片多时较慢）'],
+    [88, '正在打包 Word 文件'],
+  ];
+  let si = 0;
   const timer = setInterval(() => {
     p = Math.min(p + 3, 90);
-    const bar = $('#expBar'); if (bar) bar.style.width = p + '%';
-    const t = $('#expText');
-    if (t) t.textContent = p < 30 ? '正在排版汇总表和明细……'
-      : p < 60 ? '正在嵌入现场照片……'
-      : '正在打包 Word 文件……';
+    while (si < stages.length && p >= stages[si][0]) {
+      op.set(stages[si][1], stages[si][0], '✓ ' + stages[si][1]);
+      si++;
+    }
+    if (si >= stages.length) op.set(undefined, p);
   }, 200);
 
   const t0 = Date.now();
   const r = await api('/api/export/word', { project: S.project, month: S.month, sections });
   clearInterval(timer);
-  const bar = $('#expBar'); if (bar) bar.style.width = '100%';
+  const sec = Math.round((Date.now() - t0) / 1000);
+  op.set('导出完成', 100, '✓ 用时 ' + sec + ' 秒');
+  op.done();
 
   btn.classList.remove('loading');
   btn.textContent = '📄 导出 Word 文档';
@@ -1166,7 +1179,6 @@ async function doExport() {
     btn.disabled = false;
     return;
   }
-  const sec = Math.round((Date.now() - t0) / 1000);
   const kb = (r.data.size || 0) / 1024;
   const sizeTxt = kb >= 1024 ? `${(kb / 1024).toFixed(1)} MB` : `${kb.toFixed(0)} KB`;
   area.innerHTML = `
@@ -2391,17 +2403,32 @@ async function doTenantExport() {
     btn.classList.add('loading');
     btn.textContent = '⏳ 正在生成…';
   }
-  area.innerHTML = `<div class="alert info">🔄 正在生成承租单位报告（首次导出会先生成照片缩略图，照片较多时请稍候）……</div>
-    <div class="progress"><div id="tExpBar"></div></div>`;
-  let p = 0;
+  area.innerHTML = `<div class="alert info">🔄 正在生成承租单位报告，请稍候……</div>`;
+  // 非瞬时操作：锁界面 + 进度 + 阶段明细。
+  const op = beginOperation('正在导出承租单位报告');
+  op.set('准备导出参数', 5, '项目：' + project + '　月份：' + month);
+  let p = 5;
+  const stages = [
+    [25, '正在读取承租单位与问题项'],
+    [48, '正在写入月检查明细'],
+    [70, '正在生成照片缩略图（首次较慢）'],
+    [88, '正在打包 Word 文件'],
+  ];
+  let si = 0;
   const timer = setInterval(() => {
-    p = Math.min(p + 8, 90);
-    const bar = document.querySelector('#tExpBar');
-    if (bar) bar.style.width = p + '%';
+    p = Math.min(p + 6, 90);
+    while (si < stages.length && p >= stages[si][0]) {
+      op.set(stages[si][1], stages[si][0], '✓ ' + stages[si][1]);
+      si++;
+    }
+    if (si >= stages.length) op.set(undefined, p);
   }, 200);
   const t0 = Date.now();
   const r = await api('/api/tenant/export/word', { project, month, sort: S.tenantSort || 'base' });
   clearInterval(timer);
+  const sec = Math.round((Date.now() - t0) / 1000);
+  op.set(r.ok ? '导出完成' : '导出失败', 100, (r.ok ? '✓ ' : '✗ ') + '用时 ' + sec + ' 秒');
+  op.done();
   if (monthSel) monthSel.disabled = false;
   if (btn) {
     btn.disabled = false;
@@ -2413,7 +2440,6 @@ async function doTenantExport() {
     area.innerHTML = `<div class="alert err">导出失败：${esc(r.error || '未知错误')}</div>`;
     return;
   }
-  const sec = Math.round((Date.now() - t0) / 1000);
   const kb = (r.data.size || 0) / 1024;
   const sizeTxt = kb >= 1024 ? `${ (kb / 1024).toFixed(1) } MB` : `${kb.toFixed(0)} KB`;
   area.innerHTML = `<div class="export-result">
@@ -3186,93 +3212,498 @@ async function renderBaseinfo(main) {
   };
 
   // 数据工具
-  // 备份接口需要登录鉴权（备份包里是全部客户照片和台账），
-  // 不能用 a.href 直接跳转——那样带不上 X-Session 头，会被 401 拦掉。
-  // 改成 fetch 拿 blob 再触发下载，顺便能显示进度与失败原因。
-  $('#backupBtn').onclick = async () => {
-    const btn = $('#backupBtn');
-    const original = btn.textContent;
-    btn.disabled = true;
-    btn.textContent = '正在打包备份…';
-    try {
-      const r = await fetch('/api/backup', { headers: { 'X-Session': sessionToken() } });
-      if (r.status === 401) { showLogin('登录已过期，请重新登录'); return; }
-      if (!r.ok) {
-        const msg = await r.text().catch(() => '');
-        toast('备份失败：' + (msg || ('HTTP ' + r.status)), true);
-        return;
-      }
-      // 服务端通过 Content-Disposition 给文件名；取不到就用时间戳兜底
-      const cd = r.headers.get('Content-Disposition') || '';
-      let filename = '';
-      const m = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(cd);
-      if (m) {
-        try { filename = decodeURIComponent(m[1]); } catch (e) { filename = m[1]; }
-      }
-      if (!filename) {
-        const d = new Date();
-        const pad = (n) => String(n).padStart(2, '0');
-        filename = `备份_${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}.zip`;
-      }
-      const blob = await r.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 30000);
-      toast('备份已下载（' + (blob.size / 1048576).toFixed(1) + ' MB）');
-    } catch (e) {
-      toast('备份失败：' + (e && e.message ? e.message : e), true);
-    } finally {
-      btn.disabled = false;
-      btn.textContent = original;
-    }
-  };
+  // 备份/恢复逻辑抽成共用函数，供本页和独立的「备份与恢复」页复用。
+  $('#backupBtn').onclick = () => doBackup($('#backupBtn'));
   $('#logBtn').onclick = () => showLog();
   const trashBtn = $('#trashBtn');
   if (trashBtn) trashBtn.onclick = () => showTrash();
   $('#mergeBtn').onclick = () => showMerge(buildings, proj);
-  $('#restoreBtn').onclick = async () => {
-    const input = $('#restoreFile');
-    const file = input.files && input.files[0];
-    if (!file) return toast('请先选择备份 zip 文件', true);
-    if (!confirm('恢复备份会覆盖当前所有项目、记录和照片。确定继续？')) return;
-    const btn = $('#restoreBtn');
-    btn.disabled = true;
-    btn.textContent = '⏳ 正在恢复……';
-    try {
-      // /api/restore 走登录鉴权；令牌存在 localStorage，不会自动进 Cookie，
-      // 必须像 /api/backup 一样显式带上 X-Session，否则一律 401。
-      const resp = await fetch('/api/restore', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/zip', 'X-Session': sessionToken() },
-        body: file,
-      });
-      if (resp.status === 401) { showLogin('登录已过期，请重新登录'); return; }
-      const j = await resp.json().catch(() => ({ ok: false, error: '返回异常' }));
-      if (j.ok) {
-        S.editing = null;
-        S.records = {};
-        S.tenantMonth = '';
-        S.tenantDate = '';
-        T = null;
-        await reloadProjects();
-        toast('备份已恢复');
-        render();
-      } else {
-        toast(j.error || '恢复失败', true);
-      }
-    } catch (e) {
-      toast('恢复失败：' + e.message, true);
-    } finally {
-      btn.disabled = false;
-      btn.textContent = '♻️ 恢复备份';
-      if (input) input.value = '';
+  $('#restoreBtn').onclick = () => doRestore($('#restoreFile'), $('#restoreBtn'));
+}
+
+// 备份接口需要登录鉴权（备份包里是全部客户照片和台账），
+// 不能用 a.href 直接跳转——那样带不上 X-Session 头，会被 401 拦掉。
+// 改成 fetch 拿 blob 再触发下载，顺便能显示进度与失败原因。
+async function doBackup(btn) {
+  if (!btn) return;
+  const original = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '正在打包备份…';
+  const op = beginOperation('正在生成备份文件');
+  op.set('正在打包数据', 10, '正在把项目、台账和照片打成 zip（跳过缓存）…');
+  let bp = 10;
+  const tick = setInterval(() => { bp = Math.min(85, bp + 5); op.set(undefined, bp); }, 400);
+  try {
+    const r = await fetch('/api/backup', { headers: { 'X-Session': sessionToken() } });
+    clearInterval(tick);
+    if (r.status === 401) { op.done(); showLogin('登录已过期，请重新登录'); return; }
+    if (!r.ok) {
+      const msg = await r.text().catch(() => '');
+      op.done();
+      toast('备份失败：' + (msg || ('HTTP ' + r.status)), true);
+      return;
     }
+    op.set('正在下载备份文件', 88, '✓ 打包完成，正在保存…');
+    // 服务端通过 Content-Disposition 给文件名；取不到就用时间戳兜底
+    const cd = r.headers.get('Content-Disposition') || '';
+    let filename = '';
+    const m = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(cd);
+    if (m) {
+      try { filename = decodeURIComponent(m[1]); } catch (e) { filename = m[1]; }
+    }
+    if (!filename) {
+      const d = new Date();
+      const pad = (n) => String(n).padStart(2, '0');
+      filename = `备份_${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}.zip`;
+    }
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+    op.set('备份完成', 100, '✓ 已保存：' + filename + '（' + (blob.size / 1048576).toFixed(1) + ' MB）');
+    op.done();
+    toast('备份已下载（' + (blob.size / 1048576).toFixed(1) + ' MB）');
+  } catch (e) {
+    clearInterval(tick);
+    op.done();
+    toast('备份失败：' + (e && e.message ? e.message : e), true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = original;
+  }
+}
+
+async function doRestore(input, btn) {
+  if (!input || !btn) return;
+  const file = input.files && input.files[0];
+  if (!file) return toast('请先选择备份 zip 文件', true);
+  if (!confirm('恢复备份会覆盖当前所有项目、记录和照片。确定继续？')) return;
+  const original = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '⏳ 正在恢复……';
+  const op = beginOperation('正在恢复备份');
+  op.set('正在上传备份包', 10, '文件：' + file.name + '（' + (file.size / 1048576).toFixed(1) + ' MB）');
+  let rp = 10;
+  const tick = setInterval(() => { rp = Math.min(85, rp + 4); op.set(undefined, rp); }, 400);
+  try {
+    // /api/restore 走登录鉴权；令牌存在 localStorage，不会自动进 Cookie，
+    // 必须像 /api/backup 一样显式带上 X-Session，否则一律 401。
+    const resp = await fetch('/api/restore', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/zip', 'X-Session': sessionToken() },
+      body: file,
+    });
+    clearInterval(tick);
+    if (resp.status === 401) { op.done(); showLogin('登录已过期，请重新登录'); return; }
+    op.set('正在校验并替换数据', 90, '✓ 上传完成，正在校验 zip 并替换（旧数据会留底）…');
+    const j = await resp.json().catch(() => ({ ok: false, error: '返回异常' }));
+    if (j.ok) {
+      op.set('恢复完成', 100, '✓ 数据已恢复，旧数据保留在 backups 目录');
+      op.done();
+      S.editing = null;
+      S.records = {};
+      S.tenantMonth = '';
+      S.tenantDate = '';
+      T = null;
+      await reloadProjects();
+      toast('备份已恢复');
+      render();
+    } else {
+      op.done();
+      toast(j.error || '恢复失败', true);
+    }
+  } catch (e) {
+    clearInterval(tick);
+    op.done();
+    toast('恢复失败：' + e.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = original;
+    if (input) input.value = '';
+  }
+}
+
+// 独立于项目的「备份与恢复」页：刚登录、还没建项目时也能恢复备份。
+async function renderDataPage(main) {
+  main.innerHTML = `
+    <h1 class="page-title">💾 备份与恢复</h1>
+    <div class="alert info">数据只保存在本机。换电脑、或两台电脑同步数据，都在这一页完成，不需要先新建项目。</div>
+
+    <div class="card">
+      <div class="card-row">
+        <div>
+          <div class="card-title" style="margin:0">🔄 局域网同步（合并数据）</div>
+          <div class="muted" style="margin:4px 0 0">两台电脑连同一个网络即可。先对比差异清单，勾选后合并；同步时会锁住界面，旧的会被数据留底。对方的数据不会被改动。</div>
+        </div>
+      </div>
+      <div class="sync-tabs" style="margin-top:12px">
+        <button class="btn sm" id="syncTabPull">⬇️ 拉取合并（本机要更新）</button>
+        <button class="btn sm" id="syncTabHost">⬆️ 提供数据（别的电脑来拉）</button>
+      </div>
+
+      <!-- 拉取方 -->
+      <div id="syncPanePull" style="margin-top:14px">
+        <div class="muted" style="margin-bottom:8px">在「提供数据」的那台电脑上开启通道，把显示的 IP、端口、配对码填到这里。</div>
+        <div class="card-row" style="flex-wrap:wrap;gap:8px">
+          <input type="text" id="syncIp" class="inp" placeholder="对方 IP，如 192.168.1.10" style="max-width:210px">
+          <input type="text" id="syncPort" class="inp" placeholder="端口" style="max-width:90px">
+          <input type="text" id="syncCode" class="inp" placeholder="6 位配对码" maxlength="6" style="max-width:120px">
+          <button class="btn primary" id="syncProbeBtn">🔍 对比清单</button>
+        </div>
+        <div id="syncDiff" style="margin-top:14px"></div>
+      </div>
+
+      <!-- 提供方 -->
+      <div id="syncPaneHost" style="margin-top:14px" hidden>
+        <div class="muted" style="margin-bottom:8px">开启后，另一台电脑填这里的 IP、端口、配对码就能来拉数据。通道 15 分钟有效，用完请关闭。</div>
+        <button class="btn primary" id="syncHostBtn">⬆️ 开启提供数据通道</button>
+        <div id="syncHostInfo" style="margin-top:12px"></div>
+      </div>
+    </div>
+
+    <h2 class="section">备份与恢复</h2>
+    <div class="grid2">
+      <div class="card tool-card">
+        <div class="card-title">📦 生成备份文件</div>
+        <div class="muted" style="margin:6px 0 12px">把所有项目数据打包下载，防止误删，也用于换电脑迁移。</div>
+        <button class="btn block" id="dataBackupBtn">📦 生成备份文件</button>
+      </div>
+      <div class="card tool-card">
+        <div class="card-title">♻️ 恢复备份</div>
+        <div class="muted" style="margin:6px 0 12px">用之前下载的备份 zip 覆盖当前数据；旧数据会保留在 backups 目录。恢复后项目和照片全部回来。</div>
+        <input type="file" id="dataRestoreFile" accept=".zip" style="font-size:12px;margin:0 0 10px;width:100%">
+        <button class="btn block danger" id="dataRestoreBtn">♻️ 恢复备份</button>
+      </div>
+      <div class="card tool-card">
+        <div class="card-title">📜 运行日志</div>
+        <div class="muted" style="margin:6px 0 12px">查看最近的操作记录和错误。</div>
+        <button class="btn block" id="dataLogBtn">📜 查看日志</button>
+      </div>
+      <div class="card tool-card">
+        <div class="card-title">🗑️ 回收站</div>
+        <div class="muted" style="margin:6px 0 12px">删除项目时数据会移到这里，可查看占用空间并永久清空。</div>
+        <button class="btn block" id="dataTrashBtn">🗑️ 管理回收站</button>
+      </div>
+    </div>
+  `;
+  $('#dataBackupBtn').onclick = () => doBackup($('#dataBackupBtn'));
+  $('#dataRestoreBtn').onclick = () => doRestore($('#dataRestoreFile'), $('#dataRestoreBtn'));
+  $('#dataLogBtn').onclick = () => showLog();
+  $('#dataTrashBtn').onclick = () => showTrash();
+
+  // 同步标签切换
+  $('#syncTabPull').onclick = () => switchSyncTab('pull');
+  $('#syncTabHost').onclick = () => switchSyncTab('host');
+  $('#syncProbeBtn').onclick = () => doSyncProbe();
+  $('#syncHostBtn').onclick = () => doSyncHostStart();
+  // 拉取方若上次留下未结束的任务，进来先恢复进度显示
+  refreshSyncProgress();
+}
+
+function switchSyncTab(which) {
+  const pull = $('#syncPanePull'), host = $('#syncPaneHost');
+  if (!pull || !host) return;
+  const isPull = which === 'pull';
+  pull.hidden = !isPull;
+  host.hidden = isPull;
+  $('#syncTabPull').classList.toggle('primary', isPull);
+  $('#syncTabHost').classList.toggle('primary', !isPull);
+  if (!isPull) refreshHostStatus();
+}
+
+// ---------- 通用进度组件：非瞬时操作都用它，锁界面 + 进度条 + 明细 ----------
+let _progressTimer = null;
+function showProgress(title, phase, percent, details) {
+  let box = $('#wbProgressMask');
+  if (!box) {
+    box = document.createElement('div');
+    box.id = 'wbProgressMask';
+    box.className = 'progress-mask';
+    document.body.appendChild(box);
+  }
+  const pct = Math.max(0, Math.min(100, Math.round(percent || 0)));
+  const list = (details || []).slice(-40).map(d => `<div>${esc(d)}</div>`).join('');
+  box.innerHTML = `
+    <div class="progress-card">
+      <div class="progress-title">${esc(title)}</div>
+      <div class="progress-phase">${esc(phase || '')}</div>
+      <div class="progress-track"><i style="width:${pct}%"></i></div>
+      <div class="progress-pct">${pct}%</div>
+      <div class="progress-detail">${list}</div>
+    </div>`;
+  box.classList.remove('hidden');
+}
+function hideProgress() {
+  const box = $('#wbProgressMask');
+  if (box) box.classList.add('hidden');
+  if (_progressTimer) { clearInterval(_progressTimer); _progressTimer = null; }
+}
+
+// 给非瞬时操作套一层「锁界面 + 进度 + 明细」：
+// 返回 {set(phase,percent,detail), done()}。set 可多次调用追加明细。
+// 详情区保留最近 40 条，并自动滚到底部。
+function beginOperation(title) {
+  const state = { phase: '准备中', percent: 0, details: [] };
+  const render = () => {
+    const pct = Math.max(0, Math.min(100, Math.round(state.percent)));
+    const list = state.details.slice(-40).map(d => `<div>${esc(d)}</div>`).join('');
+    let box = $('#wbProgressMask');
+    if (!box) {
+      box = document.createElement('div');
+      box.id = 'wbProgressMask';
+      box.className = 'progress-mask';
+      document.body.appendChild(box);
+    }
+    box.innerHTML = `
+      <div class="progress-card">
+        <div class="progress-title">${esc(title)}</div>
+        <div class="progress-phase">${esc(state.phase)}</div>
+        <div class="progress-track"><i style="width:${pct}%"></i></div>
+        <div class="progress-pct">${pct}%</div>
+        <div class="progress-detail">${list}</div>
+      </div>`;
+    box.classList.remove('hidden');
+    const det = box.querySelector('.progress-detail');
+    if (det) det.scrollTop = det.scrollHeight;
   };
+  render();
+  return {
+    set(phase, percent, detail) {
+      if (phase !== undefined) state.phase = phase;
+      if (percent !== undefined) state.percent = percent;
+      if (detail !== undefined && detail !== '') state.details.push(detail);
+      render();
+    },
+    done() { hideProgress(); },
+  };
+}
+
+// ---------- 同步：提供数据方 ----------
+async function doSyncHostStart() {
+  const btn = $('#syncHostBtn');
+  btn.disabled = true;
+  btn.textContent = '正在开启…';
+  try {
+    const r = await api('/api/sync/host', {});
+    if (!r.ok) { toast(r.error || '开启失败', true); return; }
+    const d = r.data;
+    const ipList = (d.ips || []).filter(x => /^\d+\.\d+\.\d+\.\d+$/.test(x));
+    const ipShow = ipList.length ? ipList.join(' / ') : (d.ips || []).join(' / ');
+    $('#syncHostInfo').innerHTML = `
+      <div class="alert info">
+        <div style="font-size:15px;font-weight:600">把下面三项告诉另一台电脑：</div>
+        <div class="sync-code-box">
+          <div><span>IP 地址</span><b>${esc(ipShow)}</b></div>
+          <div><span>端口</span><b>${d.port}</b></div>
+          <div><span>配对码</span><b class="sync-code">${esc(d.code)}</b></div>
+        </div>
+        <div class="muted" style="margin-top:8px">有效期 ${d.expires_in} 秒。另一台电脑连上后，这里会显示进度。</div>
+        <button class="btn sm danger" id="syncHostCancelBtn" style="margin-top:10px">关闭通道</button>
+      </div>`;
+    $('#syncHostCancelBtn').onclick = () => doSyncHostCancel();
+    pollHostStatus();
+  } catch (e) {
+    toast('开启失败：' + e.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '⬆️ 重新开启通道';
+  }
+}
+
+let _hostTimer = null;
+async function pollHostStatus() {
+  if (_hostTimer) clearInterval(_hostTimer);
+  const tick = async () => {
+    let r;
+    try { r = await api('/api/sync/host-status'); } catch (e) { return; }
+    const el = $('#syncHostStatusLine');
+    if (!r.ok || !r.data || !r.data.active) {
+      if (_hostTimer) { clearInterval(_hostTimer); _hostTimer = null; }
+      return;
+    }
+    const d = r.data;
+    let line = $('#syncHostStatusLine');
+    if (!line) {
+      line = document.createElement('div');
+      line.id = 'syncHostStatusLine';
+      line.className = 'muted';
+      line.style.marginTop = '8px';
+      const box = $('#syncHostInfo');
+      if (box) box.appendChild(line);
+    }
+    line.textContent = `状态：${d.status} · 剩余 ${d.expires_in} 秒`;
+  };
+  await tick();
+  _hostTimer = setInterval(tick, 1500);
+}
+
+async function doSyncHostCancel() {
+  try {
+    await api('/api/sync/host-cancel', {});
+    if (_hostTimer) { clearInterval(_hostTimer); _hostTimer = null; }
+    const box = $('#syncHostInfo');
+    if (box) box.innerHTML = '<div class="muted">通道已关闭。</div>';
+    toast('同步通道已关闭');
+  } catch (e) {
+    toast('关闭失败：' + e.message, true);
+  }
+}
+
+// ---------- 同步：拉取方 ----------
+let _syncDiff = null;
+const KIND_LABEL = {
+  remote_only: '仅对方有',
+  local_only: '仅本机有',
+  same: '两边一致',
+  conflict: '内容不同（冲突）',
+};
+
+async function doSyncProbe() {
+  const ip = ($('#syncIp').value || '').trim();
+  const port = parseInt(($('#syncPort').value || '').trim(), 10);
+  const code = ($('#syncCode').value || '').trim();
+  if (!ip || !port || !code) { toast('请填写对方的 IP、端口和配对码', true); return; }
+  const btn = $('#syncProbeBtn');
+  btn.disabled = true;
+  btn.textContent = '正在对比…';
+  const out = $('#syncDiff');
+  out.innerHTML = '<div class="muted">正在连接对方并对比清单…</div>';
+  try {
+    const r = await api('/api/sync/probe', { ip, port, code });
+    if (!r.ok) { out.innerHTML = ''; toast(r.error || '对比失败', true); return; }
+    const d = r.data;
+    _syncDiff = { ip, port, code, diff: d.diff || [] };
+    renderDiffList(d.diff || [], d.local_version, d.remote_version);
+  } catch (e) {
+    out.innerHTML = '';
+    toast('对比失败：' + e.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '🔍 重新对比清单';
+  }
+}
+
+function renderDiffList(diff, localVer, remoteVer) {
+  const out = $('#syncDiff');
+  const counts = { remote_only: 0, local_only: 0, same: 0, conflict: 0 };
+  diff.forEach(x => { if (counts[x.kind] !== undefined) counts[x.kind]++; });
+  const selected = diff.filter(x => x.selected).length;
+  const rows = diff.map((x, i) => {
+    const canPick = x.kind === 'remote_only' || x.kind === 'conflict';
+    const chk = canPick
+      ? `<input type="checkbox" class="sync-pick" data-i="${i}" ${x.selected ? 'checked' : ''}>`
+      : '<span class="muted">—</span>';
+    const kindCls = 'diff-' + x.kind;
+    return `<tr>
+      <td style="width:34px">${chk}</td>
+      <td><span class="diff-tag ${kindCls}">${KIND_LABEL[x.kind] || x.kind}</span></td>
+      <td class="diff-path">${esc(x.path)}</td>
+      <td style="text-align:right;white-space:nowrap">对方 ${fmtSize(x.size_remote)} / 本机 ${fmtSize(x.size_local)}</td>
+    </tr>`;
+  }).join('');
+  out.innerHTML = `
+    <div class="alert info" style="padding:8px 12px">
+      数据版本：本机 ${localVer} / 对方 ${remoteVer}。
+      <b>仅对方有 ${counts.remote_only}</b> · 仅本机有 ${counts.local_only} · 两边一致 ${counts.same} · 内容不同 ${counts.conflict}。
+      <div class="muted" style="margin-top:4px">默认选中「仅对方有」的；「内容不同」的需要你自己勾选，勾了就用对方覆盖本机的同名文件（本机旧文件会留底）。</div>
+    </div>
+    <div class="diff-wrap" style="max-height:340px;overflow:auto;border:1px solid var(--border);border-radius:var(--radius-sm)">
+      <table class="diff-table">
+        <thead><tr><th>选</th><th>状态</th><th>文件</th><th>大小</th></tr></thead>
+        <tbody>${rows || '<tr><td colspan="4" class="muted">没有差异</td></tr>'}</tbody>
+      </table>
+    </div>
+    <div class="card-row" style="margin-top:12px">
+      <button class="btn sm" id="syncPickAll">全选可同步项</button>
+      <button class="btn sm" id="syncPickNone">清空选择</button>
+      <div class="spacer"></div>
+      <button class="btn danger" id="syncPullBtn">✅ 确认同步（<span id="syncSelCount">${selected}</span> 项）</button>
+    </div>`;
+  const updateCount = () => {
+    const n = out.querySelectorAll('.sync-pick:checked').length;
+    const c = $('#syncSelCount'); if (c) c.textContent = n;
+  };
+  out.querySelectorAll('.sync-pick').forEach(cb => { cb.onchange = updateCount; });
+  $('#syncPickAll').onclick = () => {
+    out.querySelectorAll('.sync-pick').forEach(cb => { cb.checked = true; });
+    updateCount();
+  };
+  $('#syncPickNone').onclick = () => {
+    out.querySelectorAll('.sync-pick').forEach(cb => { cb.checked = false; });
+    updateCount();
+  };
+  $('#syncPullBtn').onclick = () => doSyncPull();
+}
+
+async function doSyncPull() {
+  if (!_syncDiff) return;
+  const picks = [];
+  $('#syncDiff').querySelectorAll('.sync-pick:checked').forEach(cb => {
+    const i = parseInt(cb.dataset.i, 10);
+    const item = _syncDiff.diff[i];
+    if (item) picks.push(item.path);
+  });
+  if (!picks.length) { toast('请先勾选要同步的文件', true); return; }
+  if (!confirm(`确认同步选中的 ${picks.length} 项？同步期间界面会锁定，本机原有文件会自动留底。`)) return;
+
+  showProgress('正在同步数据', '准备中', 0, []);
+  try {
+    const r = await api('/api/sync/pull', {
+      ip: _syncDiff.ip, port: _syncDiff.port, code: _syncDiff.code, paths: picks,
+    });
+    if (!r.ok) { hideProgress(); toast(r.error || '启动同步失败', true); return; }
+    // 后台合并已开始，轮询进度
+    _progressTitle = '正在同步数据';
+    _progressTimer = setInterval(pollSyncProgress, 500);
+    pollSyncProgress();
+  } catch (e) {
+    hideProgress();
+    toast('启动同步失败：' + e.message, true);
+  }
+}
+
+let _progressTitle = '正在同步数据';
+async function pollSyncProgress() {
+  let r;
+  try { r = await api('/api/sync/progress'); } catch (e) { return; }
+  if (!r.ok || !r.data || !r.data.active) { hideProgress(); return; }
+  const d = r.data;
+  showProgress(_progressTitle, d.phase, d.percent, d.details || []);
+  if (!d.running) {
+    hideProgress();
+    const res = d.result || {};
+    if (res.ok) {
+      toast(res.message || '同步完成');
+      // 同步改了数据，刷新项目列表与界面
+      try { await reloadProjects(); } catch (e) {}
+      render();
+    } else {
+      toast(res.error || '同步失败', true);
+    }
+  }
+}
+
+function refreshSyncProgress() {
+  // 进入页面时若后台仍在跑，接着显示进度
+  api('/api/sync/progress').then(r => {
+    if (r.ok && r.data && r.data.active && r.data.running) {
+      _progressTitle = '正在同步数据';
+      _progressTimer = setInterval(pollSyncProgress, 500);
+      pollSyncProgress();
+    }
+  }).catch(() => {});
+}
+
+function fmtSize(n) {
+  n = Number(n) || 0;
+  if (n < 1024) return n + ' B';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+  return (n / 1024 / 1024).toFixed(1) + ' MB';
 }
 
 async function renderBldConfig(bname, buildings, proj, target) {

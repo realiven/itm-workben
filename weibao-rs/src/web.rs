@@ -62,7 +62,7 @@ fn origin_allowed(req: &Request) -> bool {
     host == "127.0.0.1" || host == "localhost"
 }
 
-fn handle(mut req: Request, st: &AppState) {
+fn handle(mut req: Request, st: &Arc<AppState>) {
     let method = req.method().clone();
     let url = req.url().to_string();
     let path = url.split('?').next().unwrap_or("/").to_string();
@@ -160,6 +160,28 @@ fn handle(mut req: Request, st: &AppState) {
         } else {
             serve_restore(req, st);
         }
+        return;
+    }
+
+    // ---------- 局域网同步 ----------
+    // 同样要求登录：同步包里是全部客户数据。主界面只绑本机，同步用的是
+    // 独立临时端口 + 配对码，这里的接口只负责「开通道/发起/查状态/取消」，
+    // 都是本机页面调用，不会把数据接口暴露到局域网。
+    if path.starts_with("/api/sync/") {
+        let token = auth_token(&req);
+        if token
+            .as_deref()
+            .and_then(|t| st.sessions.user_of(t))
+            .is_none()
+        {
+            respond_json(
+                req,
+                401,
+                serde_json::json!({"ok": false, "error": "未登录或登录已过期", "need_login": true}),
+            );
+            return;
+        }
+        handle_sync(req, st);
         return;
     }
 
@@ -382,13 +404,12 @@ fn serve_tenant_photo(req: Request, st: &AppState, path: &str) {
     serve_file(req, &file_path, false);
 }
 
-/// 备份：把 data 目录打成 zip 下载（跳过 .thumbs 缓存）。
-/// 先写临时文件再流式返回，避免 300MB 数据全部进内存。
-fn serve_backup(req: Request, st: &AppState) {
+/// 把 data 目录打成 zip，返回临时文件路径。备份下载和局域网同步都复用它，
+/// 保证两条路打出来的包结构一致（恢复逻辑也只有一套）。
+pub(crate) fn build_backup_zip(st: &AppState) -> Result<std::path::PathBuf, String> {
     let data_dir = st.data_dir();
     if !data_dir.exists() {
-        let _ = req.respond(Response::from_string("no data").with_status_code(404));
-        return;
+        return Err("没有数据目录".into());
     }
     let stamp = super::api_now_stamp();
     let unique = std::time::SystemTime::now()
@@ -409,9 +430,22 @@ fn serve_backup(req: Request, st: &AppState) {
     })();
     if let Err(e) = write_result {
         let _ = std::fs::remove_file(&tmp);
-        let _ = req.respond(Response::from_string(e).with_status_code(500));
-        return;
+        return Err(e);
     }
+    Ok(tmp)
+}
+
+/// 备份：把 data 目录打成 zip 下载（跳过 .thumbs 缓存）。
+/// 先写临时文件再流式返回，避免 300MB 数据全部进内存。
+fn serve_backup(req: Request, st: &AppState) {
+    let tmp = match build_backup_zip(st) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = req.respond(Response::from_string(e).with_status_code(500));
+            return;
+        }
+    };
+    let stamp = super::api_now_stamp();
     let file = match std::fs::File::open(&tmp) {
         Ok(f) => f,
         Err(_) => {
@@ -526,6 +560,64 @@ fn serve_restore(mut req: Request, st: &AppState) {
             400,
             serde_json::json!({"ok": false, "error": e}),
         ),
+    }
+}
+
+/// 局域网同步接口（合并式）：对方开临时通道提供数据，本机对比清单后勾选合并。
+/// 这些接口只由本机页面调用；真正的局域网传输在 sync.rs 的独立临时端口上。
+fn handle_sync(mut req: Request, st: &Arc<AppState>) {
+    let path = req.url().split('?').next().unwrap_or("").to_string();
+    // 需要 JSON body 的接口：probe / pull。
+    let body = if path == "/api/sync/probe" || path == "/api/sync/pull" {
+        match read_body(&mut req) {
+            Ok(b) => b,
+            Err((code, msg)) => {
+                let _ = req.respond(Response::from_string(msg).with_status_code(code));
+                return;
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    let ip = v.get("ip").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let port = v.get("port").and_then(|x| x.as_u64()).unwrap_or(0) as u16;
+    let code = v.get("code").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    match path.as_str() {
+        // 提供数据方：开 / 查 / 关临时通道
+        "/api/sync/host" => match crate::sync::host(st) {
+            Ok(data) => respond_json(req, 200, serde_json::json!({"ok": true, "data": data})),
+            Err(e) => respond_json(req, 400, serde_json::json!({"ok": false, "error": e})),
+        },
+        "/api/sync/host-status" => respond_json(
+            req,
+            200,
+            serde_json::json!({"ok": true, "data": crate::sync::host_status()}),
+        ),
+        "/api/sync/host-cancel" => respond_json(req, 200, crate::sync::host_cancel()),
+        // 拉取方：对比清单 / 发起合并 / 查进度 / 清状态
+        "/api/sync/probe" => match crate::sync::probe(&ip, port, &code, &st.root) {
+            Ok(data) => respond_json(req, 200, serde_json::json!({"ok": true, "data": data})),
+            Err(e) => respond_json(req, 400, serde_json::json!({"ok": false, "error": e})),
+        },
+        "/api/sync/pull" => {
+            let paths: Vec<String> = v
+                .get("paths")
+                .and_then(|x| x.as_array())
+                .map(|a| a.iter().filter_map(|y| y.as_str().map(|s| s.to_string())).collect())
+                .unwrap_or_default();
+            match crate::sync::pull(&ip, port, &code, paths, st) {
+                Ok(data) => respond_json(req, 200, serde_json::json!({"ok": true, "data": data})),
+                Err(e) => respond_json(req, 400, serde_json::json!({"ok": false, "error": e})),
+            }
+        }
+        "/api/sync/progress" => respond_json(
+            req,
+            200,
+            serde_json::json!({"ok": true, "data": crate::sync::progress()}),
+        ),
+        "/api/sync/pull-cancel" => respond_json(req, 200, crate::sync::pull_cancel()),
+        _ => respond_json(req, 404, serde_json::json!({"ok": false, "error": "未知同步接口"})),
     }
 }
 

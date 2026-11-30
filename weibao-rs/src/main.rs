@@ -19,6 +19,7 @@ mod instance;
 mod pdf;
 mod schema;
 mod store;
+mod sync;
 mod tenant_docgen;
 mod updater;
 #[cfg(windows)]

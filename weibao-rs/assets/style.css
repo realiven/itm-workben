@@ -782,3 +782,52 @@ hr.sep { border: none; border-top: 1px solid var(--border); margin: 16px 0; }
   display: flex; align-items: center; justify-content: center;
 }
 .server-gone-inner { background: #fff; padding: 26px 30px; border-radius: 12px; text-align: center; font-size: 14px; }
+/* ---------------- 局域网同步 ---------------- */
+.sync-tabs { display: flex; gap: 8px; }
+.sync-code-box {
+  display: flex; flex-wrap: wrap; gap: 10px 22px; margin-top: 10px;
+  padding: 12px 14px; background: var(--surface-2, #f8fafc);
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+}
+.sync-code-box > div { display: flex; flex-direction: column; gap: 2px; }
+.sync-code-box span { font-size: 12px; color: var(--text-2); }
+.sync-code-box b { font-size: 15px; font-family: ui-monospace, Menlo, Consolas, monospace; }
+.sync-code-box .sync-code { font-size: 22px; letter-spacing: 4px; color: #0f766e; }
+.diff-tag { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; white-space: nowrap; }
+.diff-remote_only { background: #dcfce7; color: #166534; }
+.diff-local_only  { background: #e2e8f0; color: #475569; }
+.diff-same        { background: #f1f5f9; color: #94a3b8; }
+.diff-conflict    { background: #fee2e2; color: #991b1b; }
+.diff-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.diff-table th, .diff-table td { padding: 7px 10px; border-bottom: 1px solid var(--border); text-align: left; }
+.diff-table th { position: sticky; top: 0; background: var(--surface-2, #f8fafc); z-index: 1; font-weight: 600; }
+.diff-path { word-break: break-all; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; }
+
+/* ---------------- 通用进度遮罩：非瞬时操作锁界面 + 进度 + 明细 ---------------- */
+.progress-mask {
+  position: fixed; inset: 0; z-index: 980; background: rgba(15, 23, 42, .6);
+  display: flex; align-items: center; justify-content: center;
+}
+.progress-mask.hidden { display: none; }
+.progress-card {
+  width: min(560px, 92vw); max-height: 80vh; overflow: hidden;
+  display: flex; flex-direction: column;
+  background: #fff; padding: 24px 26px; border-radius: 14px;
+  box-shadow: 0 24px 60px rgba(0,0,0,.35);
+}
+.progress-title { font-size: 18px; font-weight: 700; }
+.progress-phase { margin-top: 6px; font-size: 13px; color: var(--text-2); }
+.progress-track {
+  margin-top: 16px; height: 10px; background: #e2e8f0; border-radius: 999px; overflow: hidden;
+}
+.progress-track i {
+  display: block; height: 100%; background: linear-gradient(90deg, #0f766e, #14b8a6);
+  transition: width .3s ease;
+}
+.progress-pct { margin-top: 8px; font-size: 13px; font-weight: 700; color: #0f766e; text-align: right; }
+.progress-detail {
+  margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border);
+  font-size: 12px; color: var(--text-2); line-height: 1.7;
+  overflow-y: auto; flex: 1; min-height: 0;
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+}

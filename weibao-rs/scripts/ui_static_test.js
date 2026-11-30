@@ -55,18 +55,24 @@ check('sidebar uses logo.png', (indexHtml.match(/logo\.png/g) || []).length >= 2
   { count: (indexHtml.match(/logo\.png/g) || []).length });
 
 // 5) 备份按钮必须带会话头（否则 401）
-const backupIdx = appJs.indexOf("$('#backupBtn')");
+// 逻辑已抽成共用函数 doBackup，供基础信息页与独立的「备份与恢复」页复用。
+const backupIdx = appJs.indexOf('async function doBackup(');
 const backupBody = appJs.slice(backupIdx, backupIdx + 1800);
 check('backup uses fetch with X-Session', /fetch\('\/api\/backup'/.test(backupBody) &&
   /X-Session/.test(backupBody));
 check('backup no longer uses a.href navigation', !/a\.href\s*=\s*'\/api\/backup'/.test(backupBody));
 
 // 5.1) 恢复按钮必须同样带会话头（曾漏带，导致"恢复备份"在界面上必定 401）
-const restoreIdx = appJs.indexOf("$('#restoreBtn')");
+const restoreIdx = appJs.indexOf('async function doRestore(');
 const restoreBody = appJs.slice(restoreIdx, restoreIdx + 1600);
 check('restore uses fetch with X-Session', /fetch\('\/api\/restore'/.test(restoreBody) &&
   /X-Session/.test(restoreBody));
 check('restore handles 401 by returning to login', /status === 401[\s\S]{0,80}showLogin/.test(restoreBody));
+
+// 5.2) 独立的「备份与恢复」入口：没建项目时也能恢复备份
+check('sidebar has standalone data page entry', /data-page="data"/.test(indexHtml) && /备份与恢复/.test(indexHtml));
+check('renderDataPage exists and routes to restore', /function renderDataPage\(/.test(appJs) &&
+  /S\.page === 'data'/.test(appJs) && /doRestore\(\$\('#dataRestoreFile'\)/.test(appJs));
 
 // 6) 改密功能齐全
 check('password change endpoint wired', /\/api\/auth\/password/.test(appJs));
@@ -89,6 +95,23 @@ check('explicit logout clears remember preference', /logout[\s\S]{0,260}setRemem
 // 9) 规则库与后端一致性（后端单测也有，这里做双保险）
 const libMatch = appJs.match(/TENANT_PROBLEM_LIBRARY\s*=\s*\[/);
 check('TENANT_PROBLEM_LIBRARY defined', !!libMatch);
+
+// 10) 局域网合并式同步：对比清单 -> 勾选 -> 合并 -> 进度/明细
+check('sync probe endpoint wired', /\/api\/sync\/probe/.test(appJs));
+check('sync pull endpoint wired', /\/api\/sync\/pull/.test(appJs));
+check('sync host endpoint wired', /\/api\/sync\/host/.test(appJs) && /data-page="data"/.test(indexHtml));
+check('sync shows four diff kinds', /remote_only/.test(appJs) && /local_only/.test(appJs) && /conflict/.test(appJs));
+check('sync pulls only selected paths', /\.sync-pick:checked/.test(appJs) && /picks\.push/.test(appJs));
+check('sync polls progress with detail', /\/api\/sync\/progress/.test(appJs) && /d\.details/.test(appJs));
+
+// 11) 通用进度组件：非瞬时操作都锁界面 + 进度 + 明细
+check('beginOperation progress helper exists', /function beginOperation\(/.test(appJs));
+check('progress mask uses lock style', /\.progress-mask/.test(styleCss) && /position:\s*fixed/.test(styleCss));
+check('export wrapped with progress', /beginOperation\('正在导出 Word/.test(appJs));
+check('tenant export wrapped with progress', /beginOperation\('正在导出承租单位/.test(appJs));
+check('pdf convert wrapped with progress', /beginOperation\('正在转换成 PDF/.test(appJs));
+check('backup wrapped with progress', /beginOperation\('正在生成备份/.test(appJs));
+check('restore wrapped with progress', /beginOperation\('正在恢复备份/.test(appJs));
 
 console.log(`\n${'='.repeat(46)}`);
 console.log(`TOTAL PASS ${pass}  FAIL ${fail}`);
