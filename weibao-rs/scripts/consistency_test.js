@@ -125,13 +125,19 @@ const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwA
 
   // ---------- 6. 异常类型库 ----------
   const at1 = await call('/api/anomaly-types');
-  check('类型库：内置库可读且按系统分类', at1.json.ok && at1.json.data['消火栓系统']?.length > 3 && at1.json.data['其他']?.length > 0, Object.keys(at1.json.data || {}));
+  const at1sum = (sys) => Object.values(at1.json.data?.[sys] || {}).flat().length;
+  check('类型库：内置库可读且按系统、设备分组', at1.json.ok && at1sum('消火栓系统') > 3 && at1sum('其他') > 0,
+    { keys: Object.keys(at1.json.data || {}), 消火栓系统: at1.json.data?.['消火栓系统'] });
   const at2 = await call('/api/anomaly-types/save', { data: { 消火栓系统: ['栓口水压不足', ' 栓口水压不足 ', '', '自定义新类型'], 其他: [] } });
-  check('类型库：保存时清洗（去空/去重/去空格）', at2.json.ok && JSON.stringify(at2.json.data['消火栓系统']) === JSON.stringify(['栓口水压不足', '自定义新类型']), at2.json.data);
+  // 旧的平铺格式自动落到该系统的「*」通用分组，老数据不会丢
+  check('类型库：旧平铺格式保存时清洗（去空/去重/去空格）',
+    at2.json.ok && JSON.stringify(at2.json.data['消火栓系统']) === JSON.stringify({ '*': ['栓口水压不足', '自定义新类型'] }), at2.json.data);
   const at3 = await call('/api/anomaly-types');
-  check('类型库：保存后读取一致', JSON.stringify(at3.json.data['消火栓系统']) === JSON.stringify(['栓口水压不足', '自定义新类型']), at3.json.data);
+  check('类型库：保存后读取一致',
+    JSON.stringify(at3.json.data['消火栓系统']) === JSON.stringify({ '*': ['栓口水压不足', '自定义新类型'] }), at3.json.data);
   const at4 = await call('/api/anomaly-types/reset', {});
-  check('类型库：恢复内置库', at4.json.ok && at4.json.data['消火栓系统']?.length > 3, at4.json.data?.['消火栓系统']);
+  check('类型库：恢复内置库',
+    at4.json.ok && Object.values(at4.json.data['消火栓系统'] || {}).flat().length > 3, at4.json.data?.['消火栓系统']);
 
   // ---------- 7. 新格式异常条目：类型 + 补充描述，导出照常 ----------
   await call('/api/project/create', { name: PROJ });
