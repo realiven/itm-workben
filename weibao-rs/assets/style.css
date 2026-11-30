@@ -407,6 +407,8 @@ hr.sep { border: none; border-top: 1px solid var(--border); margin: 16px 0; }
   box-shadow: 0 10px 30px rgba(17, 24, 39, .28); max-width: 80vw;
 }
 .toast.err { background: #b91c1c; }
+/* 更新条也在底部显示时，toast 上移一层，避免两条提示重合互相遮挡 */
+.toast.above-update { bottom: 118px; }
 .hidden { display: none !important; }
 
 /* ---------------- 弹窗 ---------------- */

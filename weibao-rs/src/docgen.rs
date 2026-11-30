@@ -14,7 +14,8 @@
 //!   - 汇总/明细：每栋/每户一张独立卡片（六列主表，标题 2+2+2 跨列）
 //!   - 总览表：全楼状态
 //!   - 明细卡片：标题条（三段居中）+ 系统状态逐行 + 异常/处理
-//!   - 影像：每页 3 个楼栋标题 + 4 行照片（4 张/行，3:4）
+//!   - 明细：每栋卡片后直接跟该楼现场照片（4 张/行，3:4）
+//!   - 仅导出照片（API 自定义 sections）时：每页 3 个楼栋标题 + 4 行照片
 
 use crate::store::{AppState, ApiResult};
 use serde_json::{json, Value};
@@ -179,17 +180,30 @@ pub fn export_word(
         build_overview(&mut doc, &buildings, &order);
     }
 
-    // 明细
-    if secs.iter().any(|s| s == "detail") {
-        page_break(&mut doc);
-        build_detail(&mut doc, &buildings);
-    }
-
-    // 影像
-    if secs.iter().any(|s| s == "photos") {
+    // 明细（含照片时，每栋楼照片直接跟在明细卡片后，与承租单位报告一致）
+    let with_detail = secs.iter().any(|s| s == "detail");
+    let with_photos = secs.iter().any(|s| s == "photos");
+    if with_photos {
         // 关键性能步骤：先并行生成缺失的 3:4 缩略图缓存
         // （266 张原图串行解码要 3 分钟；8 线程并行 + 写缓存后，第二次导出 <2 秒）
         prepare_thumbnails(st, project, month, &buildings);
+    }
+    if with_detail {
+        page_break(&mut doc);
+        build_detail(
+            &mut doc,
+            &buildings,
+            with_photos,
+            st,
+            project,
+            month,
+            &mut media,
+        );
+    }
+
+    // 仅导出照片（API 自定义 sections）时，保留独立的影像章节与精确分页。
+    // 常规「全套 / 仅明细」都已把照片并进各楼栋明细，不再重复这一节。
+    if with_photos && !with_detail {
         page_break(&mut doc);
         build_photos(&mut doc, &buildings, st, project, month, &mut media);
     }
@@ -652,6 +666,7 @@ fn build_cover(doc: &mut DocBuilder, proj: &Value, month_label: &str, st: &AppSt
     let pname = proj.get("项目名称").and_then(|v| v.as_str()).unwrap_or("");
     let comp = proj.get("维保单位").and_then(|v| v.as_str()).unwrap_or("");
     let staff = proj.get("维保人员").and_then(|v| v.as_str()).unwrap_or("");
+    // 数据键沿用旧名「技术负责人」，界面与报告统一显示为「项目负责人」
     let leader = proj.get("技术负责人").and_then(|v| v.as_str()).unwrap_or("");
     cover_shell(
         doc,
@@ -662,7 +677,7 @@ fn build_cover(doc: &mut DocBuilder, proj: &Value, month_label: &str, st: &AppSt
             ("项目名称", pname),
             ("维保单位", comp),
             ("维保人员", staff),
-            ("技术负责人", leader),
+            ("项目负责人", leader),
         ],
     );
 }
@@ -709,12 +724,12 @@ fn build_summary(doc: &mut DocBuilder, buildings: &[(String, Value)], proj: &Val
     section_title(doc, "实测记录异常汇总");
     let intro = if total_abn > 0 {
         format!(
-            "{month_label}{pname}消防维保实测中，共发现异常问题{total_abn}项，涉及{}个部位，主要涉及{top_str}；各楼栋实测详情见“实测记录明细”，现场照片见“现场影像资料”。",
+            "{month_label}{pname}消防维保实测中，共发现异常问题{total_abn}项，涉及{}个部位，主要涉及{top_str}；各楼栋实测详情及现场照片见“实测记录明细”。",
             locs.len()
         )
     } else if abn_sys > 0 {
         format!(
-            "{month_label}{pname}消防维保实测中，有{abn_sys}个系统标记为部分异常，未填写具体异常描述；各楼栋实测详情见“实测记录明细”，现场照片见“现场影像资料”。"
+            "{month_label}{pname}消防维保实测中，有{abn_sys}个系统标记为部分异常，未填写具体异常描述；各楼栋实测详情及现场照片见“实测记录明细”。"
         )
     } else {
         format!("{month_label}{pname}消防维保实测中，各项消防设施运行正常，未发现异常问题。")
@@ -1197,10 +1212,22 @@ fn detail_status_runs(name: &str, ok: bool) -> String {
 ///
 /// 系统状态改为单列逐行显示，异常明细另起一段；避免原来两列状态
 /// 与通栏异常混排后阅读顺序混乱，也避免处理情况的红色竖线破坏统一版式。
-fn build_detail(doc: &mut DocBuilder, buildings: &[(String, Value)]) {
+///
+/// 常规导出（含照片）时，该楼现场照片表直接跟在明细卡片之后，
+/// 与承租单位报告「每户检查内容 + 照片」的顺序一致；不再集中放到报告末尾。
+fn build_detail(
+    doc: &mut DocBuilder,
+    buildings: &[(String, Value)],
+    include_photos: bool,
+    st: &AppState,
+    project: &str,
+    month: &str,
+    media: &mut Vec<(String, PathBuf)>,
+) {
     section_title(doc, "实测记录明细");
-    for (bi, (bname, rec)) in buildings.iter().enumerate() {
-        if bi > 0 {
+    let mut need_gap = false;
+    for (bname, rec) in buildings {
+        if need_gap {
             card_gap(doc);
         }
         let (date, date_note) = record_date_parts(rec);
@@ -1253,7 +1280,103 @@ fn build_detail(doc: &mut DocBuilder, buildings: &[(String, Value)]) {
         };
         let sections = detail_sections(&statuses, &anomalies, &handle);
         card_block(doc, &header, &sections);
+
+        if include_photos && !st.list_photos(project, month, bname).is_empty() {
+            // 卡片与照片表、照片表与下一栋卡片之间都用 6pt 空段隔开，
+            // 和承租单位报告「每户表格之间空一段」的视觉节奏一致；
+            // 空段同时防止 Word 把相邻的两张表合并成一张。
+            photo_gap(doc);
+            building_photo_table(doc, bname, st, project, month, media);
+            photo_gap(doc);
+            need_gap = false;
+        } else {
+            need_gap = true;
+        }
     }
+    // 文档末尾留一个最小空段，避免 Word 自动补占位段导致页脚错位
+    card_gap(doc);
+}
+
+/// 明细与照片表之间的留白（6pt，和承租单位报告的表间空段一致）。
+fn photo_gap(doc: &mut DocBuilder) {
+    para(doc, "", 6, false, "", FONT, "", 0, 0);
+}
+
+/// 单栋楼的现场照片表：紧跟在「实测记录明细」该楼卡片之后。
+///
+/// 和承租单位报告一样，标题行设为可重复表头（跨页续页仍能看到楼栋名和张数），
+/// 每行 4 张、3:4 无图注；照片较多时表格自然跨页，不再强拆成独立的影像页。
+fn building_photo_table(
+    doc: &mut DocBuilder,
+    bname: &str,
+    st: &AppState,
+    project: &str,
+    month: &str,
+    media: &mut Vec<(String, PathBuf)>,
+) {
+    let photos = st.list_photos(project, month, bname);
+    if photos.is_empty() {
+        return;
+    }
+    const PER_ROW: usize = 4;
+    let cell_w = TABLE_W / PER_ROW as u32;
+    let widths = [cell_w; PER_ROW];
+
+    table_start(doc, &widths, true);
+    row_start(doc, 420, true);
+    let title = format!("{} · 现场照片（共 {} 张）", bname, photos.len());
+    doc.body.push_str(&format!(
+        r#"<w:tc><w:tcPr><w:tcW w:w="{tw}" w:type="dxa"/><w:gridSpan w:val="{n}"/><w:shd w:val="clear" w:color="auto" w:fill="{bg}"/><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:keepNext/><w:spacing w:before="40" w:after="40"/><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="{f}" w:eastAsia="{f}" w:hAnsi="{f}"/><w:b/><w:sz w:val="21"/><w:szCs w:val="21"/></w:rPr><w:t xml:space="preserve">{title}</w:t></w:r></w:p></w:tc>"#,
+        tw = TABLE_W,
+        n = PER_ROW,
+        bg = HEAD_BG,
+        f = FONT,
+        title = esc(&title)
+    ));
+    row_end(doc);
+
+    for row_photos in photos.chunks(PER_ROW) {
+        row_start(doc, 3180, false);
+        for i in 0..PER_ROW {
+            if let Some(fname) = row_photos.get(i) {
+                let src = st.photo_abs_path(project, month, bname, fname);
+                if src.exists() {
+                    if let Some(thumb) = embed_image_path(&src) {
+                        photo_cell(doc, media, &thumb, cell_w, "image");
+                        continue;
+                    }
+                }
+            }
+            // 空格：保持四列网格，最后一行不拉宽图片
+            doc.body.push_str(&format!(
+                "<w:tc><w:tcPr><w:tcW w:w=\"{cell_w}\" w:type=\"dxa\"/></w:tcPr><w:p/></w:tc>"
+            ));
+        }
+        row_end(doc);
+    }
+    table_end(doc);
+}
+
+/// 一个照片单元格（登记媒体、嵌入 3:4 图片，居中无图注）。
+fn photo_cell(
+    doc: &mut DocBuilder,
+    media: &mut Vec<(String, PathBuf)>,
+    thumb: &std::path::Path,
+    cell_w: u32,
+    prefix: &str,
+) {
+    let rid = media.len() + 1;
+    let media_name = format!("{prefix}{rid}.jpeg");
+    media.push((media_name.clone(), thumb.to_path_buf()));
+    const IMG_H: u32 = 1920000;
+    doc.body.push_str(&format!(
+        r#"<w:tc><w:tcPr><w:tcW w:w="{cell_w}" w:type="dxa"/><w:tcMar><w:top w:w="0" w:type="dxa"/><w:left w:w="28" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/><w:right w:w="28" w:type="dxa"/></w:tcMar><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:spacing w:before="71" w:after="71"/><w:jc w:val="center"/></w:pPr><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{iw}" cy="{ih}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="{rid}" name="Picture {rid}"/><wp:cNvGraphicFramePr><a:graphicFrameLocks xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="{rid}" name="{media_name}"/><pic:cNvPicPr><a:picLocks noChangeAspect="1"/></pic:cNvPicPr></pic:nvPicPr><pic:blipFill><a:blip r:embed="rIdPic{rid}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{iw}" cy="{ih}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p></w:tc>"#,
+        cell_w = cell_w,
+        rid = rid,
+        iw = IMG_W,
+        ih = IMG_H,
+        media_name = media_name
+    ));
 }
 
 /// 明细卡片正文各节：检查情况、异常明细、处理情况。
@@ -1559,19 +1682,7 @@ fn build_photos(
                         let src = st.photo_abs_path(project, month, &it.b, fname);
                         if src.exists() {
                             if let Some(thumb) = embed_image_path(&src) {
-                                let rid = media.len() + 1;
-                                let media_name = format!("image{rid}.jpeg");
-                                media.push((media_name.clone(), thumb));
-                                // 图片尺寸：4.0cm × 5.33cm（EMU，1cm=360000）；去掉图注后行距更宽松
-                                const IMG_H: u32 = 1920000;
-                                doc.body.push_str(&format!(
-                                    r#"<w:tc><w:tcPr><w:tcW w:w="{cell_w}" w:type="dxa"/><w:tcMar><w:top w:w="0" w:type="dxa"/><w:left w:w="28" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/><w:right w:w="28" w:type="dxa"/></w:tcMar><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:spacing w:before="71" w:after="71"/><w:jc w:val="center"/></w:pPr><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{iw}" cy="{ih}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="{rid}" name="Picture {rid}"/><wp:cNvGraphicFramePr><a:graphicFrameLocks xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="{rid}" name="{media_name}"/><pic:cNvPicPr><a:picLocks noChangeAspect="1"/></pic:cNvPicPr></pic:nvPicPr><pic:blipFill><a:blip r:embed="rIdPic{rid}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{iw}" cy="{ih}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p></w:tc>"#,
-                                    cell_w = cell_w,
-                                    rid = rid,
-                                    iw = IMG_W,
-                                    ih = IMG_H,
-                                    media_name = media_name
-                                ));
+                                photo_cell(doc, media, &thumb, cell_w, "image");
                                 continue;
                             }
                         }

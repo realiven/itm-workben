@@ -655,8 +655,11 @@ document.addEventListener('paste', async (e) => {
 
 function toast(msg, isErr) {
   const t = $('#toast');
+  const bar = $('#updateBar');
+  // 更新条也固定在页面底部；它显示时把 toast 上移一层，避免两者叠在一起。
+  const above = bar && !bar.classList.contains('hidden');
   t.textContent = msg;
-  t.className = 'toast' + (isErr ? ' err' : '');
+  t.className = 'toast' + (isErr ? ' err' : '') + (above ? ' above-update' : '');
   clearTimeout(t._timer);
   t._timer = setTimeout(() => t.classList.add('hidden'), 3200);
 }
@@ -3034,7 +3037,7 @@ async function renderBaseinfo(main) {
         <div><label class="field">项目名称</label><input type="text" id="pName" value="${esc(proj['项目名称'] || '')}" maxlength="80"></div>
         <div><label class="field">维保单位</label><input type="text" id="pComp" value="${esc(proj['维保单位'] || '')}"></div>
         <div><label class="field">维保人员</label><input type="text" id="pStaff" value="${esc(proj['维保人员'] || '')}"></div>
-        <div><label class="field">技术负责人</label><input type="text" id="pLeader" value="${esc(proj['技术负责人'] || '')}"></div>
+        <div><label class="field">项目负责人</label><input type="text" id="pLeader" value="${esc(proj['技术负责人'] || '')}"></div>
       </div>
       <div class="toolbar">
         <button class="btn primary" id="saveCover">💾 保存封面信息</button>
@@ -4520,7 +4523,10 @@ async function checkUpdate(manual) {
   const bar = $('#updateBar');
   let ticker = null;
   // 手动检查时立刻给出反馈：顶部出现“正在检查更新…”和一条走动的进度条。
+  // 先收起可能还在显示的 toast，避免和更新条叠在页面底部互相遮挡。
   if (manual && bar) {
+    const t = $('#toast');
+    if (t) { clearTimeout(t._timer); t.classList.add('hidden'); }
     bar.classList.remove('hidden');
     bar.innerHTML = '<span>正在检查更新…</span><span class="update-progress"><i id="chkFill" style="width:6%"></i></span>';
     ticker = setInterval(() => {
@@ -4544,11 +4550,12 @@ async function checkUpdate(manual) {
       if (manual) toast('当前为本地版本 v' + cur + '，尚未接入自动更新');
       return;
     }
-    // 查不到线上版本（网络不通/被限流）时，明确说“检查失败”，不能报“已是最新”
+    // 查不到线上版本（网络不通/被限流）时，明确说“检查失败”，不能报“已是最新”。
+    // 手动检查用 toast 提示即可；只有后台自动检查才需要顶部更新条，二者不能同时出现。
     if (v.data.update_reachable === false) {
-      if (manual) toast('检查更新失败：无法获取线上版本（网络不通或被 GitHub 限流），请稍后再试', true);
-      const bar = $('#updateBar');
-      if (bar && !document.getElementById('chkFill')) {
+      if (manual) {
+        toast('检查更新失败：无法获取线上版本（网络不通或被 GitHub 限流），请稍后再试', true);
+      } else if (bar) {
         bar.classList.remove('hidden');
         bar.innerHTML = '⚠️ 检查更新失败：暂时无法获取线上版本，请稍后再试'
           + '<button class="btn sm" style="margin-left:10px" onclick="document.getElementById(\'updateBar\').classList.add(\'hidden\')">知道了</button>';
@@ -4556,7 +4563,8 @@ async function checkUpdate(manual) {
       return;
     }
     if (latest && latest !== cur) {
-      if (manual) toast(`发现新版本 v${latest}，当前 v${cur}`);
+      // 更新提示只保留更新条这一处（版本信息 + 立即更新按钮），
+      // 不再额外弹 toast——两者都在页面底部居中，会重合互相遮挡。
       if (bar) {
         bar.classList.remove('hidden');
         bar.innerHTML = `🎉 发现新版本 v${esc(latest)}（当前 v${esc(cur)}）
