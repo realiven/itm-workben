@@ -37,7 +37,8 @@
 itm-workben-portable-版本号.zip
 ```
 
-带 `portable` 的就是便携包（单独一个 `itm-workben.exe` 是程序本体，一般不用手动下载）。
+带 `portable` 的就是便携包。Releases 里**只提供这一个整包**，不单独放 exe——
+因为单独一个 exe 很容易被误下载、放到别处运行，结果在新位置新建一套空数据。
 
 ### 2. 解压到固定位置
 
@@ -67,8 +68,9 @@ D:\itm-workben\
 
 ### 4. 更新
 
-- **自动更新**：左侧边栏底部「检查更新」→ 有新版会弹提示 → 点「立即更新」，程序下载替换并重启。
-- **手动更新**：下载新版便携包 → 解压 → **覆盖到原目录**（同名 `itm-workben.exe` 覆盖即可）。
+- **自动更新**：左侧边栏底部「检查更新」→ 有新版会弹提示 → 点「立即更新」。
+  程序会自动下载整包、解压，**只替换程序与说明文档，不会动 `data` 数据**，随后自动重启。
+- **手动更新**：下载新版便携包 → 解压 → **覆盖到原目录**。
   **不要删 `data` 目录**，那是全部数据。更新后第一次运行会自动重建快捷方式。
 
 ### 5. 以后怎么打开
@@ -447,11 +449,11 @@ cargo build --release
   ```
 - 发布：`.github/workflows/release.yml` 校验 `Cargo.toml` 版本与 tag 一致 → 单测 → 构建 → 附 SHA256 → 发 Release。
   ```powershell
-  git tag v1.0.2      # 必须与 weibao-rs/Cargo.toml 的 version 相同
-  git push origin v1.0.2
+  git tag v1.0.3      # 必须与 weibao-rs/Cargo.toml 的 version 相同
+  git push origin v1.0.3
   ```
   CI 会把仓库地址编译进程序（`ITM_UPDATE_REPO`），因此 **Releases 版本**的「检查更新」开箱可用。
 
 ---
 
-*本文档随程序版本更新，当前对应 v1.0.2。*
+*本文档随程序版本更新，当前对应 v1.0.3。*

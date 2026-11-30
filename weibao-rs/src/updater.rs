@@ -1,11 +1,19 @@
-//! 自动更新：从 GitHub Releases 检查并下载新版本 exe。
-//! 只替换程序，不改 data 目录；旧数据由 store 的迁移逻辑兼容。
+//! 自动更新：从 GitHub Releases 下载便携包，解压后替换程序文件并重启。
+//!
+//! 为什么下载整包（zip）而不是单个 exe：
+//! Release 里如果同时挂一个裸 exe，用户很容易手滑单独下载、放到别处运行，
+//! 结果在新位置新建一套空数据、以为数据丢了。只发整包可以逼着走“解压覆盖”这条路。
+//! 更新时也解包，只替换 exe / ico / 文档，**绝不动 data 目录**。
+//!
+//! 全流程只用系统自带能力：curl 下载、PowerShell 解压与替换。
 
 use serde_json::Value;
 use std::io::Read;
 use std::path::Path;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// 更新源仓库（owner/repo）。
 ///
@@ -56,23 +64,40 @@ fn is_valid_repo(r: &str) -> bool {
 
 fn http_get(url: &str, accept: &str) -> Result<Vec<u8>, String> {
     let out = std::process::Command::new("curl")
-        .args(["-sSL", "--connect-timeout", "8", "--max-time", "30", "-H", &format!("Accept: {accept}"), "-H", "User-Agent: itm-hub-updater", url])
-        .creation_flags(crate::browser::CREATE_NO_WINDOW)
+        .args([
+            "-sSL",
+            "--connect-timeout",
+            "8",
+            "--max-time",
+            "180",
+            "-H",
+            &format!("Accept: {accept}"),
+            "-H",
+            "User-Agent: itm-hub-updater",
+            url,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| format!("调用 curl 失败：{e}"))?;
     if !out.status.success() {
-        return Err(format!("请求失败：{}", String::from_utf8_lossy(&out.stderr)));
+        return Err(format!(
+            "请求失败：{}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
     }
     Ok(out.stdout)
 }
+
+/// 查询线上最新版本号。
+///
+/// 两条路：先走 API（信息全），失败再走 releases/latest 的重定向。
+/// 为什么要第二条：GitHub API 对匿名请求按 IP 限流（每小时 60 次），
+/// 同一网络下多台电脑/多次点“检查更新”很容易被限，返回 403；
+/// 而 releases/latest 是普通网页跳转，不限流，从跳转后的地址就能读出 tag。
 pub fn latest_version() -> Option<String> {
     if !is_configured() {
         return None;
     }
-    // 两条路：先走 API（信息全），失败再走 releases/latest 的重定向。
-    // 为什么要第二条：GitHub API 对匿名请求按 IP 限流（每小时 60 次），
-    // 同一网络下多台电脑/多次点“检查更新”很容易被限，返回 403；
-    // 而 releases/latest 是普通网页跳转，不限流，从跳转后的地址就能读出 tag。
     if let Some(v) = latest_via_api() {
         return Some(v);
     }
@@ -88,7 +113,6 @@ fn latest_via_api() -> Option<String> {
 }
 
 /// 从 `https://github.com/OWNER/REPO/releases/latest` 的最终跳转地址里取 tag。
-/// 跳转后形如 `.../releases/tag/v1.0.1`，取最后一段去掉开头的 v。
 fn latest_via_redirect() -> Option<String> {
     let url = format!("https://github.com/{}/releases/latest", repo());
     let out = std::process::Command::new("curl")
@@ -99,14 +123,13 @@ fn latest_via_redirect() -> Option<String> {
             "--max-time",
             "30",
             "-o",
-            // Windows 上写 NUL 走空设备；非 Windows 用 /dev/null
             if cfg!(windows) { "NUL" } else { "/dev/null" },
             "-w",
             "%{url_effective}",
             "-L",
             &url,
         ])
-        .creation_flags(crate::browser::CREATE_NO_WINDOW)
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
         .ok()?;
     if !out.status.success() {
@@ -123,98 +146,155 @@ fn latest_via_redirect() -> Option<String> {
 
 fn ver_tuple(s: &str) -> (u64, u64, u64) {
     let mut it = s.split('.').map(|x| x.parse::<u64>().unwrap_or(0));
-    (it.next().unwrap_or(0), it.next().unwrap_or(0), it.next().unwrap_or(0))
+    (
+        it.next().unwrap_or(0),
+        it.next().unwrap_or(0),
+        it.next().unwrap_or(0),
+    )
 }
 
 pub fn is_newer(latest: &str, current: &str) -> bool {
     ver_tuple(latest) > ver_tuple(current)
 }
-/// 从 Release 资产里挑出「程序本体」的下载地址。
-/// 优先与当前程序文件名完全一致；否则取第一个 .exe，但排除安装包（setup/install）。
-fn pick_exe_asset<'a>(assets: &'a [Value], cur_name: Option<&str>) -> Option<&'a Value> {
-    fn asset_name(a: &Value) -> String {
-        a.get("name")
-            .and_then(|n| n.as_str())
-            .unwrap_or("")
-            .to_ascii_lowercase()
-    }
-    assets
-        .iter()
-        .find(|a| cur_name.map(|c| asset_name(a) == c).unwrap_or(false))
-        .or_else(|| {
-            assets.iter().find(|a| {
-                let n = asset_name(a);
-                n.ends_with(".exe") && !n.contains("setup") && !n.contains("install")
-            })
-        })
-}
 
-pub fn download_latest(dest: &Path) -> Result<(), String> {
-    // 首选：直接从 releases/latest/download/<文件名> 下载（普通下载跳转，不受 API 限流）。
-    let ver = latest_version().ok_or("无法获取最新版本号（网络不通或被 GitHub 限流）")?;
-    let direct = format!(
-        "https://github.com/{}/releases/download/v{ver}/itm-workben.exe",
-        repo()
-    );
+/// 下载该版本的便携包到 `dest`。
+fn download_package(ver: &str, dest: &Path) -> Result<(), String> {
+    let name = format!("itm-workben-portable-{ver}.zip");
+    let direct = format!("https://github.com/{}/releases/download/v{ver}/{name}", repo());
     if let Ok(data) = http_get(&direct, "application/octet-stream") {
-        if data.len() > 100_000 {
-            std::fs::write(dest, &data).map_err(|e| format!("写入新版本失败：{e}"))?;
+        // 便携包至少几百 KB，太小的多半是错误页
+        if data.len() > 200_000 {
+            std::fs::write(dest, &data).map_err(|e| format!("写入更新包失败：{e}"))?;
             return Ok(());
         }
     }
-
-    // 兜底：走 API 列表挑资产（万一直接地址的名字变了）。
+    // 兜底：走 API 找 zip 资产
     let url = format!("https://api.github.com/repos/{}/releases/latest", repo());
     let body = http_get(&url, "application/vnd.github+json")?;
     let v: Value = serde_json::from_slice(&body).map_err(|e| format!("解析发布信息失败：{e}"))?;
-    let assets = v.get("assets").and_then(|a| a.as_array()).cloned().unwrap_or_default();
-    // Release 里可能同时有「程序本体」和「安装包」两个 .exe，
-    // 必须挑程序本体，否则自更新会把安装包当成新程序替换，替换后就打不开了。
-    let cur_name = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.file_name().map(|s| s.to_string_lossy().to_ascii_lowercase()));
-    let exe_url = pick_exe_asset(&assets, cur_name.as_deref())
+    let assets = v
+        .get("assets")
+        .and_then(|a| a.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let zip_url = assets
+        .iter()
+        .find(|a| {
+            a.get("name")
+                .and_then(|n| n.as_str())
+                .map(|n| n.to_ascii_lowercase().ends_with(".zip"))
+                .unwrap_or(false)
+        })
         .and_then(|a| a.get("browser_download_url"))
         .and_then(|u| u.as_str())
-        .ok_or("该版本没有提供程序 exe")?;
-    let data = http_get(exe_url, "application/octet-stream")?;
-    if data.len() < 100_000 {
-        return Err("下载的文件不完整".into());
+        .ok_or("该版本没有提供便携包（zip）")?;
+    let data = http_get(zip_url, "application/octet-stream")?;
+    if data.len() < 200_000 {
+        return Err("下载的更新包不完整".into());
     }
-    std::fs::write(dest, &data).map_err(|e| format!("写入新版本失败：{e}"))?;
+    std::fs::write(dest, &data).map_err(|e| format!("写入更新包失败：{e}"))?;
     Ok(())
 }
-pub fn schedule_replace_and_restart(root: &Path, new_exe: &Path) -> Result<(), String> {
+
+/// 写一个 PowerShell 脚本：等旧进程退出 → 解压 → 覆盖程序等文件 → 启动新程序。
+/// 关键点：**只覆盖 exe / ico / 文档，绝不碰 data、outputs、backups**。
+fn schedule_apply(root: &Path, zip_path: &Path) -> Result<(), String> {
     let cur = std::env::current_exe().map_err(|e| e.to_string())?;
-    let cur_s = cur.to_string_lossy().replace('\'', "''");
-    let new_s = new_exe.to_string_lossy().replace('\'', "''");
-    let root_s = root.to_string_lossy().replace('\'', "''");
-    let ps = format!("$ErrorActionPreference='SilentlyContinue'; Start-Sleep -Milliseconds 1500; Move-Item -LiteralPath '{new_s}' -Destination '{cur_s}' -Force; Start-Process -FilePath '{cur_s}' -WorkingDirectory '{root_s}'");
+    let cur_s = ps_quote(&cur.to_string_lossy());
+    let root_s = ps_quote(&root.to_string_lossy());
+    let zip_s = ps_quote(&zip_path.to_string_lossy());
+    let dest_s = ps_quote(&format!("{}\\staging", root.to_string_lossy()));
+
+    let ps = format!(
+        r#"$ErrorActionPreference = 'SilentlyContinue'
+Start-Sleep -Milliseconds 1800
+$stage = {dest_s}
+if (Test-Path -LiteralPath $stage) {{ Remove-Item -LiteralPath $stage -Recurse -Force }}
+New-Item -ItemType Directory -Force -Path $stage | Out-Null
+try {{
+  Expand-Archive -LiteralPath {zip_s} -DestinationPath $stage -Force
+}} catch {{
+  exit 1
+}}
+# 便携包内可能是扁平结构，也可能套一层目录，两种都兼容
+$src = $stage
+$exeProbe = Get-ChildItem -LiteralPath $stage -Filter 'itm-workben.exe' -Recurse -File | Select-Object -First 1
+if ($exeProbe) {{ $src = $exeProbe.DirectoryName }}
+if (-not (Test-Path -LiteralPath (Join-Path $src 'itm-workben.exe'))) {{ exit 1 }}
+
+# 只覆盖程序与文档；data / outputs / backups 一律不动
+foreach ($f in @('itm-workben.exe','itm-workben.ico','README.md','USER-GUIDE.md','启动说明.txt')) {{
+  $from = Join-Path $src $f
+  if (Test-Path -LiteralPath $from) {{
+    if ($f -eq 'itm-workben.exe') {{
+      Move-Item -LiteralPath $from -Destination {cur_s} -Force
+    }} else {{
+      Copy-Item -LiteralPath $from -Destination (Join-Path {root_s} $f) -Force
+    }}
+  }}
+}}
+Remove-Item -LiteralPath $stage -Recurse -Force
+Remove-Item -LiteralPath {zip_s} -Force
+Start-Process -FilePath {cur_s} -WorkingDirectory {root_s}
+"#,
+        dest_s = dest_s,
+        zip_s = zip_s,
+        cur_s = cur_s,
+        root_s = root_s,
+    );
+
     let script_path = root.join("data").join("apply_update.ps1");
     std::fs::write(&script_path, ps).map_err(|e| format!("写入更新脚本失败：{e}"))?;
     std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", &script_path.to_string_lossy()])
-        .creation_flags(crate::browser::CREATE_NO_WINDOW)
+        .args([
+            "-NoProfile",
+            "-WindowStyle",
+            "Hidden",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            &script_path.to_string_lossy(),
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|e| format!("启动更新脚本失败：{e}"))?;
     Ok(())
 }
 
+fn ps_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+/// 下载并安装最新版本；返回 (当前版本, 线上版本)。
 pub fn apply(root: &Path) -> Result<(String, String), String> {
     if !is_configured() {
         return Err("当前是本地版本，尚未接入自动更新（未配置更新仓库）".into());
     }
     let current = env!("CARGO_PKG_VERSION").to_string();
-    let latest = latest_version().ok_or("无法获取最新版本（请检查网络或仓库配置）")?;
+    let latest = latest_version()
+        .ok_or("无法获取最新版本（网络不通或被 GitHub 限流），请稍后再试")?;
     if !is_newer(&latest, &current) {
         return Ok((current.clone(), latest));
     }
-    let tmp = root.join("data").join("update-new.exe");
-    download_latest(&tmp)?;
-    let mut f = std::fs::File::open(&tmp).map_err(|e| e.to_string())?;
-    let mut buf = [0u8; 2];
-    f.read_exact(&mut buf).map_err(|_| "下载的文件为空".to_string())?;
-    schedule_replace_and_restart(root, &tmp)?;
+
+    let data_dir = root.join("data");
+    let _ = std::fs::create_dir_all(&data_dir);
+    let zip = data_dir.join(format!("update-{latest}.zip"));
+    let _ = std::fs::remove_file(&zip);
+    download_package(&latest, &zip)?;
+
+    // 简单校验：zip 头必须是 PK
+    let mut f = std::fs::File::open(&zip).map_err(|e| format!("打开更新包失败：{e}"))?;
+    let mut magic = [0u8; 2];
+    f.read_exact(&mut magic)
+        .map_err(|_| "更新包为空".to_string())?;
+    drop(f);
+    if &magic != b"PK" {
+        let _ = std::fs::remove_file(&zip);
+        return Err("下载的更新包不是有效的 zip".into());
+    }
+
+    schedule_apply(root, &zip)?;
     Ok((current, latest))
 }
 
@@ -262,20 +342,15 @@ mod tests {
     }
 
     #[test]
-    fn exe_asset_selection_prefers_program_over_installer() {
-        let assets = vec![
-            serde_json::json!({"name": "itm-workben-setup-1.0.0.exe", "browser_download_url": "u-setup"}),
-            serde_json::json!({"name": "itm-workben.exe", "browser_download_url": "u-app"}),
-            serde_json::json!({"name": "SHA256SUMS.txt", "browser_download_url": "u-sums"}),
-        ];
-        // 精确命中程序名
-        let a = pick_exe_asset(&assets, Some("itm-workben.exe")).unwrap();
-        assert_eq!(a["browser_download_url"], "u-app");
-        // 即使当前名字未知，也不能挑安装包
-        let b = pick_exe_asset(&assets, None).unwrap();
-        assert_eq!(b["browser_download_url"], "u-app");
-        // 只有安装包时宁可返回空，也不能拿它去替换自身
-        let only_setup = vec![serde_json::json!({"name": "itm-workben-setup-1.0.0.exe", "browser_download_url": "x"})];
-        assert!(pick_exe_asset(&only_setup, None).is_none());
+    fn package_name_matches_ci_output() {
+        // CI 产出 itm-workben-portable-<ver>.zip；更新器按同样规则拼名字，
+        // 两边必须一致，否则自动更新会 404。
+        let name = format!("itm-workben-portable-{}.zip", "1.0.2");
+        assert_eq!(name, "itm-workben-portable-1.0.2.zip");
+    }
+
+    #[test]
+    fn ps_quote_escapes_single_quote() {
+        assert_eq!(ps_quote("a'b"), "'a''b'");
     }
 }

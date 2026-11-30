@@ -3,6 +3,11 @@ data/
 outputs/
 backups/
 .browser-profile/
+
+# ===== 程序与图标 =====
+# 不把 exe 放进仓库：仓库里挂一个裸 exe 容易被误下载、放到别处运行，
+# 结果在新位置新建一套空数据。只通过 Releases 的便携包分发。
+itm-workben.exe
 itm-workben.ico
 .instance.json
 .browser.json

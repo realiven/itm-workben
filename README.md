@@ -2,7 +2,9 @@
 
 消防维保台账工作台：管理楼栋与系统清单、按月录入实测记录、逐户做承租单位月检查，一键导出排版规范的 Word 报告。
 
-**便携版**：单个 exe，解压即用，不安装、不写注册表。数据存在程序同目录，不联网、不上传。
+**便携版**：解压即用，不安装、不写注册表。数据存在程序同目录，不联网、不上传。
+
+> Releases 里**只提供整包 zip**，不单独提供 exe。请勿把 exe 拷到别处运行——那样会在新位置新建一套空数据。
 
 ## 下载使用
 
@@ -15,8 +17,8 @@
 
 ### 更新
 
-- **自动更新**：侧边栏「检查更新」，有新版会提示，点「立即更新」自动下载替换并重启。
-- **手动更新**：下载新版便携包，解压后**覆盖到原目录**（覆盖 `itm-workben.exe` 即可）。**不要删 `data` 目录**，那是全部数据。更新后第一次运行会自动重建快捷方式。
+- **自动更新**：侧边栏「检查更新」，有新版会提示，点「立即更新」——程序会下载整包、解压后只替换程序与文档文件，**data 数据不受影响**，然后自动重启。
+- **手动更新**：下载新版便携包，解压后**覆盖到原目录**。**不要删 `data` 目录**，那是全部数据。更新后第一次运行会自动重建快捷方式。
 
 ### 系统要求
 
@@ -64,8 +66,8 @@ cargo test --release           # 单元测试
 发布：改 `weibao-rs/Cargo.toml` 的版本号 → 打同名 tag 推送，CI 自动跑测试、构建 exe 与便携 zip 并发布到 Releases。
 
 ```powershell
-git tag v1.0.2
-git push origin v1.0.2
+git tag v1.0.3
+git push origin v1.0.3
 ```
 
 自动化测试脚本在 `weibao-rs/scripts/`：`ui_static_test.js`（前端静态）、`restore_e2e_test.js`（备份→恢复）、`e2e_test.js`（API）、`write_test.js`（增删改）。
@@ -73,13 +75,13 @@ git push origin v1.0.2
 ## 目录结构
 
 ```
-itm-workben/
-├─ itm-workben.exe         程序本体
+itm-workben/                ← 解压后的便携目录（exe 与数据都在这）
+├─ itm-workben.exe         程序本体（不入库，只在 Release 包内提供）
 ├─ itm-workben.ico         快捷方式/托盘图标（运行时生成）
 ├─ USER-GUIDE.md           使用者完整手册
 ├─ README.md
 ├─ data/  outputs/  backups/   运行时数据（.gitignore 排除，绝不入库）
-├─ .github/workflows/      打 tag 自动构建并发布
+├─ .github/workflows/      打 tag 自动构建并发布（只发便携 zip）
 └─ weibao-rs/              源码
    ├─ src/                 后端（HTTP、数据、鉴权、Word 生成、托盘、更新）
    ├─ assets/              前端（index.html / app.js / style.css / 图标 / 词库）

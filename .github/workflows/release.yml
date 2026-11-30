@@ -72,9 +72,6 @@ jobs:
           if ($size -lt 500KB) { throw "exe 体积异常（$size 字节），疑似构建失败。" }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item $src 'dist\itm-workben.exe' -Force
-          Get-FileHash 'dist\itm-workben.exe' -Algorithm SHA256 |
-            ForEach-Object { "$($_.Hash)  itm-workben.exe" } |
-            Set-Content -Path 'dist\SHA256SUMS.txt' -Encoding utf8
 
       - name: Build portable zip
         shell: pwsh
@@ -102,15 +99,17 @@ jobs:
           Compress-Archive -Path "$stage\*" -DestinationPath "dist\$zipName" -Force
           $zip = Get-Item "dist\$zipName"
           Write-Host ("便携包：{0}  {1:N0} 字节" -f $zip.Name, $zip.Length)
-          Add-Content -Path 'dist\SHA256SUMS.txt' -Encoding utf8 -Value (
-            "$((Get-FileHash $zip.FullName -Algorithm SHA256).Hash)  $zipName")
+          # 校验值只针对便携包：Release 只发布整包，不单独挂裸 exe，
+          # 避免用户误下载单个 exe 放到别处运行、结果在新位置新建空数据。
+          Get-FileHash $zip.FullName -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash)  $zipName" } |
+            Set-Content -Path 'dist\SHA256SUMS.txt' -Encoding utf8
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: workbench-release
           path: |
-            dist/itm-workben.exe
             dist/itm-workben-portable-*.zip
             dist/SHA256SUMS.txt
 
@@ -119,7 +118,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/itm-workben.exe
             dist/itm-workben-portable-*.zip
             dist/SHA256SUMS.txt
           generate_release_notes: true
