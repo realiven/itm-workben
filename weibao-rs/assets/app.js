@@ -1065,7 +1065,7 @@ async function renderFire(main) {
       return (recNames.length && left.length) ? `<div class="alert warn">⚠️ 还有 ${left.length} 栋未录入：${left.map(esc).join('、')}</div>` : '';
     })()}
     ${recNames.length === 0 ? '<div class="alert info">本月还没有录入记录，点击右上角「新增楼栋实测」开始。</div>' : ''}
-    ${orphanNames.length ? `<div class="alert warn">⚠️ 本月有 ${orphanNames.length} 栋记录对应的楼栋已不在基础信息里：${orphanNames.map(esc).join('、')}。它们不计入上方进度，但<b>导出报告时仍会包含</b>（排在末尾）。不需要的话请点下方「删除」。</div>` : ''}
+    ${orphanNames.length ? `<div class="alert info">ℹ️ ${orphanNames.map(esc).join('、')} 已从楼栋名单移除（只影响以后新录入，不会再选到它）；它在本月的记录和照片<b>原样保留</b>，导出报告照常包含（排在末尾）。确认不要这份记录就点下方「删除」。</div>` : ''}
     ${recNames.length ? `<div id="bldList" class="bld-list">
       ${recNames.map(name => bldCard(name, S.records[name], orphanNames.includes(name))).join('')}
     </div>` : ''}
@@ -1111,7 +1111,7 @@ function bldCard(name, rec, orphan = false) {
     : '<span class="pill pill-ok">✓ 全部正常</span>';
   // 基础信息里已删掉该楼栋：整行标灰并加标签，提醒用户这条记录导出时仍会出现
   return `<div class="bld-row ${orphan ? 'is-orphan' : ''}">
-    <div class="bld-name">🏢 ${esc(name)}${orphan ? ' <span class="pill pill-muted" title="基础信息里已经没有这个楼栋，但本月记录还在；导出时会排在末尾">已不在楼栋配置</span>' : ''}</div>
+    <div class="bld-name">🏢 ${esc(name)}${orphan ? ' <span class="pill pill-muted" title="已从楼栋名单移除，只影响以后新录入；本月记录和照片原样保留，导出照常包含">已从名单移除</span>' : ''}</div>
     <div class="bld-meta">📅 ${esc(rec['日期'] || '未填')}</div>
     <div class="bld-meta photos">📷 ${photos} 张</div>
     <div>${status}</div>
@@ -1258,6 +1258,8 @@ async function renderEditor(main, proj, buildings) {
     return;
   }
   const draft = isNew ? {} : (S.editing.draft || S.records[bname] || {});
+  // 楼栋下拉以名单为准；编辑“已从名单移除”的楼栋时，把它补进下拉，否则下拉会显示错误的名字
+  const selNames = names.includes(bname) ? names : [bname, ...names];
   const binfo = buildings.find(b => b['名称'] === bname) || { 系统: [] };
   // 系统清单 = 配置的系统 + 固定的「其他」：不属于任何系统的隐患（如外墙、
   // 院区道路、非消防设施旁的杂物等）录到这里。「其他」不出现在基础信息配置里，
@@ -1296,7 +1298,7 @@ async function renderEditor(main, proj, buildings) {
         <div>
           <label class="field">楼栋</label>
           <select class="inp" id="bldSel" ${isNew ? '' : 'disabled'}>
-            ${names.map(n => `<option value="${esc(n)}" ${n === bname ? 'selected' : ''}>${esc(n)}${S.records[n] ? '（已录）' : ''}</option>`).join('')}
+            ${selNames.map(n => `<option value="${esc(n)}" ${n === bname ? 'selected' : ''}>${esc(n)}${S.records[n] ? '（已录）' : ''}${names.includes(n) ? '' : '（已从名单移除）'}</option>`).join('')}
           </select>
           ${isNew ? '<div class="muted" style="margin-top:6px">切换楼栋会载入该楼栋的系统配置；已录楼栋会自动进入编辑模式。</div>' : ''}
         </div>
