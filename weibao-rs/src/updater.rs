@@ -343,40 +343,72 @@ fn schedule_apply(root: &Path, zip_path: &Path) -> Result<(), String> {
 
     let ps = format!(
         r#"$ErrorActionPreference = 'SilentlyContinue'
-Start-Sleep -Milliseconds 1800
+$log = Join-Path {root_s} 'data\update.log'
+function Log($m) {{ Add-Content -LiteralPath $log -Value ((Get-Date -Format 'HH:mm:ss') + '  ' + $m) -Encoding utf8 }}
+Log '=== 开始更新 ==='
+
+# 等旧进程真正退出（进程句柄释放后才能覆盖 exe）
+$target = {cur_s}
+for ($i = 0; $i -lt 60; $i++) {{
+  $p = Get-Process -Name 'itm-workben' -ErrorAction SilentlyContinue
+  if (-not $p) {{ break }}
+  Start-Sleep -Milliseconds 400
+}}
+Log ('等待结束，残留进程数=' + ((Get-Process -Name 'itm-workben' -ErrorAction SilentlyContinue | Measure-Object).Count))
+
 $stage = {dest_s}
 if (Test-Path -LiteralPath $stage) {{ Remove-Item -LiteralPath $stage -Recurse -Force }}
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 try {{
   Expand-Archive -LiteralPath {zip_s} -DestinationPath $stage -Force
 }} catch {{
+  Log ('解压失败: ' + $_.Exception.Message)
   exit 1
 }}
-# 便携包内可能是扁平结构，也可能套一层目录，两种都兼容
 $src = $stage
 $exeProbe = Get-ChildItem -LiteralPath $stage -Filter 'itm-workben.exe' -Recurse -File | Select-Object -First 1
 if ($exeProbe) {{ $src = $exeProbe.DirectoryName }}
-if (-not (Test-Path -LiteralPath (Join-Path $src 'itm-workben.exe'))) {{ exit 1 }}
+$newExe = Join-Path $src 'itm-workben.exe'
+if (-not (Test-Path -LiteralPath $newExe)) {{ Log '更新包里没有 exe'; exit 1 }}
+Log ('新 exe 大小=' + (Get-Item -LiteralPath $newExe).Length)
 
-# 只覆盖程序与文档；data / outputs / backups 一律不动
-foreach ($f in @('itm-workben.exe','itm-workben.ico','README.md','USER-GUIDE.md','启动说明.txt')) {{
-  $from = Join-Path $src $f
-  if (Test-Path -LiteralPath $from) {{
-    if ($f -eq 'itm-workben.exe') {{
-      Move-Item -LiteralPath $from -Destination {cur_s} -Force
-    }} else {{
-      Copy-Item -LiteralPath $from -Destination (Join-Path {root_s} $f) -Force
-    }}
+# 覆盖 exe：目标可能在退出瞬间仍被占用，重试若干次
+$replaced = $false
+for ($i = 0; $i -lt 20; $i++) {{
+  try {{
+    Copy-Item -LiteralPath $newExe -Destination $target -Force -ErrorAction Stop
+    $replaced = $true
+    break
+  }} catch {{
+    Log ('替换失败第' + ($i+1) + '次: ' + $_.Exception.Message)
+    Start-Sleep -Milliseconds 500
   }}
 }}
+if (-not $replaced) {{
+  Log '替换 exe 最终失败，放弃更新'
+  Remove-Item -LiteralPath $stage -Recurse -Force
+  Start-Process -FilePath $target -WorkingDirectory {root_s}
+  exit 1
+}}
+Log ('替换后目标大小=' + (Get-Item -LiteralPath $target).Length)
+
+# 其余文档：有就覆盖，没有也不影响
+foreach ($f in @('itm-workben.ico','README.md','USER-GUIDE.md','启动说明.txt')) {{
+  $from = Join-Path $src $f
+  if (Test-Path -LiteralPath $from) {{
+    Copy-Item -LiteralPath $from -Destination (Join-Path {root_s} $f) -Force
+  }}
+}}
+
 Remove-Item -LiteralPath $stage -Recurse -Force
 Remove-Item -LiteralPath {zip_s} -Force
-Start-Process -FilePath {cur_s} -WorkingDirectory {root_s}
+Log '=== 更新完成，启动新版本 ==='
+Start-Process -FilePath $target -WorkingDirectory {root_s}
 "#,
+        root_s = root_s,
+        cur_s = cur_s,
         dest_s = dest_s,
         zip_s = zip_s,
-        cur_s = cur_s,
-        root_s = root_s,
     );
 
     let script_path = root.join("data").join("apply_update.ps1");

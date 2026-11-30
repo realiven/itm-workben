@@ -3707,7 +3707,12 @@ async function checkUpdate(manual) {
   }
 }
 
-// 自动更新：显示进度条、锁住页面，完成后重载
+// 服务是否已关闭（托盘“彻底关闭”/进程退出时置为 true）。
+// 声明必须在 doUpdate 之前：doUpdate 里的更新流程会主动置 true，
+// 避免旧进程退出瞬间被 watchServer 误判成“工作台已关闭”而弹提示。
+let serverGone = false;
+
+// 自动更新：显示进度条、锁住页面；升级时旧进程会退出，故改为轮询等待新版本起来
 async function doUpdate() {
   const bar = $('#updateBar');
   if (!bar) return;
@@ -3735,7 +3740,44 @@ async function doUpdate() {
     }
     const a = document.getElementById('upFill'); if (a) a.style.width = '100%';
     const b = document.getElementById('upFill2'); if (b) b.style.width = '100%';
-    setTimeout(() => { if (lock.parentNode) lock.remove(); location.reload(); }, 900);
+
+    if (!j.data || !j.data.restarting) {
+      // 已是最新：不用重启
+      if (lock.parentNode) lock.remove();
+      toast('已是最新版本');
+      return;
+    }
+
+    // 真的要升级：旧进程会立刻退出，exe 被替换后再由脚本拉起新版本。
+    // 这段时间页面必然断开，所以改为主动轮询“新服务是否起来”。
+    const inner = lock.querySelector('.update-lock-inner');
+    if (inner) {
+      inner.innerHTML = '正在更新，程序会自动重启…<div class="muted" style="margin-top:10px">'
+        + '旧窗口关闭后重新打开即可；也可等待本页自动连上新版本</div>';
+    }
+    // 主动断开服务存活探测，避免误报“工作台已关闭”
+    serverGone = true;
+    const started = Date.now();
+    const waitUp = setInterval(async () => {
+      if (Date.now() - started > 120000) {
+        clearInterval(waitUp);
+        if (lock.parentNode) lock.remove();
+        toast('更新完成但未能自动重连，请重新打开工作台', true);
+        return;
+      }
+      try {
+        const vr = await fetch('/api/version', { cache: 'no-store' });
+        if (vr.ok) {
+          const vj = await vr.json();
+          const now = vj && vj.data && vj.data.current;
+          // 版本号变了说明新程序已起来
+          if (now && j.data.latest && now === j.data.latest) {
+            clearInterval(waitUp);
+            location.reload();
+          }
+        }
+      } catch (e) { /* 服务还没起来，继续等 */ }
+    }, 1500);
   } catch (e) {
     clearInterval(timer);
     if (lock.parentNode) lock.remove();
@@ -3744,7 +3786,7 @@ async function doUpdate() {
 }
 
 // 服务被关闭时（托盘“彻底关闭”/进程退出），页面自动提示并关闭
-let serverGone = false;
+// serverGone 已在 doUpdate 之前声明
 async function watchServer() {
   if (serverGone) return;
   try {
@@ -3765,7 +3807,7 @@ async function watchServer() {
 function initVersionBox() {
   const box = document.getElementById('versionText');
   if (!box) return;
-  box.innerHTML = '⚙️ 版本 <span id="verNum">1.0.4</span> · <button class="link-btn" id="checkUpdateBtn" style="font-size:12px">检查更新</button>';
+  box.innerHTML = '⚙️ 版本 <span id="verNum">1.0.5</span> · <button class="link-btn" id="checkUpdateBtn" style="font-size:12px">检查更新</button>';
   const b = document.getElementById('checkUpdateBtn');
   if (b) b.onclick = () => checkUpdate(true);
   fetch('/api/version', { headers: { 'X-Session': sessionToken() } })

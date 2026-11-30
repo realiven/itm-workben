@@ -66,8 +66,8 @@ cargo test --release           # 单元测试
 发布：改 `weibao-rs/Cargo.toml` 的版本号 → 打同名 tag 推送，CI 自动跑测试、构建 exe 与便携 zip 并发布到 Releases。
 
 ```powershell
-git tag v1.0.4
-git push origin v1.0.4
+git tag v1.0.5
+git push origin v1.0.5
 ```
 
 自动化测试脚本在 `weibao-rs/scripts/`：`ui_static_test.js`（前端静态）、`restore_e2e_test.js`（备份→恢复）、`e2e_test.js`（API）、`write_test.js`（增删改）。

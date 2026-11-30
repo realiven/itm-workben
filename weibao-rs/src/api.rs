@@ -1048,7 +1048,15 @@ pub fn dispatch(
         }
 
         "/api/update/apply" => match crate::updater::apply(&st.root) {
-            Ok((cur, latest)) => ApiResult::data(json!({ "current": cur, "latest": latest })),
+            Ok((cur, latest)) => {
+                // 只有真的要升级时才退出当前进程：
+                // 旧进程不退，exe 文件始终被占用，更新脚本无法覆盖它。
+                if latest != cur {
+                    ApiResult::data(json!({ "current": cur, "latest": latest, "restarting": true }))
+                } else {
+                    ApiResult::data(json!({ "current": cur, "latest": latest, "restarting": false }))
+                }
+            }
             Err(e) => ApiResult::err(e),
         },
 

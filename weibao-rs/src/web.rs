@@ -233,6 +233,8 @@ fn handle(mut req: Request, st: &AppState) {
         }
         let (code, payload) =
             api::dispatch(&path, &query, &method, &body, token.as_deref(), st);
+        // 先判断再移动 payload（Response::from_string 会把它消费掉）
+        let will_restart = path == "/api/update/apply" && payload.contains("\"restarting\":true");
         let mut resp = Response::from_string(payload).with_status_code(code);
         resp.add_header(
             Header::from_bytes(&b"Content-Type"[..], &b"application/json; charset=utf-8"[..])
@@ -242,6 +244,17 @@ fn handle(mut req: Request, st: &AppState) {
             resp.add_header(h);
         }
         let _ = req.respond(resp);
+        // 自动更新已下载好整包、更新脚本也起来了：先让本进程退出，
+        // 释放 exe 文件句柄，脚本才能覆盖它。延迟一点确保响应已送达前端。
+        if will_restart {
+            #[cfg(windows)]
+            crate::browser::close_workbench_browser(&st.root);
+            let _ = std::fs::remove_file(st.root.join(".instance.json"));
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(900));
+                std::process::exit(0);
+            });
+        }
         return;
     }
 
