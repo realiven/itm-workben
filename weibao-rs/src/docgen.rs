@@ -14,7 +14,7 @@
 //!   - 汇总/明细：每栋/每户一张独立卡片（六列主表，标题 2+2+2 跨列）
 //!   - 总览表：全楼状态
 //!   - 明细卡片：标题条（三段居中）+ 系统状态逐行 + 异常/处理
-//!   - 明细：每栋卡片后直接跟该楼现场照片（4 张/行，3:4）
+//!   - 明细：照片与明细在同一张表内（标题行跨页重复），4 张/行，3:4
 //!   - 仅导出照片（API 自定义 sections）时：每页 3 个楼栋标题 + 4 行照片
 
 use crate::store::{AppState, ApiResult};
@@ -425,7 +425,10 @@ pub(crate) fn table_start(doc: &mut DocBuilder, widths: &[u32], borders: bool) {
     let total: u32 = widths.iter().sum();
     doc.body.push_str("<w:tbl><w:tblPr>");
     doc.body.push_str(&format!("<w:tblW w:w=\"{total}\" w:type=\"dxa\"/>"));
-    doc.body.push_str(&format!("<w:tblInd w:w=\"{TBL_IND}\" w:type=\"dxa\"/>"));
+    // 显式居中（jc 必须在 tblInd 之前）；表格宽度比内容区窄 2×TBL_IND，
+    // 居中后左右留白相等，不再靠左缩进模拟居中。
+    doc.body.push_str("<w:jc w:val=\"center\"/>");
+    doc.body.push_str("<w:tblInd w:w=\"0\" w:type=\"dxa\"/>");
     if borders {
         doc.body.push_str(r#"<w:tblBorders>
 <w:top w:val="single" w:sz="4" w:space="0" w:color="D6DCE4"/>
@@ -982,7 +985,7 @@ pub(crate) fn summary_table(doc: &mut DocBuilder, rows: &[SummaryRow]) {
             card_gap(doc);
         }
         let sections = summary_sections(row);
-        card_block(doc, row, &sections);
+        card_block(doc, row, &sections, None);
     }
 }
 
@@ -1003,27 +1006,43 @@ struct CardSection {
     top_line: bool,
 }
 
-/// 单张卡片：外框 + 标题行（日期|名称|结论）+ 正文各节。
-fn card_block(doc: &mut DocBuilder, row: &SummaryRow, sections: &[CardSection]) {
-    // 六列主表：标题三格各跨两列；正文每节为「标签 1 列 + 内容 5 列」。
-    // 不用嵌套表格——Word 会把嵌套结构判为损坏文件。
-    let col = TABLE_W / 6;
-    let widths = [col; 6];
-    let header_cols = [col * 2; 3];
+/// 明细卡片附带的照片：与卡片正文同表渲染，标题行随表格跨页重复。
+struct CardPhotos<'a> {
+    st: &'a AppState,
+    project: &'a str,
+    month: &'a str,
+    building: &'a str,
+    media: &'a mut Vec<(String, PathBuf)>,
+}
+
+/// 单张卡片：外框 + 标题行（日期|名称|结论）+ 正文各节（+ 可选照片行）。
+///
+/// 表格用 12 列网格：标题三栏各跨 4 列，正文「标签 2 列 + 内容 10 列」，
+/// 照片每张跨 3 列（一行 4 张）。这样照片能和明细放在**同一张表**里，
+/// 标题行设成 tblHeader，照片跨页时每页顶部都会重复「日期|楼栋|结论」。
+fn card_block(
+    doc: &mut DocBuilder,
+    row: &SummaryRow,
+    sections: &[CardSection],
+    photos: Option<CardPhotos<'_>>,
+) {
+    let col = TABLE_W / 12;
+    let widths = [col; 12];
+    let header_cols = [col * 4; 3];
 
     doc.body.push_str(&format!(
-        r#"<w:tbl><w:tblPr><w:tblW w:w="{tw}" w:type="dxa"/><w:tblInd w:w="{ind}" w:type="dxa"/><w:tblBorders><w:top w:val="single" w:sz="6" w:space="0" w:color="{rule}"/><w:left w:val="single" w:sz="6" w:space="0" w:color="{rule}"/><w:bottom w:val="single" w:sz="6" w:space="0" w:color="{rule}"/><w:right w:val="single" w:sz="6" w:space="0" w:color="{rule}"/><w:insideH w:val="single" w:sz="4" w:space="0" w:color="E9EDF2"/><w:insideV w:val="none" w:sz="0" w:space="0" w:color="auto"/></w:tblBorders><w:tblLayout w:type="fixed"/><w:tblCellMar><w:top w:w="0" w:type="dxa"/><w:left w:w="120" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/><w:right w:w="120" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid>{grid}</w:tblGrid>"#,
+        r#"<w:tbl><w:tblPr><w:tblW w:w="{tw}" w:type="dxa"/><w:jc w:val="center"/><w:tblInd w:w="0" w:type="dxa"/><w:tblBorders><w:top w:val="single" w:sz="6" w:space="0" w:color="{rule}"/><w:left w:val="single" w:sz="6" w:space="0" w:color="{rule}"/><w:bottom w:val="single" w:sz="6" w:space="0" w:color="{rule}"/><w:right w:val="single" w:sz="6" w:space="0" w:color="{rule}"/><w:insideH w:val="single" w:sz="4" w:space="0" w:color="E9EDF2"/><w:insideV w:val="none" w:sz="0" w:space="0" w:color="auto"/></w:tblBorders><w:tblLayout w:type="fixed"/><w:tblCellMar><w:top w:w="0" w:type="dxa"/><w:left w:w="120" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/><w:right w:w="120" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid>{grid}</w:tblGrid>"#,
         tw = TABLE_W,
-        ind = TBL_IND,
         rule = RULE,
         grid = widths.iter().map(|w| format!(r#"<w:gridCol w:w="{w}"/>"#)).collect::<String>(),
     ));
 
-    // ---- 标题行：日期 | 名称 | 结论，三格等宽；日期左对齐，后两格居中 ----
-    row_start(doc, 420, false);
+    // ---- 标题行：日期 | 名称 | 结论，三栏等宽；日期左对齐，后两格居中 ----
+    // tblHeader：照片多时表格会跨页，续页重复这一行作为“小标题”。
+    row_start(doc, 420, true);
     for (i, span) in header_cols.iter().enumerate() {
         doc.body.push_str(&format!(
-            r#"<w:tc><w:tcPr><w:tcW w:w="{w}" w:type="dxa"/><w:gridSpan w:val="2"/><w:tcBorders><w:top w:val="single" w:sz="8" w:space="0" w:color="{rule}"/></w:tcBorders><w:shd w:val="clear" w:color="auto" w:fill="{bg}"/><w:vAlign w:val="center"/></w:tcPr>"#,
+            r#"<w:tc><w:tcPr><w:tcW w:w="{w}" w:type="dxa"/><w:gridSpan w:val="4"/><w:tcBorders><w:top w:val="single" w:sz="8" w:space="0" w:color="{rule}"/></w:tcBorders><w:shd w:val="clear" w:color="auto" w:fill="{bg}"/><w:vAlign w:val="center"/></w:tcPr>"#,
             w = span,
             rule = RULE,
             bg = HEAD_BG
@@ -1077,18 +1096,43 @@ fn card_block(doc: &mut DocBuilder, row: &SummaryRow, sections: &[CardSection]) 
         };
         row_start(doc, 140, false);
         doc.body.push_str(&format!(
-            r#"<w:tc><w:tcPr><w:tcW w:w="{w}" w:type="dxa"/><w:gridSpan w:val="1"/>{top}<w:vAlign w:val="top"/></w:tcPr>{para}</w:tc>"#,
-            w = col,
+            r#"<w:tc><w:tcPr><w:tcW w:w="{w}" w:type="dxa"/><w:gridSpan w:val="2"/>{top}<w:vAlign w:val="top"/></w:tcPr>{para}</w:tc>"#,
+            w = col * 2,
             top = top,
             para = section_label_para(&section.label),
         ));
         doc.body.push_str(&format!(
-            r#"<w:tc><w:tcPr><w:tcW w:w="{w}" w:type="dxa"/><w:gridSpan w:val="5"/>{top}<w:vAlign w:val="top"/></w:tcPr>{body}</w:tc>"#,
-            w = col * 5,
+            r#"<w:tc><w:tcPr><w:tcW w:w="{w}" w:type="dxa"/><w:gridSpan w:val="10"/>{top}<w:vAlign w:val="top"/></w:tcPr>{body}</w:tc>"#,
+            w = col * 10,
             top = top,
             body = section.body,
         ));
         row_end(doc);
+    }
+
+    // ---- 现场照片：同一张表内、紧接正文；每张跨 3 列（一行 4 张）----
+    let photo_w = col * 3;
+    if let Some(p) = photos {
+        let files = p.st.list_photos(p.project, p.month, p.building);
+        for row_photos in files.chunks(4) {
+            row_start(doc, 3180, false);
+            for i in 0..4 {
+                if let Some(fname) = row_photos.get(i) {
+                    let src = p.st.photo_abs_path(p.project, p.month, p.building, fname);
+                    if src.exists() {
+                        if let Some(thumb) = embed_image_path(&src) {
+                            photo_cell(doc, p.media, &thumb, photo_w, 3, "image");
+                            continue;
+                        }
+                    }
+                }
+                // 空格：保持四列网格
+                doc.body.push_str(&format!(
+                    "<w:tc><w:tcPr><w:tcW w:w=\"{photo_w}\" w:type=\"dxa\"/><w:gridSpan w:val=\"3\"/></w:tcPr><w:p/></w:tc>"
+                ));
+            }
+            row_end(doc);
+        }
     }
     table_end(doc);
 }
@@ -1279,64 +1323,22 @@ fn build_detail(
             handle: handle.to_string(),
         };
         let sections = detail_sections(&statuses, &anomalies, &handle);
-        card_block(doc, &header, &sections);
-
-        if include_photos && !st.list_photos(project, month, bname).is_empty() {
-            // 照片表直接接在明细卡片下面，不再单独加「现场照片（共 N 张）」标题行，
-            // 节省版面。card_gap 只用于阻止 Word 把两张相邻表格合并。
-            card_gap(doc);
-            building_photo_table(doc, bname, st, project, month, media);
-            need_gap = false;
+        let photos = if include_photos {
+            Some(CardPhotos {
+                st,
+                project,
+                month,
+                building: bname.as_str(),
+                media: &mut *media,
+            })
         } else {
-            need_gap = true;
-        }
+            None
+        };
+        card_block(doc, &header, &sections, photos);
+        need_gap = true;
     }
     // 文档末尾留一个最小空段，避免 Word 自动补占位段导致页脚错位
     card_gap(doc);
-}
-
-/// 单栋楼的现场照片表：紧跟在「实测记录明细」该楼卡片之后。
-///
-/// 不再单独加标题行（用户要求省空间，照片直接接在明细下方）；
-/// 每行 4 张、3:4 无图注；照片较多时表格自然跨页。
-fn building_photo_table(
-    doc: &mut DocBuilder,
-    bname: &str,
-    st: &AppState,
-    project: &str,
-    month: &str,
-    media: &mut Vec<(String, PathBuf)>,
-) {
-    let photos = st.list_photos(project, month, bname);
-    if photos.is_empty() {
-        return;
-    }
-    const PER_ROW: usize = 4;
-    let cell_w = TABLE_W / PER_ROW as u32;
-    let widths = [cell_w; PER_ROW];
-
-    table_start(doc, &widths, true);
-
-    for row_photos in photos.chunks(PER_ROW) {
-        row_start(doc, 3180, false);
-        for i in 0..PER_ROW {
-            if let Some(fname) = row_photos.get(i) {
-                let src = st.photo_abs_path(project, month, bname, fname);
-                if src.exists() {
-                    if let Some(thumb) = embed_image_path(&src) {
-                        photo_cell(doc, media, &thumb, cell_w, "image");
-                        continue;
-                    }
-                }
-            }
-            // 空格：保持四列网格，最后一行不拉宽图片
-            doc.body.push_str(&format!(
-                "<w:tc><w:tcPr><w:tcW w:w=\"{cell_w}\" w:type=\"dxa\"/></w:tcPr><w:p/></w:tc>"
-            ));
-        }
-        row_end(doc);
-    }
-    table_end(doc);
 }
 
 /// 一个照片单元格（登记媒体、嵌入 3:4 图片，居中无图注）。
@@ -1345,15 +1347,22 @@ fn photo_cell(
     media: &mut Vec<(String, PathBuf)>,
     thumb: &std::path::Path,
     cell_w: u32,
+    span: u32,
     prefix: &str,
 ) {
     let rid = media.len() + 1;
     let media_name = format!("{prefix}{rid}.jpeg");
     media.push((media_name.clone(), thumb.to_path_buf()));
     const IMG_H: u32 = 1920000;
+    let grid_span = if span > 1 {
+        format!(r#"<w:gridSpan w:val="{span}"/>"#)
+    } else {
+        String::new()
+    };
     doc.body.push_str(&format!(
-        r#"<w:tc><w:tcPr><w:tcW w:w="{cell_w}" w:type="dxa"/><w:tcMar><w:top w:w="0" w:type="dxa"/><w:left w:w="28" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/><w:right w:w="28" w:type="dxa"/></w:tcMar><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:spacing w:before="71" w:after="71"/><w:jc w:val="center"/></w:pPr><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{iw}" cy="{ih}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="{rid}" name="Picture {rid}"/><wp:cNvGraphicFramePr><a:graphicFrameLocks xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="{rid}" name="{media_name}"/><pic:cNvPicPr><a:picLocks noChangeAspect="1"/></pic:cNvPicPr></pic:nvPicPr><pic:blipFill><a:blip r:embed="rIdPic{rid}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{iw}" cy="{ih}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p></w:tc>"#,
+        r#"<w:tc><w:tcPr><w:tcW w:w="{cell_w}" w:type="dxa"/>{grid_span}<w:tcMar><w:top w:w="0" w:type="dxa"/><w:left w:w="28" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/><w:right w:w="28" w:type="dxa"/></w:tcMar><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:spacing w:before="71" w:after="71"/><w:jc w:val="center"/></w:pPr><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{iw}" cy="{ih}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="{rid}" name="Picture {rid}"/><wp:cNvGraphicFramePr><a:graphicFrameLocks xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="{rid}" name="{media_name}"/><pic:cNvPicPr><a:picLocks noChangeAspect="1"/></pic:cNvPicPr></pic:nvPicPr><pic:blipFill><a:blip r:embed="rIdPic{rid}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{iw}" cy="{ih}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p></w:tc>"#,
         cell_w = cell_w,
+        grid_span = grid_span,
         rid = rid,
         iw = IMG_W,
         ih = IMG_H,
@@ -1664,7 +1673,7 @@ fn build_photos(
                         let src = st.photo_abs_path(project, month, &it.b, fname);
                         if src.exists() {
                             if let Some(thumb) = embed_image_path(&src) {
-                                photo_cell(doc, media, &thumb, cell_w, "image");
+                                photo_cell(doc, media, &thumb, cell_w, 1, "image");
                                 continue;
                             }
                         }
@@ -2169,13 +2178,57 @@ mod tests {
         }
     }
 
+    /// 用户要求：照片和楼栋明细必须在同一张表里，标题行跨页重复。
+    #[test]
+    fn detail_card_keeps_photos_in_same_table_and_repeats_header() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "wb_docgen_photo_{}_{}",
+            std::process::id(),
+            stamp
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let st = AppState::new(root.clone());
+        let dir = st.photo_dir("P", "2026-11", "1#楼");
+        std::fs::create_dir_all(&dir).unwrap();
+        image::RgbImage::new(1, 1).save(dir.join("p.png")).unwrap();
+
+        let row = sample_row(vec!["消火栓系统：栓口漏水".to_string()]);
+        let mut d = DocBuilder::new();
+        let mut media = Vec::new();
+        let photos = CardPhotos {
+            st: &st,
+            project: "P",
+            month: "2026-11",
+            building: "1#楼",
+            media: &mut media,
+        };
+        card_block(&mut d, &row, &[], Some(photos));
+
+        assert_eq!(
+            d.body.matches("<w:tbl>").count(),
+            1,
+            "照片必须和明细在同一张表里"
+        );
+        assert!(d.body.contains("<w:tblHeader/>"), "标题行要作为跨页重复表头");
+        assert_eq!(d.body.matches("<w:gridCol ").count(), 12, "明细卡片应为 12 列网格");
+        assert!(d.body.contains(r#"<w:gridSpan w:val="3"/>"#), "每张照片跨 3 列");
+        assert!(d.body.contains("<w:jc w:val=\"center\"/>"), "表格应显式居中");
+        assert_eq!(media.len(), 1, "一张照片应嵌入一次");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// 用户要求：表格小标题最左边的「实测日期：」与下一行「异常问题：」左对齐。
     /// 名称、结论仍在各自栏内居中，不能一起改成左对齐。
     #[test]
     fn summary_header_date_aligns_left_while_name_and_verdict_stay_centered() {
         let row = sample_row(vec!["防烟排烟系统：风机未启动".to_string()]);
         let mut d = DocBuilder::new();
-        card_block(&mut d, &row, &[]);
+        card_block(&mut d, &row, &[], None);
 
         let start = d.body.find("<w:tr>").expect("header row");
         let row_xml = &d.body[start..];

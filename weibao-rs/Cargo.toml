@@ -1,6 +1,6 @@
 [package]
 name = "weibao-workbench"
-version = "1.0.20"
+version = "1.0.21"
 edition = "2021"
 description = "消防维保实测记录工作台"
 
