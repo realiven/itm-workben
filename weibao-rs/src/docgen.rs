@@ -1282,12 +1282,10 @@ fn build_detail(
         card_block(doc, &header, &sections);
 
         if include_photos && !st.list_photos(project, month, bname).is_empty() {
-            // 卡片与照片表、照片表与下一栋卡片之间都用 6pt 空段隔开，
-            // 和承租单位报告「每户表格之间空一段」的视觉节奏一致；
-            // 空段同时防止 Word 把相邻的两张表合并成一张。
-            photo_gap(doc);
+            // 照片表直接接在明细卡片下面，不再单独加「现场照片（共 N 张）」标题行，
+            // 节省版面。card_gap 只用于阻止 Word 把两张相邻表格合并。
+            card_gap(doc);
             building_photo_table(doc, bname, st, project, month, media);
-            photo_gap(doc);
             need_gap = false;
         } else {
             need_gap = true;
@@ -1297,15 +1295,10 @@ fn build_detail(
     card_gap(doc);
 }
 
-/// 明细与照片表之间的留白（6pt，和承租单位报告的表间空段一致）。
-fn photo_gap(doc: &mut DocBuilder) {
-    para(doc, "", 6, false, "", FONT, "", 0, 0);
-}
-
 /// 单栋楼的现场照片表：紧跟在「实测记录明细」该楼卡片之后。
 ///
-/// 和承租单位报告一样，标题行设为可重复表头（跨页续页仍能看到楼栋名和张数），
-/// 每行 4 张、3:4 无图注；照片较多时表格自然跨页，不再强拆成独立的影像页。
+/// 不再单独加标题行（用户要求省空间，照片直接接在明细下方）；
+/// 每行 4 张、3:4 无图注；照片较多时表格自然跨页。
 fn building_photo_table(
     doc: &mut DocBuilder,
     bname: &str,
@@ -1323,17 +1316,6 @@ fn building_photo_table(
     let widths = [cell_w; PER_ROW];
 
     table_start(doc, &widths, true);
-    row_start(doc, 420, true);
-    let title = format!("{} · 现场照片（共 {} 张）", bname, photos.len());
-    doc.body.push_str(&format!(
-        r#"<w:tc><w:tcPr><w:tcW w:w="{tw}" w:type="dxa"/><w:gridSpan w:val="{n}"/><w:shd w:val="clear" w:color="auto" w:fill="{bg}"/><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:keepNext/><w:spacing w:before="40" w:after="40"/><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="{f}" w:eastAsia="{f}" w:hAnsi="{f}"/><w:b/><w:sz w:val="21"/><w:szCs w:val="21"/></w:rPr><w:t xml:space="preserve">{title}</w:t></w:r></w:p></w:tc>"#,
-        tw = TABLE_W,
-        n = PER_ROW,
-        bg = HEAD_BG,
-        f = FONT,
-        title = esc(&title)
-    ));
-    row_end(doc);
 
     for row_photos in photos.chunks(PER_ROW) {
         row_start(doc, 3180, false);

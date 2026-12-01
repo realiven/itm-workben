@@ -1359,7 +1359,7 @@ async function renderEditor(main, proj, buildings) {
           <div class="muted" style="margin-top:4px">一次没测完、过几天补测的，把补测那天也加上；报告里会一起显示。</div>
         </div>
       </div>
-      <div class="muted" style="margin-top:8px" title="系统清单在录入时随记录一起保存，之后改基础信息不影响已录月份；导出报告以记录里存的为准">系统：${systems.map(s => esc(s['名称'])).join('、') || '（该楼栋未配置系统）'}${!isNew && recSystems && recSystems.length ? '　<span class="muted">（本月录入时的系统清单）</span>' : ''}</div>
+      <div class="muted" style="margin-top:8px" title="系统清单在录入时随记录一起保存，之后改基础信息不影响已录月份；导出报告以记录里存的为准">系统：<span id="sysNamesLine">${systems.map(s => esc(s['名称'])).join('、') || '（该楼栋未配置系统）'}</span>${!isNew && recSystems && recSystems.length ? '　<span class="muted">（本月录入时的系统清单）</span>' : ''}</div>
     </div>
 
     <h2 class="section">现场照片 <span class="section-sub" id="photoCount">已归档 ${photos.length} 张</span>
@@ -1388,7 +1388,9 @@ async function renderEditor(main, proj, buildings) {
       </div>
     </div>
 
-    <h2 class="section">系统状态确认 <span class="section-sub">展开录入异常项；录了异常就是异常系统，没录就是正常</span></h2>
+    <h2 class="section">系统状态确认 <span class="section-sub">展开录入异常项；录了异常就是异常系统，没录就是正常</span>
+      <button type="button" class="btn sm" id="manageSystems" style="margin-left:10px">⚙️ 管理系统</button>
+    </h2>
     <div id="sysArea"></div>
 
     <div class="toolbar editor-actions">
@@ -1546,7 +1548,81 @@ async function renderEditor(main, proj, buildings) {
         toast('已修改这条异常');
       };
     });
+
+    // 管理系统的增删要同步顶部“系统：…”说明，否则会显示旧的清单
+    const namesLine = $('#sysNamesLine');
+    if (namesLine) namesLine.textContent = state.map(s => s.名称).join('、') || '（该楼栋未配置系统）';
   }
+
+  // 管理系统：录入页直接增删本楼栋系统。
+  // 本月/以后月份：同步更新基础信息里的楼栋系统清单，之后新建的记录按新清单；
+  // 历史月份：只改本月记录，基础信息不动（保护历史数据）。
+  const currentMonth = () => {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+  };
+  $('#manageSystems').onclick = () => {
+    const syncBase = S.month >= currentMonth();
+    const currentNames = state.filter(s => s.名称 !== OTHER_SYS).map(s => s.名称);
+    const stdKeys = Object.keys(S.standard);
+    const extra = currentNames.filter(n => !stdKeys.includes(n));
+    const allKeys = [...stdKeys, ...extra];
+    showModal(`
+      <h3>⚙️ 管理本楼栋系统</h3>
+      <div class="alert info">${syncBase
+        ? `${esc(S.month)}（本月/以后）：增删会同步到基础信息的本楼栋系统清单，之后新建的记录按新清单生成。`
+        : `${esc(S.month)} 是历史月份：这里的增删只影响本月记录，基础信息不动。`}</div>
+      <div class="check-grid" id="sysPick">
+        ${allKeys.map(k => `<label class="check-item"><input type="checkbox" data-pick="${esc(k)}" ${currentNames.includes(k) ? 'checked' : ''}><span>${esc(k)}</span></label>`).join('')}
+      </div>
+      <div class="card-row" style="margin-top:12px">
+        <input type="text" class="inp grow" id="newSysName" maxlength="80" placeholder="没有要找的系统？输入名称新增">
+        <button type="button" class="btn sm" id="addSysName">➕ 加入列表</button>
+      </div>
+      <div class="muted" style="margin-top:6px">「其他」固定显示，不需要勾选。删除已登记异常的系统会一并删除其异常项。</div>
+      <div class="toolbar" style="margin-top:12px">
+        <div class="spacer"></div>
+        <button type="button" class="btn" id="sysPickCancel">取消</button>
+        <button type="button" class="btn primary" id="sysPickOk">✔ 应用</button>
+      </div>
+    `);
+    $('#sysPickCancel').onclick = closeModal;
+    $('#addSysName').onclick = () => {
+      const name = ($('#newSysName').value || '').trim();
+      if (!name) { toast('请先输入系统名称', true); return; }
+      if (allKeys.includes(name)) { toast('列表里已经有这个系统', true); return; }
+      allKeys.push(name);
+      $('#newSysName').value = '';
+      const label = document.createElement('label');
+      label.className = 'check-item';
+      label.innerHTML = `<input type="checkbox" data-pick="${esc(name)}" checked><span>${esc(name)}</span>`;
+      $('#sysPick').appendChild(label);
+    };
+    $('#sysPickOk').onclick = () => {
+      const picked = Array.from(document.querySelectorAll('#sysPick [data-pick]:checked')).map(el => el.dataset.pick);
+      const removed = state.filter(s => s.名称 !== OTHER_SYS && !picked.includes(s.名称));
+      if (removed.some(s => s.异常.length > 0)
+          && !confirm('删除的系统里已经登记了异常项，继续会一并删除这些异常。确定吗？')) {
+        return;
+      }
+      // 原有系统保持原顺序；新勾选的按列表顺序追加，最后固定「其他」
+      const oldMap = new Map(state.map(s => [s.名称, s]));
+      const next = state.filter(s => s.名称 !== OTHER_SYS && picked.includes(s.名称));
+      for (const name of picked) {
+        if (!oldMap.has(name)) {
+          next.push({ 名称: name, 异常: [], 正常: true, _open: false, _editingIdx: -1, _desc: '' });
+        }
+      }
+      const other = state.find(s => s.名称 === OTHER_SYS)
+        || { 名称: OTHER_SYS, 异常: [], 正常: true, _open: false, _editingIdx: -1, _desc: '' };
+      state.length = 0;
+      state.push(...next, other);
+      S.editorDirty = true;
+      closeModal();
+      renderSystems();
+      toast('系统清单已更新，保存本楼栋实测后生效');
+    };
+  };
 
   // 照片操作
   async function refreshPhotos() {
@@ -1708,7 +1784,29 @@ async function renderEditor(main, proj, buildings) {
       project: S.project, month: S.month, building: bname, record, create_only: isNew,
     });
     if (r.ok) {
-      toast(`已保存「${bname}」的实测记录`);
+      // 本月/以后月份：把本楼栋的系统清单同步到基础信息，之后新建记录按新清单。
+      // 历史月份只保存记录，不动基础信息。
+      let syncErr = '';
+      if (S.month >= currentMonth()) {
+        try {
+          const pr = await api(`/api/project?name=${encodeURIComponent(S.project)}`);
+          const proj = pr && pr.ok ? pr.data : null;
+          const bld = proj && Array.isArray(proj['楼栋'])
+            ? proj['楼栋'].find(x => x['名称'] === bname) : null;
+          if (bld) {
+            bld['系统'] = state.filter(s => s.名称 !== OTHER_SYS).map(s => ({ '名称': s.名称 }));
+            const sr = await api('/api/project/save', { name: S.project, data: proj });
+            if (!sr.ok) syncErr = sr.error || '保存基础信息失败';
+          }
+        } catch (e) {
+          syncErr = e.message || '保存基础信息失败';
+        }
+      }
+      if (syncErr) {
+        toast(`已保存「${bname}」，但基础信息同步失败：${syncErr}`, true);
+      } else {
+        toast(`已保存「${bname}」的实测记录`);
+      }
       S.editorDirty = false;
       S.editing = null;
       render();
