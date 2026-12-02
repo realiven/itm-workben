@@ -85,7 +85,10 @@ fn remove_instance_info() {
 fn open_workbench() {
     if let Some(url) = TRAY_URL.get() {
         log("托盘：打开工作台");
-        let _ = open::that(url);
+        // 优先把内嵌窗口叫回到前台（关窗只是隐藏）。窗口还没建好时才开浏览器。
+        if !crate::window::request_show() {
+            let _ = open::that(url);
+        }
     }
 }
 

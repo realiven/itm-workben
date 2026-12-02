@@ -441,7 +441,9 @@ fn download_package(ver: &str, dest: &Path) -> Result<(), String> {
 }
 
 /// 写一个 PowerShell 脚本：等旧进程退出 → 解压 → 覆盖程序等文件 → 启动新程序。
-/// 关键点：**只覆盖 exe / ico / 文档，绝不碰 data、outputs、backups**。
+/// 关键点：**只覆盖 exe / dll / ico / 文档，绝不碰 data、outputs、backups**。
+/// `WebView2Loader.dll` 必须一起覆盖：内嵌窗口的 exe 缺少它连启动都启动不了，
+/// 而 1.0.24 及更早的目录里没有这个文件。
 fn schedule_apply(root: &Path, zip_path: &Path) -> Result<(), String> {
     let cur = std::env::current_exe().map_err(|e| e.to_string())?;
     let cur_s = ps_quote(&cur.to_string_lossy());
@@ -486,6 +488,16 @@ if (-not (Test-Path -LiteralPath $newExe)) {{
 }}
 Log ('new exe size=' + (Get-Item -LiteralPath $newExe).Length)
 
+# 先放 WebView2Loader.dll 再换 exe：新 exe 依赖它，缺了会直接报“找不到模块”。
+# 顺序很重要——DLL 没到位就换 exe，等于把用户更新成一个打不开的程序。
+$newDll = Join-Path $src 'WebView2Loader.dll'
+if (Test-Path -LiteralPath $newDll) {{
+  Copy-Item -LiteralPath $newDll -Destination (Join-Path {root_s} 'WebView2Loader.dll') -Force
+  Log 'WebView2Loader.dll copied'
+}} else {{
+  Log 'WARN: package has no WebView2Loader.dll'
+}}
+
 # 覆盖 exe：目标可能在退出瞬间仍被占用，重试若干次
 $replaced = $false
 for ($i = 0; $i -lt 20; $i++) {{
@@ -507,8 +519,7 @@ if (-not $replaced) {{
 Log ('target size after replace=' + (Get-Item -LiteralPath $target).Length)
 
 # 其余文档：有就覆盖，没有也不影响
-foreach ($f in @('itm-workben.ico','README.md','USER-GUIDE.md','启动说明.txt')) {{
-  $from = Join-Path $src $f
+foreach ($f in @('itm-workben.ico','README.md','USER-GUIDE.md','启动说明.txt')) {{  $from = Join-Path $src $f
   if (Test-Path -LiteralPath $from) {{
     Copy-Item -LiteralPath $from -Destination (Join-Path {root_s} $f) -Force
   }}

@@ -3,6 +3,8 @@ data/
 outputs/
 backups/
 .browser-profile/
+# 内嵌窗口（WebView2）的缓存，运行时自动生成
+*.exe.WebView2/
 
 # ===== 程序与图标 =====
 # 不把 exe 放进仓库：仓库里挂一个裸 exe 容易被误下载、放到别处运行，

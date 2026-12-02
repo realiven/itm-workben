@@ -22,6 +22,11 @@ fn main() {
     let res_obj = manifest.join("build").join("app_icon.res.o");
     let script = manifest.join("scripts").join("make_icon_res.py");
 
+    // 内嵌窗口（wry）在 Windows 上是动态加载 WebView2Loader.dll 的，
+    // 这个 DLL 必须和 exe 放在同一目录，否则双击 exe 直接报“找不到模块”。
+    // 编译期从 assets 复制到产物目录，本地构建和 CI 都不用手工拷。
+    copy_webview_loader(&manifest);
+
     println!("cargo:rerun-if-changed=assets/app.ico");
     println!("cargo:rerun-if-changed=scripts/make_icon_res.py");
     // 资源对象被删除时也要重跑，否则 cargo 会复用上次的链接参数
@@ -59,6 +64,37 @@ fn main() {
     if res_obj.exists() {
         // 作为链接输入传给链接器（GNU 链接器接受 .o 输入）
         println!("cargo:rustc-link-arg={}", res_obj.display());
+    }
+}
+
+/// 把 WebView2Loader.dll 复制到 exe 所在目录。
+///
+/// OUT_DIR 形如 `target/<profile>/build/<pkg>/<hash>/out`，往上数四层
+/// 就是 `<profile>` 目录，也就是最终 exe 的位置。
+fn copy_webview_loader(manifest: &PathBuf) {
+    let src = manifest.join("assets").join("WebView2Loader.dll");
+    if !src.exists() {
+        return;
+    }
+    println!("cargo:rerun-if-changed=assets/WebView2Loader.dll");
+
+    let Ok(out_dir) = std::env::var("OUT_DIR") else {
+        return;
+    };
+    let Some(profile_dir) = PathBuf::from(out_dir).ancestors().nth(4).map(PathBuf::from) else {
+        return;
+    };
+    if !profile_dir.is_dir() {
+        return;
+    }
+    let dst = profile_dir.join("WebView2Loader.dll");
+    // 大小一致就跳过：反复重写会让 cargo 认为产物变了，触发多余的重链接。
+    let same = match (std::fs::metadata(&dst), std::fs::metadata(&src)) {
+        (Ok(d), Ok(s)) => d.len() == s.len(),
+        _ => false,
+    };
+    if !same {
+        let _ = std::fs::copy(&src, &dst);
     }
 }
 

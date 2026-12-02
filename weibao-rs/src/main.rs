@@ -2,10 +2,11 @@
 //! 消防维保实测记录工作台（Rust 单文件版）
 //!
 //! 设计：
-//! - 本地 HTTP 服务（tiny_http）+ 浏览器界面，双击 exe 自动打开浏览器
+//! - 本地 HTTP 服务（tiny_http）+ 内嵌 WebView2 窗口，双击 exe 即开独立窗口
 //! - 数据全部存 JSON 文件（data/），与 Python 版结构一致，可直接复用
-//! - 所有前端资源（HTML/CSS/JS）编译进 exe（include_str!），单文件分发
-//! - 无任何外部运行时依赖（静态链接）
+//! - 所有前端资源（HTML/CSS/JS）编译进 exe（include_str!）
+//! - 依赖系统 WebView2 运行时（Win10 1803+ / Win11 自带）；缺失时自动退回浏览器
+//! - exe 同目录需带 WebView2Loader.dll（构建脚本自动复制）
 //! - Windows 下隐藏控制台，常驻托盘；自动单实例与桌面快捷方式
 
 mod api;
@@ -25,6 +26,8 @@ mod tenant_docgen;
 mod updater;
 #[cfg(windows)]
 mod tray;
+#[cfg(windows)]
+mod window;
 mod web;
 
 use std::net::{Ipv4Addr, TcpListener};
@@ -39,6 +42,7 @@ fn main() {
     let mut no_browser = false;
     let mut no_tray = false;
     let mut no_shortcut = false;
+    let mut no_window = false;
     let mut restart_wait = false;
     let mut i = 1;
     while i < args.len() {
@@ -57,6 +61,11 @@ fn main() {
             }
             "--no-shortcut" => {
                 no_shortcut = true;
+                i += 1;
+            }
+            // 仍用系统浏览器打开，不用内嵌窗口。给老机器和排障留的口子。
+            "--no-window" => {
+                no_window = true;
                 i += 1;
             }
             "--restart-wait" => {
@@ -78,7 +87,11 @@ fn main() {
         instance::Startup::Existing(url) => {
             if let Some(url) = url {
                 if !no_browser {
-                    let _ = open::that(&url);
+                    // 已有实例可能开着内嵌窗口：先让它把窗口叫到前台。
+                    // 叫不出来（旧版本、窗口还没建好）再退回系统浏览器。
+                    if !instance::request_show(&root) {
+                        let _ = open::that(&url);
+                    }
                 }
             } else {
                 instance::message_box(
@@ -161,7 +174,31 @@ fn main() {
     println!("  托盘图标可打开、重启或彻底关闭");
     println!("============================================\n");
 
-    if !no_browser {
+    // 服务让出主线程：Windows 的窗口事件循环只能在主线程创建。
+    let server = {
+        let st = state.clone();
+        std::thread::spawn(move || web::serve(listener, st))
+    };
+
+    // 默认内嵌窗口：
+    //   --no-browser  完全不出界面（测试/服务模式）
+    //   --no-window   仍用系统浏览器
+    //   WebView2 缺失  自动回退系统浏览器
+    #[cfg(windows)]
+    let window_ok = if !no_browser && !no_window {
+        window::run(&url, window::load_icon(), !no_tray, root.clone())
+    } else {
+        false
+    };
+    #[cfg(not(windows))]
+    let window_ok = {
+        let _ = no_window;
+        false
+    };
+
+    // 正常关窗由 tao 内部直接结束进程，走不到这里；
+    // 只有窗口/WebView2 创建失败才会返回 false，此时退回系统浏览器。
+    if !no_browser && !window_ok {
         // 稍等服务器起来再开浏览器。
         // 用独立配置目录启动我们自己的浏览器实例：这样退出时能精确关掉它，
         // 又不会影响用户已打开的其它浏览器窗口（同一个浏览器进程会复用，所以必须隔离）。
@@ -180,7 +217,8 @@ fn main() {
         });
     }
 
-    web::serve(listener, state);
+    // 没有窗口时，主线程在这里等服务器结束（退出由 /api/admin/quit 触发）。
+    let _ = server.join();
 }
 
 /// 程序所在目录（exe 旁边 / 开发时项目根）

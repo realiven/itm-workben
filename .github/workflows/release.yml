@@ -72,6 +72,11 @@ jobs:
           if ($size -lt 500KB) { throw "exe 体积异常（$size 字节），疑似构建失败。" }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item $src 'dist\itm-workben.exe' -Force
+          # 内嵌窗口动态加载 WebView2Loader.dll，必须在 exe 同目录，
+          # 否则用户在目标机双击会提示找不到模块。build.rs 已把它放到产物目录。
+          $dll = Join-Path (Split-Path $src) 'WebView2Loader.dll'
+          if (-not (Test-Path $dll)) { throw "缺少 WebView2Loader.dll：$dll" }
+          Copy-Item $dll 'dist\WebView2Loader.dll' -Force
 
       - name: Build portable zip
         shell: pwsh
@@ -83,6 +88,8 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           # 便携包只放程序、图标和文档；data/ 由程序首次运行时自动创建
           Copy-Item 'dist\itm-workben.exe' "$stage\itm-workben.exe" -Force
+          # 这个 DLL 不能少：缺少它 exe 连启动都启动不了（不是运行时报错，是加载失败）
+          Copy-Item 'dist\WebView2Loader.dll' "$stage\WebView2Loader.dll" -Force
           Copy-Item 'weibao-rs\assets\app.ico' "$stage\itm-workben.ico" -Force
           Copy-Item 'README.md' "$stage\README.md" -Force
           Copy-Item 'USER-GUIDE.md' "$stage\USER-GUIDE.md" -Force

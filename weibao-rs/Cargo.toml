@@ -1,6 +1,6 @@
 [package]
 name = "weibao-workbench"
-version = "1.0.24"
+version = "1.0.25"
 edition = "2021"
 description = "消防维保实测记录工作台"
 
@@ -28,3 +28,9 @@ strip = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_Com","Win32_System_Registry","Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_Graphics_Gdi", "Win32_Security"] }
+# 内嵌 WebView2 窗口：把现有网页装进自建窗口，替代"打开系统浏览器"。
+# 选 0.37 / tao 0.26 而不是最新版：这一代依赖 windows 0.52 体系，
+# 导入库是预生成的，GNU 工具链（本机 x86_64-pc-windows-gnu）能直接编过；
+# 新版本走 dlltool 动态生成导入库，要求 binutils 带 as.exe。
+wry = "0.37"
+tao = "0.26"

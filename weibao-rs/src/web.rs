@@ -185,6 +185,29 @@ fn handle(mut req: Request, st: &Arc<AppState>) {
         return;
     }
 
+    // 第二个实例双击 exe 时，用它把已有窗口叫到前台。
+    // 同样要求 token：否则本机任意网页都能把窗口弹出来骚扰用户。
+    if path == "/api/admin/show" {
+        let token_ok = query.split('&').any(|pair| {
+            let mut kv = pair.splitn(2, '=');
+            kv.next() == Some("token") && kv.next() == Some(st.token.as_str())
+        });
+        if !token_ok {
+            respond_json(
+                req,
+                403,
+                serde_json::json!({"ok": false, "error": "forbidden"}),
+            );
+            return;
+        }
+        #[cfg(windows)]
+        let shown = crate::window::request_show();
+        #[cfg(not(windows))]
+        let shown = false;
+        respond_json(req, 200, serde_json::json!({"ok": shown}));
+        return;
+    }
+
     // 仅供新实例接管旧实例使用；必须带随机 token，避免本机网页误触。
     if path == "/api/admin/quit" {
         let token_ok = query.split('&').any(|pair| {

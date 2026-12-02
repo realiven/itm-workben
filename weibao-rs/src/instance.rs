@@ -108,6 +108,38 @@ fn port_alive(port: u16) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_ok()
 }
 
+/// 让已经运行的实例把内嵌窗口显示到前台。
+///
+/// 用于“第二次双击 exe”：新进程意识到已有实例，就把旧窗口叫出来，
+/// 而不是再开一个浏览器标签页。返回 false 表示对方没有窗口（旧版本）
+/// 或请求失败，调用方应回退到系统浏览器。
+pub fn request_show(root: &Path) -> bool {
+    let Some(info) = read_info(root) else {
+        return false;
+    };
+    let addr: SocketAddr = match format!("127.0.0.1:{}", info.port).parse() {
+        Ok(a) => a,
+        Err(_) => return false,
+    };
+    let mut stream = match TcpStream::connect_timeout(&addr, Duration::from_millis(800)) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let req = format!(
+        "GET /api/admin/show?token={} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        info.token
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = Vec::new();
+    let _ = stream.read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf);
+    text.contains("200") && text.contains("\"ok\":true")
+}
+
 fn request_quit(info: &InstanceInfo) -> bool {
     let addr: SocketAddr = match format!("127.0.0.1:{}", info.port).parse() {
         Ok(a) => a,
