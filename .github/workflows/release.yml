@@ -55,7 +55,7 @@ jobs:
           $found = $false
           foreach ($line in $lines) {
             if (-not $on) {
-              if ($line -match "^\s*##\s+v?$([regex]::Escape($ver))(\s|$)") { $on = $true; $found = $true }
+              if ($line -match "^\s*##\s+v?$([regex]::Escape($ver))(?![0-9.])") { $on = $true; $found = $true }
               continue
             }
             if ($line -match '^\s*##\s+') { break }
