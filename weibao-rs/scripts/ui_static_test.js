@@ -51,7 +51,9 @@ check('style.css styles input[type=password]',
 
 // 3) 登录过期不弹业务错误
 check('api() marks 401 as silent', /silent:\s*true/.test(appJs));
-check('boot skips toast when silent', /!ph\.silent/.test(appJs) && /!std\.silent/.test(appJs));
+// 已移除只加载、从不使用的 /api/phrases 死接口，改为检查启动时仍在
+// 加载的标准库与异常类型库都不会在 401 时弹业务错误。
+check('boot skips toast when silent', /!std\.silent/.test(appJs) && /!at\.silent/.test(appJs));
 
 // 4) 图标引用带版本参数（防浏览器缓存）
 check('favicon has cache-busting param', /favicon\.ico\?v=/.test(indexHtml));

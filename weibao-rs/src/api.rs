@@ -9,11 +9,12 @@ use tiny_http::Method;
 pub fn dispatch(
     path: &str,
     query: &str,
-    _method: &Method,
+    method: &Method,
     body: &[u8],
     token: Option<&str>,
     st: &AppState,
 ) -> (u16, String) {
+    let started = std::time::Instant::now();
     let q = parse_query(query);
     let body_json: Option<Value> = if body.is_empty() {
         None
@@ -43,7 +44,10 @@ pub fn dispatch(
                     }
                     let _guard = st.lock_writes();
                     match st.save_project(name, data) {
-                        Ok(_) => ApiResult::ok(),
+                        Ok(_) => {
+                            log_op(st, &format!("保存项目基础信息：{name}"));
+                            ApiResult::ok()
+                        }
                         Err(e) => ApiResult::err(format!("保存失败：{e}")),
                     }
                 }
@@ -71,7 +75,10 @@ pub fn dispatch(
                     });
                     let _guard = st.lock_writes();
                     match st.save_project(name, &data) {
-                        Ok(_) => ApiResult::data(json!(AppState::safe(name))),
+                        Ok(_) => {
+                            log_op(st, &format!("新建项目：{name}"));
+                            ApiResult::data(json!(AppState::safe(name)))
+                        }
                         Err(e) => ApiResult::err(format!("创建失败：{e}")),
                     }
                 }
@@ -86,7 +93,10 @@ pub fn dispatch(
                 (Some(o), Some(n)) => {
                     let _guard = st.lock_writes();
                     match st.rename_project(o, n) {
-                        Ok(_) => ApiResult::data(json!(AppState::safe(n.trim()))),
+                        Ok(_) => {
+                            log_op(st, &format!("重命名项目：{o} → {n}"));
+                            ApiResult::data(json!(AppState::safe(n.trim())))
+                        }
                         Err(e) => ApiResult::err(e),
                     }
                 }
@@ -99,7 +109,10 @@ pub fn dispatch(
                 let _guard = st.lock_writes();
                 let _export_guard = st.lock_exports();
                 match st.delete_project(name) {
-                    Ok(msg) => ApiResult::data(json!(msg)),
+                    Ok(msg) => {
+                        log_op(st, &format!("删除项目（移入回收站）：{name}"));
+                        ApiResult::data(json!(msg))
+                    }
                     Err(e) => ApiResult::err(e),
                 }
             }
@@ -234,6 +247,11 @@ pub fn dispatch(
                             if let Err(e) = crate::ledger::sync_fire_saved(st, p, m, b, r) {
                                 log(st, &format!("同步隐患台账失败（{p}/{m}/{b}）：{e}"));
                             }
+                            let date = r
+                                .get("日期")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("—");
+                            log_op(st, &format!("保存楼栋实测：{p} / {m} / {b}，日期 {date}"));
                             ApiResult::ok()
                         }
                         Err(e) => ApiResult::err(format!("保存失败：{e}")),
@@ -264,6 +282,7 @@ pub fn dispatch(
                             if let Err(e) = crate::ledger::mark_fire_source_deleted(st, p, m, b) {
                                 log(st, &format!("标记台账来源删除失败（{p}/{m}/{b}）：{e}"));
                             }
+                            log_op(st, &format!("删除楼栋实测：{p} / {m} / {b}"));
                             ApiResult::ok()
                         }
                         Err(e) => ApiResult::err(format!("删除失败：{e}")),
@@ -325,6 +344,12 @@ pub fn dispatch(
                             _ => errs.push(format!("{name}（解码失败或内容为空）")),
                         }
                     }
+                    if n > 0 {
+                        log_op(st, &format!("上传现场照片：{p} / {m} / {bld}，共 {n} 张"));
+                    }
+                    if !errs.is_empty() {
+                        log_warn(st, &format!("上传现场照片有失败：{}", errs.join("；")));
+                    }
                     ApiResult::data(json!({"saved": n, "failed": errs}))
                 }
                 _ => ApiResult::err("缺少参数"),
@@ -344,7 +369,10 @@ pub fn dispatch(
                     let _guard = st.lock_writes();
                     let _export_guard = st.lock_exports();
                     match st.delete_photo(p, m, bld, f) {
-                        Ok(()) => ApiResult::ok(),
+                        Ok(()) => {
+                            log_op(st, &format!("删除现场照片：{p} / {m} / {bld} / {f}"));
+                            ApiResult::ok()
+                        }
                         Err(e) => ApiResult::err(e),
                     }
                 }
@@ -383,6 +411,7 @@ pub fn dispatch(
                             return fail(format!("照片已清空，但保存记录失败：{e}"));
                         }
                     }
+                    log_op(st, &format!("清空现场照片：{p} / {m} / {bld}，共 {n} 张"));
                     ApiResult::data(json!({ "deleted": n }))
                 }
                 _ => ApiResult::err("缺少参数"),
@@ -468,7 +497,25 @@ pub fn dispatch(
                     });
                     let _guard = st.lock_writes();
                     match st.save_tenant_base(p, &value) {
-                        Ok(_) => ApiResult::data(value),
+                        Ok(_) => {
+                            let n_units = value
+                                .get("承租单位")
+                                .and_then(|v| v.as_array())
+                                .map(|a| a.len())
+                                .unwrap_or(0);
+                            let n_problems = value
+                                .get("检查问题项")
+                                .and_then(|v| v.as_array())
+                                .map(|a| a.len())
+                                .unwrap_or(0);
+                            log_op(
+                                st,
+                                &format!(
+                                    "保存承租单位基础信息：{p}，单位 {n_units} 家，问题项 {n_problems} 条"
+                                ),
+                            );
+                            ApiResult::data(value)
+                        }
                         Err(e) => ApiResult::err(format!("保存失败：{e}")),
                     }
                 }
@@ -540,6 +587,10 @@ pub fn dispatch(
                                     }
                                 }
                             }
+                            log_op(
+                                st,
+                                &format!("重命名承租单位：{p}，{old_clean} → {name}"),
+                            );
                             ApiResult::data(json!(name))
                         }
                         Err(e) => ApiResult::err(e),
@@ -808,6 +859,19 @@ pub fn dispatch(
                                     log(st, &format!("同步隐患台账失败（{p}/{m}/{name}）：{e}"));
                                 }
                             }
+                            let abn = sync_items
+                                .iter()
+                                .filter(|(_, v)| {
+                                    v.get("状态").and_then(|s| s.as_str()) == Some("异常")
+                                })
+                                .count();
+                            log_op(
+                                st,
+                                &format!(
+                                    "保存承租单位月检查：{p} / {m}，本次 {} 户，其中异常 {abn} 户",
+                                    sync_items.len()
+                                ),
+                            );
                             let mut out = serde_json::Map::new();
                             for (k, v) in &all {
                                 let mut rv = v.clone();
@@ -870,6 +934,13 @@ pub fn dispatch(
                             if let Err(e) = crate::ledger::mark_tenant_source_deleted(st, p, m, t) {
                                 log(st, &format!("标记台账来源删除失败（{p}/{m}/{t}）：{e}"));
                             }
+                            log_op(
+                                st,
+                                &format!(
+                                    "删除承租单位月检查：{p} / {m} / {t}{}",
+                                    if delete_photos { "（含照片）" } else { "" }
+                                ),
+                            );
                             ApiResult::ok()
                         }
                         Err(e) => ApiResult::err(format!("删除失败：{e}")),
@@ -967,6 +1038,15 @@ pub fn dispatch(
                             _ => errs.push(format!("{name}（解码失败或内容为空）")),
                         }
                     }
+                    if saved > 0 {
+                        log_op(
+                            st,
+                            &format!("上传承租单位照片：{p} / {m} / {tenant}，共 {saved} 张"),
+                        );
+                    }
+                    if !errs.is_empty() {
+                        log_warn(st, &format!("上传承租单位照片有失败：{}", errs.join("；")));
+                    }
                     ApiResult::data(json!({
                         "saved": saved,
                         "photos": st.list_tenant_photos(p, m, tenant),
@@ -1000,6 +1080,10 @@ pub fn dispatch(
                         return fail("月份格式不正确（应为 YYYY-MM）");
                     }
                     st.delete_tenant_photo(p, m, tenant, f);
+                    log_op(
+                        st,
+                        &format!("删除承租单位照片：{p} / {m} / {tenant} / {f}"),
+                    );
                     ApiResult::data(json!(st.list_tenant_photos(p, m, tenant)))
                 }
                 _ => ApiResult::err("缺少参数"),
@@ -1081,7 +1165,21 @@ pub fn dispatch(
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             match (p, m) {
-                (Some(p), Some(m)) => crate::tenant_docgen::export_word(st, p, m, sort),
+                (Some(p), Some(m)) => {
+                    let r = crate::tenant_docgen::export_word(st, p, m, sort);
+                    if r.ok {
+                        log_op(st, &format!("导出承租单位 Word 报告：{p} / {m}"));
+                    } else {
+                        log_warn(
+                            st,
+                            &format!(
+                                "导出承租单位 Word 报告失败：{p} / {m}：{}",
+                                r.error.as_deref().unwrap_or("未知错误")
+                            ),
+                        );
+                    }
+                    r
+                }
                 _ => ApiResult::err("缺少参数"),
             }
         }
@@ -1102,7 +1200,21 @@ pub fn dispatch(
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             match (p, m) {
-                (Some(p), Some(m)) => crate::ledger_docgen::export_word(st, p, m, sort),
+                (Some(p), Some(m)) => {
+                    let r = crate::ledger_docgen::export_word(st, p, m, sort);
+                    if r.ok {
+                        log_op(st, &format!("导出隐患排查整改台账：{p} / {m}"));
+                    } else {
+                        log_warn(
+                            st,
+                            &format!(
+                                "导出隐患排查整改台账失败：{p} / {m}：{}",
+                                r.error.as_deref().unwrap_or("未知错误")
+                            ),
+                        );
+                    }
+                    r
+                }
                 _ => ApiResult::err("缺少参数"),
             }
         }
@@ -1126,7 +1238,16 @@ pub fn dispatch(
                 (Some(p), Some(rec)) if rec.is_object() => {
                     let _guard = st.lock_writes();
                     match crate::ledger::save_entry(st, p, rec) {
-                        Ok(v) => ApiResult::data(v),
+                        Ok(v) => {
+                            let desc = rec
+                                .get("隐患内容")
+                                .or_else(|| rec.get("隐患描述"))
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("");
+                            let brief: String = desc.chars().take(30).collect();
+                            log_op(st, &format!("保存隐患台账条目：{p}，{brief}"));
+                            ApiResult::data(v)
+                        }
                         Err(e) => ApiResult::err(e),
                     }
                 }
@@ -1155,7 +1276,10 @@ pub fn dispatch(
                     let _guard = st.lock_writes();
                     // 台账删除只软删台账；旧前端可能仍传 sync_source，这里忽略。
                     match crate::ledger::delete_entries(st, p, &ids) {
-                        Ok(n) => ApiResult::data(json!({"删除": n})),
+                        Ok(n) => {
+                            log_op(st, &format!("删除隐患台账：{p}，{n} 条"));
+                            ApiResult::data(json!({"删除": n}))
+                        }
                         Err(e) => ApiResult::err(e),
                     }
                 }
@@ -1188,7 +1312,10 @@ pub fn dispatch(
                 Some(p) if !ids.is_empty() => {
                     let _guard = st.lock_writes();
                     match crate::ledger::batch_patch(st, p, &ids, &patch) {
-                        Ok(n) => ApiResult::data(json!({"更新": n})),
+                        Ok(n) => {
+                            log_op(st, &format!("批量更新隐患台账：{p}，{n} 条"));
+                            ApiResult::data(json!({"更新": n}))
+                        }
                         Err(e) => ApiResult::err(e),
                     }
                 }
@@ -1233,7 +1360,13 @@ pub fn dispatch(
                     let _guard = st.lock_writes();
                     // Excel 导入只落台账；旧前端的 push_source 参数忽略。
                     match crate::ledger::import_rows(st, p, &rows) {
-                        Ok(v) => ApiResult::data(v),
+                        Ok(v) => {
+                            log_op(
+                                st,
+                                &format!("导入隐患台账：{p}，提交 {} 条", rows.len()),
+                            );
+                            ApiResult::data(v)
+                        }
                         Err(e) => ApiResult::err(e),
                     }
                 }
@@ -1287,7 +1420,13 @@ pub fn dispatch(
                 .unwrap_or_default();
             match p {
                 Some(p) if !ids.is_empty() => match crate::ledger::export_xlsx(st, p, &ids) {
-                    Ok(v) => ApiResult::data(v),
+                    Ok(v) => {
+                        log_op(
+                            st,
+                            &format!("导出隐患台账 Excel：{p}，{} 条", ids.len()),
+                        );
+                        ApiResult::data(v)
+                    }
                     Err(e) => ApiResult::err(e),
                 },
                 Some(_) => ApiResult::err("当前筛选没有可导出的数据"),
@@ -1372,7 +1511,21 @@ pub fn dispatch(
             let m = body_json.as_ref().and_then(|b| b.get("month")).and_then(|v| v.as_str());
             let sections = body_json.as_ref().and_then(|b| b.get("sections")).and_then(|v| v.as_array());
             match (p, m) {
-                (Some(p), Some(m)) => crate::docgen::export_word(st, p, m, sections),
+                (Some(p), Some(m)) => {
+                    let r = crate::docgen::export_word(st, p, m, sections);
+                    if r.ok {
+                        log_op(st, &format!("导出消防维保 Word：{p} / {m}"));
+                    } else {
+                        log_warn(
+                            st,
+                            &format!(
+                                "导出消防维保 Word 失败：{p} / {m}：{}",
+                                r.error.as_deref().unwrap_or("未知错误")
+                            ),
+                        );
+                    }
+                    r
+                }
                 _ => ApiResult::err("缺少参数"),
             }
         }
@@ -1387,6 +1540,7 @@ pub fn dispatch(
             let _export_guard = st.lock_exports();
             match crate::pdf::convert(st, file) {
                 Ok((name, size)) => {
+                    log_op(st, &format!("Word 转 PDF：{name}（{} KB）", size / 1024));
                     let path = st.outputs_dir().join(&name);
                     ApiResult::data(json!({
                         "filename": name,
@@ -1440,6 +1594,7 @@ pub fn dispatch(
                 // 只有真的要升级时才退出当前进程：
                 // 旧进程不退，exe 文件始终被占用，更新脚本无法覆盖它。
                 if latest != cur {
+                    log_op(st, &format!("更新程序：{cur} → {latest}"));
                     ApiResult::data(json!({ "current": cur, "latest": latest, "restarting": true }))
                 } else {
                     ApiResult::data(json!({ "current": cur, "latest": latest, "restarting": false }))
@@ -1539,6 +1694,7 @@ pub fn dispatch(
                             if let Some(t) = token {
                                 st.sessions.drop_token(t);
                             }
+                            log_op(st, &format!("修改登录密码：{me}"));
                             ApiResult::ok()
                         }
                         Err(e) => ApiResult::err(e),
@@ -1585,7 +1741,20 @@ pub fn dispatch(
                         .map(|v| v.as_slice())
                         .filter(|v| !v.is_empty());
                     match merge_buildings(st, p, src, dst, scope) {
-                        Ok(n) => ApiResult::data(json!({"moved": n})),
+                        Ok(n) => {
+                            log_op(
+                                st,
+                                &format!(
+                                    "合并楼栋：{p}，{src} → {dst}，移动 {n} 条{}",
+                                    months
+                                        .as_ref()
+                                        .filter(|v| !v.is_empty())
+                                        .map(|v| format!("（{}）", v.join("、")))
+                                        .unwrap_or_default()
+                                ),
+                            );
+                            ApiResult::data(json!({"moved": n}))
+                        }
                         Err(e) => ApiResult::err(e),
                     }
                 }
@@ -1614,25 +1783,212 @@ pub fn dispatch(
                 let _guard = st.lock_writes();
                 let _export_guard = st.lock_exports();
                 match st.purge_trash_entry(entry) {
-                    Ok(msg) => ApiResult::data(json!(msg)),
+                    Ok(msg) => {
+                        log_op(st, &format!("永久删除回收站条目：{entry}"));
+                        ApiResult::data(json!(msg))
+                    }
                     Err(e) => ApiResult::err(e),
                 }
             }
         }
 
-        "/api/log/tail" => {
-            let p = st.data_dir().join("logs").join("运行日志.log");
-            let text = std::fs::read_to_string(&p).unwrap_or_default();
-            let lines: Vec<&str> = text.lines().collect();
-            let start = lines.len().saturating_sub(200);
-            ApiResult::data(json!(lines[start..].join("\n")))
+        // ---------- 自动同步（常驻端口 + 墓碑） ----------
+        // 注意：/api/sync2/ 和旧的 /api/sync/ 是两套东西；旧的由 web.rs
+        // 的临时通道处理，这里只负责本机配置和状态。
+        "/api/sync2/status" => ApiResult::data(crate::sync2::status_json(&st.root)),
+
+        "/api/sync2/config" => {
+            let cfg = crate::sync2::load_config(&st.root);
+            let mut v = crate::sync2::status_json(&st.root);
+            v["key"] = json!(cfg.key);
+            ApiResult::data(v)
         }
 
-        _ => return (404, "{\"ok\":false,\"error\":\"unknown api\"}".to_string()),
+        "/api/sync2/config/save" => {
+            let mut cfg = crate::sync2::load_config(&st.root);
+            if let Some(v) = body_json
+                .as_ref()
+                .and_then(|b| b.get("enabled"))
+                .and_then(|v| v.as_bool())
+            {
+                cfg.enabled = v;
+            }
+            if let Some(v) = body_json
+                .as_ref()
+                .and_then(|b| b.get("sync_photos"))
+                .and_then(|v| v.as_bool())
+            {
+                cfg.sync_photos = v;
+            }
+            if let Some(v) = body_json.as_ref().and_then(|b| b.get("port")) {
+                let p = v.as_u64().unwrap_or(0);
+                if !(1024..=65535).contains(&p) {
+                    return fail("同步端口应在 1024-65535 之间");
+                }
+                cfg.port = p as u16;
+            }
+            if let Some(v) = body_json
+                .as_ref()
+                .and_then(|b| b.get("peer"))
+                .and_then(|v| v.as_str())
+            {
+                let s = clean_controls(v, false);
+                let s = s.trim();
+                if s.chars().count() > 200 {
+                    return fail("对端地址过长（最多 200 字）");
+                }
+                cfg.peer = s.to_string();
+            }
+            if let Some(v) = body_json
+                .as_ref()
+                .and_then(|b| b.get("key"))
+                .and_then(|v| v.as_str())
+            {
+                let s = clean_controls(v, false);
+                let s = s.trim();
+                if s.chars().count() < 6 {
+                    return fail("同步密钥至少 6 位");
+                }
+                if s.chars().count() > 64 {
+                    return fail("同步密钥最多 64 位");
+                }
+                cfg.key = s.to_string();
+            }
+            match crate::sync2::save_config(&st.root, &cfg) {
+                Ok(_) => {
+                    log_op(
+                        st,
+                        &format!(
+                            "保存自动同步配置：{}，端口 {}，对端 {}，照片{}",
+                            if cfg.enabled { "启用" } else { "停用" },
+                            cfg.port,
+                            if cfg.peer.trim().is_empty() {
+                                "未配置"
+                            } else {
+                                cfg.peer.as_str()
+                            },
+                            if cfg.sync_photos { "同步" } else { "不同步" }
+                        ),
+                    );
+                    crate::sync2::kick();
+                    let mut v = crate::sync2::status_json(&st.root);
+                    v["key"] = json!(cfg.key);
+                    ApiResult::data(v)
+                }
+                Err(e) => ApiResult::err(e),
+            }
+        }
+
+        "/api/sync2/test" => {
+            let peer = body_json
+                .as_ref()
+                .and_then(|b| b.get("peer"))
+                .and_then(|v| v.as_str());
+            let key = body_json
+                .as_ref()
+                .and_then(|b| b.get("key"))
+                .and_then(|v| v.as_str());
+            let r = crate::sync2::test_peer(&st.root, peer, key);
+            if r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                ApiResult::data(r.get("data").cloned().unwrap_or_else(|| json!({})))
+            } else {
+                ApiResult::err(
+                    r.get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("连接失败"),
+                )
+            }
+        }
+
+        "/api/sync2/reset-key" => {
+            let c = crate::sync2::reset_key(&st.root);
+            log_op(st, "重新生成自动同步密钥");
+            let mut v = crate::sync2::status_json(&st.root);
+            v["key"] = json!(c.key);
+            ApiResult::data(v)
+        }
+
+        "/api/sync2/run" => {
+            let cfg = crate::sync2::load_config(&st.root);
+            if cfg.peer.trim().is_empty() {
+                return fail("请先填写对端地址并保存");
+            }
+            crate::sync2::kick();
+            log_op(st, "手动触发自动同步");
+            ApiResult::data(json!({"started": true}))
+        }
+
+        "/api/sync2/history" => {
+            ApiResult::data(json!(crate::sync2::read_history(&st.root, 100)))
+        }
+
+        "/api/log/tail" => {
+            let date = q.get("date").map(|s| s.as_str()).unwrap_or("");
+            let limit = q
+                .get("lines")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(500)
+                .clamp(50, 5000);
+            ApiResult::data(log_tail(st, date, limit))
+        }
+
+        // 打开日志文件夹：用户要把日志发给维护人员时，不用自己去找
+        // 程序目录下的 data\logs。
+        "/api/log/open" => {
+            let dir = st.data_dir().join("logs");
+            let _ = std::fs::create_dir_all(&dir);
+            match open::that(&dir) {
+                Ok(_) => ApiResult::ok(),
+                Err(e) => ApiResult::err(format!("打开文件夹失败：{e}")),
+            }
+        }
+
+        _ => {
+            write_log(
+                st,
+                "WARN",
+                &format!("未知接口：{} {}", method.as_str(), path),
+            );
+            return (404, "{\"ok\":false,\"error\":\"unknown api\"}".to_string());
+        }
     };
 
     let code = if result.ok { 200 } else { 400 };
+    // 轮询接口（版本检查每 4 秒一次、同步进度每 0.5 秒一次）不记访问日志，
+    // 否则一天的日志会被这些空转请求淹没，真正要查的操作反而找不到。
+    if !is_quiet_path(path) {
+        write_log(
+            st,
+            "访问",
+            &format!(
+                "{} {} -> {} ({}ms){}",
+                method.as_str(),
+                path,
+                code,
+                started.elapsed().as_millis(),
+                result
+                    .error
+                    .as_deref()
+                    .map(|e| format!(" 失败：{e}"))
+                    .unwrap_or_default()
+            ),
+        );
+    }
     (code, serde_json::to_string(&result).unwrap_or_else(|_| "{\"ok\":false}".to_string()))
+}
+
+fn is_quiet_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/version"
+            | "/api/log"
+            | "/api/log/tail"
+            | "/api/update/status"
+            | "/api/sync/progress"
+            | "/api/sync/host-status"
+            // 自动同步页每 2 秒轮询一次状态；记访问日志会一天刷几万条。
+            | "/api/sync2/status"
+    )
 }
 
 fn fail(msg: impl Into<String>) -> (u16, String) {
@@ -2184,27 +2540,123 @@ pub(crate) fn normalize_anomaly_types(v: &Value) -> Value {
     Value::Object(out)
 }
 
+/// 普通事件：启动、托盘、内部状态变化。
 pub fn log(st: &AppState, msg: &str) {
+    write_log(st, "INFO", msg);
+}
+
+/// 用户业务操作：保存、删除、导出、同步等。和普通事件分开放，
+/// 排查问题时一眼能看出「谁在什么时候做了什么」。
+pub fn log_op(st: &AppState, msg: &str) {
+    write_log(st, "操作", msg);
+}
+
+pub fn log_warn(st: &AppState, msg: &str) {
+    write_log(st, "WARN", msg);
+}
+
+fn write_log(st: &AppState, level: &str, msg: &str) {
     // 客户端可以直接调 /api/log：把换行压平，避免伪造出额外的日志行
     let msg = msg.replace(['\r', '\n'], " ");
     let msg = msg.trim();
+    if msg.is_empty() {
+        return;
+    }
     let dir = st.data_dir().join("logs");
     let _ = std::fs::create_dir_all(&dir);
-    let p = dir.join("运行日志.log");
-    // 简单滚动：超过 2MB 归档为 .1，避免长期使用后日志无限增长
-    const MAX_LOG: u64 = 2 * 1024 * 1024;
-    if let Ok(meta) = std::fs::metadata(&p) {
-        if meta.len() > MAX_LOG {
-            let bak = dir.join("运行日志.1.log");
-            let _ = std::fs::remove_file(&bak);
-            let _ = std::fs::rename(&p, &bak);
-        }
-    }
     let now = chrono_like_now();
+    let date = now.get(..10).unwrap_or("unknown");
+    // 按天分文件：出问题时要看的是「今天/出问题那天」，而不是翻一个
+    // 越来越大的单文件。文件名固定 YYYY-MM-DD.log，方便按日期筛选。
+    let p = dir.join(format!("{date}.log"));
+    let is_new_day = !p.exists();
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
         use std::io::Write;
-        let _ = writeln!(f, "{now} [INFO] {msg}");
+        let _ = writeln!(f, "{now} [{level}] {msg}");
     }
+    if is_new_day {
+        prune_logs(&dir, 90);
+    }
+}
+
+/// 只保留最近 N 天的按天日志，避免常年使用后占满磁盘。
+/// 只删严格符合 `YYYY-MM-DD.log` 的文件，`运行日志.log` 等旧文件不动。
+fn prune_logs(dir: &Path, keep: usize) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut files: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            name.len() == 14
+                && name.ends_with(".log")
+                && name.as_bytes()[..10]
+                    .iter()
+                    .enumerate()
+                    .all(|(i, b)| {
+                        if i == 4 || i == 7 {
+                            *b == b'-'
+                        } else {
+                            b.is_ascii_digit()
+                        }
+                    })
+        })
+        .collect();
+    files.sort();
+    let remove = files.len().saturating_sub(keep);
+    for p in files.into_iter().take(remove) {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+/// 日志列表 + 内容。无 date 时跨天倒着取，保证「最近 N 行」不会因为
+/// 刚过零点只看到 3 行。
+fn log_tail(st: &AppState, date: &str, limit: usize) -> Value {
+    let dir = st.data_dir().join("logs");
+    let mut files: Vec<(String, PathBuf)> = std::fs::read_dir(&dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter_map(|e| {
+                    let p = e.path();
+                    let name = p.file_name()?.to_str()?.to_string();
+                    if name.len() != 14 || !name.ends_with(".log") {
+                        return None;
+                    }
+                    let d = name.trim_end_matches(".log").to_string();
+                    Some((d, p))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    files.sort_by(|a, b| b.0.cmp(&a.0)); // 新的在前
+
+    let dates: Vec<String> = files.iter().map(|(d, _)| d.clone()).collect();
+    let picked: Vec<&(String, PathBuf)> = if date.is_empty() {
+        files.iter().collect()
+    } else {
+        files.iter().filter(|(d, _)| d == date).collect()
+    };
+
+    let mut collected: Vec<String> = Vec::new();
+    for (_, p) in picked {
+        if collected.len() >= limit {
+            break;
+        }
+        let Ok(text) = std::fs::read_to_string(p) else { continue };
+        let all: Vec<&str> = text.lines().collect();
+        let need = limit - collected.len();
+        let start = all.len().saturating_sub(need);
+        let mut chunk: Vec<String> = all[start..].iter().map(|s| s.to_string()).collect();
+        chunk.extend(collected);
+        collected = chunk;
+    }
+    let mut text = collected.join("\n");
+    // 单次返回给前端的内容留个上限，避免几个月日志一次塞爆页面。
+    const MAX_CHARS: usize = 800_000;
+    if text.chars().count() > MAX_CHARS {
+        text = text.chars().skip(text.chars().count() - MAX_CHARS).collect();
+    }
+    json!({ "dates": dates, "date": date, "text": text })
 }
 
 fn chrono_like_now() -> String {

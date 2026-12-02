@@ -87,6 +87,137 @@ impl AppState {
         self.root.join("data")
     }
 
+    /// data/ 下的相对路径（同步墓碑用，统一用正斜杠）。
+    fn rel_of_data(&self, p: &Path) -> Option<String> {
+        p.strip_prefix(self.data_dir())
+            .ok()
+            .map(|r| r.to_string_lossy().replace('\\', "/"))
+    }
+
+    /// 删除单个文件后写一条墓碑，下一次同步对方才会跟着删。
+    fn mark_deleted_file(&self, p: &Path, note: &str) {
+        if let Some(rel) = self.rel_of_data(p) {
+            crate::sync2::mark_deleted(&self.root, &[(rel, note.to_string())]);
+        }
+    }
+
+    /// 递归收集某个目录/文件在 data/ 下的相对路径（删项目、改名时用）。
+    /// 不收集 .thumbs 等缓存：它们本来就不参与同步。
+    fn collect_rel_under(&self, p: &Path, note: &str) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        fn rec(p: &Path, data: &Path, note: &str, out: &mut Vec<(String, String)>) {
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                return;
+            };
+            if matches!(name, ".thumbs" | ".sync" | "logs") {
+                return;
+            }
+            if p.is_dir() {
+                if let Ok(rd) = fs::read_dir(p) {
+                    for e in rd.flatten() {
+                        rec(&e.path(), data, note, out);
+                    }
+                }
+            } else if p.is_file() {
+                if let Ok(rel) = p.strip_prefix(data) {
+                    out.push((
+                        rel.to_string_lossy().replace('\\', "/"),
+                        note.to_string(),
+                    ));
+                }
+            }
+        }
+        rec(p, &self.data_dir(), note, &mut out);
+        out
+    }
+
+    /// 取 JSON 对象里某个数组字段的条目名（楼栋/承租单位/问题项）。
+    fn list_item_keys(v: &Value, field: &str) -> Vec<String> {
+        v.get(field)
+            .and_then(|x| x.as_array())
+            .map(|a| a.iter().map(crate::sync2::item_key_text).collect())
+            .unwrap_or_default()
+    }
+
+    /// 保存时比较新旧条目，把“消失的条目”记成条目墓碑。
+    /// 这样按条目合并时，删除的楼栋/承租单位不会被对方的旧文件带回来。
+    fn note_removed_items(&self, file: &str, old: &[String], new: &[String], note: &str) {
+        let removed: Vec<String> = old.iter().filter(|k| !new.contains(k)).cloned().collect();
+        if !removed.is_empty() {
+            crate::sync2::mark_item_deleted(&self.root, file, &removed, note);
+        }
+    }
+
+    /// 给每条记录写“最后修改时间”。合并时用条目时间判断
+    /// “删除后对方是否又改过这一条”，不能拿整个文件的 mtime 代替——
+    /// 否则对方只改了同文件里的另一条，也会把删掉的条目“复活”。
+    fn stamp_record_map(old: Option<&Value>, data: &mut BTreeMap<String, Value>) {
+        let now = crate::sync2::now_secs();
+        let old_obj = old.and_then(|v| v.as_object());
+        for (k, v) in data.iter_mut() {
+            let old_v = old_obj.and_then(|o| o.get(k));
+            let same = match (old_v, v.as_object()) {
+                (Some(ov), Some(_)) => {
+                    let mut a = ov.clone();
+                    let mut b = v.clone();
+                    if let Some(o) = a.as_object_mut() {
+                        o.remove(crate::sync2::ITEM_TS);
+                    }
+                    if let Some(o) = b.as_object_mut() {
+                        o.remove(crate::sync2::ITEM_TS);
+                    }
+                    a == b
+                }
+                _ => false,
+            };
+            let ts = if same {
+                old_v
+                    .and_then(|o| o.get(crate::sync2::ITEM_TS))
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(now)
+            } else {
+                now
+            };
+            if let Some(o) = v.as_object_mut() {
+                o.insert(crate::sync2::ITEM_TS.into(), json!(ts));
+            }
+        }
+    }
+
+    /// 数组类清单（楼栋/承租单位/检查问题项）逐项记录时间，写到 `_同步时间` 里。
+    fn stamp_list_times(old: Option<&Value>, data: &mut Value, fields: &[&str]) {
+        let now = crate::sync2::now_secs();
+        for field in fields {
+            let old_keys = old
+                .map(|v| Self::list_item_keys(v, field))
+                .unwrap_or_default();
+            let new_keys = Self::list_item_keys(data, field);
+            let old_times = old
+                .and_then(|v| v.get(crate::sync2::ITEM_TS))
+                .and_then(|m| m.get(*field));
+            let mut times = serde_json::Map::new();
+            for k in new_keys {
+                let ts = if old_keys.contains(&k) {
+                    old_times
+                        .and_then(|m| m.get(&k))
+                        .and_then(|x| x.as_u64())
+                        .unwrap_or(now)
+                } else {
+                    now
+                };
+                times.insert(k, json!(ts));
+            }
+            if let Some(o) = data.as_object_mut() {
+                if !o.contains_key(crate::sync2::ITEM_TS) {
+                    o.insert(crate::sync2::ITEM_TS.into(), json!({}));
+                }
+                if let Some(Value::Object(m)) = o.get_mut(crate::sync2::ITEM_TS) {
+                    m.insert(field.to_string(), Value::Object(times));
+                }
+            }
+        }
+    }
+
     pub fn outputs_dir(&self) -> PathBuf {
         let d = self.root.join("outputs");
         let _ = fs::create_dir_all(&d);
@@ -347,16 +478,27 @@ impl AppState {
     pub fn save_project(&self, name: &str, data: &Value) -> std::io::Result<()> {
         let p = self.project_path(name);
         // 已存在的项目文件如果无法解析，绝不覆盖，避免把损坏文件“洗掉”。
+        let mut old_v: Option<Value> = None;
         if p.exists() {
             let old = fs::read_to_string(&p)?;
-            serde_json::from_str::<Value>(&old).map_err(|e| {
+            let v: Value = serde_json::from_str(&old).map_err(|e| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!("现有项目文件已损坏，拒绝覆盖：{e}"),
                 )
             })?;
+            let file = self.rel_of_data(&p).unwrap_or_default();
+            self.note_removed_items(
+                &file,
+                &Self::list_item_keys(&v, "楼栋"),
+                &Self::list_item_keys(data, "楼栋"),
+                "删除项目楼栋",
+            );
+            old_v = Some(v);
         }
-        Self::write_json_atomic(&p, data)
+        let mut out = data.clone();
+        Self::stamp_list_times(old_v.as_ref(), &mut out, &["楼栋"]);
+        Self::write_json_atomic(&p, &out)
     }
 
     pub fn delete_project(&self, name: &str) -> Result<String, String> {
@@ -430,9 +572,17 @@ impl AppState {
         }
 
         let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+        // 项目文件被移出 data/ 后，同步对端不会自己知道；先把这些路径
+        // 收集好，移动成功后再统一写墓碑（失败会回滚，不能提前标删）。
+        let mut deleted_rels: Vec<(String, String)> = Vec::new();
         for (src, label) in items {
             if !src.exists() {
                 continue;
+            }
+            if src.starts_with(self.data_dir()) {
+                deleted_rels.extend(
+                    self.collect_rel_under(&src, &format!("删除项目「{name}」：{label}")),
+                );
             }
             let dst = trash.join(&label);
             if let Some(parent) = dst.parent() {
@@ -448,6 +598,7 @@ impl AppState {
             }
             moved.push((src, dst));
         }
+        crate::sync2::mark_deleted(&self.root, &deleted_rels);
         Ok(format!(
             "项目已删除，数据已移入回收站：{}",
             trash.display()
@@ -567,16 +718,37 @@ impl AppState {
     pub fn save_tenant_base(&self, project: &str, data: &Value) -> std::io::Result<()> {
         let p = self.tenant_base_path(project);
         // 已损坏的文件不能被一次保存“洗掉”，否则用户无法排查。
+        let mut old_v: Option<Value> = None;
         if p.exists() {
             let old = fs::read_to_string(&p)?;
-            serde_json::from_str::<Value>(&old).map_err(|e| {
+            let v: Value = serde_json::from_str(&old).map_err(|e| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!("现有承租单位数据已损坏，拒绝覆盖：{e}"),
                 )
             })?;
+            let file = self.rel_of_data(&p).unwrap_or_default();
+            self.note_removed_items(
+                &file,
+                &Self::list_item_keys(&v, "承租单位"),
+                &Self::list_item_keys(data, "承租单位"),
+                "删除承租单位",
+            );
+            self.note_removed_items(
+                &file,
+                &Self::list_item_keys(&v, "检查问题项"),
+                &Self::list_item_keys(data, "检查问题项"),
+                "删除检查问题项",
+            );
+            old_v = Some(v);
         }
-        Self::write_json_atomic(&p, data)
+        let mut out = data.clone();
+        Self::stamp_list_times(
+            old_v.as_ref(),
+            &mut out,
+            &["承租单位", "检查问题项"],
+        );
+        Self::write_json_atomic(&p, &out)
     }
 
     // ---------- 承租单位月检查记录 ----------
@@ -636,7 +808,20 @@ impl AppState {
         data: &BTreeMap<String, Value>,
     ) -> std::io::Result<()> {
         let p = self.tenant_record_path(project, month);
-        let text = serde_json::to_string_pretty(data)
+        let old_v: Option<Value> = fs::read_to_string(&p)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok());
+        // 删除某个承租单位后，它的 key 会从文件里消失；记墓碑，
+        // 否则另一台按条目合并时会把旧单位带回来。
+        if let Some(Value::Object(obj)) = &old_v {
+            let old_keys: Vec<String> = obj.keys().cloned().collect();
+            let new_keys: Vec<String> = data.keys().cloned().collect();
+            let file = self.rel_of_data(&p).unwrap_or_default();
+            self.note_removed_items(&file, &old_keys, &new_keys, "删除承租单位月检查记录");
+        }
+        let mut out = data.clone();
+        Self::stamp_record_map(old_v.as_ref(), &mut out);
+        let text = serde_json::to_string_pretty(&out)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
         Self::write_text_atomic(&p, &text)
     }
@@ -754,7 +939,9 @@ impl AppState {
                 }
             }
         }
-        let _ = fs::remove_file(src);
+        if fs::remove_file(&src).is_ok() {
+            self.mark_deleted_file(&src, &format!("删除承租单位照片 {filename}"));
+        }
     }
 
     /// 保持原图比例的缩略图（问题照片不能裁掉关键位置）
@@ -908,6 +1095,15 @@ impl AppState {
             }
             return Err(format!("保存承租单位基础数据失败：{e}"));
         }
+        // 照片目录从旧名字改成了新名字，旧路径要补墓碑，
+        // 否则另一台电脑会一直留着旧单位的照片目录。
+        let mut renamed_rels: Vec<(String, String)> = Vec::new();
+        for (from, _) in &photo_moves {
+            renamed_rels.extend(
+                self.collect_rel_under(from, &format!("承租单位重命名：{old} → {new}")),
+            );
+        }
+        crate::sync2::mark_deleted(&self.root, &renamed_rels);
         Ok(new.to_string())
     }
 
@@ -990,6 +1186,17 @@ impl AppState {
             (lg_old, lg_new),
         ];
         let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+        // 旧路径的文件在改名后会消失，必须写墓碑，否则另一台电脑会一直保留
+        // 旧项目/旧照片目录，越同步越多。
+        let mut renamed_rels: Vec<(String, String)> = Vec::new();
+        if let Some(rel) = self.rel_of_data(&old_json) {
+            renamed_rels.push((rel, format!("项目重命名：{old} → {new}")));
+        }
+        for (from, _) in &moves {
+            renamed_rels.extend(
+                self.collect_rel_under(from, &format!("项目重命名：{old} → {new}")),
+            );
+        }
         for (from, to) in moves {
             if !from.exists() {
                 continue;
@@ -1017,6 +1224,7 @@ impl AppState {
             }
             return Err(format!("重命名失败（旧项目文件被占用）：{e}"));
         }
+        crate::sync2::mark_deleted(&self.root, &renamed_rels);
         Ok(())
     }
 
@@ -1075,7 +1283,19 @@ impl AppState {
         data: &BTreeMap<String, Value>,
     ) -> std::io::Result<()> {
         let p = self.record_path(project, month);
-        let text = serde_json::to_string_pretty(data)
+        let old_v: Option<Value> = fs::read_to_string(&p)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok());
+        // 删除某栋楼的实测记录后记条目墓碑，防止按条目合并时被对方带回来。
+        if let Some(Value::Object(obj)) = &old_v {
+            let old_keys: Vec<String> = obj.keys().cloned().collect();
+            let new_keys: Vec<String> = data.keys().cloned().collect();
+            let file = self.rel_of_data(&p).unwrap_or_default();
+            self.note_removed_items(&file, &old_keys, &new_keys, "删除楼栋实测记录");
+        }
+        let mut out = data.clone();
+        Self::stamp_record_map(old_v.as_ref(), &mut out);
+        let text = serde_json::to_string_pretty(&out)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
         Self::write_text_atomic(&p, &text)
     }
@@ -1172,11 +1392,24 @@ impl AppState {
         }
         let dir = self.photo_dir(project, month, building);
         let mut failed = 0usize;
+        let mut deleted_files: Vec<String> = Vec::new();
         for f in &files {
-            if fs::remove_file(dir.join(f)).is_err() {
+            if fs::remove_file(dir.join(f)).is_ok() {
+                deleted_files.push(f.clone());
+            } else {
                 failed += 1;
             }
         }
+        // 已删掉的文件必须补墓碑，否则另一台同步时会把它们当成
+        // “本机没有、对方有”又拉回来。
+        let items: Vec<(String, String)> = deleted_files
+            .iter()
+            .filter_map(|f| {
+                self.rel_of_data(&dir.join(f))
+                    .map(|rel| (rel, format!("清空现场照片 {f}")))
+            })
+            .collect();
+        crate::sync2::mark_deleted(&self.root, &items);
         if failed > 0 {
             // 文件被预览程序/杀软占用时会删不掉，不能假装成功，
             // 否则记录里的「照片」字段被清空、文件却还躺在目录里。
@@ -1203,7 +1436,13 @@ impl AppState {
                 }
             }
         }
-        fs::remove_file(&src).map_err(|e| format!("删除照片失败（可能正被其他程序打开）：{e}"))
+        match fs::remove_file(&src) {
+            Ok(()) => {
+                self.mark_deleted_file(&src, &format!("删除现场照片 {filename}"));
+                Ok(())
+            }
+            Err(e) => Err(format!("删除照片失败（可能正被其他程序打开）：{e}")),
+        }
     }
 
     /// 缩略图（3:4 居中裁剪 + LANCZOS，缓存到 .thumbs/<name>_w{width}c34v2.jpg）

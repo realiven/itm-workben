@@ -86,7 +86,83 @@ pub fn load(st: &AppState, project: &str) -> Result<Value, String> {
 
 pub fn save(st: &AppState, project: &str, value: &Value) -> Result<(), String> {
     let p = ledger_path(st, project);
-    AppState::write_json_atomic(&p, value).map_err(|e| format!("保存隐患台账失败：{e}"))
+    let old = std::fs::read_to_string(&p)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok());
+    let file = format!("ledger/{}.json", AppState::safe(project));
+    let ids = |v: &Value| -> Vec<String> {
+        v.get("记录")
+            .and_then(|x| x.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|e| {
+                        e.get("id")
+                            .and_then(|x| x.as_str())
+                            .map(|s| s.to_string())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    // 台账条目被删掉时写条目墓碑，否则按条目合并时又被对方带回来。
+    if let Some(ov) = &old {
+        let old_ids = ids(ov);
+        let new_ids = ids(value);
+        let removed: Vec<String> = old_ids
+            .into_iter()
+            .filter(|id| !new_ids.contains(id))
+            .collect();
+        if !removed.is_empty() {
+            crate::sync2::mark_item_deleted(&st.root, &file, &removed, "删除隐患台账");
+        }
+    }
+    // 每条记录自己的修改时间。两边都改同一条台账时，合并用它判断
+    // 销号日期/备注/人员哪些字段各自改过，而不是整份覆盖。
+    let mut out = value.clone();
+    let now = crate::sync2::now_secs();
+    if let Some(arr) = out.get_mut("记录").and_then(|v| v.as_array_mut()) {
+        for e in arr.iter_mut() {
+            let id = e
+                .get("id")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let old_e = old
+                .as_ref()
+                .and_then(|v| v.get("记录"))
+                .and_then(|x| x.as_array())
+                .and_then(|a| {
+                    a.iter()
+                        .find(|x| x.get("id").and_then(|y| y.as_str()) == Some(id.as_str()))
+                });
+            let same = match old_e {
+                Some(ov) => {
+                    let mut a = ov.clone();
+                    let mut b = e.clone();
+                    if let Some(o) = a.as_object_mut() {
+                        o.remove(crate::sync2::ITEM_TS);
+                    }
+                    if let Some(o) = b.as_object_mut() {
+                        o.remove(crate::sync2::ITEM_TS);
+                    }
+                    a == b
+                }
+                None => false,
+            };
+            let ts = if same {
+                old_e
+                    .and_then(|o| o.get(crate::sync2::ITEM_TS))
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(now)
+            } else {
+                now
+            };
+            if let Some(o) = e.as_object_mut() {
+                o.insert(crate::sync2::ITEM_TS.into(), json!(ts));
+            }
+        }
+    }
+    AppState::write_json_atomic(&p, &out).map_err(|e| format!("保存隐患台账失败：{e}"))
 }
 
 fn entries_mut(v: &mut Value) -> &mut Vec<Value> {

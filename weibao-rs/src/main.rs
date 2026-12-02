@@ -23,6 +23,7 @@ mod pdf;
 mod schema;
 mod store;
 mod sync;
+mod sync2;
 mod tenant_docgen;
 mod updater;
 #[cfg(windows)]
@@ -190,6 +191,10 @@ fn main() {
         let st = state.clone();
         std::thread::spawn(move || web::serve(listener, st))
     };
+
+    // 常驻自动同步：独立端口 + 共享密钥。即使本机没开「自动拉取」，
+    // 也启动监听，方便另一台电脑来拉；不配置对端就不会主动连别人。
+    sync2::start(state.clone());
 
     // 默认内嵌窗口：
     //   --no-browser  完全不出界面（测试/服务模式）

@@ -17,7 +17,6 @@ const S = {
   projects: [],
   records: {},
   standard: {},
-  phrases: [],
   anomalyTypes: {},   // { 系统名: [异常类型...] }，录入时点选用
 };
 // 支持 ?page=rules 这类直达链接；正常打开时不传参数，不改变原有记忆。
@@ -48,7 +47,7 @@ function defaultDateForMonth(month) {
   return month === cur ? todayStr() : `${month}-01`;
 }
 
-// 承租单位高频隐患库：每项配一条默认整改建议，点选问题后自动预填。
+// 承租单位高频隐患库：每项配一条默认整改建议，录入问题后自动预填。
 // 内容按商铺、餐饮、超市、培训机构等承租场所常见消防检查问题整理。
 let TENANT_PROBLEM_LIBRARY = [
   ['灭火器过期或压力不足', '立即更换或充装灭火器，确保压力指针在绿区，并建立月度检查记录。'],
@@ -1961,26 +1960,6 @@ function sortTenantRows(rows, sort, configured) {
   });
 }
 
-function filteredTenantProblems(row) {
-  const q = String((row && row.problemSearch) || '').trim().toLowerCase();
-  const list = T.problems || [];
-  return q ? list.filter((p) => String(p).toLowerCase().includes(q)) : list;
-}
-
-function tenantProblemListHtml(row, idx) {
-  const list = T.problems || [];
-  if (!list.length) return '<span class="muted">基础信息里还没有检查问题项，可直接在下面输入。</span>';
-  const filtered = filteredTenantProblems(row);
-  if (!filtered.length) {
-    return '<div class="muted" style="padding:6px">没有匹配的隐患项，可直接在下面手动添加。</div>';
-  }
-  const selected = row.rec.问题项 || [];
-  return filtered.map((p) => {
-    const pi = list.indexOf(p);
-    return `<button class="btn sm phrase-chip ${selected.includes(p) ? 'active' : ''}" data-problem="${pi}">${esc(p)}</button>`;
-  }).join('');
-}
-
 function tenantRowHtml(row, idx) {
   const status = row.rec.状态 === '异常' ? '异常' : row.rec.状态 === '正常' ? '正常' : '未检查';
   const abn = status === '异常';
@@ -1998,28 +1977,15 @@ function tenantRowHtml(row, idx) {
       : '<span class="pill pill-muted">未检查</span>';
   const rowClass = abn ? 'is-bad' : status === '正常' ? 'is-ok' : 'is-unchecked';
   const problemSection = abn ? `
-      <div class="tenant-problem-layout">
-        <div class="tenant-problem-left">
-          <label class="field">其他问题项（可整段粘贴，自动拆分）</label>
-          <div class="card-row" style="margin-bottom:6px">
-            <input type="text" class="grow" data-problem-input="${idx}" value="${esc(row.problemDraft || '')}" placeholder="粘贴或输入整段隐患，如：一层灭火器过期、安全出口堵塞" maxlength="2000">
-            <button class="btn" data-addproblem="${idx}">➕ 添加</button>
-          </div>
-          <div class="problem-split-preview" data-problem-preview="${idx}">${row.problemDraft ? tenantProblemPreviewHtml(row.problemDraft) : ''}</div>
-          <label class="field">已录入问题项</label>
-          <div class="tag-list">
-            ${selected.map((p, pi) => `<span class="tag">${esc(p)} <button data-rmproblem="${pi}" title="移除">×</button></span>`).join('') || '<span class="muted">还没有登记问题项</span>'}
-          </div>
-        </div>
-        <div class="tenant-problem-right">
-          <label class="field">问题项（点选，可多选）</label>
-          <div class="tenant-problem-search">
-            <input type="text" class="inp" data-problem-search="${idx}" value="${esc(row.problemSearch || '')}" placeholder="实时搜索隐患项，如：灭火器、通道、燃气">
-            <span class="muted" data-problem-count="${idx}">显示 ${filteredTenantProblems(row).length} / ${(T.problems || []).length} 项</span>
-          </div>
-          <div class="phrase-list tenant-problem-list" data-problem-list="${idx}">${tenantProblemListHtml(row, idx)}</div>
-          <div class="muted" style="margin-top:6px">已选 ${selected.length} 项；点选后自动加入“已录入问题项”，建议会同步更新。</div>
-        </div>
+      <label class="field">其他问题项（可整段粘贴，自动拆分）</label>
+      <div class="card-row" style="margin-bottom:6px">
+        <input type="text" class="grow" data-problem-input="${idx}" value="${esc(row.problemDraft || '')}" placeholder="粘贴或输入整段隐患，如：一层灭火器过期、安全出口堵塞" maxlength="2000">
+        <button class="btn" data-addproblem="${idx}">➕ 添加</button>
+      </div>
+      <div class="problem-split-preview" data-problem-preview="${idx}">${row.problemDraft ? tenantProblemPreviewHtml(row.problemDraft) : ''}</div>
+      <label class="field">已录入问题项</label>
+      <div class="tag-list tenant-problem-tags">
+        ${selected.map((p, pi) => `<span class="tag">${esc(p)} <button data-rmproblem="${pi}" title="移除">×</button></span>`).join('') || '<span class="muted">还没有登记问题项</span>'}
       </div>` : (status === '正常'
         ? '<div class="alert ok" style="margin:0 0 10px">检查结果正常，可上传现场照片作为记录。</div>'
         : '<div class="alert info" style="margin:0 0 10px">请先选择“正常”或“异常”，再填写检查内容和上传照片。</div>');
@@ -2204,7 +2170,7 @@ async function renderTenant(main) {
   main.innerHTML = `<div class="page-head">
       <div>
         <h1 class="page-title">承租单位月检查</h1>
-        <div class="page-desc">逐户选择「未检查 / 正常 / 异常」；异常时点选问题项、自动生成整改建议；正常/异常均可上传现场照片。</div>
+        <div class="page-desc">逐户选择「未检查 / 正常 / 异常」；异常时手动录入问题项、自动生成整改建议；正常/异常均可上传现场照片。</div>
       </div>
       <div class="page-actions">
         <div class="field-inline">
@@ -2418,7 +2384,7 @@ function bindTenantList() {
       row.saved = false;
       T.dirty = true;
       updateTenantRow(idx);
-      if (v === '异常') toast('已标记为有问题，请点选问题项并上传照片');
+      if (v === '异常') toast('已标记为有问题，请录入问题项并上传照片');
       return;
     }
     const dateEl = e.target.closest('[data-row-date]');
@@ -2503,12 +2469,6 @@ function bindTenantList() {
       toast(`已清理「${row.name}」本月记录`);
       return;
     }
-    const chip = e.target.closest('[data-problem]');
-    if (chip) {
-      const rowIdx = +chip.closest('[data-row]').dataset.row;
-      toggleTenantProblem(rowIdx, +chip.dataset.problem);
-      return;
-    }
     const add = e.target.closest('[data-addproblem]');
     if (add) {
       const idx = +add.dataset.addproblem;
@@ -2550,18 +2510,6 @@ function bindTenantList() {
   });
 
   list.addEventListener('input', (e) => {
-    const search = e.target.closest('[data-problem-search]');
-    if (search) {
-      const idx = +search.dataset.problemSearch;
-      const row = T.rows[idx];
-      if (!row) return;
-      row.problemSearch = search.value;
-      const box = document.querySelector(`[data-problem-list="${idx}"]`);
-      if (box) box.innerHTML = tenantProblemListHtml(row, idx);
-      const count = document.querySelector(`[data-problem-count="${idx}"]`);
-      if (count) count.textContent = `显示 ${filteredTenantProblems(row).length} / ${(T.problems || []).length} 项`;
-      return;
-    }
     const pin = e.target.closest('[data-problem-input]');
     if (pin) {
       const idx = +pin.dataset.problemInput;
@@ -2602,19 +2550,6 @@ function bindTenantList() {
       addTenantProblem(+e.target.dataset.problemInput, e.target.value);
     }
   });
-}
-
-function toggleTenantProblem(rowIdx, problemIdx) {
-  const row = T.rows[rowIdx];
-  const p = cleanProblemText(T.problems[problemIdx]);
-  if (!row || !p) return;
-  const at = row.rec.问题项.indexOf(p);
-  if (at >= 0) row.rec.问题项.splice(at, 1);
-  else row.rec.问题项.push(p);
-  refreshTenantAdvice(row);
-  row.saved = false;
-  T.dirty = true;
-  updateTenantRow(rowIdx);
 }
 
 function addTenantProblem(rowIdx, value) {
@@ -4609,7 +4544,7 @@ async function renderRules(main) {
       <input class="inp" id="rulePhrase" maxlength="120" value="${esc(pair[0])}" placeholder="例如：灭火器过期或压力不足">
       <label class="field" style="margin-top:12px">默认整改建议</label>
       <textarea class="inp" id="ruleAdvice" maxlength="1000" style="height:150px" placeholder="填写点到问题后的默认整改建议">${esc(pair[1])}</textarea>
-      <div class="muted" style="margin-top:8px">保存后，工作台点选该短语和 Word 导出会自动使用这条建议。</div>
+      <div class="muted" style="margin-top:8px">保存后，工作台生成整改建议和 Word 导出会自动使用这条短语。</div>
       <div class="toolbar"><div class="spacer"></div>
         <button type="button" class="btn" id="ruleCancel">取消</button>
         <button type="button" class="btn primary" id="ruleSave">保存</button>
@@ -4777,7 +4712,7 @@ async function renderBaseinfo(main) {
           <span>🧾 检查问题项 <span class="muted" id="tProblemHeadCount"></span></span>
           <span class="collapse-caret" data-caret>▸</span>
         </div>
-        <div class="muted" style="margin:4px 0 0">录入检查数据时直接点选，减少重复打字；展开后可维护或一键同步内置高频隐患库。</div>
+        <div class="muted" style="margin:4px 0 0">这里维护的短语会参与整改建议自动匹配；展开后可维护或一键同步内置高频隐患库。</div>
         <div id="tProblemBody" hidden>
           <div class="card-row" style="margin-top:10px">
             <input type="text" id="tAddProblem" placeholder="例如：灭火器压力不足" class="grow" maxlength="120">
@@ -5305,39 +5240,83 @@ async function renderDataPage(main) {
     <div class="card">
       <div class="card-row">
         <div>
-          <div class="card-title" style="margin:0">🔄 局域网同步（合并数据）</div>
-          <div class="muted" style="margin:4px 0 0">两台电脑连同一个网络即可。先对比差异清单，勾选后合并；同步时会锁住界面，旧的会被数据留底。对方的数据不会被改动。</div>
+          <div class="card-title" style="margin:0">🔄 自动同步（异地可用）</div>
+          <div class="muted" style="margin:4px 0 0">两台电脑各填对方的地址，打开软件就会自动互相同步。删除照片、删除承租记录也会同步，并在下方留下“谁在什么时候删了什么”。</div>
+        </div>
+        <label class="check-item"><input type="checkbox" id="s2Enabled"><span>启用自动同步</span></label>
+      </div>
+      <div class="grid2" style="margin-top:12px">
+        <div>
+          <label class="field">本机同步端口</label>
+          <input id="s2Port" class="inp" type="number" min="1024" max="65535" value="17878">
+          <div class="muted" id="s2Local" style="margin-top:6px">正在读取本机地址…</div>
+          <label class="field" style="margin-top:10px">同步密钥（两台必须完全一致）</label>
+          <div class="card-row" style="gap:6px">
+            <input id="s2Key" class="inp grow" type="text" autocomplete="off">
+            <button class="btn sm" id="s2ResetKey">重新生成</button>
+          </div>
+        </div>
+        <div>
+          <label class="field">对端地址</label>
+          <input id="s2Peer" class="inp" placeholder="100.x.x.x 或 电脑名.tailnet.ts.net">
+          <div class="muted" style="margin-top:6px">异地同步请先在两台电脑安装 Tailscale，把对方显示的 100.x 地址填到这里；同一局域网可直接填对方 IP。对方端口不同时写成「地址:端口」。</div>
+          <label class="check-item" style="margin-top:10px"><input type="checkbox" id="s2Photos" checked><span>同步现场照片</span></label>
+          <div class="muted" style="margin-top:4px">照片量大时首次同步较慢；关闭后只同步文字和台账，另一台看不到照片。</div>
         </div>
       </div>
-      <div class="sync-tabs" style="margin-top:12px">
-        <button class="btn sm" id="syncTabPull">⬇️ 拉取合并（本机要更新）</button>
-        <button class="btn sm" id="syncTabHost">⬆️ 提供数据（别的电脑来拉）</button>
+      <div class="toolbar" style="margin-top:12px">
+        <button class="btn primary" id="s2Save">保存配置</button>
+        <button class="btn" id="s2Test">测试连接</button>
+        <button class="btn" id="s2Run">立即同步</button>
+        <div class="spacer"></div>
+        <span class="muted" id="s2State">未启用</span>
       </div>
-
-      <!-- 拉取方 -->
-      <div id="syncPanePull" style="margin-top:14px">
-        <div class="muted" style="margin-bottom:8px">在「提供数据」的那台电脑上开启通道。可以点「自动扫描」一键找到它，也可以手动填 IP、端口、配对码。</div>
-        <div class="card-row" style="flex-wrap:wrap;gap:8px">
-          <button class="btn" id="syncDiscoverBtn">📡 自动扫描局域网</button>
-          <span class="muted" id="syncDiscoverHint">对方开启通道后，点这里自动找</span>
-        </div>
-        <div id="syncFound" style="margin-top:10px"></div>
-        <div class="card-row" style="flex-wrap:wrap;gap:8px;margin-top:6px">
-          <input type="text" id="syncIp" class="inp" placeholder="对方 IP，如 192.168.1.10" style="max-width:210px">
-          <input type="text" id="syncPort" class="inp" placeholder="端口" style="max-width:90px">
-          <input type="text" id="syncCode" class="inp" placeholder="6 位配对码" maxlength="6" style="max-width:120px">
-          <button class="btn primary" id="syncProbeBtn">🔍 对比清单</button>
-        </div>
-        <div id="syncDiff" style="margin-top:14px"></div>
-      </div>
-
-      <!-- 提供方 -->
-      <div id="syncPaneHost" style="margin-top:14px" hidden>
-        <div class="muted" style="margin-bottom:8px">开启后，另一台电脑填这里的 IP、端口、配对码就能来拉数据。通道 15 分钟有效，用完请关闭。</div>
-        <button class="btn primary" id="syncHostBtn">⬆️ 开启提供数据通道</button>
-        <div id="syncHostInfo" style="margin-top:12px"></div>
-      </div>
+      <div id="s2Progress" style="margin-top:10px"></div>
+      <details style="margin-top:14px">
+        <summary style="cursor:pointer">同步记录（最近 100 条）</summary>
+        <div id="s2History" style="margin-top:8px"><div class="muted">加载中…</div></div>
+      </details>
     </div>
+
+    <details style="margin-top:16px">
+      <summary style="cursor:pointer;color:var(--text-2)">旧版：局域网手动拉取（不推荐，保留作兜底）</summary>
+      <div class="card" style="margin-top:10px">
+        <div class="card-row">
+          <div>
+            <div class="card-title" style="margin:0">🔄 局域网同步（合并数据）</div>
+            <div class="muted" style="margin:4px 0 0">两台电脑连同一个网络即可。先对比差异清单，勾选后合并；同步时会锁住界面，旧的会被数据留底。对方的数据不会被改动。</div>
+          </div>
+        </div>
+        <div class="sync-tabs" style="margin-top:12px">
+          <button class="btn sm" id="syncTabPull">⬇️ 拉取合并（本机要更新）</button>
+          <button class="btn sm" id="syncTabHost">⬆️ 提供数据（别的电脑来拉）</button>
+        </div>
+
+        <!-- 拉取方 -->
+        <div id="syncPanePull" style="margin-top:14px">
+          <div class="muted" style="margin-bottom:8px">在「提供数据」的那台电脑上开启通道。可以点「自动扫描」一键找到它，也可以手动填 IP、端口、配对码。</div>
+          <div class="card-row" style="flex-wrap:wrap;gap:8px">
+            <button class="btn" id="syncDiscoverBtn">📡 自动扫描局域网</button>
+            <span class="muted" id="syncDiscoverHint">对方开启通道后，点这里自动找</span>
+          </div>
+          <div id="syncFound" style="margin-top:10px"></div>
+          <div class="card-row" style="flex-wrap:wrap;gap:8px;margin-top:6px">
+            <input type="text" id="syncIp" class="inp" placeholder="对方 IP，如 192.168.1.10" style="max-width:210px">
+            <input type="text" id="syncPort" class="inp" placeholder="端口" style="max-width:90px">
+            <input type="text" id="syncCode" class="inp" placeholder="6 位配对码" maxlength="6" style="max-width:120px">
+            <button class="btn primary" id="syncProbeBtn">🔍 对比清单</button>
+          </div>
+          <div id="syncDiff" style="margin-top:14px"></div>
+        </div>
+
+        <!-- 提供方 -->
+        <div id="syncPaneHost" style="margin-top:14px" hidden>
+          <div class="muted" style="margin-bottom:8px">开启后，另一台电脑填这里的 IP、端口、配对码就能来拉数据。通道 15 分钟有效，用完请关闭。</div>
+          <button class="btn primary" id="syncHostBtn">⬆️ 开启提供数据通道</button>
+          <div id="syncHostInfo" style="margin-top:12px"></div>
+        </div>
+      </div>
+    </details>
 
     <h2 class="section">备份与恢复</h2>
     <div class="grid2">
@@ -5377,6 +5356,179 @@ async function renderDataPage(main) {
   $('#syncHostBtn').onclick = () => doSyncHostStart();
   // 拉取方若上次留下未结束的任务，进来先恢复进度显示
   refreshSyncProgress();
+  initAutoSync();
+}
+
+// ---------- 自动同步 ----------
+let _s2Timer = null;
+
+async function initAutoSync() {
+  const need = $('#s2Enabled');
+  if (!need) return;
+  const r = await api('/api/sync2/config');
+  if (!r.ok) {
+    toast(r.error || '读取同步配置失败', true);
+    return;
+  }
+  // 加载配置期间用户可能已经切走了页面，DOM 不在了就别再操作。
+  if (!$('#s2Enabled')) return;
+  const d = r.data || {};
+  $('#s2Enabled').checked = !!d.enabled;
+  $('#s2Port').value = d.port || 17878;
+  $('#s2Key').value = d.key || '';
+  $('#s2Peer').value = d.peer || '';
+  $('#s2Photos').checked = d.sync_photos !== false;
+  renderS2Status(d);
+  $('#s2Save').onclick = () => saveAutoSync();
+  $('#s2Test').onclick = () => testAutoSync();
+  $('#s2Run').onclick = () => runAutoSync();
+  $('#s2ResetKey').onclick = () => resetAutoSyncKey();
+  loadSync2History();
+  startSync2Poll();
+}
+
+function renderS2Status(d) {
+  if (!$('#s2State')) return;
+  const online = d.peer_online ? '已连接' : '等待对端';
+  $('#s2State').textContent = d.running
+    ? '同步中…'
+    : d.enabled
+      ? (d.peer_online ? online : (d.last_error ? '连接失败' : '等待对端'))
+      : '未启用';
+  const ips = Array.isArray(d.local_ips) && d.local_ips.length ? d.local_ips.join(' / ') : '未获取到本机 IP';
+  $('#s2Local').textContent = `本机：${d.name || '本机'} · ${ips} · 端口 ${d.port || 17878}`;
+
+  const box = $('#s2Progress');
+  if (!box) return;
+  let html = '';
+  if (d.running) {
+    const pct = d.total ? Math.round((d.done * 100) / d.total) : 0;
+    html += `<div class="muted">${esc(d.phase || '正在同步')}${d.total ? ` · ${d.done}/${d.total}` : ''}</div>
+      <div class="progress-track" style="margin-top:6px"><i style="width:${pct}%"></i></div>`;
+  } else if (d.last_error) {
+    // 另一台电脑没开是常态，不是错误。只有密钥错、地址错这类
+    // 需要人去改的问题才用黄色警告，其余显示成“等待对端上线”。
+    const err = String(d.last_error || '');
+    const offline = /连接对端失败|connection timed out|积极拒绝|拒绝|超时|timed out/i.test(err);
+    const keyBad = /密钥/.test(err);
+    if (keyBad) {
+      html += `<div class="alert warn" style="margin:0">同步密钥不一致：${esc(err)}</div>`;
+    } else if (offline) {
+      html += `<div class="muted">等待对端上线（另一台电脑打开后会自动同步）。${d.last_sync ? `上次同步：${esc(d.last_sync_text || '')}` : ''}</div>`;
+    } else {
+      html += `<div class="alert warn" style="margin:0">上次同步失败：${esc(err)}</div>`;
+    }
+  } else if (d.last_sync) {
+    html += `<div class="muted">上次同步：${esc(d.last_sync_text || '')} · ${esc(d.last_result || '')}</div>`;
+  } else {
+    html += `<div class="muted">${d.enabled ? '还没有同步过，对端在线后会自动开始。' : '填写对端地址并启用后，会自动同步。'}</div>`;
+  }
+  box.innerHTML = html;
+}
+
+function startSync2Poll() {
+  if (_s2Timer) clearInterval(_s2Timer);
+  const tick = async () => {
+    if (!$('#s2State')) {
+      clearInterval(_s2Timer);
+      _s2Timer = null;
+      return;
+    }
+    try {
+      const r = await api('/api/sync2/status');
+      if (r.ok) renderS2Status(r.data || {});
+    } catch (e) { /* 页面关闭/服务重启时忽略 */ }
+  };
+  tick();
+  _s2Timer = setInterval(tick, 2000);
+}
+
+async function saveAutoSync(silent) {
+  const key = $('#s2Key').value.trim();
+  if (key.length < 6) {
+    toast('同步密钥至少 6 位', true);
+    return null;
+  }
+  const r = await api('/api/sync2/config/save', {
+    enabled: $('#s2Enabled').checked,
+    port: +$('#s2Port').value,
+    key,
+    peer: $('#s2Peer').value.trim(),
+    sync_photos: $('#s2Photos').checked,
+  });
+  if (!r.ok) {
+    toast(r.error || '保存失败', true);
+    return null;
+  }
+  if (!silent) toast('同步配置已保存');
+  renderS2Status(r.data || {});
+  return r.data;
+}
+
+async function testAutoSync() {
+  const btn = $('#s2Test');
+  const old = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '正在连接…';
+  try {
+    const r = await api('/api/sync2/test', {
+      peer: $('#s2Peer').value.trim(),
+      key: $('#s2Key').value.trim(),
+    });
+    if (!r.ok) {
+      toast('连接失败：' + (r.error || '未知错误'), true);
+      return;
+    }
+    toast(`连接成功：${r.data.name || '对端'} · v${r.data.version || ''}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = old;
+  }
+}
+
+async function runAutoSync() {
+  // 先把当前界面上的配置存下来，避免“改了地址但同步还在用旧地址”。
+  const d = await saveAutoSync(true);
+  if (!d) return;
+  const r = await api('/api/sync2/run', {});
+  if (!r.ok) {
+    toast(r.error || '启动同步失败', true);
+    return;
+  }
+  toast('已开始同步，进度会显示在下方');
+  setTimeout(() => {
+    if ($('#s2State')) startSync2Poll();
+  }, 600);
+}
+
+async function resetAutoSyncKey() {
+  if (!(await askConfirm('重新生成后，另一台电脑也要填成同一个新密钥，否则会连不上。继续？'))) return;
+  const r = await api('/api/sync2/reset-key', {});
+  if (!r.ok) {
+    toast(r.error || '生成失败', true);
+    return;
+  }
+  $('#s2Key').value = (r.data && r.data.key) || '';
+  toast('已生成新密钥，请同步修改另一台电脑');
+}
+
+async function loadSync2History() {
+  const box = $('#s2History');
+  if (!box) return;
+  const r = await api('/api/sync2/history');
+  const items = r.ok && Array.isArray(r.data) ? r.data : [];
+  if (!items.length) {
+    box.innerHTML = '<div class="muted">还没有同步记录。同步发生的更新、删除、冲突都会记在这里。</div>';
+    return;
+  }
+  box.innerHTML = items.map((it) => {
+    const cls = it.kind === '删除' || it.kind === '失败' || it.kind === '冲突' ? 'pill-warn' : 'pill-muted';
+    return `<div style="display:flex;gap:10px;padding:6px 0;border-bottom:1px solid var(--border);align-items:flex-start">
+      <span class="pill ${cls}">${esc(it.kind || '')}</span>
+      <span class="muted" style="white-space:nowrap">${esc(it.time || '')}</span>
+      <span>${esc(it.note || it.path || '')}</span>
+    </div>`;
+  }).join('');
 }
 
 function switchSyncTab(which) {
@@ -5388,6 +5540,40 @@ function switchSyncTab(which) {
   $('#syncTabPull').classList.toggle('primary', isPull);
   $('#syncTabHost').classList.toggle('primary', !isPull);
   if (!isPull) refreshHostStatus();
+}
+
+// 进入「提供数据」标签时恢复通道状态。
+// 以前切走页面再回来，DOM 被重建，但后端通道还开着，界面却只剩
+// 「开启通道」按钮，用户找不到关闭入口。现在每次进入都向后端问一次。
+async function refreshHostStatus() {
+  const btn = $('#syncHostBtn');
+  const box = $('#syncHostInfo');
+  if (!btn || !box) return;
+  const r = await api('/api/sync/host-status');
+  const d = r.ok ? (r.data || {}) : {};
+  if (!d.active) {
+    btn.disabled = false;
+    btn.textContent = '⬆️ 开启提供数据通道';
+    box.innerHTML = '';
+    return;
+  }
+  btn.disabled = true;
+  btn.textContent = '通道已开启';
+  const ips = (d.ips || []).filter((x) => /^\d+\.\d+\.\d+\.\d+$/.test(x));
+  box.innerHTML = `
+    <div class="alert info">
+      <div style="font-size:15px;font-weight:600">把下面三项告诉另一台电脑：</div>
+      <div class="sync-code-box">
+        <div><span>IP 地址</span><b>${esc(ips.length ? ips.join(' / ') : (d.ips || []).join(' / '))}</b></div>
+        <div><span>端口</span><b>${d.port}</b></div>
+        <div><span>配对码</span><b class="sync-code">${esc(d.code || '')}</b></div>
+      </div>
+      <div class="muted" style="margin-top:8px">剩余 ${d.expires_in} 秒。另一台电脑连上后，这里会显示进度。</div>
+      <button class="btn sm danger" id="syncHostCancelBtn" style="margin-top:10px">关闭通道</button>
+    </div>`;
+  const cancel = $('#syncHostCancelBtn');
+  if (cancel) cancel.onclick = () => doSyncHostCancel();
+  pollHostStatus();
 }
 
 // ---------- 通用进度组件：非瞬时操作都用它，锁界面 + 进度条 + 明细 ----------
@@ -5473,7 +5659,12 @@ async function doSyncHostStart() {
   btn.textContent = '正在开启…';
   try {
     const r = await api('/api/sync/host', {});
-    if (!r.ok) { toast(r.error || '开启失败', true); return; }
+    if (!r.ok) {
+      toast(r.error || '开启失败', true);
+      btn.disabled = false;
+      btn.textContent = '⬆️ 开启提供数据通道';
+      return;
+    }
     const d = r.data;
     const ipList = (d.ips || []).filter(x => /^\d+\.\d+\.\d+\.\d+$/.test(x));
     const ipShow = ipList.length ? ipList.join(' / ') : (d.ips || []).join(' / ');
@@ -5490,11 +5681,12 @@ async function doSyncHostStart() {
       </div>`;
     $('#syncHostCancelBtn').onclick = () => doSyncHostCancel();
     pollHostStatus();
+    btn.disabled = true;
+    btn.textContent = '通道已开启';
   } catch (e) {
     toast('开启失败：' + e.message, true);
-  } finally {
     btn.disabled = false;
-    btn.textContent = '⬆️ 重新开启通道';
+    btn.textContent = '⬆️ 开启提供数据通道';
   }
 }
 
@@ -5531,6 +5723,11 @@ async function doSyncHostCancel() {
     if (_hostTimer) { clearInterval(_hostTimer); _hostTimer = null; }
     const box = $('#syncHostInfo');
     if (box) box.innerHTML = '<div class="muted">通道已关闭。</div>';
+    const btn = $('#syncHostBtn');
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = '⬆️ 开启提供数据通道';
+    }
     toast('同步通道已关闭');
   } catch (e) {
     toast('关闭失败：' + e.message, true);
@@ -5898,14 +6095,61 @@ function askPrompt(message, defaultValue, opts) {
   });
 }
 
-async function showLog() {
-  const r = await api('/api/log/tail');
+async function showLog(date) {
+  const qs = '?lines=1000' + (date ? `&date=${encodeURIComponent(date)}` : '');
+  const r = await api('/api/log/tail' + qs);
+  if (!r.ok) { toast(r.error || '读取日志失败', true); return; }
+  const d = r.data || {};
+  const dates = Array.isArray(d.dates) ? d.dates : [];
   showModal(`
     <h3>📜 运行日志</h3>
-    <div class="alert info">最近 200 行操作记录。遇到问题把日志发给维护人员即可定位。</div>
-    <textarea id="logText" class="inp" style="height:340px;font-size:12px;font-family:monospace" readonly>${esc((r.data || '').slice(-20000))}</textarea>
-    <div class="toolbar"><div class="spacer"></div><button class="btn" onclick="document.getElementById('modalMask').classList.add('hidden')">关闭</button></div>
+    <div class="alert info">按天记录保存、删除、导出、同步和接口访问。遇到问题可复制或打开文件夹，把当天日志发给维护人员。</div>
+    <div class="card-row" style="gap:8px;flex-wrap:wrap;margin-bottom:10px">
+      <select id="logDate" class="select" style="max-width:170px">
+        <option value="">最近 1000 行</option>
+        ${dates.map(x => `<option value="${esc(x)}" ${x === d.date ? 'selected' : ''}>${esc(x)}</option>`).join('')}
+      </select>
+      <input id="logFilter" class="inp" placeholder="过滤关键字：删除、项目名、ERROR…" style="flex:1;min-width:180px">
+      <button class="btn sm" id="logCopy">复制</button>
+      <button class="btn sm" id="logOpen">打开文件夹</button>
+    </div>
+    <textarea id="logText" class="inp" style="height:380px;font-size:12px;font-family:monospace" readonly>${esc(d.text || '')}</textarea>
+    <div class="muted" id="logCount" style="margin-top:6px"></div>
+    <div class="toolbar"><div class="spacer"></div>
+      <button class="btn" onclick="document.getElementById('modalMask').classList.add('hidden')">关闭</button></div>
   `);
+  const ta = $('#logText');
+  const count = $('#logCount');
+  const original = d.text || '';
+  const updateCount = () => {
+    if (count) count.textContent = `共 ${ta.value ? ta.value.split('\n').length : 0} 行`;
+  };
+  updateCount();
+  $('#logFilter').oninput = (e) => {
+    const kw = e.target.value.trim().toLowerCase();
+    ta.value = kw
+      ? original.split('\n').filter((l) => l.toLowerCase().includes(kw)).join('\n')
+      : original;
+    updateCount();
+  };
+  $('#logDate').onchange = (e) => showLog(e.target.value);
+  $('#logCopy').onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(ta.value);
+      toast('日志已复制');
+    } catch {
+      // WebView2 个别情况下拒绝剪贴板权限，退回选区复制
+      ta.removeAttribute('readonly');
+      ta.select();
+      document.execCommand('copy');
+      ta.setAttribute('readonly', '');
+      toast('日志已复制');
+    }
+  };
+  $('#logOpen').onclick = async () => {
+    const rr = await api('/api/log/open', {});
+    if (!rr.ok) toast(rr.error || '打开文件夹失败', true);
+  };
 }
 
 // 回收站：列出被删除的项目，可永久删除
@@ -6292,13 +6536,6 @@ async function boot() {
     S.standard = {};
     // 未登录已由 api() 统一跳登录页，这里不再重复弹错
     if (!std.silent) toast('标准系统库读取失败：' + (std.error || '未知错误'), true);
-  }
-  const ph = await api('/api/phrases');
-  if (ph.ok) {
-    S.phrases = ph.data || [];
-  } else {
-    S.phrases = [];
-    if (!ph.silent) toast('常用短语读取失败：' + (ph.error || '未知错误'), true);
   }
   const at = await api('/api/anomaly-types');
   if (at.ok) {

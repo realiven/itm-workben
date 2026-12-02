@@ -11,6 +11,8 @@ backups/
 # 结果在新位置新建一套空数据。只通过 Releases 的便携包分发。
 itm-workben.exe
 itm-workben.ico
+# 根目录的 WebView2Loader.dll 只是本地运行时副本；真正入库的源文件在 weibao-rs/assets/
+/WebView2Loader.dll
 .instance.json
 .browser.json
 

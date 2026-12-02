@@ -717,24 +717,7 @@ hr.sep { border: none; border-top: 1px solid var(--border); margin: 16px 0; }
   cursor: pointer; font-size: 13px; font-weight: 700;
 }
 .tenant-expand:hover { border-color: var(--primary); color: var(--primary); background: var(--primary-soft); }
-.tenant-problem-layout {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  gap: 18px;
-  align-items: start;
-}
-.tenant-problem-left, .tenant-problem-right { min-width: 0; }
-.tenant-problem-search {
-  display: flex; align-items: center; gap: 10px; margin-bottom: 8px;
-}
-.tenant-problem-search .inp { flex: 1; min-width: 0; }
-.tenant-problem-search .muted { white-space: nowrap; }
-.tenant-problem-list {
-  max-height: 196px; overflow-y: auto;
-  padding: 8px; border: 1px solid var(--border);
-  border-radius: 9px; background: var(--surface-2);
-}
-.tenant-problem-left .tag-list { min-height: 120px; }
+.tenant-problem-tags { min-height: 120px; }
 .photo-file-input {
   position: absolute; width: 1px; height: 1px; opacity: 0;
   overflow: hidden; pointer-events: none;
@@ -776,7 +759,6 @@ hr.sep { border: none; border-top: 1px solid var(--border); margin: 16px 0; }
 
 @media (max-width: 980px) {
   .tenant-photo-grid { grid-template-columns: repeat(3, 1fr); }
-  .tenant-problem-layout { grid-template-columns: 1fr; }
 }
 
 /* ---------------- 响应式 ---------------- */
