@@ -1827,6 +1827,34 @@ pub fn dispatch(
                 }
                 cfg.port = p as u16;
             }
+            if let Some(arr) = body_json
+                .as_ref()
+                .and_then(|b| b.get("peers"))
+                .and_then(|v| v.as_array())
+            {
+                let mut list: Vec<String> = Vec::new();
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        let s = clean_controls(s, false);
+                        let s = s.trim();
+                        if !s.is_empty()
+                            && s.chars().count() <= 200
+                            && !list.iter().any(|x| x == s)
+                        {
+                            list.push(s.to_string());
+                        }
+                    }
+                }
+                cfg.peers = list;
+                cfg.peer.clear();
+            }
+            if let Some(v) = body_json
+                .as_ref()
+                .and_then(|b| b.get("auto_discover"))
+                .and_then(|v| v.as_bool())
+            {
+                cfg.auto_discover = v;
+            }
             if let Some(v) = body_json
                 .as_ref()
                 .and_then(|b| b.get("peer"))
@@ -1859,14 +1887,10 @@ pub fn dispatch(
                     log_op(
                         st,
                         &format!(
-                            "保存自动同步配置：{}，端口 {}，对端 {}，照片{}",
+                            "保存自动同步配置：{}，端口 {}，已配对 {} 台，照片{}",
                             if cfg.enabled { "启用" } else { "停用" },
                             cfg.port,
-                            if cfg.peer.trim().is_empty() {
-                                "未配置"
-                            } else {
-                                cfg.peer.as_str()
-                            },
+                            crate::sync2::peer_list(&cfg).len(),
                             if cfg.sync_photos { "同步" } else { "不同步" }
                         ),
                     );
@@ -1910,12 +1934,37 @@ pub fn dispatch(
 
         "/api/sync2/run" => {
             let cfg = crate::sync2::load_config(&st.root);
-            if cfg.peer.trim().is_empty() {
-                return fail("请先填写对端地址并保存");
+            if crate::sync2::peer_list(&cfg).is_empty() {
+                return fail("还没有配对成功的电脑，请先点「开启异地同步」");
             }
             crate::sync2::kick();
             log_op(st, "手动触发自动同步");
             ApiResult::data(json!({"started": true}))
+        }
+
+        // ---------- 异地组网（自动安装/登录 Tailscale） ----------
+        "/api/sync2/net/status" => ApiResult::data(crate::net::status_json()),
+
+        "/api/sync2/net/setup" => {
+            let mut cfg = crate::sync2::load_config(&st.root);
+            cfg.enabled = true;
+            if let Err(e) = crate::sync2::save_config(&st.root, &cfg) {
+                return fail(e);
+            }
+            log_op(st, "开启异地同步：检查组网组件");
+            crate::net::start_setup();
+            ApiResult::data(crate::net::status_json())
+        }
+
+        "/api/sync2/net/login" => {
+            log_op(st, "打开异地组网登录");
+            crate::net::start_login();
+            ApiResult::data(crate::net::status_json())
+        }
+
+        "/api/sync2/discover" => {
+            let r = crate::sync2::discover(st);
+            ApiResult::data(r)
         }
 
         "/api/sync2/history" => {

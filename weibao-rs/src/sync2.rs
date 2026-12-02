@@ -85,10 +85,21 @@ pub struct Config {
     pub enabled: bool,
     #[serde(default = "default_port")]
     pub port: u16,
+    /// 本机自己的同步密钥：配对时交给对方，对方据此认我们这台机器。
     #[serde(default)]
     pub key: String,
+    /// 旧版单对端字段，只用于读取老配置；新配置统一写 peers。
     #[serde(default)]
     pub peer: String,
+    /// 对端地址列表（host:port）。自动发现会自动往里加，用户不用手填。
+    #[serde(default)]
+    pub peers: Vec<String>,
+    /// 已配对设备的密钥。配对时自动交换，之后双方互相认这台机器。
+    #[serde(default)]
+    pub trusted: Vec<String>,
+    /// 自动发现同 Tailscale 网络里的其它本软件（默认开）。
+    #[serde(default = "default_true")]
+    pub auto_discover: bool,
     #[serde(default = "default_true")]
     pub sync_photos: bool,
 }
@@ -107,9 +118,30 @@ impl Default for Config {
             port: DEFAULT_PORT,
             key: random_hex(20),
             peer: String::new(),
+            peers: Vec::new(),
+            trusted: Vec::new(),
+            auto_discover: true,
             sync_photos: true,
         }
     }
+}
+
+/// 老配置里的单个 peer 合并进 peers，去重后返回所有对端。
+pub fn peer_list(cfg: &Config) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |s: &str| {
+        let s = s.trim();
+        if !s.is_empty() && !out.iter().any(|x| x == s) {
+            out.push(s.to_string());
+        }
+    };
+    for p in &cfg.peers {
+        push(p);
+    }
+    if !cfg.peer.trim().is_empty() {
+        push(&cfg.peer);
+    }
+    out
 }
 
 fn config_path(root: &Path) -> PathBuf {
@@ -154,6 +186,8 @@ pub fn save_config(root: &Path, c: &Config) -> Result<(), String> {
 pub fn reset_key(root: &Path) -> Config {
     let mut c = load_config(root);
     c.key = random_hex(20);
+    // 旧密钥作废；保留对端地址，自动发现会在下一轮用 401 探测到并重新配对。
+    c.trusted.clear();
     let _ = save_config(root, &c);
     c
 }
@@ -1481,10 +1515,11 @@ fn http_get(
 
 fn get_file(
     cfg: &Config,
+    peer: &str,
     path: &str,
     timeout: Duration,
 ) -> Result<Vec<u8>, String> {
-    let (host, port) = split_peer(&cfg.peer, cfg.port)?;
+    let (host, port) = split_peer(peer, cfg.port)?;
     let encoded = url_encode(path);
     let (status, body) = http_get(
         &host,
@@ -1500,6 +1535,82 @@ fn get_file(
         ));
     }
     Ok(body)
+}
+
+/// 预留的 POST JSON 客户端。配对当前走 GET 参数（更稳），这里保留给
+/// 后续需要传大 body 的接口。
+#[allow(dead_code)]
+fn http_post_json(
+    host: &str,
+    port: u16,
+    path: &str,
+    body: &[u8],
+    timeout: Duration,
+) -> Result<(u16, Vec<u8>), String> {
+    let addr = format!("{host}:{port}");
+    let sock = addr
+        .to_socket_addrs()
+        .map_err(|e| format!("无法解析地址：{e}"))?
+        .find(|a| a.is_ipv4())
+        .ok_or_else(|| "地址没有可用的 IPv4".to_string())?;
+    let mut stream = TcpStream::connect_timeout(&sock, Duration::from_secs(6))
+        .map_err(|e| format!("连接失败：{e}"))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    use std::io::Write;
+    stream
+        .write_all(head.as_bytes())
+        .map_err(|e| format!("发送请求失败：{e}"))?;
+    stream
+        .write_all(body)
+        .map_err(|e| format!("发送数据失败：{e}"))?;
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 16384];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        let n = stream
+            .read(&mut tmp)
+            .map_err(|e| format!("读取响应失败：{e}"))?;
+        if n == 0 {
+            return Err("对方提前关闭连接".into());
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if buf.len() > 64 * 1024 {
+            return Err("响应头过大".into());
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let len: u64 = head
+        .lines()
+        .find_map(|l| {
+            let low = l.to_ascii_lowercase();
+            low.strip_prefix("content-length:")
+                .and_then(|v| v.trim().parse().ok())
+        })
+        .unwrap_or(0);
+    let mut resp = buf[header_end..].to_vec();
+    while (resp.len() as u64) < len {
+        let n = stream
+            .read(&mut tmp)
+            .map_err(|e| format!("读取数据失败：{e}"))?;
+        if n == 0 {
+            break;
+        }
+        resp.extend_from_slice(&tmp[..n]);
+    }
+    Ok((status, resp))
 }
 
 fn url_encode(s: &str) -> String {
@@ -1540,6 +1651,19 @@ fn url_decode(s: &str) -> String {
 
 // ---------- 同步状态 ----------
 
+/// 每台对端各自的状态。三台以上时，一台离线不影响其它台的显示。
+#[derive(Clone, Default)]
+struct PeerStat {
+    addr: String,
+    name: String,
+    online: bool,
+    last_sync: u64,
+    last_error: String,
+    pulled: usize,
+    deleted: usize,
+    conflicts: usize,
+}
+
 #[derive(Clone, Default)]
 struct Status {
     running: bool,
@@ -1556,6 +1680,8 @@ struct Status {
     pulled: usize,
     deleted: usize,
     conflicts: usize,
+    /// 按对端分开的明细（自动发现配对后逐台显示）。
+    peers: Vec<PeerStat>,
 }
 
 fn status_slot() -> &'static Mutex<Status> {
@@ -1577,10 +1703,32 @@ pub fn status_json(root: &Path) -> Value {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
+    let peers: Vec<Value> = s
+        .peers
+        .iter()
+        .map(|p| {
+            json!({
+                "addr": p.addr,
+                "name": p.name,
+                "online": p.online,
+                "last_sync": p.last_sync,
+                "last_sync_text": if p.last_sync == 0 { "尚未同步".to_string() } else { fmt_time(p.last_sync) },
+                "last_error": p.last_error,
+                "pulled": p.pulled,
+                "deleted": p.deleted,
+                "conflicts": p.conflicts,
+            })
+        })
+        .collect();
     json!({
         "enabled": cfg.enabled,
         "port": cfg.port,
-        "peer": cfg.peer,
+        "peer": cfg.peers.first().cloned().unwrap_or_else(|| cfg.peer.clone()),
+        "peer_list": peer_list(&cfg),
+        "peers": peers,
+        "peer_count": peer_list(&cfg).len(),
+        "online_count": s.peers.iter().filter(|p| p.online).count(),
+        "auto_discover": cfg.auto_discover,
         "sync_photos": cfg.sync_photos,
         "machine": m.id,
         "name": m.name,
@@ -1619,13 +1767,17 @@ fn local_ips() -> Vec<String> {
 
 pub fn test_peer(root: &Path, peer_override: Option<&str>, key_override: Option<&str>) -> Value {
     let mut cfg = load_config(root);
-    if let Some(p) = peer_override {
-        cfg.peer = p.to_string();
+    let peer = match peer_override {
+        Some(p) if !p.trim().is_empty() => p.trim().to_string(),
+        _ => peer_list(&cfg).into_iter().next().unwrap_or_default(),
+    };
+    if peer.is_empty() {
+        return json!({"ok": false, "error": "还没有可连接的电脑，请先开启异地同步"});
     }
     if let Some(k) = key_override {
         cfg.key = k.to_string();
     }
-    match split_peer(&cfg.peer, cfg.port) {
+    match split_peer(&peer, cfg.port) {
         Ok((host, port)) => {
             match http_get(&host, port, "/sync2/ping", &cfg.key, Duration::from_secs(8)) {
                 Ok((200, body)) => match serde_json::from_slice::<Value>(&body) {
@@ -1650,18 +1802,13 @@ pub fn kick() {
     KICK.store(true, Ordering::Relaxed);
 }
 
-pub fn run_once(st: &AppState) -> Result<Value, String> {
+/// 对一台对端跑一次同步。多台时由 run_once 逐个调用，单台失败不影响其它台。
+fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
     let root = st.root.as_path();
-    let cfg = load_config(root);
-    if cfg.peer.trim().is_empty() {
-        return Err("还没有填写对端地址".into());
-    }
-    let (host, port) = split_peer(&cfg.peer, cfg.port)?;
+    let (host, port) = split_peer(peer, cfg.port)?;
     let me = machine(root);
 
     with_status(|s| {
-        s.running = true;
-        s.last_attempt = now_secs();
         s.phase = "连接对端".into();
         s.total = 0;
         s.done = 0;
@@ -1752,7 +1899,7 @@ pub fn run_once(st: &AppState) -> Result<Value, String> {
                     };
                     let local_path = data_dir(root).join(&rel);
                     with_status(|s| s.phase = format!("合并 {}", describe_path(&entry.path)));
-                    let bytes = match get_file(&cfg, &entry.path, Duration::from_secs(300)) {
+                    let bytes = match get_file(cfg, peer, &entry.path, Duration::from_secs(300)) {
                         Ok(b) => b,
                         Err(e) => {
                             add_history(root, "失败", &entry.path, &format!("下载失败：{e}"));
@@ -1871,7 +2018,7 @@ pub fn run_once(st: &AppState) -> Result<Value, String> {
                         None => continue,
                     };
                     with_status(|s| s.phase = format!("下载 {}", describe_path(&entry.path)));
-                    let bytes = match get_file(&cfg, &entry.path, Duration::from_secs(300)) {
+                    let bytes = match get_file(cfg, peer, &entry.path, Duration::from_secs(300)) {
                         Ok(b) => b,
                         Err(e) => {
                             add_history(root, "失败", &entry.path, &format!("下载失败：{e}"));
@@ -1945,10 +2092,20 @@ pub fn run_once(st: &AppState) -> Result<Value, String> {
         if pulled + deleted + conflicts > 0 {
             crate::api::log_op(st, &format!("自动同步完成：{summary}"));
         }
+        let now = now_secs();
+        let peer_name = remote.name.clone();
+        with_peer_stat(peer, |p| {
+            p.name = peer_name;
+            p.online = true;
+            p.last_sync = now;
+            p.last_error.clear();
+            p.pulled = pulled;
+            p.deleted = deleted;
+            p.conflicts = conflicts;
+        });
         with_status(|s| {
-            s.running = false;
             s.peer_online = true;
-            s.last_sync = now_secs();
+            s.last_sync = now;
             s.last_result = summary.clone();
             s.last_error.clear();
             s.phase = "完成".into();
@@ -1975,8 +2132,11 @@ pub fn run_once(st: &AppState) -> Result<Value, String> {
                 .unwrap_or_else(|e| e.into_inner());
             s.last_error != msg
         };
+        with_peer_stat(peer, |p| {
+            p.online = !msg.contains("连接对端失败");
+            p.last_error = msg.clone();
+        });
         with_status(|s| {
-            s.running = false;
             s.peer_online = !msg.contains("连接对端失败");
             s.last_error = msg.clone();
             s.phase = "失败".into();
@@ -1986,6 +2146,176 @@ pub fn run_once(st: &AppState) -> Result<Value, String> {
         }
     }
     result
+}
+
+fn with_peer_stat(addr: &str, f: impl FnOnce(&mut PeerStat)) {
+    with_status(|s| {
+        if let Some(p) = s.peers.iter_mut().find(|p| p.addr == addr) {
+            f(p);
+            return;
+        }
+        let mut p = PeerStat {
+            addr: addr.to_string(),
+            ..Default::default()
+        };
+        f(&mut p);
+        s.peers.push(p);
+    });
+}
+
+/// 汇总：逐台同步。任一台在线就算成功，避免一台离线把整体状态变成失败。
+pub fn run_once(st: &AppState) -> Result<Value, String> {
+    let cfg = load_config(&st.root);
+    let peers = peer_list(&cfg);
+    if peers.is_empty() {
+        return Err("还没有可同步的电脑，请先在两台电脑上开启异地同步".into());
+    }
+    with_status(|s| {
+        s.running = true;
+        s.last_attempt = now_secs();
+        s.phase = "连接对端".into();
+    });
+    let mut ok = 0usize;
+    let mut errs: Vec<String> = Vec::new();
+    for peer in &peers {
+        match run_peer(st, &cfg, peer) {
+            Ok(_) => ok += 1,
+            Err(e) => errs.push(format!("{peer}：{e}")),
+        }
+    }
+    // 已经从对端列表里移除的旧状态一并清掉，界面不会留着“幽灵设备”。
+    with_status(|s| {
+        s.peers.retain(|p| peers.iter().any(|x| x == &p.addr));
+        s.running = false;
+        s.peer_online = ok > 0;
+        if ok == 0 {
+            s.last_error = errs.join("；");
+            s.phase = "失败".into();
+        }
+    });
+    if ok == 0 {
+        return Err(errs.join("；"));
+    }
+    Ok(json!({"ok": ok, "total": peers.len(), "errors": errs}))
+}
+
+// ---------- 自动发现与配对 ----------
+
+/// 探测某个地址是不是本软件（只读 hello，不带密钥）。
+fn probe_app(host: &str, port: u16) -> Option<Value> {
+    match http_get(host, port, "/sync2/hello", "", Duration::from_secs(4)) {
+        Ok((200, body)) => serde_json::from_slice::<Value>(&body)
+            .ok()
+            .filter(|v| v.get("app").and_then(|x| x.as_str()) == Some("itm-workben")),
+        _ => None,
+    }
+}
+
+/// 与一台新设备交换密钥。双方各自记下对方密钥，之后互相信任，不用手填。
+fn pair_with(root: &Path, host: &str, port: u16) -> Result<(), String> {
+    let cfg = load_config(root);
+    let m = machine(root);
+    let query = format!(
+        "/sync2/pair?key={}&name={}&machine={}&port={}",
+        url_encode(&cfg.key),
+        url_encode(&m.name),
+        url_encode(&m.id),
+        cfg.port
+    );
+    let (status, resp) = http_get(host, port, &query, "", Duration::from_secs(8))?;
+    if status != 200 {
+        return Err(format!("对方拒绝配对（{status}）"));
+    }
+    let v: Value = serde_json::from_slice(&resp).unwrap_or(json!({}));
+    let their_key = v
+        .get("key")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if their_key.chars().count() < 6 {
+        return Err("对方没有返回密钥".into());
+    }
+    let mut cfg = load_config(root);
+    let addr = format!("{host}:{port}");
+    if !cfg.peers.iter().any(|p| p == &addr) {
+        if cfg.peers.len() >= 32 {
+            cfg.peers.remove(0);
+        }
+        cfg.peers.push(addr);
+    }
+    if !cfg.trusted.iter().any(|k| constant_eq(k, &their_key)) {
+        if cfg.trusted.len() >= 32 {
+            cfg.trusted.remove(0);
+        }
+        cfg.trusted.push(their_key);
+    }
+    cfg.enabled = true;
+    save_config(root, &cfg)
+}
+
+/// 在同 Tailscale 网络里找运行本软件的设备，自动配对并开始同步。
+pub fn discover(st: &AppState) -> Value {
+    let root = st.root.as_path();
+    let cfg = load_config(root);
+    if !cfg.auto_discover {
+        return json!({"ok": true, "found": 0, "scanned": 0, "note": "自动发现已关闭"});
+    }
+    let ips = crate::net::tailscale_peer_ips();
+    let me = machine(root);
+    let mut names: Vec<String> = Vec::new();
+    for ip in &ips {
+        let already = {
+            let c = load_config(root);
+            c.peers.iter().any(|p| {
+                p == ip
+                    || p.strip_prefix(ip.as_str())
+                        .map(|rest| rest.starts_with(':'))
+                        .unwrap_or(false)
+            })
+        };
+        if already {
+            // 密钥被「重新生成」过时，对方已经不认我们了。这里主动探一下：
+            // 能连上但返回 401，就自动重新交换一次密钥，用户不用管。
+            if let Ok((code, _)) =
+                http_get(ip, cfg.port, "/sync2/ping", &cfg.key, Duration::from_secs(3))
+            {
+                if code == 401 && pair_with(root, ip, cfg.port).is_ok() {
+                    crate::api::log_op(st, &format!("自动同步：{ip} 密钥已更新，重新配对成功"));
+                    names.push(ip.clone());
+                }
+            }
+            continue;
+        }
+        let Some(hello) = probe_app(ip, cfg.port) else {
+            continue;
+        };
+        if hello.get("machine").and_then(|x| x.as_str()) == Some(me.id.as_str()) {
+            continue;
+        }
+        let name = hello
+            .get("name")
+            .and_then(|x| x.as_str())
+            .unwrap_or("另一台电脑")
+            .to_string();
+        match pair_with(root, ip, cfg.port) {
+            Ok(()) => {
+                crate::api::log_op(
+                    st,
+                    &format!("自动同步：发现「{name}」（{ip}），已自动配对"),
+                );
+                names.push(name);
+            }
+            Err(e) => crate::api::log_warn(
+                st,
+                &format!("自动同步：与 {ip} 配对失败：{e}"),
+            ),
+        }
+    }
+    if !names.is_empty() {
+        kick();
+    }
+    json!({"ok": true, "found": names.len(), "names": names, "scanned": ips.len()})
 }
 
 // ---------- 常驻服务 ----------
@@ -2015,6 +2345,18 @@ fn respond_json(req: tiny_http::Request, code: u16, v: Value) {
     let _ = req.respond(resp);
 }
 
+/// 只接受局域网 / Tailscale 网段来的自动配对，公网 IP 一律拒绝。
+fn is_private_ip(ip: &std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            // 100.64.0.0/10 是 Tailscale 使用的运营商级 NAT 网段。
+            v4.is_private() || v4.is_loopback() || (o[0] == 100 && (64..=127).contains(&o[1]))
+        }
+        std::net::IpAddr::V6(v6) => v6.is_loopback(),
+    }
+}
+
 fn serve(st: Arc<AppState>, port: u16) {
     let server = match tiny_http::Server::http(("0.0.0.0", port)) {
         Ok(s) => s,
@@ -2027,7 +2369,7 @@ fn serve(st: Arc<AppState>, port: u16) {
         }
     };
     crate::api::log(&st, &format!("自动同步服务已监听 0.0.0.0:{port}"));
-    for req in server.incoming_requests() {
+    for mut req in server.incoming_requests() {
         let url = req.url().to_string();
         let (path, query) = match url.split_once('?') {
             Some((p, q)) => (p, q),
@@ -2037,11 +2379,115 @@ fn serve(st: Arc<AppState>, port: u16) {
             respond_json(req, 404, json!({"ok": false, "error": "not found"}));
             continue;
         }
+
+        // 自动配对：这两条必须放在密钥校验之前。
+        // hello 只回显“我是本软件”，pair 只接受私有网段来的密钥交换，
+        // 同一 Tailscale 账号本身就是信任边界，所以配对后两台不用再手填密钥。
+        if path == "/sync2/hello" {
+            let m = machine(&st.root);
+            respond_json(
+                req,
+                200,
+                json!({
+                    "ok": true,
+                    "app": "itm-workben",
+                    "name": m.name,
+                    "machine": m.id,
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "port": load_config(&st.root).port,
+                }),
+            );
+            continue;
+        }
+        if path == "/sync2/pair" {
+            let Some(remote) = req.remote_addr().copied() else {
+                respond_json(req, 400, json!({"ok": false, "error": "无法识别来源地址"}));
+                continue;
+            };
+            if !is_private_ip(&remote.ip()) {
+                respond_json(
+                    req,
+                    403,
+                    json!({"ok": false, "error": "只接受局域网或 Tailscale 内的配对"}),
+                );
+                continue;
+            }
+            let mut buf = Vec::new();
+            let _ = req.as_reader().read_to_end(&mut buf);
+            let body: Value = serde_json::from_slice(&buf).unwrap_or(json!({}));
+            // 正常走 POST JSON；兼容 GET 查询参数，方便排障和老版本调用。
+            let key = body
+                .get("key")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .or_else(|| query_param(query, "key"))
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if key.chars().count() < 6 || key.chars().count() > 64 {
+                respond_json(req, 400, json!({"ok": false, "error": "密钥长度不正确"}));
+                continue;
+            }
+            let mut cfg = load_config(&st.root);
+            // 用对端地址的“源 IP + 本机端口”登记。对方端口与本机不同时，
+            // 对方会在自己的 pair 请求里带上它自己的端口。
+            let peer_port = body
+                .get("port")
+                .and_then(|v| v.as_u64())
+                .or_else(|| query_param(query, "port").and_then(|p| p.parse().ok()))
+                .filter(|p| (1024..=65535).contains(p))
+                .unwrap_or(cfg.port as u64) as u16;
+            let addr = format!("{}:{}", remote.ip(), peer_port);
+            if !cfg.peers.iter().any(|p| p == &addr) {
+                if cfg.peers.len() >= 32 {
+                    cfg.peers.remove(0);
+                }
+                cfg.peers.push(addr.clone());
+            }
+            if !cfg.trusted.iter().any(|k| constant_eq(k, &key)) {
+                if cfg.trusted.len() >= 32 {
+                    cfg.trusted.remove(0);
+                }
+                cfg.trusted.push(key);
+            }
+            cfg.enabled = true;
+            if let Err(e) = save_config(&st.root, &cfg) {
+                respond_json(req, 500, json!({"ok": false, "error": e}));
+                continue;
+            }
+            let peer_name = body
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .or_else(|| query_param(query, "name"))
+                .unwrap_or_else(|| "另一台电脑".to_string());
+            crate::api::log_op(
+                &st,
+                &format!("自动同步：已与「{peer_name}」（{addr}）自动配对"),
+            );
+            kick();
+            let m = machine(&st.root);
+            respond_json(
+                req,
+                200,
+                json!({
+                    "ok": true,
+                    "key": cfg.key,
+                    "name": m.name,
+                    "machine": m.id,
+                    "port": cfg.port,
+                }),
+            );
+            continue;
+        }
+
         let cfg = load_config(&st.root);
         let key = sync_key_header(&req)
             .or_else(|| query_param(query, "key"))
             .unwrap_or_default();
-        if !constant_eq(&key, &cfg.key) {
+        let authed = constant_eq(&key, &cfg.key)
+            || cfg.trusted.iter().any(|k| constant_eq(k, &key));
+        if !authed {
             respond_json(req, 401, json!({"ok": false, "error": "密钥不正确"}));
             continue;
         }
@@ -2053,6 +2499,7 @@ fn serve(st: Arc<AppState>, port: u16) {
                     200,
                     json!({
                         "ok": true,
+                        "app": "itm-workben",
                         "name": m.name,
                         "machine": m.id,
                         "version": env!("CARGO_PKG_VERSION"),
@@ -2110,15 +2557,17 @@ fn query_param(query: &str, name: &str) -> Option<String> {
 pub fn start(st: Arc<AppState>) {
     let cfg = load_config(&st.root);
     let port = cfg.port;
+    let peers = peer_list(&cfg);
     crate::api::log(
         &st,
         &format!(
-            "自动同步{}：端口 {port}，对端 {}",
+            "自动同步{}：端口 {port}，已配对 {} 台{}",
             if cfg.enabled { "已启用" } else { "未启用" },
-            if cfg.peer.trim().is_empty() {
-                "未配置"
+            peers.len(),
+            if peers.is_empty() {
+                String::new()
             } else {
-                cfg.peer.as_str()
+                format!("（{}）", peers.join("、"))
             }
         ),
     );
@@ -2126,25 +2575,37 @@ pub fn start(st: Arc<AppState>) {
         let st = st.clone();
         std::thread::spawn(move || serve(st, port));
     }
-    std::thread::spawn(move || loop {
-        let cfg = load_config(&st.root);
-        let kicked = KICK.swap(false, Ordering::Relaxed);
-        if cfg.enabled && !cfg.peer.trim().is_empty() {
-            let due = {
-                let s = status_slot()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                // 对端在线时 20 秒一轮，保存后立即触发；对端离线时降到 60 秒，
-                // 避免一整天没人开机时每 20 秒无意义地连一次。
-                let interval = if s.peer_online { 20 } else { 60 };
-                s.last_attempt == 0
-                    || now_secs().saturating_sub(s.last_attempt) >= interval
-            };
-            if kicked || due {
-                let _ = run_once(&st);
+    std::thread::spawn(move || {
+        let mut last_discover = 0u64;
+        loop {
+            let cfg = load_config(&st.root);
+            let kicked = KICK.swap(false, Ordering::Relaxed);
+            // 已开启自动同步时，主动在同账号里找运行本软件的设备；
+            // 新电脑第一次登录后最迟一分钟就能被自动接进来。
+            if cfg.enabled && cfg.auto_discover
+                && (last_discover == 0 || now_secs().saturating_sub(last_discover) >= 60)
+            {
+                last_discover = now_secs();
+                let _ = discover(&st);
             }
+            let peers = peer_list(&cfg);
+            if cfg.enabled && !peers.is_empty() {
+                let due = {
+                    let s = status_slot()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    // 对端在线时 20 秒一轮，保存后立即触发；对端离线时降到 60 秒，
+                    // 避免一整天没人开机时每 20 秒无意义地连一次。
+                    let interval = if s.peer_online { 20 } else { 60 };
+                    s.last_attempt == 0
+                        || now_secs().saturating_sub(s.last_attempt) >= interval
+                };
+                if kicked || due {
+                    let _ = run_once(&st);
+                }
+            }
+            std::thread::sleep(Duration::from_secs(2));
         }
-        std::thread::sleep(Duration::from_secs(2));
     });
 }
 
