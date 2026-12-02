@@ -1115,10 +1115,22 @@ pub fn dispatch(
         "/api/version" => {
             let current = env!("CARGO_PKG_VERSION").to_string();
             let update_configured = crate::updater::is_configured();
-            let latest_real = crate::updater::latest_version();
+            // 只有显式 ?check=1 才联网查线上版本。
+            // 页面里的存活探测每 4 秒调一次本接口，若每次都去请求 GitHub，
+            // 匿名 API 每小时 60 次的限额几分钟就被打光，手动检查更新自然老失败。
+            let want_check = q
+                .get("check")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            let latest_real = if want_check && update_configured {
+                crate::updater::latest_version_cached(std::time::Duration::from_secs(120))
+            } else {
+                None
+            };
             // 查不到线上版本（网络/限流）时不能谎称“已是最新”——单独标记出来，
             // 前端据此提示“检查失败/无法获取”，而不是误导用户。
-            let reachable = latest_real.is_some();
+            // 没发起检查时该字段为 null，前端不能拿它下结论。
+            let reachable = if want_check { json!(latest_real.is_some()) } else { Value::Null };
             let latest = latest_real.unwrap_or_else(|| current.clone());
             ApiResult::data(json!({
                 "current": current,
@@ -1126,7 +1138,7 @@ pub fn dispatch(
                 "channel": "stable",
                 // 未接入更新仓库时前端要提示「本地版本」，不能谎称已是最新。
                 "update_configured": update_configured,
-                // 是否真的拿到了线上版本号
+                // 是否真的拿到了线上版本号（仅在 ?check=1 时有意义）
                 "update_reachable": reachable,
                 // 数据目录结构版本，排障时可直接看到当前数据处于哪一代结构。
                 "data_version": crate::schema::data_version(&st.root),

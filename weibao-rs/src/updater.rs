@@ -10,6 +10,8 @@
 use serde_json::Value;
 use std::io::Read;
 use std::path::Path;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
@@ -193,13 +195,13 @@ fn proxy_args() -> Vec<String> {
     }
 }
 
-fn http_get(url: &str, accept: &str) -> Result<Vec<u8>, String> {
+fn http_get(url: &str, accept: &str, max_time: u32) -> Result<Vec<u8>, String> {
     let mut args: Vec<String> = vec![
         "-sSL".into(),
         "--connect-timeout".into(),
-        "8".into(),
+        "6".into(),
         "--max-time".into(),
-        "180".into(),
+        max_time.to_string(),
         "-H".into(),
         format!("Accept: {accept}"),
         "-H".into(),
@@ -222,25 +224,64 @@ fn http_get(url: &str, accept: &str) -> Result<Vec<u8>, String> {
     Ok(out.stdout)
 }
 
-/// 查询线上最新版本号。
+/// 线上版本查询结果缓存：(查询时刻, 版本号)。
+///
+/// 只缓存成功结果，查询失败不缓存——否则网络恢复后用户再点「检查更新」
+/// 还会读到失败结论。两分钟的窗口足够挡掉同一标签页里连续多次点击。
+static LATEST_CACHE: Mutex<Option<(Instant, String)>> = Mutex::new(None);
+
+/// 查询线上最新版本号，失败会自动重试。
 ///
 /// 两条路：先走 API（信息全），失败再走 releases/latest 的重定向。
 /// 为什么要第二条：GitHub API 对匿名请求按 IP 限流（每小时 60 次），
 /// 同一网络下多台电脑/多次点“检查更新”很容易被限，返回 403；
 /// 而 releases/latest 是普通网页跳转，不限流，从跳转后的地址就能读出 tag。
+///
+/// 为什么整轮再试一次：办公楼网络/代理常有瞬时抖动，单次失败并不代表
+/// 真的连不上。以前失败就报错、用户得手点好几次才能更新，就是这里只试了一次。
 pub fn latest_version() -> Option<String> {
     if !is_configured() {
         return None;
     }
-    if let Some(v) = latest_via_api() {
-        return Some(v);
+    for attempt in 0..2 {
+        if let Some(v) = latest_via_api() {
+            return Some(v);
+        }
+        if let Some(v) = latest_via_redirect() {
+            return Some(v);
+        }
+        // 第二轮前稍等，给代理/网络一个恢复的窗口
+        if attempt == 0 {
+            std::thread::sleep(Duration::from_millis(900));
+        }
     }
-    latest_via_redirect()
+    None
+}
+
+/// 带缓存的最新版本查询：成功结果在 `max_age` 内直接复用。
+///
+/// 界面里的存活探测（watchServer）过去每 4 秒打一次 `/api/version`，
+/// 每打一次就去请求 GitHub，一小时能打出几百次，远超匿名 API 的 60 次限额，
+/// 于是「检查更新」十有八九撞上 403——这是“点好几次才成功”的根因。
+/// 现在存活探测只读本地版本，真正的联网检查才有缓存兜底。
+pub fn latest_version_cached(max_age: Duration) -> Option<String> {
+    if let Ok(guard) = LATEST_CACHE.lock() {
+        if let Some((at, v)) = guard.as_ref() {
+            if at.elapsed() < max_age {
+                return Some(v.clone());
+            }
+        }
+    }
+    let v = latest_version()?;
+    if let Ok(mut guard) = LATEST_CACHE.lock() {
+        *guard = Some((Instant::now(), v.clone()));
+    }
+    Some(v)
 }
 
 fn latest_via_api() -> Option<String> {
     let url = format!("https://api.github.com/repos/{}/releases/latest", repo());
-    let body = http_get(&url, "application/vnd.github+json").ok()?;
+    let body = http_get(&url, "application/vnd.github+json", 12).ok()?;
     let v: Value = serde_json::from_slice(&body).ok()?;
     let tag = v.get("tag_name").and_then(|x| x.as_str())?;
     Some(tag.trim_start_matches('v').to_string())
@@ -252,9 +293,9 @@ fn latest_via_redirect() -> Option<String> {
     let mut args: Vec<String> = vec![
         "-sS".into(),
         "--connect-timeout".into(),
-        "8".into(),
+        "6".into(),
         "--max-time".into(),
-        "30".into(),
+        "12".into(),
         "-o".into(),
         if cfg!(windows) { "NUL".into() } else { "/dev/null".into() },
         "-w".into(),
@@ -298,20 +339,87 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
     false
 }
 
+/// 便携包至少几百 KB，太小的多半是错误页。
+const MIN_PACKAGE_SIZE: u64 = 200_000;
+
+fn valid_package(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|m| m.len() > MIN_PACKAGE_SIZE)
+        .unwrap_or(false)
+}
+
+/// 下载到文件（而不是先读进内存）。
+///
+/// 三个要点：
+/// - `-C -` 断点续传：几十 MB 的包下到一半断线，下次接着下，不用从头再来；
+/// - 失败自动重试三次，间隔逐次拉长，应付代理偶发断连；
+/// - 最后一次从头下载：个别代理/CDN 不支持 Range 时，续传会一直失败。
+fn download_to_file(url: &str, dest: &Path) -> Result<(), String> {
+    let mut last_err = String::new();
+    for attempt in 0..3u32 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_secs(attempt as u64));
+        }
+        // 最后一次不做续传，先清掉可能损坏的半截文件
+        let resume = attempt < 2;
+        if !resume {
+            let _ = std::fs::remove_file(dest);
+        }
+        let mut args: Vec<String> = vec![
+            "-fSL".into(),
+            "--connect-timeout".into(),
+            "10".into(),
+            "--max-time".into(),
+            "600".into(),
+            "-H".into(),
+            "User-Agent: itm-hub-updater".into(),
+            "-o".into(),
+            dest.to_string_lossy().into_owned(),
+        ];
+        if resume {
+            args.push("-C".into());
+            args.push("-".into());
+        }
+        args.extend(proxy_args());
+        args.push(url.to_string());
+
+        match std::process::Command::new("curl")
+            .args(&args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                if valid_package(dest) {
+                    return Ok(());
+                }
+                last_err = "下载的更新包不完整".into();
+            }
+            Ok(out) => {
+                last_err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                if last_err.is_empty() {
+                    last_err = format!("curl 退出码 {}", out.status.code().unwrap_or(-1));
+                }
+            }
+            Err(e) => last_err = format!("调用 curl 失败：{e}"),
+        }
+    }
+    Err(format!("下载更新包失败（已自动重试 3 次）：{last_err}"))
+}
+
 /// 下载该版本的便携包到 `dest`。
 fn download_package(ver: &str, dest: &Path) -> Result<(), String> {
     let name = format!("itm-workben-portable-{ver}.zip");
     let direct = format!("https://github.com/{}/releases/download/v{ver}/{name}", repo());
-    if let Ok(data) = http_get(&direct, "application/octet-stream") {
-        // 便携包至少几百 KB，太小的多半是错误页
-        if data.len() > 200_000 {
-            std::fs::write(dest, &data).map_err(|e| format!("写入更新包失败：{e}"))?;
-            return Ok(());
-        }
-    }
+    let direct_err = match download_to_file(&direct, dest) {
+        Ok(()) => return Ok(()),
+        Err(e) => e,
+    };
+
     // 兜底：走 API 找 zip 资产
+    let _ = std::fs::remove_file(dest);
     let url = format!("https://api.github.com/repos/{}/releases/latest", repo());
-    let body = http_get(&url, "application/vnd.github+json")?;
+    let body = http_get(&url, "application/vnd.github+json", 12)
+        .map_err(|e| format!("{direct_err}；查询发布信息也失败：{e}"))?;
     let v: Value = serde_json::from_slice(&body).map_err(|e| format!("解析发布信息失败：{e}"))?;
     let assets = v
         .get("assets")
@@ -329,12 +437,7 @@ fn download_package(ver: &str, dest: &Path) -> Result<(), String> {
         .and_then(|a| a.get("browser_download_url"))
         .and_then(|u| u.as_str())
         .ok_or("该版本没有提供便携包（zip）")?;
-    let data = http_get(zip_url, "application/octet-stream")?;
-    if data.len() < 200_000 {
-        return Err("下载的更新包不完整".into());
-    }
-    std::fs::write(dest, &data).map_err(|e| format!("写入更新包失败：{e}"))?;
-    Ok(())
+    download_to_file(zip_url, dest)
 }
 
 /// 写一个 PowerShell 脚本：等旧进程退出 → 解压 → 覆盖程序等文件 → 启动新程序。

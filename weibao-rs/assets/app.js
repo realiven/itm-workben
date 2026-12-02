@@ -4705,16 +4705,24 @@ async function boot() {
   setInterval(watchServer, 4000);
 }
 
+// 检查更新是否正在进行，避免手动连点叠加请求。
+let updateChecking = false;
+
 async function checkUpdate(manual) {
   const bar = $('#updateBar');
   let ticker = null;
+  if (updateChecking) {
+    if (manual) toast('正在检查更新，请稍候…');
+    return;
+  }
+  updateChecking = true;
   // 手动检查时立刻给出反馈：顶部出现“正在检查更新…”和一条走动的进度条。
   // 先收起可能还在显示的 toast，避免和更新条叠在页面底部互相遮挡。
   if (manual && bar) {
     const t = $('#toast');
     if (t) { clearTimeout(t._timer); t.classList.add('hidden'); }
     bar.classList.remove('hidden');
-    bar.innerHTML = '<span>正在检查更新…</span><span class="update-progress"><i id="chkFill" style="width:6%"></i></span>';
+    bar.innerHTML = '<span id="chkText">正在检查更新…</span><span class="update-progress"><i id="chkFill" style="width:6%"></i></span>';
     ticker = setInterval(() => {
       const f = document.getElementById('chkFill');
       if (!f) return;
@@ -4722,48 +4730,64 @@ async function checkUpdate(manual) {
       f.style.width = Math.min(92, w + (92 - w) * 0.12) + '%';
     }, 180);
   }
+  // 手动检查自动多试几次：办公楼网络/代理常有瞬时抖动，
+  // 以前失败一次就提示“请稍后再试”，于是用户要反复点很多次。
+  const attempts = manual ? 3 : 2;
+  let lastReason = 'neterr';
   try {
-    const r = await fetch('/api/version', { headers: { 'X-Session': sessionToken() } });
-    if (!r.ok) {
-      if (manual) toast('检查更新失败：服务没有响应', true);
-      return;
-    }
-    const v = await r.json();
-    if (!v || !v.data) return;
-    const cur = v.data.current, latest = v.data.latest;
-    // 未接入更新仓库时不能谎称「已是最新」，否则用户会以为更新功能坏了
-    if (v.data.update_configured === false) {
-      if (manual) toast('当前为本地版本 v' + cur + '，尚未接入自动更新');
-      return;
-    }
-    // 查不到线上版本（网络不通/被限流）时，明确说“检查失败”，不能报“已是最新”。
-    // 手动检查用 toast 提示即可；只有后台自动检查才需要顶部更新条，二者不能同时出现。
-    if (v.data.update_reachable === false) {
-      if (manual) {
-        toast('检查更新失败：无法获取线上版本（网络不通或被 GitHub 限流），请稍后再试', true);
-      } else if (bar) {
-        bar.classList.remove('hidden');
-        bar.innerHTML = '⚠️ 检查更新失败：暂时无法获取线上版本，请稍后再试'
-          + '<button class="btn sm" style="margin-left:10px" onclick="document.getElementById(\'updateBar\').classList.add(\'hidden\')">知道了</button>';
+    for (let i = 1; i <= attempts; i++) {
+      if (i > 1) {
+        const txt = document.getElementById('chkText');
+        if (txt) txt.textContent = `网络波动，正在重试（${i}/${attempts}）…`;
+        await new Promise((r) => setTimeout(r, i === 2 ? 1200 : 2500));
+      }
+      let v = null;
+      let r = null;
+      try {
+        // ?check=1 才会真的联网查线上版本；不带参数的版本接口只读本地，秒回。
+        r = await fetch('/api/version?check=1', { headers: { 'X-Session': sessionToken() }, cache: 'no-store' });
+      } catch (e) { lastReason = 'neterr'; continue; }
+      if (!r.ok) { lastReason = 'neterr'; continue; }
+      try { v = await r.json(); } catch (e) { lastReason = 'neterr'; continue; }
+      if (!v || !v.data) { lastReason = 'neterr'; continue; }
+      const cur = v.data.current, latest = v.data.latest;
+      // 未接入更新仓库时不能谎称「已是最新」，否则用户会以为更新功能坏了
+      if (v.data.update_configured === false) {
+        if (manual) toast('当前为本地版本 v' + cur + '，尚未接入自动更新');
+        return;
+      }
+      // 查不到线上版本（网络不通/被限流）时，明确说“检查失败”，不能报“已是最新”。
+      // 还有重试机会就先重试，全部失败再统一提示。
+      if (v.data.update_reachable === false) { lastReason = 'unreachable'; continue; }
+      if (latest && latest !== cur) {
+        // 更新提示只保留更新条这一处（版本信息 + 立即更新按钮），
+        // 不再额外弹 toast——两者都在页面底部居中，会重合互相遮挡。
+        if (bar) {
+          bar.classList.remove('hidden');
+          bar.innerHTML = `🎉 发现新版本 v${esc(latest)}（当前 v${esc(cur)}）
+            <button class="btn sm primary" style="margin-left:10px" id="goUpdate">立即更新</button>`;
+          const btn = $('#goUpdate');
+          if (btn) btn.onclick = doUpdate;
+        }
+      } else if (manual) {
+        toast('已是最新版本 v' + cur);
       }
       return;
     }
-    if (latest && latest !== cur) {
-      // 更新提示只保留更新条这一处（版本信息 + 立即更新按钮），
-      // 不再额外弹 toast——两者都在页面底部居中，会重合互相遮挡。
-      if (bar) {
-        bar.classList.remove('hidden');
-        bar.innerHTML = `🎉 发现新版本 v${esc(latest)}（当前 v${esc(cur)}）
-          <button class="btn sm primary" style="margin-left:10px" id="goUpdate">立即更新</button>`;
-        const btn = $('#goUpdate');
-        if (btn) btn.onclick = doUpdate;
-      }
-    } else if (manual) {
-      toast('已是最新版本 v' + cur);
+    // 所有尝试都失败
+    if (manual) {
+      toast(lastReason === 'unreachable'
+        ? `检查更新失败：网络不稳（已自动重试 ${attempts - 1} 次），请稍后再试`
+        : '检查更新失败：无法连接服务', true);
+    } else if (bar) {
+      bar.classList.remove('hidden');
+      bar.innerHTML = '⚠️ 检查更新失败：暂时无法获取线上版本，请稍后再试'
+        + '<button class="btn sm" style="margin-left:10px" onclick="document.getElementById(\'updateBar\').classList.add(\'hidden\')">知道了</button>';
     }
   } catch (e) {
     if (manual) toast('检查更新失败：无法连接服务', true);
   } finally {
+    updateChecking = false;
     if (ticker) clearInterval(ticker);
     // 没发现新版本（进度条还在）就把提示条收起；发现新版本时它已被替换成更新按钮。
     if (manual && document.getElementById('chkFill') && bar) {
@@ -4777,6 +4801,19 @@ async function checkUpdate(manual) {
 // 声明必须在 doUpdate 之前：doUpdate 里的更新流程会主动置 true，
 // 避免旧进程退出瞬间被 watchServer 误判成“工作台已关闭”而弹提示。
 let serverGone = false;
+
+// 更新失败时在顶部更新条给出“重试”，不用用户再回去点一次“检查更新”。
+// 下载环节本身已在后端自动重试；这里兜底的是代理整体断开、GitHub 临时不可用这类情况。
+function showUpdateError(msg) {
+  const bar = $('#updateBar');
+  if (!bar) { toast(msg, true); return; }
+  bar.classList.remove('hidden');
+  bar.innerHTML = '⚠️ ' + esc(msg)
+    + '<button class="btn sm primary" style="margin-left:10px" id="retryUpdate">重试</button>'
+    + '<button class="btn sm" style="margin-left:6px" onclick="document.getElementById(\'updateBar\').classList.add(\'hidden\')">知道了</button>';
+  const b = $('#retryUpdate');
+  if (b) b.onclick = doUpdate;
+}
 
 // 自动更新：显示进度条、锁住页面；升级时旧进程会退出，故改为轮询等待新版本起来
 async function doUpdate() {
@@ -4801,7 +4838,7 @@ async function doUpdate() {
     clearInterval(timer);
     if (!j.ok && !j.data) {
       if (lock.parentNode) lock.remove();
-      toast(j.error || '更新失败', true);
+      showUpdateError(j.error || '更新失败');
       return;
     }
     const a = document.getElementById('upFill'); if (a) a.style.width = '100%';
@@ -4847,7 +4884,7 @@ async function doUpdate() {
   } catch (e) {
     clearInterval(timer);
     if (lock.parentNode) lock.remove();
-    toast('更新失败：' + e.message, true);
+    showUpdateError('更新失败：' + e.message);
   }
 }
 
