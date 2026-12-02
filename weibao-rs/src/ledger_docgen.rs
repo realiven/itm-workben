@@ -71,6 +71,142 @@ struct HazardRow {
     date: String,
     problem: String,
     advice: String,
+    level: String,
+    deadline: String,
+}
+
+// ---------- 隐患等级 / 整改时限 ----------
+//
+// 等级按隐患的实际内容判断，优先级从高到低：
+//   1. 危及疏散、灭火供水、报警、防火分隔、违规住人/充电/危化品 → 高
+//   2. 记录、状态卡、制度类管理问题 → 低（先于中风险判断，
+//      避免“灭火器无检查记录”因为出现“灭火器”被判为中）
+//   3. 器材缺失/过期、电气、培训、厨房等一般隐患 → 中
+//
+// 整改时限按“整改动作”判断：
+//   30日：管网/水泵/电源、防火分隔、逃生口改造、电气线路整改等大修大改；
+//   7日 ：需要采购、更换、专业维修或组织培训；
+//   1日 ：清理、移除、关闭、归位、补记录等可立即完成的动作。
+
+struct ClassRule {
+    re: regex::Regex,
+    value: &'static str,
+}
+
+fn level_rules() -> &'static [ClassRule] {
+    static RULES: std::sync::OnceLock<Vec<ClassRule>> = std::sync::OnceLock::new();
+    RULES.get_or_init(|| {
+        LEVEL_RULES
+            .iter()
+            .map(|(pattern, value)| ClassRule {
+                re: regex::Regex::new(pattern).expect("隐患等级规则正则必须有效"),
+                value,
+            })
+            .collect()
+    })
+}
+
+const LEVEL_RULES: &[(&str, &str)] = &[
+    // 高风险
+    (r"安全出口.*(锁闭|封堵|数量不足|无法开启)", "高"),
+    (r"疏散(通道|楼梯|楼梯间|走道).*(堆放|堵塞|占用|锁闭|封闭)", "高"),
+    (r"(消火栓|消防栓).*(无水|压力不足)", "高"),
+    (r"(消防水泵|稳压|消防水池|消防水箱|水泵接合器|消防电源).*(故障|失效|不足|未处于自动|不能)", "高"),
+    (r"防火卷帘.*(不能正常工作|故障|损坏)", "高"),
+    (r"(手报|消报|手动报警|声光报警|火灾探测器).*(不能正常工作|故障|失效|误报)", "高"),
+    (r"防火封堵|未封堵|孔洞.*(未|没有)", "高"),
+    (r"(防盗窗|广告牌).*(逃生口|逃生窗|遮挡)", "高"),
+    (r"违规住人|夹层住人", "高"),
+    (r"电动自行车.*(室内|楼道|楼梯间)|室内.*充电", "高"),
+    (r"易燃易爆|危险品", "高"),
+    (r"燃气.*(泄漏|阀门未关闭)", "高"),
+    (r"消防设施.*(停用|擅自停用)", "高"),
+    (r"动火.*(未审批|无监护)", "高"),
+    (r"消防控制室.*无人值班", "高"),
+    (r"消防车通道.*(占用|堵塞|被占用)", "高"),
+    (r"上月检查.*未整改", "高"),
+    // 低风险：记录、状态卡、制度类（必须排在中风险之前）
+    (r"状态卡|检查卡|检查记录|巡查记录|维保记录|台账|制度|责任人|记录", "低"),
+    // 中风险
+    (r"灭火器", "中"),
+    (r"安全出口灯具|疏散指示|应急照明", "中"),
+    (r"防火门|闭门器|顺序器", "中"),
+    (r"(消火栓|消防栓).*(缺少|缺失|丢失|损坏|柜门|箱门|遮挡|堵塞|堆放|灭火器)", "中"),
+    (r"水带|水枪|连接头", "中"),
+    (r"电气|电线|插座|配电箱|大功率|线路", "中"),
+    (r"培训|演练", "中"),
+    (r"油烟|厨房", "中"),
+    (r"仓库|堆垛", "中"),
+    (r"燃气|软管|灶具", "中"),
+    (r"消防器材.*挪用|灭火器.*挪用", "中"),
+    (r"消防设施.*(故障|报修)", "中"),
+    (r"标志|标识", "中"),
+];
+
+fn deadline_rules() -> &'static [ClassRule] {
+    static RULES: std::sync::OnceLock<Vec<ClassRule>> = std::sync::OnceLock::new();
+    RULES.get_or_init(|| {
+        DEADLINE_RULES
+            .iter()
+            .map(|(pattern, value)| ClassRule {
+                re: regex::Regex::new(pattern).expect("整改时限规则正则必须有效"),
+                value,
+            })
+            .collect()
+    })
+}
+
+const DEADLINE_RULES: &[(&str, &str)] = &[
+    // 30日：大修大改
+    (r"(消火栓|消防栓).*(无水|压力不足)", "30日"),
+    (r"消防水泵|稳压|消防水池|消防水箱|水泵接合器|消防电源", "30日"),
+    (r"防火卷帘", "30日"),
+    (r"防火封堵|未封堵|孔洞|防火分隔|管道井", "30日"),
+    (r"安全出口.*(数量不足|不足)", "30日"),
+    (r"疏散门.*(开启方向|方向错误)", "30日"),
+    (r"防盗窗|逃生口|逃生窗", "30日"),
+    (r"电气线路|私拉乱接|线缆杂乱|未穿管|线路老化|老化.*线路", "30日"),
+    (r"装修材料|阻燃|保温材料", "30日"),
+    (r"仓库.*(未分隔|分隔)|冷库", "30日"),
+    (r"消防设施.*(停用|擅自停用)", "30日"),
+    // 7日：需采购、更换、专业维修或组织培训
+    (r"灭火器.*(过期|压力不足|失压|收走|未配置|数量不足|失效)", "7日"),
+    (r"更换|充装|补配|补齐", "7日"),
+    (r"(水带|水枪|连接头|灯具|闭门器|顺序器|探测器|手报|消报|声光|广播|箱门|柜门).*(缺少|缺失|丢失|损坏|脱落|故障|不亮|不能)", "7日"),
+    (r"(缺少|缺失|丢失).*(水带|水枪|连接头|灯具|闭门器|顺序器|探测器|手报|消报|声光|广播|箱门|柜门)", "7日"),
+    (r"培训|演练", "7日"),
+    (r"油烟|厨房", "7日"),
+    (r"燃气|软管|灶具", "7日"),
+    (r"维修|报修", "7日"),
+    (r"标志|标识", "7日"),
+    (r"未整改", "7日"),
+    // 1日：可立即整改
+    (r"消火栓.*(内|柜门|箱门).*(灭火器|堵塞|遮挡)", "1日"),
+    (r"清理|移开|移除|归位|关闭|开启|解除|拆除|劝离|停止|搬离|恢复|禁止", "1日"),
+    (r"遮挡|堵塞|堆放|占用|锁闭|封堵|常开|挪用|超负荷|违规住人|违规动火|燃气泄漏", "1日"),
+    (r"记录|台账|状态卡|检查卡|制度|责任人|巡查", "1日"),
+];
+
+fn classify(text: &str, rules: &[ClassRule], fallback: &'static str) -> &'static str {
+    rules
+        .iter()
+        .find(|r| r.re.is_match(text))
+        .map(|r| r.value)
+        .unwrap_or(fallback)
+}
+
+/// 按隐患内容判断等级：高 / 中 / 低。认不出来的按“中”处理，避免漏判。
+pub(crate) fn hazard_level(problem: &str) -> &'static str {
+    classify(problem, level_rules(), "中")
+}
+
+/// 按整改动作判断时限：1日 / 7日 / 30日。
+pub(crate) fn rectify_deadline(problem: &str, level: &str) -> &'static str {
+    let fallback = match level {
+        "高" | "低" => "1日",
+        _ => "7日",
+    };
+    classify(problem, deadline_rules(), fallback)
 }
 
 pub fn export_word(st: &AppState, project: &str, month: &str, sort_key: &str) -> ApiResult {
@@ -136,14 +272,19 @@ pub fn export_word(st: &AppState, project: &str, month: &str, sort_key: &str) ->
                 date: date.clone(),
                 problem: "（未填写具体问题）".to_string(),
                 advice: hazard_advice(rec, "（未填写具体问题）", 0, &library),
+                level: "—".to_string(),
+                deadline: "—".to_string(),
             });
         } else {
             for (i, p) in problems.iter().enumerate() {
+                let level = hazard_level(p);
                 rows.push(HazardRow {
                     tenant: name.clone(),
                     date: date.clone(),
                     problem: p.clone(),
                     advice: hazard_advice(rec, p, i, &library),
+                    level: level.to_string(),
+                    deadline: rectify_deadline(p, level).to_string(),
                 });
             }
         }
@@ -176,6 +317,7 @@ pub fn export_word(st: &AppState, project: &str, month: &str, sort_key: &str) ->
         &mut doc,
         st,
         project,
+        pname,
         month,
         &rows,
         &mut media,
@@ -274,9 +416,9 @@ fn build_table(doc: &mut DocBuilder, rows: &[HazardRow]) {
             row.date.clone(),
             "消防安全".to_string(),
             format!("{}：{}", row.tenant, row.problem),
-            String::new(),
+            row.level.clone(),
             row.advice.clone(),
-            String::new(),
+            row.deadline.clone(),
             String::new(),
             String::new(),
             String::new(),
@@ -302,17 +444,30 @@ fn build_table(doc: &mut DocBuilder, rows: &[HazardRow]) {
     table_end(doc);
 }
 
-/// 表后另起一页：隐患按连续序号列出，一个单位的隐患列完后接现场照片。
+/// 表后另起一页：重复首页标题，按承租单位列出台账序号，随后接该单位现场照片。
 fn build_hazard_pages(
     doc: &mut DocBuilder,
     st: &AppState,
     project: &str,
+    project_name: &str,
     month: &str,
     rows: &[HazardRow],
     media: &mut Vec<(String, PathBuf)>,
 ) {
     page_break(doc);
-    let mut number = 0usize;
+    // 与首页同格式：三号加粗居中。
+    para(
+        doc,
+        &format!("{project_name}校园安全隐患排查整改台账"),
+        SZ_TITLE,
+        true,
+        "center",
+        FONT_FS,
+        "000000",
+        0,
+        240,
+    );
+
     let mut i = 0usize;
     while i < rows.len() {
         let tenant = rows[i].tenant.clone();
@@ -321,30 +476,20 @@ fn build_hazard_pages(
             end += 1;
         }
         if i > 0 {
-            // 不同单位之间留一点空，避免上一家的照片紧贴下一家的隐患文字。
+            // 不同单位之间留一点空，避免上一家的照片紧贴下一家的单位行。
             para(doc, "", 6, false, "", FONT_FS, "", 0, 0);
         }
-        for row in &rows[i..end] {
-            number += 1;
-            para(
-                doc,
-                &format!("{number}. {}：{}", row.tenant, row.problem),
-                SZ_SMALL4,
-                false,
-                "left",
-                FONT_FS,
-                "000000",
-                0,
-                60,
-            );
-        }
-
-        let mut thumbs: Vec<(String, PathBuf)> = Vec::new();
-        for fname in st.list_tenant_photos(project, month, &tenant) {
-            if let Some(thumb) = st.tenant_fit_thumb(project, month, &tenant, &fname, 2400) {
-                thumbs.push((fname, thumb));
-            }
-        }
+        // 空 4 格（小四 4 个字）；单位名后把每条隐患连排，用 ｜ 明显分隔。
+        let thumbs = tenant_thumbs(st, project, month, &tenant);
+        // 有照片时让单位行与下面的照片表保持同页，避免单位名留在页底、照片翻到下一页。
+        inline_hazard_line(
+            doc,
+            &tenant,
+            &rows[i..end],
+            i + 1,
+            4 * 240,
+            !thumbs.is_empty(),
+        );
         if !thumbs.is_empty() {
             build_photo_table(doc, &thumbs, media);
         }
@@ -352,25 +497,72 @@ fn build_hazard_pages(
     }
 }
 
+fn tenant_thumbs(
+    st: &AppState,
+    project: &str,
+    month: &str,
+    tenant: &str,
+) -> Vec<(String, PathBuf)> {
+    let mut thumbs: Vec<(String, PathBuf)> = Vec::new();
+    for fname in st.list_tenant_photos(project, month, tenant) {
+        if let Some(thumb) = st.tenant_fit_thumb(project, month, tenant, &fname, 2400) {
+            thumbs.push((fname, thumb));
+        }
+    }
+    thumbs
+}
+
+/// 单位行：单位名 + 该单位每条隐患（序号和内容连排，用 ｜ 分隔），空 4 格。
+fn inline_hazard_line(
+    doc: &mut DocBuilder,
+    tenant: &str,
+    rows: &[HazardRow],
+    start_no: usize,
+    indent: u32,
+    keep_next: bool,
+) {
+    let mut runs = fs_run(&format!("{tenant}： "), SZ_SMALL4, true);
+    for (k, row) in rows.iter().enumerate() {
+        if k > 0 {
+            runs.push_str(&fs_run(" ｜ ", SZ_SMALL4, false));
+        }
+        runs.push_str(&fs_run(&format!("{}.", start_no + k), SZ_SMALL4, true));
+        runs.push_str(&fs_run(" ", SZ_SMALL4, false));
+        runs.push_str(&fs_run(&row.problem, SZ_SMALL4, false));
+    }
+    let kn = if keep_next { "<w:keepNext/>" } else { "" };
+    doc.body.push_str(&format!(
+        r#"<w:p><w:pPr>{kn}<w:spacing w:before="0" w:after="120" w:line="240" w:lineRule="auto"/><w:ind w:left="{ind}"/><w:jc w:val="left"/></w:pPr>{runs}</w:p>"#,
+        kn = kn,
+        ind = indent,
+        runs = runs
+    ));
+}
+
 fn build_photo_table(
     doc: &mut DocBuilder,
     thumbs: &[(String, PathBuf)],
     media: &mut Vec<(String, PathBuf)>,
 ) {
-    const PER_ROW: usize = 4;
+    const PER_ROW: usize = 3;
     let widths = photo_widths(PER_ROW);
     photo_table_start(doc, &widths);
     let total_chunks = thumbs.len().div_ceil(PER_ROW);
     for (chunk_idx, chunk) in thumbs.chunks(PER_ROW).enumerate() {
         let is_last = chunk_idx + 1 == total_chunks;
-        let spans = photo_spans(chunk.len(), PER_ROW, is_last);
-        row_start(doc, 3050, false);
+        // 2 张时两张并排靠左，避免最后一张被拉到整行右侧形成大空档。
+        let spans = if is_last && chunk.len() == 2 {
+            vec![1, 1]
+        } else {
+            photo_spans(chunk.len(), PER_ROW, is_last)
+        };
+        row_start(doc, 3900, false);
         let mut col = 0usize;
         for (i, (_, thumb)) in chunk.iter().enumerate() {
             let span = spans[i];
             let cw: u32 = widths[col..col + span].iter().sum();
             col += span;
-            let (iw, ih) = fitted_dims(thumb, 1_850_000, 1_850_000);
+            let (iw, ih) = fitted_dims(thumb, 2_380_000, 2_380_000);
             let rid = media.len() + 1;
             let media_name = format!("limage{rid}.jpeg");
             media.push((media_name.clone(), thumb.clone()));
@@ -382,6 +574,16 @@ fn build_photo_table(
                 ih = ih,
                 rid = rid,
                 media_name = media_name
+            ));
+        }
+        // 只有 2 张照片时补满第 3 格，保持表格网格完整。
+        if col < PER_ROW {
+            let span = PER_ROW - col;
+            let cw: u32 = widths[col..].iter().sum();
+            doc.body.push_str(&format!(
+                r#"<w:tc><w:tcPr><w:tcW w:w="{cw}" w:type="dxa"/><w:gridSpan w:val="{span}"/></w:tcPr><w:p><w:pPr><w:spacing w:before="0" w:after="0"/></w:pPr></w:p></w:tc>"#,
+                cw = cw,
+                span = span
             ));
         }
         row_end(doc);
@@ -626,6 +828,45 @@ mod tests {
     }
 
     #[test]
+    fn hazard_levels_and_deadlines_follow_content() {
+        assert_eq!(hazard_level("灭火器过期或压力不足"), "中");
+        assert_eq!(rectify_deadline("灭火器过期或压力不足", "中"), "7日");
+
+        assert_eq!(hazard_level("疏散通道堆放杂物"), "高");
+        assert_eq!(rectify_deadline("疏散通道堆放杂物", "高"), "1日");
+
+        assert_eq!(hazard_level("消火栓无水或压力不足"), "高");
+        assert_eq!(rectify_deadline("消火栓无水或压力不足", "高"), "30日");
+
+        assert_eq!(hazard_level("灭火器无检查记录"), "低");
+        assert_eq!(rectify_deadline("灭火器无检查记录", "低"), "1日");
+
+        assert_eq!(hazard_level("防盗窗未设逃生口"), "高");
+        assert_eq!(rectify_deadline("防盗窗未设逃生口", "高"), "30日");
+
+        assert_eq!(hazard_level("2F防火卷帘不能正常工作"), "高");
+        assert_eq!(rectify_deadline("2F防火卷帘不能正常工作", "高"), "30日");
+
+        assert_eq!(hazard_level("2F手报、消报都不能正常工作"), "高");
+        assert_eq!(rectify_deadline("2F手报、消报都不能正常工作", "高"), "7日");
+
+        assert_eq!(hazard_level("1F东北角消火栓内2具灭火器"), "中");
+        assert_eq!(rectify_deadline("1F东北角消火栓内2具灭火器", "中"), "1日");
+
+        assert_eq!(hazard_level("消火栓箱缺少检查状态卡"), "低");
+        assert_eq!(rectify_deadline("消火栓箱缺少检查状态卡", "低"), "1日");
+
+        assert_eq!(
+            hazard_level("1F优米拌对面消火栓内缺少水带和灭火器过期"),
+            "中"
+        );
+        assert_eq!(
+            rectify_deadline("1F优米拌对面消火栓内缺少水带和灭火器过期", "中"),
+            "7日"
+        );
+    }
+
+    #[test]
     fn generated_ledger_matches_layout_requirements() {
         use std::io::Read;
 
@@ -726,11 +967,26 @@ mod tests {
         assert!(xml.contains("立即更换灭火器"));
         assert!(xml.contains("清理疏散通道"));
         assert!(xml.contains("电气线路"));
-        // 表后分页，连续序号
+        // 隐患等级/整改时限按内容填入
+        assert!(xml.contains(">中</w:t>"), "缺少等级：中");
+        assert!(xml.contains(">高</w:t>"), "缺少等级：高");
+        assert!(xml.contains(">7日</w:t>"), "缺少时限：7日");
+        assert!(xml.contains(">1日</w:t>"), "缺少时限：1日");
+        assert!(xml.contains(">30日</w:t>"), "缺少时限：30日");
+        // 表后分页，照片页重复首页标题，按单位列序号
         assert!(xml.contains("<w:pageBreakBefore/>"));
-        assert!(xml.contains("1. 蜜雪冰城：灭火器过期"));
-        assert!(xml.contains("2. 蜜雪冰城：疏散通道堆放杂物"));
-        assert!(xml.contains("3. 打印室：电气线路私拉乱接"));
+        assert_eq!(
+            xml.matches("亳州学院南湖校区校园安全隐患排查整改台账").count(),
+            2,
+            "首页和照片页各应有一个标题"
+        );
+        assert!(xml.contains(r#"<w:ind w:left="960"/>"#));
+        // 照片页单位行带隐患内容，用 ｜ 明显分隔
+        assert!(xml.contains(r#"<w:t xml:space="preserve">蜜雪冰城： </w:t>"#));
+        assert!(xml.contains(r#"<w:t xml:space="preserve">1.</w:t>"#));
+        assert!(xml.contains(r#"<w:t xml:space="preserve"> ｜ </w:t>"#));
+        assert!(xml.contains(r#"<w:t xml:space="preserve">打印室： </w:t>"#));
+        assert!(xml.contains(r#"<w:t xml:space="preserve">3.</w:t>"#));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
