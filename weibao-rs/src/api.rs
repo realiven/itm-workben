@@ -987,6 +987,27 @@ pub fn dispatch(
             }
         }
 
+        // 隐患排查整改台账：横版仿宋，12 列表格 + 隐患清单/照片。
+        "/api/tenant/export/ledger" => {
+            let p = body_json
+                .as_ref()
+                .and_then(|b| b.get("project"))
+                .and_then(|v| v.as_str());
+            let m = body_json
+                .as_ref()
+                .and_then(|b| b.get("month"))
+                .and_then(|v| v.as_str());
+            let sort = body_json
+                .as_ref()
+                .and_then(|b| b.get("sort"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            match (p, m) {
+                (Some(p), Some(m)) => crate::ledger_docgen::export_word(st, p, m, sort),
+                _ => ApiResult::err("缺少参数"),
+            }
+        }
+
         // ---------- 标准库 / 短语 ----------
         "/api/standard" => match load_standard(st) {
             Ok(v) => ApiResult::data(v),

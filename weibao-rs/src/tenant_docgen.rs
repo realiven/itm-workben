@@ -155,7 +155,7 @@ fn text_of(v: &Value, key: &str) -> String {
         .to_string()
 }
 
-fn status_of(rec: Option<&Value>) -> &'static str {
+pub(crate) fn status_of(rec: Option<&Value>) -> &'static str {
     match rec.and_then(|r| r.get("状态")).and_then(|v| v.as_str()) {
         Some("正常") => "正常",
         Some("异常") | Some("有问题") => "异常",
@@ -163,7 +163,7 @@ fn status_of(rec: Option<&Value>) -> &'static str {
     }
 }
 
-fn problems_of(rec: &Value) -> Vec<String> {
+pub(crate) fn problems_of(rec: &Value) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     if let Some(arr) = rec.get("问题项").and_then(|v| v.as_array()) {
         for x in arr {
@@ -203,7 +203,7 @@ fn clean_problem_text(s: &str) -> String {
 
 /// 台账/报告排序方式。必须与前端 TENANT_SORT_OPTIONS 的 value 一一对应。
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum TenantSort {
+pub(crate) enum TenantSort {
     Base,
     Abnormal,
     Unchecked,
@@ -211,7 +211,7 @@ enum TenantSort {
     Date,
 }
 
-fn parse_tenant_sort(key: &str) -> TenantSort {
+pub(crate) fn parse_tenant_sort(key: &str) -> TenantSort {
     match key.trim() {
         "abnormal" => TenantSort::Abnormal,
         "unchecked" => TenantSort::Unchecked,
@@ -244,7 +244,7 @@ fn tenant_date(rec: Option<&Value>) -> &str {
 }
 
 /// 与工作台使用完全相同的排序规则；已移除单位永远排最后。
-fn sort_tenants(
+pub(crate) fn sort_tenants(
     tenants: &mut [String],
     configured: &[String],
     recs: &std::collections::BTreeMap<String, Value>,
@@ -316,7 +316,7 @@ fn advice_of(rec: &Value, default_advice: &str, library: &[(String, String)]) ->
     }
 }
 
-const ADVICE_FALLBACK: &str = "建议限期整改，整改完成后由监督管理部门复查，并留存整改前后照片。";
+pub(crate) const ADVICE_FALLBACK: &str = "建议限期整改，整改完成后由监督管理部门复查，并留存整改前后照片。";
 
 /// 与前端 TENANT_PROBLEM_LIBRARY 完全一致；问题项命中短语库时直接采用对应建议。
 pub(crate) const TENANT_PROBLEM_LIBRARY: &[(&str, &str)] = &[
@@ -610,7 +610,7 @@ fn split_numbered_line(line: &str) -> Option<(&str, &str)> {
     }
 }
 /// 去掉自动建议里的 “1. ” 前缀，避免和项目符号重复。
-fn strip_leading_number(line: &str) -> &str {
+pub(crate) fn strip_leading_number(line: &str) -> &str {
     split_numbered_line(line)
         .map(|(_, body)| body)
         .unwrap_or(line)
@@ -681,7 +681,7 @@ fn split_issue_clauses(text: &str) -> Vec<&str> {
         .collect()
 }
 
-fn recommend_advice(problems: &[String], library: &[(String, String)]) -> String {
+pub(crate) fn recommend_advice(problems: &[String], library: &[(String, String)]) -> String {
     let mut out: Vec<String> = Vec::new();
     let had_problem_text = problems.iter().any(|p| !clean_problem_text(p).is_empty());
     for p in problems {
@@ -1355,7 +1355,7 @@ fn build_inspection_photos(
 }
 
 /// 最后一行照片的列跨度：尽量均分整行，避免出现空单元格。
-fn photo_spans(count: usize, per_row: usize, is_last: bool) -> Vec<usize> {
+pub(crate) fn photo_spans(count: usize, per_row: usize, is_last: bool) -> Vec<usize> {
     if count == 0 {
         return Vec::new();
     }
@@ -1370,7 +1370,7 @@ fn photo_spans(count: usize, per_row: usize, is_last: bool) -> Vec<usize> {
 }
 
 /// 按原图比例缩放到指定 EMU 盒子内。
-fn fitted_dims(path: &Path, box_w: u32, box_h: u32) -> (u32, u32) {
+pub(crate) fn fitted_dims(path: &Path, box_w: u32, box_h: u32) -> (u32, u32) {
     match image::image_dimensions(path) {
         Ok((w, h)) if w > 0 && h > 0 => {
             let s = (box_w as f64 / w as f64).min(box_h as f64 / h as f64);

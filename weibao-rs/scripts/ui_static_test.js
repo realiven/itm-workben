@@ -125,6 +125,12 @@ check('version fetched from backend', /\/api\/version[\s\S]{0,300}verNum/.test(a
 check('sync auto discover button', /id="syncDiscoverBtn"/.test(appJs) && /\/api\/sync\/discover/.test(appJs));
 check('discover fills ip/port but not pairing code', /syncIp'\)\.value\s*=\s*item\.ip/.test(appJs) && !/syncCode'\)\.value\s*=\s*item\.code/.test(appJs) && /配对码/.test(appJs));
 
+// 14) 隐患排查整改台账：按钮、接口、进度与再导一次
+check('tenant ledger export button exists', /id="tenantLedgerBtn"/.test(appJs));
+check('tenant ledger export endpoint wired', /\/api\/tenant\/export\/ledger/.test(appJs));
+check('tenant ledger export wrapped with progress', /beginOperation\('正在导出隐患排查整改台账'/.test(appJs));
+check('tenant ledger can export again', /tLedgerAgain[\s\S]{0,80}doTenantLedgerExport/.test(appJs));
+
 console.log(`\n${'='.repeat(46)}`);
 console.log(`TOTAL PASS ${pass}  FAIL ${fail}`);
 if (failures.length) {

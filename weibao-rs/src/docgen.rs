@@ -34,6 +34,54 @@ const CONTENT_W: u32 = PAGE_W - MARGIN_LEFT - MARGIN_RIGHT; // 10206
 pub(crate) const TBL_IND: u32 = 285;        // 表格左右缩进 0.5cm（不顶格）
 pub(crate) const TABLE_W: u32 = CONTENT_W - TBL_IND * 2; // 9636（表格实际宽度）
 
+// ---------- 页面版式（默认竖版；隐患排查整改台账用横版） ----------
+/// 一份文档的页面几何。1cm = 566.93 twips，2cm = 1134 twips。
+#[derive(Clone, Copy)]
+pub(crate) struct PageLayout {
+    pub w: u32,
+    pub h: u32,
+    pub mt: u32,
+    pub mr: u32,
+    pub mb: u32,
+    pub ml: u32,
+    pub header_dist: u32,
+    pub footer_dist: u32,
+    pub landscape: bool,
+}
+
+impl PageLayout {
+    /// 既有两份报告：A4 竖版，上 2.0cm / 下 1.8cm / 左右 1.5cm。
+    pub(crate) fn portrait() -> Self {
+        Self {
+            w: PAGE_W,
+            h: PAGE_H,
+            mt: MARGIN_TOP,
+            mr: MARGIN_RIGHT,
+            mb: MARGIN_BOTTOM,
+            ml: MARGIN_LEFT,
+            header_dist: 340,
+            footer_dist: 340,
+            landscape: false,
+        }
+    }
+
+    /// 隐患排查整改台账：A4 横版，上下左右均 2cm。
+    pub(crate) fn landscape_a4_2cm() -> Self {
+        const M: u32 = 1134;
+        Self {
+            w: 16838,
+            h: 11906,
+            mt: M,
+            mr: M,
+            mb: M,
+            ml: M,
+            header_dist: 340,
+            footer_dist: 340,
+            landscape: true,
+        }
+    }
+}
+
 // 全文统一字体
 pub(crate) const FONT: &str = "宋体";
 pub(crate) const FONT_HEI: &str = "宋体";
@@ -1807,6 +1855,46 @@ pub(crate) fn write_package(
     header: &str,
     footer: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    write_package_with_layout(
+        out_path,
+        doc,
+        media,
+        header,
+        footer,
+        PageLayout::portrait(),
+    )
+}
+
+/// 同 write_package，但页面尺寸/方向/页边距可指定（横版台账专用）。
+pub(crate) fn write_package_with_layout(
+    out_path: &std::path::Path,
+    doc: &DocBuilder,
+    media: &[(String, PathBuf)],
+    header: &str,
+    footer: &str,
+    layout: PageLayout,
+) -> Result<(), Box<dyn std::error::Error>> {
+    write_package_with_styles(
+        out_path,
+        doc,
+        media,
+        header,
+        footer,
+        layout,
+        &styles_xml(),
+    )
+}
+
+/// 同 write_package_with_layout，但可指定 styles.xml（例如整篇换默认字体）。
+pub(crate) fn write_package_with_styles(
+    out_path: &std::path::Path,
+    doc: &DocBuilder,
+    media: &[(String, PathBuf)],
+    header: &str,
+    footer: &str,
+    layout: PageLayout,
+    styles: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
     // 结构自检：每个 <w:tc> 必须至少有一个直接子 <w:p>，否则 Word 会判定文件损坏。
     // 这个错误已经踩过两次（空问题格、问题标签），必须在写出前拦住。
     {
@@ -1871,7 +1959,7 @@ pub(crate) fn write_package(
 
     // word/styles.xml
     zip.start_file("word/styles.xml", opts)?;
-    zip.write_all(styles_xml().as_bytes())?;
+    zip.write_all(styles.as_bytes())?;
 
     // word/header1.xml
     zip.start_file("word/header1.xml", opts)?;
@@ -1891,6 +1979,11 @@ pub(crate) fn write_package(
     zip.write_all(footer.as_bytes())?;
 
     // word/document.xml
+    let orient = if layout.landscape {
+        r#" w:orient="landscape""#
+    } else {
+        ""
+    };
     let doc_xml = format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
@@ -1905,8 +1998,8 @@ pub(crate) fn write_package(
 <w:headerReference w:type="first" r:id="rIdHeaderFirst"/>
 <w:headerReference w:type="default" r:id="rIdHeader1"/>
 <w:footerReference w:type="default" r:id="rIdFooter1"/>
-<w:pgSz w:w="{pw}" w:h="{ph}"/>
-<w:pgMar w:top="{mt}" w:right="{mr}" w:bottom="{mb}" w:left="{ml}" w:header="340" w:footer="340" w:gutter="0"/>
+<w:pgSz w:w="{pw}" w:h="{ph}"{orient}/>
+<w:pgMar w:top="{mt}" w:right="{mr}" w:bottom="{mb}" w:left="{ml}" w:header="{hd}" w:footer="{fd}" w:gutter="0"/>
 <w:cols w:space="425"/>
 <w:titlePg/>
 <w:docGrid w:linePitch="312"/>
@@ -1915,12 +2008,15 @@ pub(crate) fn write_package(
 </w:document>"#,
         sect = "",
         body = doc.body,
-        pw = PAGE_W,
-        ph = PAGE_H,
-        mt = MARGIN_TOP,
-        mr = MARGIN_RIGHT,
-        mb = MARGIN_BOTTOM,
-        ml = MARGIN_LEFT,
+        pw = layout.w,
+        ph = layout.h,
+        orient = orient,
+        mt = layout.mt,
+        mr = layout.mr,
+        mb = layout.mb,
+        ml = layout.ml,
+        hd = layout.header_dist,
+        fd = layout.footer_dist,
     );
     zip.start_file("word/document.xml", opts)?;
     zip.write_all(doc_xml.as_bytes())?;
@@ -1979,17 +2075,25 @@ fn placeholder_jpeg() -> Vec<u8> {
 }
 
 fn styles_xml() -> String {
-    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    styles_xml_with_font(FONT)
+}
+
+/// 生成 styles.xml，docDefaults 使用指定字体。
+/// 台账要求全文仿宋，连空白段落/后续编辑的默认字体也必须是仿宋。
+pub(crate) fn styles_xml_with_font(font: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
 <w:docDefaults><w:rPrDefault><w:rPr>
-<w:rFonts w:ascii="宋体" w:eastAsia="宋体" w:hAnsi="宋体"/>
+<w:rFonts w:ascii="{f}" w:eastAsia="{f}" w:hAnsi="{f}"/>
 <w:sz w:val="21"/><w:szCs w:val="21"/>
 </w:rPr></w:rPrDefault>
 <w:pPrDefault><w:pPr><w:spacing w:line="240" w:lineRule="auto"/></w:pPr></w:pPrDefault>
 </w:docDefaults>
 <w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>
-</w:styles>"#
-        .to_string()
+</w:styles>"#,
+        f = font
+    )
 }
 
 fn header_xml(month_label: &str) -> String {

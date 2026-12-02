@@ -143,6 +143,8 @@ html, body {
 .page-head .page-title { margin-bottom: 4px; }
 .page-head .page-desc { margin-bottom: 0; }
 .page-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+/* 两个导出按钮成组：空间不足时整组换行并靠右，避免单独一个按钮落在第二行左侧 */
+.export-group { display: flex; align-items: center; gap: 8px; margin-left: auto; flex-wrap: wrap; }
 
 h2.section {
   font-size: 15px; color: var(--text); font-weight: 700;

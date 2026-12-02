@@ -2137,7 +2137,10 @@ async function renderTenant(main) {
         </div>
         <button class="btn" id="tplBtn">⚙️ 报告模板</button>
         <button class="btn" id="tenantRuleBtn">📚 规则库</button>
-        <button class="btn primary" id="tenantExportBtn">📄 导出 Word</button>
+        <div class="export-group">
+          <button class="btn primary" id="tenantExportBtn">📄 导出 Word</button>
+          <button class="btn" id="tenantLedgerBtn" title="横版仿宋 12 列表格 + 隐患清单与现场照片">📋 导出隐患排查整改台账</button>
+        </div>
       </div>
     </div>
 
@@ -2253,6 +2256,7 @@ async function renderTenant(main) {
   document.querySelector('#tenantRuleBtn').onclick = () => go('rules');
 
   document.querySelector('#tenantExportBtn').onclick = () => doTenantExport();
+  document.querySelector('#tenantLedgerBtn').onclick = () => doTenantLedgerExport();
 
   document.querySelector('#tenantSave').onclick = () => saveTenantRecords(true);
   bindTenantList();
@@ -2630,7 +2634,7 @@ async function deleteTenantPhoto(rowIdx, filename) {
 }
 
 function setTenantPageBusy(busy) {
-  ['#tenantSave', '#tenantExportBtn', '#applyDateAll', '#tenantAllNormal', '#tDate', '#tMonthSel', '#tplBtn', '#tenantRuleBtn'].forEach((sel) => {
+  ['#tenantSave', '#tenantExportBtn', '#tenantLedgerBtn', '#applyDateAll', '#tenantAllNormal', '#tDate', '#tMonthSel', '#tplBtn', '#tenantRuleBtn'].forEach((sel) => {
     const el = document.querySelector(sel);
     if (el) el.disabled = busy;
   });
@@ -2780,6 +2784,90 @@ async function doTenantExport() {
   bindPdfButtons(area);
   document.querySelector('#tExpAgain').onclick = () => doTenantExport();
   toast('Word 报告已生成');
+}
+
+async function doTenantLedgerExport() {
+  if (!T) return;
+  const project = T.project;
+  const month = T.month;
+  const hazards = T.rows.filter((r) => r.rec.状态 === '异常').length;
+  if (!hazards) {
+    toast('本月没有异常承租单位，暂无可导出的隐患台账', true);
+    return;
+  }
+  if (T.dirty) {
+    const ok = await saveTenantRecords(false);
+    if (!ok) return;
+  }
+  if (!T || T.project !== project || T.month !== month) return;
+  const btn = document.querySelector('#tenantLedgerBtn');
+  const wordBtn = document.querySelector('#tenantExportBtn');
+  const area = document.querySelector('#tenantExportArea');
+  if (!area) return;
+  const monthSel = document.querySelector('#tMonthSel');
+  if (monthSel) monthSel.disabled = true;
+  [btn, wordBtn].forEach((b) => {
+    if (b) b.disabled = true;
+  });
+  if (btn) {
+    btn.classList.add('loading');
+    btn.textContent = '⏳ 正在生成…';
+  }
+  area.innerHTML = `<div class="alert info">🔄 正在生成隐患排查整改台账，请稍候……</div>`;
+  const op = beginOperation('正在导出隐患排查整改台账');
+  op.set('准备导出参数', 5, '项目：' + project + '　月份：' + month);
+  let p = 5;
+  const stages = [
+    [25, '正在读取异常承租单位与隐患'],
+    [48, '正在写入 12 列台账表格'],
+    [70, '正在生成隐患照片缩略图（首次较慢）'],
+    [88, '正在打包 Word 文件'],
+  ];
+  let si = 0;
+  const timer = setInterval(() => {
+    p = Math.min(p + 6, 90);
+    while (si < stages.length && p >= stages[si][0]) {
+      op.set(stages[si][1], stages[si][0], '✓ ' + stages[si][1]);
+      si++;
+    }
+    if (si >= stages.length) op.set(undefined, p);
+  }, 200);
+  const t0 = Date.now();
+  const r = await api('/api/tenant/export/ledger', { project, month, sort: S.tenantSort || 'base' });
+  clearInterval(timer);
+  const sec = Math.round((Date.now() - t0) / 1000);
+  op.set(r.ok ? '导出完成' : '导出失败', 100, (r.ok ? '✓ ' : '✗ ') + '用时 ' + sec + ' 秒');
+  op.done();
+  if (monthSel) monthSel.disabled = false;
+  [btn, wordBtn].forEach((b) => {
+    if (b) b.disabled = false;
+  });
+  if (btn) {
+    btn.classList.remove('loading');
+    btn.textContent = '📋 导出隐患排查整改台账';
+  }
+  if (!T || T.project !== project || T.month !== month) return;
+  if (!r.ok) {
+    area.innerHTML = `<div class="alert err">导出失败：${esc(r.error || '未知错误')}</div>`;
+    return;
+  }
+  const kb = (r.data.size || 0) / 1024;
+  const sizeTxt = kb >= 1024 ? `${(kb / 1024).toFixed(1)} MB` : `${kb.toFixed(0)} KB`;
+  area.innerHTML = `<div class="export-result">
+      <div class="er-icon">📋</div>
+      <div class="er-info">
+        <div class="er-name">${esc(r.data.filename)}</div>
+        <div class="er-meta">${sizeTxt} · 用时 ${sec} 秒 · ${esc(project)} ${esc(month)}</div>
+      </div>
+      <div class="er-btns">
+        <a class="btn primary" href="${esc(r.data.path)}" download>⬇️ 下载</a>
+        <button class="btn" data-pdf="${esc(r.data.filename)}">📄 转成 PDF</button>
+        <button class="btn" id="tLedgerAgain">↻ 再导一次</button>
+      </div>
+    </div>`;
+  bindPdfButtons(area);
+  document.querySelector('#tLedgerAgain').onclick = () => doTenantLedgerExport();
+  toast('隐患排查整改台账已生成');
 }
 
 async function showTenantTemplate() {

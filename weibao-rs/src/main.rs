@@ -16,6 +16,7 @@ mod browser;
 mod docgen;
 #[cfg(windows)]
 mod instance;
+mod ledger_docgen;
 mod pdf;
 mod schema;
 mod store;

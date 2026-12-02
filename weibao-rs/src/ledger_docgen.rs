@@ -1,0 +1,737 @@
+//! 校园安全隐患排查整改台账 Word（横版仿宋）
+//!
+//! 版式（用户定稿）：
+//!   - A4 横版，上下左右 2cm，全文仿宋
+//!   - 大标题：项目名称 + 校园安全隐患排查整改台账，三号加粗居中
+//!   - 标题下一行：小四，左空 4 格「单位：项目名称」，
+//!     右端「日期：本月最晚检查日期」，行尾再空 4 格
+//!   - 12 列表格：表头小四加粗，正文五号居中；一条隐患一行
+//!   - 表格后另起一页：连续序号列出的隐患内容，每个单位的隐患列完后接现场照片
+
+use crate::docgen::{
+    self, cell, esc, page_break, para, row_end, row_start, table_end, table_start, CellOpts,
+    DocBuilder, PageLayout,
+};
+use crate::store::{ApiResult, AppState};
+use crate::tenant_docgen::{
+    fitted_dims, load_problem_library, parse_tenant_sort, photo_spans, problems_of,
+    recommend_advice, sort_tenants, status_of, strip_leading_number, ADVICE_FALLBACK,
+};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+const FONT_FS: &str = "仿宋";
+const SZ_TITLE: u32 = 32; // 三号 16pt
+const SZ_SMALL4: u32 = 24; // 小四 12pt
+const SZ_5: u32 = 21; // 五号 10.5pt
+
+/// A4 横版正文宽度：16838 - 2cm × 2 = 14570 twips。
+const CONTENT_W: u32 = 14570;
+
+/// 12 列宽度。固定列按用户要求留白；剩余宽度由
+/// 「存在的安全隐患」和「整改措施」平分。
+fn column_widths() -> [u32; 12] {
+    const FIXED: u32 =
+        700 + 1300 + 1300 + 1200 + 660 + 1300 + 940 + 940 + 1300 + 700;
+    let main = (CONTENT_W - FIXED) / 2;
+    [
+        700,  // 序号：够 2 位数
+        1300, // 部门/院系：同排查时间
+        1300, // 排查时间：2026-11-29
+        1200, // 排查项目：消防安全（4 字，避免换行）
+        main, // 存在的安全隐患
+        660,  // 隐患等级：2 字
+        main, // 整改措施
+        1300, // 整改时限：同排查时间
+        940,  // 责任人：3 字
+        940,  // 整改处理结果：3 字
+        1300, // 销号时间：同排查时间
+        700,  // 备注：2 字
+    ]
+}
+
+const HEADERS: [&str; 12] = [
+    "序号",
+    "部门/院系",
+    "排查时间",
+    "排查项目",
+    "存在的安全隐患",
+    "隐患等级",
+    "整改措施",
+    "整改时限",
+    "责任人",
+    "整改处理结果",
+    "销号时间",
+    "备注",
+];
+
+struct HazardRow {
+    tenant: String,
+    date: String,
+    problem: String,
+    advice: String,
+}
+
+pub fn export_word(st: &AppState, project: &str, month: &str, sort_key: &str) -> ApiResult {
+    let _export_guard = st.lock_exports();
+    if !docgen::valid_month(month) {
+        return ApiResult::err("月份格式不正确（应为 YYYY-MM）");
+    }
+    let proj = match st.load_project(project) {
+        Ok(p) => p,
+        Err(e) => return ApiResult::err(e),
+    };
+    let base = match st.load_tenant_base(project) {
+        Ok(v) => v,
+        Err(e) => return ApiResult::err(e),
+    };
+    let recs = match st.load_tenant_record(project, month) {
+        Ok(r) => r,
+        Err(e) => return ApiResult::err(e),
+    };
+    if recs.is_empty() {
+        return ApiResult::err("本月还没有录入承租单位检查数据");
+    }
+
+    // 与月检查工作台、承租单位报告共用同一套顺序。
+    let configured: Vec<String> = base
+        .get("承租单位")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut tenants: Vec<String> = configured.clone();
+    for name in recs.keys() {
+        if !tenants.iter().any(|n| n == name) {
+            tenants.push(name.clone());
+        }
+    }
+    sort_tenants(&mut tenants, &configured, &recs, parse_tenant_sort(sort_key));
+
+    let library = load_problem_library(st);
+    let mut rows: Vec<HazardRow> = Vec::new();
+    let mut hazard_tenants: Vec<String> = Vec::new();
+    for name in &tenants {
+        let Some(rec) = recs.get(name) else { continue };
+        if status_of(Some(rec)) != "异常" {
+            continue;
+        }
+        let problems = problems_of(rec);
+        let date = rec
+            .get("日期")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if problems.is_empty() {
+            // 异常但没填写具体问题：保留单位，避免整户从台账里消失。
+            rows.push(HazardRow {
+                tenant: name.clone(),
+                date: date.clone(),
+                problem: "（未填写具体问题）".to_string(),
+                advice: hazard_advice(rec, "（未填写具体问题）", 0, &library),
+            });
+        } else {
+            for (i, p) in problems.iter().enumerate() {
+                rows.push(HazardRow {
+                    tenant: name.clone(),
+                    date: date.clone(),
+                    problem: p.clone(),
+                    advice: hazard_advice(rec, p, i, &library),
+                });
+            }
+        }
+        if !hazard_tenants.iter().any(|x| x == name) {
+            hazard_tenants.push(name.clone());
+        }
+    }
+    if rows.is_empty() {
+        return ApiResult::err("本月没有需要列入台账的隐患（没有异常承租单位）");
+    }
+
+    // 先把照片缩略图并行生成好，避免首次导出逐张串行解码。
+    prepare_thumbnails(st, project, month, &hazard_tenants);
+
+    let pname = proj
+        .get("项目名称")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(project);
+    let latest = latest_check_date(&recs);
+
+    let mut doc = DocBuilder::new();
+    doc.media_base = month.to_string();
+    let mut media: Vec<(String, PathBuf)> = Vec::new();
+
+    build_title_block(&mut doc, pname, &latest);
+    build_table(&mut doc, &rows);
+    build_hazard_pages(
+        &mut doc,
+        st,
+        project,
+        month,
+        &rows,
+        &mut media,
+    );
+
+    let out_dir = st.outputs_dir();
+    let mm = docgen::month_compact(month);
+    let file_base = AppState::safe(pname);
+    let out_path = out_dir.join(format!("{file_base}校园安全隐患排查整改台账{mm}.docx"));
+
+    match docgen::write_package_with_styles(
+        &out_path,
+        &doc,
+        &media,
+        EMPTY_HEADER_XML,
+        &footer_xml(),
+        PageLayout::landscape_a4_2cm(),
+        &docgen::styles_xml_with_font(FONT_FS),
+    ) {
+        Ok(_) => ApiResult::data(json!({
+            "filename": out_path.file_name().map(|n| n.to_string_lossy().to_string()),
+            "path": docgen::download_url(&out_path, &st.root),
+            "size": std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0),
+        })),
+        Err(e) => ApiResult::err(format!("生成失败：{e}")),
+    }
+}
+
+/// 标题：三号加粗居中；下一行小四，单位靠左空 4 格，日期靠右，行尾留 4 格。
+fn build_title_block(doc: &mut DocBuilder, project_name: &str, latest_date: &str) {
+    para(
+        doc,
+        &format!("{project_name}校园安全隐患排查整改台账"),
+        SZ_TITLE,
+        true,
+        "center",
+        FONT_FS,
+        "000000",
+        0,
+        180,
+    );
+
+    // 用小四 4 个字作为左右各 4 格的缩进；右对齐制表位落在右侧缩进处，
+    // 中间自动留白，不靠数空格，项目名称长短变化也不会折行。
+    const IND: u32 = 4 * 240;
+    let tab_pos = CONTENT_W - IND;
+    let left_text = format!("单位：{project_name}");
+    let right_text = format!("日期：{}", display_date(latest_date));
+    doc.body.push_str(&format!(
+        r#"<w:p><w:pPr><w:tabs><w:tab w:val="right" w:pos="{tab}"/></w:tabs><w:spacing w:before="120" w:after="240" w:line="240" w:lineRule="auto"/><w:ind w:left="{ind}" w:right="{ind}"/><w:jc w:val="left"/></w:pPr>{left}<w:r><w:tab/></w:r>{right}</w:p>"#,
+        tab = tab_pos,
+        ind = IND,
+        left = fs_run(&left_text, SZ_SMALL4, false),
+        right = fs_run(&right_text, SZ_SMALL4, false),
+    ));
+}
+
+fn fs_run(text: &str, size: u32, bold: bool) -> String {
+    let b = if bold { "<w:b/>" } else { "" };
+    format!(
+        r#"<w:r><w:rPr><w:rFonts w:ascii="{f}" w:eastAsia="{f}" w:hAnsi="{f}"/>{b}<w:sz w:val="{size}"/><w:szCs w:val="{size}"/></w:rPr><w:t xml:space="preserve">{text}</w:t></w:r>"#,
+        f = FONT_FS,
+        text = esc(text)
+    )
+}
+
+fn build_table(doc: &mut DocBuilder, rows: &[HazardRow]) {
+    let widths = column_widths();
+    table_start(doc, &widths, false);
+
+    // 表头：小四加粗，跨页重复。
+    row_start(doc, 760, true);
+    for (i, title) in HEADERS.iter().enumerate() {
+        cell(
+            doc,
+            widths[i],
+            title,
+            CellOpts {
+                size: SZ_SMALL4,
+                bold: true,
+                align: "center".to_string(),
+                font: FONT_FS.to_string(),
+                vcenter: true,
+                ..Default::default()
+            },
+        );
+    }
+    row_end(doc);
+
+    // 正文：五号不加粗，单元格内水平/垂直居中。
+    for (i, row) in rows.iter().enumerate() {
+        row_start(doc, 460, false);
+        let values = [
+            format!("{}", i + 1),
+            String::new(),
+            row.date.clone(),
+            "消防安全".to_string(),
+            format!("{}：{}", row.tenant, row.problem),
+            String::new(),
+            row.advice.clone(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+        ];
+        for (j, text) in values.iter().enumerate() {
+            cell(
+                doc,
+                widths[j],
+                text,
+                CellOpts {
+                    size: SZ_5,
+                    bold: false,
+                    align: "center".to_string(),
+                    font: FONT_FS.to_string(),
+                    vcenter: true,
+                    ..Default::default()
+                },
+            );
+        }
+        row_end(doc);
+    }
+    table_end(doc);
+}
+
+/// 表后另起一页：隐患按连续序号列出，一个单位的隐患列完后接现场照片。
+fn build_hazard_pages(
+    doc: &mut DocBuilder,
+    st: &AppState,
+    project: &str,
+    month: &str,
+    rows: &[HazardRow],
+    media: &mut Vec<(String, PathBuf)>,
+) {
+    page_break(doc);
+    let mut number = 0usize;
+    let mut i = 0usize;
+    while i < rows.len() {
+        let tenant = rows[i].tenant.clone();
+        let mut end = i;
+        while end < rows.len() && rows[end].tenant == tenant {
+            end += 1;
+        }
+        if i > 0 {
+            // 不同单位之间留一点空，避免上一家的照片紧贴下一家的隐患文字。
+            para(doc, "", 6, false, "", FONT_FS, "", 0, 0);
+        }
+        for row in &rows[i..end] {
+            number += 1;
+            para(
+                doc,
+                &format!("{number}. {}：{}", row.tenant, row.problem),
+                SZ_SMALL4,
+                false,
+                "left",
+                FONT_FS,
+                "000000",
+                0,
+                60,
+            );
+        }
+
+        let mut thumbs: Vec<(String, PathBuf)> = Vec::new();
+        for fname in st.list_tenant_photos(project, month, &tenant) {
+            if let Some(thumb) = st.tenant_fit_thumb(project, month, &tenant, &fname, 2400) {
+                thumbs.push((fname, thumb));
+            }
+        }
+        if !thumbs.is_empty() {
+            build_photo_table(doc, &thumbs, media);
+        }
+        i = end;
+    }
+}
+
+fn build_photo_table(
+    doc: &mut DocBuilder,
+    thumbs: &[(String, PathBuf)],
+    media: &mut Vec<(String, PathBuf)>,
+) {
+    const PER_ROW: usize = 4;
+    let widths = photo_widths(PER_ROW);
+    photo_table_start(doc, &widths);
+    let total_chunks = thumbs.len().div_ceil(PER_ROW);
+    for (chunk_idx, chunk) in thumbs.chunks(PER_ROW).enumerate() {
+        let is_last = chunk_idx + 1 == total_chunks;
+        let spans = photo_spans(chunk.len(), PER_ROW, is_last);
+        row_start(doc, 3050, false);
+        let mut col = 0usize;
+        for (i, (_, thumb)) in chunk.iter().enumerate() {
+            let span = spans[i];
+            let cw: u32 = widths[col..col + span].iter().sum();
+            col += span;
+            let (iw, ih) = fitted_dims(thumb, 1_850_000, 1_850_000);
+            let rid = media.len() + 1;
+            let media_name = format!("limage{rid}.jpeg");
+            media.push((media_name.clone(), thumb.clone()));
+            doc.body.push_str(&format!(
+                r#"<w:tc><w:tcPr><w:tcW w:w="{cw}" w:type="dxa"/><w:gridSpan w:val="{span}"/><w:tcMar><w:top w:w="0" w:type="dxa"/><w:left w:w="60" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/><w:right w:w="60" w:type="dxa"/></w:tcMar><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:spacing w:before="60" w:after="60"/><w:jc w:val="center"/></w:pPr><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{iw}" cy="{ih}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="{rid}" name="Picture {rid}"/><wp:cNvGraphicFramePr><a:graphicFrameLocks xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="{rid}" name="{media_name}"/><pic:cNvPicPr><a:picLocks noChangeAspect="1"/></pic:cNvPicPr></pic:nvPicPr><pic:blipFill><a:blip r:embed="rIdPic{rid}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{iw}" cy="{ih}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p></w:tc>"#,
+                cw = cw,
+                span = span,
+                iw = iw,
+                ih = ih,
+                rid = rid,
+                media_name = media_name
+            ));
+        }
+        row_end(doc);
+    }
+    table_end(doc);
+}
+
+fn photo_widths(n: usize) -> Vec<u32> {
+    let base = CONTENT_W / n as u32;
+    let rem = CONTENT_W % n as u32;
+    (0..n)
+        .map(|i| base + if i + 1 == n { rem } else { 0 })
+        .collect()
+}
+
+/// 照片表：无边框，避免照片被网格线切割。
+fn photo_table_start(doc: &mut DocBuilder, widths: &[u32]) {
+    let total: u32 = widths.iter().sum();
+    doc.body.push_str("<w:tbl><w:tblPr>");
+    doc.body.push_str(&format!("<w:tblW w:w=\"{total}\" w:type=\"dxa\"/>"));
+    doc.body.push_str("<w:jc w:val=\"center\"/><w:tblInd w:w=\"0\" w:type=\"dxa\"/>");
+    doc.body.push_str("<w:tblBorders>");
+    for side in ["top", "left", "bottom", "right", "insideH", "insideV"] {
+        doc.body
+            .push_str(&format!("<w:{side} w:val=\"nil\"/>"));
+    }
+    doc.body.push_str("</w:tblBorders><w:tblLayout w:type=\"fixed\"/><w:tblCellMar><w:top w:w=\"0\" w:type=\"dxa\"/><w:left w:w=\"0\" w:type=\"dxa\"/><w:bottom w:w=\"0\" w:type=\"dxa\"/><w:right w:w=\"0\" w:type=\"dxa\"/></w:tblCellMar></w:tblPr><w:tblGrid>");
+    for w in widths {
+        doc.body.push_str(&format!("<w:gridCol w:w=\"{w}\"/>"));
+    }
+    doc.body.push_str("</w:tblGrid>");
+}
+
+/// 单条隐患的整改措施：
+///   - 手填建议按行与问题一一对应；只有一行时视为本单位总体要求，应用到每条隐患；
+///   - 否则沿用系统规则按单条问题重新生成，保证“对应建议”不会串到别的隐患上。
+fn hazard_advice(
+    rec: &Value,
+    problem: &str,
+    index: usize,
+    library: &[(String, String)],
+) -> String {
+    let manual = rec
+        .get("整改建议")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let source = rec
+        .get("整改建议来源")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if source != "auto" && !manual.is_empty() {
+        let lines: Vec<String> = manual
+            .lines()
+            .map(|l| strip_leading_number(l.trim()).trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        if let Some(line) = lines.get(index) {
+            return line.clone();
+        }
+        if lines.len() == 1 {
+            return lines[0].clone();
+        }
+    }
+    let auto = recommend_advice(&[problem.to_string()], library);
+    let auto = auto
+        .lines()
+        .map(|l| strip_leading_number(l.trim()).trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("；");
+    if auto.is_empty() {
+        ADVICE_FALLBACK.to_string()
+    } else {
+        auto
+    }
+}
+
+/// 本月所有已录入日期里最晚的一天。
+fn latest_check_date(recs: &BTreeMap<String, Value>) -> String {
+    recs.values()
+        .filter_map(|r| r.get("日期").and_then(|v| v.as_str()))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .max()
+        .unwrap_or("")
+        .to_string()
+}
+
+/// 台账抬头用中文日期：2026-11-29 → 2026年11月29日；无法识别时原样显示。
+fn display_date(date: &str) -> String {
+    let b = date.as_bytes();
+    let ok = b.len() == 10
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[7] == b'-'
+        && b[8..10].iter().all(u8::is_ascii_digit);
+    if !ok {
+        return if date.trim().is_empty() {
+            "—".to_string()
+        } else {
+            date.to_string()
+        };
+    }
+    let m: u32 = date[5..7].parse().unwrap_or(1);
+    let d: u32 = date[8..10].parse().unwrap_or(1);
+    format!("{}年{}月{}日", &date[..4], m, d)
+}
+
+fn prepare_thumbnails(st: &AppState, project: &str, month: &str, tenants: &[String]) {
+    let mut jobs: Vec<(String, String)> = Vec::new();
+    for name in tenants {
+        for fname in st.list_tenant_photos(project, month, name) {
+            let dir = st.tenant_photo_dir(project, month, name);
+            let src = dir.join(AppState::safe(&fname));
+            let stem = src
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let out = dir.join(".thumbs").join(format!("{stem}_fit2400v2.jpg"));
+            if !out.exists() || !crate::store::thumb_fresh(&src, &out) {
+                jobs.push((name.clone(), fname));
+            }
+        }
+    }
+    if jobs.is_empty() {
+        return;
+    }
+    const WORKERS: usize = 8;
+    let chunk = jobs.len().div_ceil(WORKERS);
+    std::thread::scope(|s| {
+        for part in jobs.chunks(chunk.max(1)) {
+            s.spawn(move || {
+                for (tenant, fname) in part {
+                    let _ = st.tenant_fit_thumb(project, month, tenant, fname, 2400);
+                }
+            });
+        }
+    });
+}
+
+const EMPTY_HEADER_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/></w:pPr></w:p>
+</w:hdr>"#;
+
+fn footer_xml() -> String {
+    // 全文仿宋，页码也保持一致。
+    const RPR: &str = r#"<w:rPr><w:rFonts w:ascii="仿宋" w:eastAsia="仿宋" w:hAnsi="仿宋"/><w:sz w:val="18"/><w:szCs w:val="18"/><w:color w:val="808080"/></w:rPr>"#;
+    let fld = |instr: &str, placeholder: &str| {
+        format!(
+            r#"<w:r>{RPR}<w:fldChar w:fldCharType="begin"/></w:r><w:r>{RPR}<w:instrText xml:space="preserve"> {instr} </w:instrText></w:r><w:r>{RPR}<w:fldChar w:fldCharType="separate"/></w:r><w:r>{RPR}<w:t>{placeholder}</w:t></w:r><w:r>{RPR}<w:fldChar w:fldCharType="end"/></w:r>"#
+        )
+    };
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:p><w:pPr><w:spacing w:before="0" w:after="0"/><w:jc w:val="center"/></w:pPr>
+<w:r>{RPR}<w:t xml:space="preserve">第 </w:t></w:r>{page}<w:r>{RPR}<w:t xml:space="preserve"> 页 / 共 </w:t></w:r>{total}<w:r>{RPR}<w:t xml:space="preserve"> 页</w:t></w:r>
+</w:p>
+</w:ftr>"#,
+        page = fld("PAGE", "1"),
+        total = fld("NUMPAGES", "1")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn columns_fill_landscape_content_width() {
+        let widths = column_widths();
+        assert_eq!(widths.iter().sum::<u32>(), CONTENT_W);
+        assert_eq!(widths.len(), HEADERS.len());
+        // 两列大字段平分剩余宽度
+        assert_eq!(widths[4], widths[6]);
+        // 排查时间/整改时限/销号时间同宽；部门/院系同排查时间宽
+        assert_eq!(widths[1], widths[2]);
+        assert_eq!(widths[7], widths[2]);
+        assert_eq!(widths[10], widths[2]);
+    }
+
+    #[test]
+    fn latest_date_uses_max_recorded_date() {
+        let mut recs = BTreeMap::new();
+        recs.insert("A".to_string(), json!({"日期": "2026-11-05"}));
+        recs.insert("B".to_string(), json!({"日期": "2026-11-29"}));
+        recs.insert("C".to_string(), json!({"日期": "  "}));
+        recs.insert("D".to_string(), json!({}));
+        assert_eq!(latest_check_date(&recs), "2026-11-29");
+        assert_eq!(latest_check_date(&BTreeMap::new()), "");
+    }
+
+    #[test]
+    fn header_date_is_chinese_and_safe() {
+        assert_eq!(display_date("2026-11-29"), "2026年11月29日");
+        assert_eq!(display_date("2026-01-01"), "2026年1月1日");
+        assert_eq!(display_date("2026/11/29"), "2026/11/29");
+        assert_eq!(display_date(""), "—");
+    }
+
+    #[test]
+    fn manual_advice_matches_problem_index_then_repeats_single_line() {
+        let lib = crate::tenant_docgen::builtin_problem_library();
+        let rec = json!({
+            "整改建议": "1. 立即更换灭火器\n2. 清理疏散通道",
+            "整改建议来源": "manual",
+        });
+        assert_eq!(
+            hazard_advice(&rec, "灭火器过期", 0, &lib),
+            "立即更换灭火器"
+        );
+        assert_eq!(
+            hazard_advice(&rec, "通道堆物", 1, &lib),
+            "清理疏散通道"
+        );
+        // 超出手填行数时回落到单条问题自动建议
+        let auto = hazard_advice(&rec, "灭火器过期", 2, &lib);
+        assert!(auto.contains("灭火器"), "{auto}");
+
+        let one = json!({
+            "整改建议": "请于月底前完成整改并复查。",
+            "整改建议来源": "manual",
+        });
+        assert_eq!(
+            hazard_advice(&one, "任何问题", 3, &lib),
+            "请于月底前完成整改并复查。"
+        );
+    }
+
+    #[test]
+    fn auto_advice_is_per_problem() {
+        let lib = crate::tenant_docgen::builtin_problem_library();
+        let rec = json!({"问题项": ["灭火器过期", "疏散通道堵塞"]});
+        let a = hazard_advice(&rec, "灭火器过期", 0, &lib);
+        assert!(a.contains("灭火器"), "{a}");
+        assert!(!a.contains("疏散通道"), "{a}");
+        let b = hazard_advice(&rec, "疏散通道堵塞", 1, &lib);
+        assert!(b.contains("疏散通道") || b.contains("清理"), "{b}");
+    }
+
+    #[test]
+    fn generated_ledger_matches_layout_requirements() {
+        use std::io::Read;
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "wb_ledger_{}_{}",
+            std::process::id(),
+            stamp
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data = dir.join("data");
+        std::fs::create_dir_all(data.join("projects")).unwrap();
+        std::fs::create_dir_all(data.join("tenant_base")).unwrap();
+        std::fs::create_dir_all(data.join("tenant_records/台账项目")).unwrap();
+        std::fs::write(
+            data.join("projects/台账项目.json"),
+            r#"{"项目名称":"亳州学院南湖校区"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            data.join("tenant_base/台账项目.json"),
+            r#"{"承租单位":["蜜雪冰城","打印室","正常户"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            data.join("tenant_records/台账项目/2026-11.json"),
+            r#"{
+  "蜜雪冰城": {
+    "状态": "异常",
+    "日期": "2026-11-19",
+    "问题项": ["灭火器过期", "疏散通道堆放杂物"],
+    "整改建议": "1. 立即更换灭火器\n2. 清理疏散通道",
+    "整改建议来源": "manual"
+  },
+  "打印室": {
+    "状态": "异常",
+    "日期": "2026-11-27",
+    "问题项": ["电气线路私拉乱接"]
+  },
+  "正常户": {"状态": "正常", "日期": "2026-11-28", "问题项": []}
+}"#,
+        )
+        .unwrap();
+
+        let st = AppState::new(dir.clone());
+        let r = export_word(&st, "台账项目", "2026-11", "base");
+        assert!(r.ok, "{:?}", r.error);
+        let data = r.data.unwrap();
+        let filename = data["filename"].as_str().unwrap();
+        let path = dir.join("outputs").join(filename);
+        assert!(path.exists(), "{}", path.display());
+
+        let file = std::fs::File::open(&path).unwrap();
+        let mut zip = zip::ZipArchive::new(file).unwrap();
+        let mut xml = String::new();
+        zip.by_name("word/document.xml")
+            .unwrap()
+            .read_to_string(&mut xml)
+            .unwrap();
+        let mut styles = String::new();
+        zip.by_name("word/styles.xml")
+            .unwrap()
+            .read_to_string(&mut styles)
+            .unwrap();
+
+        // 横版 A4、四边 2cm
+        assert!(xml.contains(r#"<w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/>"#));
+        assert!(xml.contains(
+            r#"<w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134""#
+        ));
+        // 全文仿宋，标题三号加粗（包括文档默认字体，后续编辑不会回落宋体）
+        assert!(xml.contains(r#"w:eastAsia="仿宋""#));
+        assert!(!xml.contains("宋体"));
+        assert!(styles.contains(r#"w:eastAsia="仿宋""#));
+        assert!(!styles.contains("宋体"));
+        assert!(xml.contains("亳州学院南湖校区校园安全隐患排查整改台账"));
+        assert!(xml.contains(r#"<w:sz w:val="32"/>"#));
+        // 单位/日期行：单位靠左，日期取本月最晚检查日期
+        assert!(xml.contains("单位：亳州学院南湖校区"));
+        assert!(xml.contains("日期：2026年11月28日"));
+        assert!(xml.contains(r#"<w:tab w:val="right" w:pos="13610"/>"#));
+        assert!(xml.contains(r#"<w:ind w:left="960" w:right="960"/>"#));
+        // 12 列表头
+        assert_eq!(xml.matches("<w:gridCol").count(), 12);
+        for h in HEADERS {
+            assert!(xml.contains(h), "缺少表头：{h}");
+        }
+        // 三条隐患三条记录，正常户不进台账
+        assert!(xml.contains("蜜雪冰城：灭火器过期"));
+        assert!(xml.contains("蜜雪冰城：疏散通道堆放杂物"));
+        assert!(xml.contains("打印室：电气线路私拉乱接"));
+        assert!(!xml.contains("正常户："));
+        assert!(xml.contains("消防安全"));
+        // 手填建议按行对应；未手填的按单条问题自动生成
+        assert!(xml.contains("立即更换灭火器"));
+        assert!(xml.contains("清理疏散通道"));
+        assert!(xml.contains("电气线路"));
+        // 表后分页，连续序号
+        assert!(xml.contains("<w:pageBreakBefore/>"));
+        assert!(xml.contains("1. 蜜雪冰城：灭火器过期"));
+        assert!(xml.contains("2. 蜜雪冰城：疏散通道堆放杂物"));
+        assert!(xml.contains("3. 打印室：电气线路私拉乱接"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
