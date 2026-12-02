@@ -636,6 +636,15 @@ document.addEventListener('click', (e) => {
   if (!e.target.closest('.photo-uploader')) clearPhotoPasteTarget();
 }, true);
 
+// 下载链接的提示。内嵌窗口没有浏览器的下载栏，点完文件会静默存到
+// 系统「下载」文件夹，不提示的话用户会以为没反应、反复点。
+document.addEventListener('click', (e) => {
+  const a = e.target.closest('a[download]');
+  if (!a) return;
+  const name = a.getAttribute('download') || '';
+  toast('正在保存到「下载」文件夹' + (name ? '：' + name : ''));
+}, true);
+
 document.addEventListener('paste', async (e) => {
   if (!photoPasteTarget || !photoPasteHandler) return;
   const files = clipboardFilesFromEvent(e);

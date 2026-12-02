@@ -92,6 +92,25 @@ pub fn run(url: &str, icon: Option<Icon>, keep_in_tray: bool, root: PathBuf) -> 
         .with_devtools(cfg!(debug_assertions))
         .with_clipboard(true)
         .with_hotkeys_zoom(true)
+        // 必须自己接管下载。WebView2 没有浏览器的下载栏，不注册这个回调时，
+        // 带 Content-Disposition: attachment 的 PDF/Word 会被当成普通页面
+        // 直接渲染在窗口里，工作台界面被顶掉、又没有后退按钮，用户出不来。
+        .with_download_started_handler(|_url, path| {
+            // WebView2 给的建议路径通常已是「下载」文件夹 + 原文件名，直接用。
+            // 万一是空的（少数 blob 下载），退回用户下载目录，避免保存失败。
+            if path.as_os_str().is_empty() || path.file_name().is_none() {
+                let name = "download.bin".to_string();
+                let dir = std::env::var("USERPROFILE")
+                    .map(|h| std::path::PathBuf::from(h).join("Downloads"))
+                    .unwrap_or_else(|_| std::env::temp_dir());
+                let _ = std::fs::create_dir_all(&dir);
+                *path = dir.join(name);
+            }
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            true
+        })
         .build()
     {
         Ok(w) => w,
