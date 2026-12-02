@@ -50,3 +50,6 @@ Thumbs.db
 *.key
 *.pem
 tools/
+
+# 运行时窗口位置
+/.window.json
