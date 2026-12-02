@@ -1433,6 +1433,8 @@ pub fn dispatch(
             }))
         }
 
+        "/api/update/status" => ApiResult::data(crate::updater::status_snapshot()),
+
         "/api/update/apply" => match crate::updater::apply(&st.root) {
             Ok((cur, latest)) => {
                 // 只有真的要升级时才退出当前进程：

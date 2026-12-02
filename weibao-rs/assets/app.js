@@ -3024,7 +3024,44 @@ const LEDGER_SOURCE_CLASS = {
 let L = null;
 
 function ledgerEmptyFilter() {
-  return { text: '', values: null, from: '', to: '', status: '' };
+  // op：文本条件（Excel 式）。空值/非空不需要输入文字。
+  return { op: 'contains', text: '', values: null, from: '', to: '', status: '' };
+}
+
+const LEDGER_FILTER_OPS = [
+  ['contains', '包含'],
+  ['notContains', '不包含'],
+  ['equals', '等于'],
+  ['notEquals', '不等于'],
+  ['startsWith', '开头是'],
+  ['endsWith', '结尾是'],
+  ['empty', '为空'],
+  ['notEmpty', '不为空'],
+];
+
+function ledgerOpLabel(op) {
+  const hit = LEDGER_FILTER_OPS.find((x) => x[0] === op);
+  return hit ? hit[1] : '包含';
+}
+
+/// 单列文本条件判断（Excel 式：包含/不包含/等于/开头/结尾/为空）。
+function ledgerMatchText(raw, f) {
+  const val = String(raw || '').trim();
+  const op = f.op || 'contains';
+  if (op === 'empty') return !val;
+  if (op === 'notEmpty') return !!val;
+  const text = String(f.text || '').trim();
+  if (!text) return true;
+  const v = val.toLowerCase();
+  const t = text.toLowerCase();
+  switch (op) {
+    case 'notContains': return !v.includes(t);
+    case 'equals': return v === t;
+    case 'notEquals': return v !== t;
+    case 'startsWith': return v.startsWith(t);
+    case 'endsWith': return v.endsWith(t);
+    default: return v.includes(t);
+  }
 }
 
 function ledgerState(project, data) {
@@ -3063,12 +3100,14 @@ function ledgerIsLong(row) {
 }
 
 function ledgerFilterActive(f) {
-  return !!(f && (f.text || (f.values && f.values.length) || f.from || f.to || f.status));
+  return !!(f && (f.text || f.op === 'empty' || f.op === 'notEmpty'
+    || (f.values && f.values.length) || f.from || f.to || f.status));
 }
 
 function ledgerFilterChipLabel(f) {
   const parts = [];
-  if (f.text) parts.push('含“' + f.text + '”');
+  if (f.op === 'empty' || f.op === 'notEmpty') parts.push(ledgerOpLabel(f.op));
+  else if (f.text) parts.push(ledgerOpLabel(f.op) + '“' + f.text + '”');
   if (f.values && f.values.length) {
     parts.push(f.values.includes('__NONE__') ? '无匹配' : '已选 ' + f.values.length + ' 项');
   }
@@ -3091,7 +3130,7 @@ function ledgerFilteredRows() {
       const f = L.filters[field];
       if (!f) continue;
       const val = String(row[field] || '').trim();
-      if (f.text && !val.toLowerCase().includes(String(f.text).trim().toLowerCase())) return false;
+      if (!ledgerMatchText(val, f)) return false;
       if (f.values && f.values.length) {
         const key = val || '__EMPTY__';
         if (!f.values.includes(key)) return false;
@@ -3165,13 +3204,14 @@ function ledgerMetricsHtml() {
     }
     if (String(row['发现日期'] || '').startsWith(month)) thisMonth++;
   }
-  return `<div class="metrics metrics-6 ledger-metrics">
-    <div class="metric info"><div class="k">台账总数</div><div class="v">${L.rows.length}</div></div>
-    <div class="metric warn"><div class="k">未销号</div><div class="v">${open}</div></div>
-    <div class="metric ok"><div class="k">已销号</div><div class="v">${closed}</div></div>
-    <div class="metric warn"><div class="k">超30天未销号</div><div class="v">${long}</div></div>
-    <div class="metric info"><div class="k">本月新增</div><div class="v">${thisMonth}</div></div>
-    <div class="metric"><div class="k">来源已删除</div><div class="v">${L.stats['源记录已删除'] || 0}</div></div>
+  const item = (k, v, cls) => `<div class="ledger-stat ${cls || ''}"><span class="k">${k}</span><b>${v}</b></div>`;
+  return `<div class="ledger-stats">
+    ${item('台账总数', L.rows.length)}
+    ${item('未销号', open, 'is-warn')}
+    ${item('已销号', closed, 'is-ok')}
+    ${item('超30天未销号', long, 'is-warn')}
+    ${item('本月新增', thisMonth)}
+    ${item('来源已删除', L.stats['源记录已删除'] || 0)}
   </div>`;
 }
 
@@ -3275,8 +3315,8 @@ function ledgerTableHtml(rows) {
   return `<div class="table-wrap ledger-table-wrap">
     <table class="tbl ledger-tbl">
       <colgroup>
-        <col style="width:36px"><col style="width:96px"><col style="width:120px"><col style="width:62px">
-        <col><col style="width:100px"><col style="width:104px"><col style="width:132px"><col style="width:96px">
+        <col style="width:34px"><col style="width:92px"><col style="width:110px"><col style="width:52px">
+        <col><col style="width:96px"><col style="width:100px"><col style="width:104px"><col style="width:120px">
       </colgroup>
       <thead><tr>
         <th class="ledger-check-cell"><input type="checkbox" id="ledgerCheckAll" title="全选当前筛选结果"></th>
@@ -3299,30 +3339,73 @@ function ledgerChipsHtml() {
   return chips.length ? `<div class="ledger-chips">${chips.join('')}<button type="button" class="btn sm" id="ledgerClearChips">清除全部</button></div>` : '';
 }
 
+function ledgerBulkBarHtml() {
+  const sel = L.selected.size;
+  if (!sel) return '';
+  return `<div class="ledger-bulkbar" id="ledgerBulkBar"><b>已选 ${sel} 条</b>
+    <button type="button" class="btn sm primary" id="ledgerBulkClose">批量销号</button>
+    <button type="button" class="btn sm danger" id="ledgerBulkDelete">删除</button>
+    <button type="button" class="btn sm" id="ledgerBulkClear">取消选择</button></div>`;
+}
+
 function ledgerHtml() {
   const rows = ledgerFilteredRows();
-  const sel = L.selected.size;
-  const bulk = sel
-    ? `<div class="ledger-bulkbar" id="ledgerBulkBar"><b>已选 ${sel} 条</b><button type="button" class="btn sm" id="ledgerBulkClose">批量销号</button><button type="button" class="btn sm danger" id="ledgerBulkDelete">删除</button><button type="button" class="btn sm" id="ledgerBulkClear">取消选择</button></div>`
-    : '';
-  return `<h1 class="page-title">📒 隐患台账</h1>
-    <div class="page-desc">按发现日期排序；每列都可筛选；双击单元格直接修改。导出 Excel 只导出当前筛选结果。</div>
-    ${ledgerMetricsHtml()}
-    <div class="ledger-toolbar">
-      <input id="ledgerSearch" class="inp ledger-search" placeholder="搜索楼宇、楼层、问题、人员、备注……" value="${esc(L.search)}">
-      <button type="button" class="btn sm" id="ledgerClear">清除筛选</button>
-      <span class="ledger-count" id="ledgerCount">显示 ${rows.length} / ${L.rows.length} 条</span>
-      <span class="spacer"></span>
+  return `<div class="page-head ledger-head">
+    <div>
+      <h1 class="page-title">📒 隐患台账</h1>
+      <div class="page-desc">楼栋实测和承租单位检查的隐患会自动汇总到这里。来源条目的问题只读，销号日期 / 销号人员 / 备注在这里填。</div>
+    </div>
+    <div class="page-actions">
+      <button type="button" class="btn primary" id="ledgerAdd">＋ 新增隐患</button>
+      <button type="button" class="btn" id="ledgerExport">⬇️ 导出 Excel</button>
       <button type="button" class="btn" id="ledgerImport">📥 导入 Excel</button>
       <button type="button" class="btn" id="ledgerBackfill" title="把现有楼栋实测和承租单位检查里的隐患补进台账">↻ 从历史记录补录</button>
-      <button type="button" class="btn primary" id="ledgerExport">⬇️ 导出 Excel</button>
-      <button type="button" class="btn primary" id="ledgerAdd">＋ 新增隐患</button>
     </div>
-    ${bulk}
-    ${ledgerChipsHtml()}
-    ${ledgerTableHtml(rows)}
-    <div class="ledger-foot">共 ${L.rows.length} 条；当前显示 ${rows.length} 条。排序：${esc(L.sort.key)} ${L.sort.dir === 'asc' ? '升序' : '降序'}。来源条目的问题内容只读，销号日期 / 销号人员 / 备注可直接双击编辑。</div>
-    ${ledgerDatalistsHtml()}`;
+  </div>
+  ${ledgerMetricsHtml()}
+  <div class="ledger-panel">
+    <div class="ledger-toolbar">
+      <div class="ledger-searchbox">
+        <span class="ledger-search-ico">🔍</span>
+        <input id="ledgerSearch" class="ledger-search" placeholder="搜索楼宇、楼层、问题、销号人员、备注…" value="${esc(L.search)}">
+        <button type="button" class="ledger-search-clear" id="ledgerSearchClear" title="清空搜索" ${L.search ? '' : 'hidden'}>✕</button>
+      </div>
+      <span class="ledger-count" id="ledgerCount">显示 ${rows.length} / ${L.rows.length} 条</span>
+      <button type="button" class="btn sm" id="ledgerClear">清除全部筛选</button>
+      <span class="spacer"></span>
+      <span class="ledger-hint">点列头排序，点列名旁的 ▾ 按该列筛选</span>
+    </div>
+    <div id="ledgerChipsHost">${ledgerChipsHtml()}</div>
+    <div id="ledgerBulkHost">${ledgerBulkBarHtml()}</div>
+    <div id="ledgerTableHost">${ledgerTableHtml(rows)}</div>
+  </div>
+  <div class="ledger-foot">共 ${L.rows.length} 条；当前显示 ${rows.length} 条。排序：${esc(L.sort.key)} ${L.sort.dir === 'asc' ? '升序' : '降序'}。</div>
+  ${ledgerDatalistsHtml()}`;
+}
+
+/// 只重绘表格、筛选 chip、计数和批量条，不动搜索框。
+/// 这样输入中文时（拼音还没上屏）不会被整页重绘打断。
+function renderLedgerBody() {
+  const host = $('#ledgerTableHost');
+  if (!host || !L) return;
+  const rows = ledgerFilteredRows();
+  const wrap = host.querySelector('.ledger-table-wrap');
+  const st = wrap ? wrap.scrollTop : 0;
+  const sl = wrap ? wrap.scrollLeft : 0;
+  host.innerHTML = ledgerTableHtml(rows);
+  const w2 = host.querySelector('.ledger-table-wrap');
+  if (w2) { w2.scrollTop = st; w2.scrollLeft = sl; }
+  const count = $('#ledgerCount');
+  if (count) count.textContent = `显示 ${rows.length} / ${L.rows.length} 条`;
+  const chips = $('#ledgerChipsHost');
+  if (chips) chips.innerHTML = ledgerChipsHtml();
+  const bulk = $('#ledgerBulkHost');
+  if (bulk) bulk.innerHTML = ledgerBulkBarHtml();
+  const sc = $('#ledgerSearchClear');
+  if (sc) sc.hidden = !L.search;
+  bindLedgerTableEvents(host);
+  bindLedgerChipsEvents();
+  bindLedgerBulkEvents();
 }
 
 function paintLedger() {
@@ -3333,21 +3416,16 @@ function paintLedger() {
   const scrollTop = wrap ? wrap.scrollTop : 0;
   const scrollLeft = wrap ? wrap.scrollLeft : 0;
   main.innerHTML = ledgerHtml();
-  bindLedgerEvents(main);
+  bindLedgerShellEvents(main);
+  bindLedgerTableEvents(main.querySelector('#ledgerTableHost'));
+  bindLedgerChipsEvents();
+  bindLedgerBulkEvents();
   const wrap2 = main.querySelector('.ledger-table-wrap');
   if (wrap2) {
     wrap2.scrollTop = scrollTop;
     wrap2.scrollLeft = scrollLeft;
   }
   main.scrollTop = mainScroll;
-  if (L.focusSearch) {
-    const inp = $('#ledgerSearch');
-    if (inp) {
-      inp.focus();
-      try { inp.setSelectionRange(inp.value.length, inp.value.length); } catch (e) {}
-    }
-    L.focusSearch = false;
-  }
   if (L.focusId) {
     const el = main.querySelector(`tr[data-id="${L.focusId}"]`);
     if (el) el.classList.add('is-flash-row');
@@ -3483,29 +3561,55 @@ function closeLedgerFilterPop() {
 function ledgerFilterPopHtml(field, draft) {
   const dateField = field === '发现日期' || field === '销号日期';
   const textOnly = field === '问题描述' || field === '备注';
-  let h = `<div class="lf-head"><b>筛选：${esc(field)}</b><button type="button" class="lf-x" id="lfClose">✕</button></div>`;
-  h += `<input class="inp lf-text" id="lfText" placeholder="输入关键词……" value="${esc(draft.text)}">`;
+  const noText = draft.op === 'empty' || draft.op === 'notEmpty';
+  const ops = LEDGER_FILTER_OPS
+    .map(([v, l]) => `<option value="${v}" ${draft.op === v ? 'selected' : ''}>${l}</option>`)
+    .join('');
+  const sortBtn = (dir, label) => {
+    const on = L.sort.key === field && L.sort.dir === dir;
+    return `<button type="button" class="btn sm ${on ? 'primary' : ''}" data-lfsort="${dir}">${label}</button>`;
+  };
+  let h = `<div class="lf-head"><b>筛选 · ${esc(field)}</b><button type="button" class="lf-x" id="lfClose" title="关闭">✕</button></div>`;
+  h += `<div class="lf-section"><div class="lf-label">排序</div>
+    <div class="lf-sort">${sortBtn('asc', '↑ 升序')}${sortBtn('desc', '↓ 降序')}</div></div>`;
+  h += `<div class="lf-section"><div class="lf-label">条件</div>
+    <div class="lf-oprow"><select class="inp" id="lfOp">${ops}</select></div>
+    <input class="inp lf-text" id="lfText" placeholder="输入关键词…" value="${esc(draft.text)}" ${noText ? 'disabled' : ''}></div>`;
   if (dateField) {
-    h += `<div class="lf-dates"><label>从 <input type="date" class="inp" id="lfFrom" value="${esc(draft.from)}"></label><label>至 <input type="date" class="inp" id="lfTo" value="${esc(draft.to)}"></label></div>`;
+    h += `<div class="lf-section"><div class="lf-label">日期范围</div>
+      <div class="lf-presets">
+        <button type="button" class="btn sm" data-lfpreset="today">今天</button>
+        <button type="button" class="btn sm" data-lfpreset="month">本月</button>
+        <button type="button" class="btn sm" data-lfpreset="lastmonth">上月</button>
+        <button type="button" class="btn sm" data-lfpreset="year">今年</button>
+        <button type="button" class="btn sm" data-lfpreset="clear">清除</button>
+      </div>
+      <div class="lf-dates"><label>从 <input type="date" class="inp" id="lfFrom" value="${esc(draft.from)}"></label><label>至 <input type="date" class="inp" id="lfTo" value="${esc(draft.to)}"></label></div></div>`;
   }
   if (field === '销号日期') {
-    h += `<div class="lf-status">
+    h += `<div class="lf-section"><div class="lf-label">销号状态</div><div class="lf-status">
       <label><input type="radio" name="lfStatus" value="" ${!draft.status ? 'checked' : ''}> 全部</label>
       <label><input type="radio" name="lfStatus" value="open" ${draft.status === 'open' ? 'checked' : ''}> 未销号</label>
       <label><input type="radio" name="lfStatus" value="closed" ${draft.status === 'closed' ? 'checked' : ''}> 已销号</label>
       <label><input type="radio" name="lfStatus" value="long" ${draft.status === 'long' ? 'checked' : ''}> 超30天未销号</label>
-    </div>`;
+    </div></div>`;
   }
   if (!textOnly) {
     const vals = ledgerUniqueValues(field);
     const selected = draft.values ? new Set(draft.values) : null;
-    h += `<div class="lf-tools"><button type="button" class="btn sm" id="lfAll">全选</button><button type="button" class="btn sm" id="lfNone">清空</button></div><div class="lf-list">`;
+    h += `<div class="lf-section"><div class="lf-label">值列表</div>
+      <input class="inp lf-vsearch" id="lfValueSearch" placeholder="在列表中搜索…">
+      <div class="lf-tools">
+        <button type="button" class="btn sm" id="lfAll">全选</button>
+        <button type="button" class="btn sm" id="lfNone">清空</button>
+        <button type="button" class="btn sm" id="lfInv">反选</button>
+      </div><div class="lf-list">`;
     if (!vals.length) h += `<div class="muted" style="padding:8px">没有可选值</div>`;
     for (const v of vals) {
       const checked = selected ? selected.has(v.key) : true;
-      h += `<label class="lf-item"><input type="checkbox" class="lf-check" value="${esc(v.key)}" ${checked ? 'checked' : ''}><span>${esc(v.label)}</span><em>${v.count}</em></label>`;
+      h += `<label class="lf-item" data-label="${esc(String(v.label).toLowerCase())}"><input type="checkbox" class="lf-check" value="${esc(v.key)}" ${checked ? 'checked' : ''}><span>${esc(v.label)}</span><em>${v.count}</em></label>`;
     }
-    h += `</div>`;
+    h += `</div></div>`;
   }
   h += `<div class="lf-foot"><button type="button" class="btn sm" id="lfReset">清除此列</button><span class="spacer"></span><button type="button" class="btn primary sm" id="lfApply">应用</button></div>`;
   return `<div class="ledger-filter-pop" id="ledgerFilterPop">${h}</div>`;
@@ -3515,6 +3619,7 @@ function openLedgerFilter(field, btn) {
   closeLedgerFilterPop();
   const cur = L.filters[field] || ledgerEmptyFilter();
   const draft = {
+    op: cur.op || 'contains',
     text: cur.text || '',
     values: cur.values ? [...cur.values] : null,
     from: cur.from || '',
@@ -3530,11 +3635,49 @@ function openLedgerFilter(field, btn) {
   pop.style.top = Math.min(rect.bottom + 6, window.innerHeight - pop.offsetHeight - 12) + 'px';
 
   const text = pop.querySelector('#lfText');
+  const op = pop.querySelector('#lfOp');
+  op.onchange = () => {
+    draft.op = op.value;
+    const none = draft.op === 'empty' || draft.op === 'notEmpty';
+    text.disabled = none;
+    if (none) text.value = '';
+  };
   text.oninput = () => { draft.text = text.value; };
   const from = pop.querySelector('#lfFrom');
   if (from) from.onchange = () => { draft.from = from.value; };
   const to = pop.querySelector('#lfTo');
   if (to) to.onchange = () => { draft.to = to.value; };
+  pop.querySelectorAll('[data-lfpreset]').forEach((el) => {
+    el.onclick = () => {
+      const p = el.dataset.lfpreset;
+      const now = new Date();
+      const fmt = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+      let f = '';
+      let t = '';
+      if (p === 'today') { f = t = fmt(now); }
+      else if (p === 'month') {
+        f = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-01`;
+        t = fmt(new Date(now.getFullYear(), now.getMonth() + 1, 0));
+      } else if (p === 'lastmonth') {
+        const s = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+        const e = new Date(now.getFullYear(), now.getMonth(), 0);
+        f = fmt(s); t = fmt(e);
+      } else if (p === 'year') {
+        f = `${now.getFullYear()}-01-01`;
+        t = `${now.getFullYear()}-12-31`;
+      }
+      draft.from = f; draft.to = t;
+      if (from) from.value = f;
+      if (to) to.value = t;
+    };
+  });
+  pop.querySelectorAll('[data-lfsort]').forEach((el) => {
+    el.onclick = () => {
+      L.sort = { key: field, dir: el.dataset.lfsort };
+      closeLedgerFilterPop();
+      renderLedgerBody();
+    };
+  });
   pop.querySelectorAll('input[name="lfStatus"]').forEach((el) => {
     el.onchange = () => { if (el.checked) draft.status = el.value; };
   });
@@ -3550,18 +3693,29 @@ function openLedgerFilter(field, btn) {
   if (allBtn) allBtn.onclick = () => { boxes().forEach((b) => { b.checked = true; }); draft.values = null; };
   const noneBtn = pop.querySelector('#lfNone');
   if (noneBtn) noneBtn.onclick = () => { boxes().forEach((b) => { b.checked = false; }); draft.values = ['__NONE__']; };
+  const invBtn = pop.querySelector('#lfInv');
+  if (invBtn) invBtn.onclick = () => { boxes().forEach((b) => { b.checked = !b.checked; }); syncBoxes(); };
+  const vsearch = pop.querySelector('#lfValueSearch');
+  if (vsearch) {
+    vsearch.oninput = () => {
+      const q = vsearch.value.trim().toLowerCase();
+      pop.querySelectorAll('.lf-item').forEach((el) => {
+        el.hidden = !!q && !(el.dataset.label || '').includes(q);
+      });
+    };
+  }
   pop.querySelector('#lfClose').onclick = closeLedgerFilterPop;
   pop.querySelector('#lfReset').onclick = () => {
     delete L.filters[field];
     closeLedgerFilterPop();
-    paintLedger();
+    renderLedgerBody();
   };
   pop.querySelector('#lfApply').onclick = () => {
     syncBoxes();
     if (ledgerFilterActive(draft)) L.filters[field] = draft;
     else delete L.filters[field];
     closeLedgerFilterPop();
-    paintLedger();
+    renderLedgerBody();
   };
   setTimeout(() => {
     const outside = (e) => {
@@ -4086,14 +4240,44 @@ async function doLedgerBackfill() {
   toast(`补录完成：楼栋记录 ${d['楼栋记录'] || 0} 条、承租记录 ${d['承租记录'] || 0} 条；台账现有 ${d['台账总数'] || 0} 条`);
 }
 
+function ledgerHasActiveFilter() {
+  if (L.search) return true;
+  return Object.keys(L.filters).some((k) => ledgerFilterActive(L.filters[k]));
+}
+
 async function doLedgerExport() {
-  const rows = ledgerFilteredRows();
-  if (!rows.length) { toast('当前筛选没有可导出的数据', true); return; }
+  const filtered = ledgerFilteredRows();
+  const total = L.rows.length;
+  const active = ledgerHasActiveFilter();
+  if (!filtered.length && !total) { toast('台账还是空的，没有可导出的数据', true); return; }
+  showModal(`<h3>⬇️ 导出隐患台账 Excel</h3>
+    <div class="alert info">7 列与导入模板一致：发现日期、楼宇名称、楼层、问题描述、销号日期、维修人员、备注。</div>
+    <div class="export-scope">
+      <label class="scope-item"><input type="radio" name="expScope" value="filtered" ${active ? 'checked' : ''} ${filtered.length ? '' : 'disabled'}>
+        <div><b>当前筛选结果</b><span>${filtered.length} 条${active ? '（已应用搜索/筛选）' : '（当前没有筛选，等同全部）'}</span></div></label>
+      <label class="scope-item"><input type="radio" name="expScope" value="all" ${active ? '' : 'checked'}>
+        <div><b>全部台账</b><span>${total} 条</span></div></label>
+    </div>
+    <div class="toolbar"><div class="spacer"></div>
+      <button type="button" class="btn" id="expCancel">取消</button>
+      <button type="button" class="btn primary" id="expOk">生成 Excel</button>
+    </div>`);
+  $('#expCancel').onclick = closeModal;
+  $('#expOk').onclick = async () => {
+    const scope = (document.querySelector('input[name="expScope"]:checked') || {}).value || 'all';
+    const rows = scope === 'filtered' ? filtered : L.rows.slice();
+    if (!rows.length) { toast('所选范围没有数据', true); return; }
+    closeModal();
+    await runLedgerExport(rows, scope === 'filtered' ? '当前筛选' : '全部台账');
+  };
+}
+
+async function runLedgerExport(rows, scopeLabel) {
   const ids = rows.map((r) => r.id);
   const btn = $('#ledgerExport');
   if (btn) { btn.disabled = true; btn.textContent = '生成中…'; }
   const op = beginOperation('正在导出隐患台账 Excel');
-  op.set('准备导出参数', 10, `当前筛选 ${rows.length} 条`);
+  op.set('准备导出参数', 10, `${scopeLabel} ${rows.length} 条`);
   op.set('正在写入 Excel', 55, '表头、冻结首行、自动筛选');
   const r = await api('/api/ledger/export', { project: S.project, ids });
   op.set(r.ok ? '导出完成' : '导出失败', 100, (r.ok ? '✓ ' : '✗ ') + (r.ok ? '文件已生成' : (r.error || '未知错误')));
@@ -4105,28 +4289,49 @@ async function doLedgerExport() {
   showModal(`<h3>✅ 隐患台账已生成</h3>
     <div class="export-result">
       <div class="er-icon">📊</div>
-      <div class="er-info"><div class="er-name">${esc(r.data.filename)}</div><div class="er-meta">${sizeTxt} · 当前筛选 ${rows.length} 条</div></div>
+      <div class="er-info"><div class="er-name">${esc(r.data.filename)}</div><div class="er-meta">${sizeTxt} · ${scopeLabel} ${rows.length} 条</div></div>
     </div>
     <div class="toolbar"><div class="spacer"></div><a class="btn primary" href="${esc(r.data.path)}" download>⬇️ 下载 Excel</a><button class="btn" onclick="closeModal()">关闭</button></div>`);
 }
 
-function bindLedgerEvents(main) {
+function bindLedgerShellEvents(main) {
   const search = main.querySelector('#ledgerSearch');
   if (search) {
     let timer = null;
+    // 只重绘表格区域，输入框和输入法状态保持不变——中文拼音不会再被打断。
     search.oninput = () => {
       clearTimeout(timer);
       timer = setTimeout(() => {
         L.search = search.value;
-        L.focusSearch = true;
-        paintLedger();
-      }, 240);
+        renderLedgerBody();
+      }, 180);
+    };
+    search.onkeydown = (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        clearTimeout(timer);
+        L.search = search.value;
+        renderLedgerBody();
+      }
+    };
+  }
+  const sc = main.querySelector('#ledgerSearchClear');
+  if (sc) {
+    sc.onclick = () => {
+      L.search = '';
+      if (search) { search.value = ''; search.focus(); }
+      renderLedgerBody();
     };
   }
   const clear = main.querySelector('#ledgerClear');
-  if (clear) clear.onclick = () => { L.filters = {}; L.search = ''; paintLedger(); };
-  const clearChips = main.querySelector('#ledgerClearChips');
-  if (clearChips) clearChips.onclick = () => { L.filters = {}; L.search = ''; paintLedger(); };
+  if (clear) {
+    clear.onclick = () => {
+      L.filters = {};
+      L.search = '';
+      if (search) search.value = '';
+      renderLedgerBody();
+    };
+  }
   const add = main.querySelector('#ledgerAdd');
   if (add) add.onclick = () => openLedgerEditor(null);
   const imp = main.querySelector('#ledgerImport');
@@ -4135,13 +4340,12 @@ function bindLedgerEvents(main) {
   if (backfill) backfill.onclick = doLedgerBackfill;
   const exp = main.querySelector('#ledgerExport');
   if (exp) exp.onclick = doLedgerExport;
-  const bulkClose = main.querySelector('#ledgerBulkClose');
-  if (bulkClose) bulkClose.onclick = openLedgerBulkClose;
-  const bulkDelete = main.querySelector('#ledgerBulkDelete');
-  if (bulkDelete) bulkDelete.onclick = () => openLedgerDelete([...L.selected]);
-  const bulkClear = main.querySelector('#ledgerBulkClear');
-  if (bulkClear) bulkClear.onclick = () => { L.selected.clear(); paintLedger(); };
-  const checkAll = main.querySelector('#ledgerCheckAll');
+}
+
+/// 表格区域里的事件：每次重绘表格后重新绑定。
+function bindLedgerTableEvents(host) {
+  if (!host) return;
+  const checkAll = host.querySelector('#ledgerCheckAll');
   if (checkAll) {
     const visible = ledgerFilteredRows().map((r) => r.id);
     checkAll.checked = visible.length > 0 && visible.every((id) => L.selected.has(id));
@@ -4149,49 +4353,80 @@ function bindLedgerEvents(main) {
       const ids = ledgerFilteredRows().map((r) => r.id);
       if (checkAll.checked) ids.forEach((id) => L.selected.add(id));
       else ids.forEach((id) => L.selected.delete(id));
-      paintLedger();
+      renderLedgerBody();
     };
   }
-  main.querySelectorAll('.ledger-row-check').forEach((box) => {
+  host.querySelectorAll('.ledger-row-check').forEach((box) => {
     box.onchange = () => {
       if (box.checked) L.selected.add(box.dataset.id);
       else L.selected.delete(box.dataset.id);
-      paintLedger();
+      renderLedgerBody();
     };
   });
-  main.querySelectorAll('[data-clearchip]').forEach((el) => {
-    el.onclick = () => {
-      const k = el.dataset.clearchip;
-      if (k === '__search') L.search = '';
-      else delete L.filters[k];
-      paintLedger();
-    };
-  });
-  main.querySelectorAll('th[data-sort]').forEach((th) => {
+  host.querySelectorAll('th[data-sort]').forEach((th) => {
     th.onclick = (e) => {
       if (e.target.closest('[data-filter]')) return;
       const key = th.dataset.sort;
       if (L.sort.key === key) L.sort.dir = L.sort.dir === 'asc' ? 'desc' : 'asc';
       else L.sort = { key, dir: key === '发现日期' ? 'desc' : 'asc' };
-      paintLedger();
+      renderLedgerBody();
     };
   });
-  main.querySelectorAll('[data-filter]').forEach((btn) => {
+  host.querySelectorAll('[data-filter]').forEach((btn) => {
     btn.onclick = (e) => {
       e.stopPropagation();
       openLedgerFilter(btn.dataset.filter, btn);
     };
   });
-  main.addEventListener('click', (e) => {
+  host.onclick = (e) => {
     const editRow = e.target.closest('[data-editrow]');
     if (editRow) { openLedgerEditor(editRow.dataset.editrow); return; }
     const delRow = e.target.closest('[data-delrow]');
     if (delRow) { openLedgerDelete([delRow.dataset.delrow]); return; }
-  });
-  main.addEventListener('dblclick', (e) => {
+  };
+  host.ondblclick = (e) => {
     const cell = e.target.closest('[data-edit]');
     if (cell) startLedgerInlineEdit(cell);
+  };
+}
+
+function bindLedgerChipsEvents() {
+  const box = document.querySelector('#ledgerChipsHost');
+  if (!box) return;
+  box.querySelectorAll('[data-clearchip]').forEach((el) => {
+    el.onclick = () => {
+      const k = el.dataset.clearchip;
+      if (k === '__search') {
+        L.search = '';
+        const inp = $('#ledgerSearch');
+        if (inp) inp.value = '';
+      } else {
+        delete L.filters[k];
+      }
+      renderLedgerBody();
+    };
   });
+  const clearAll = box.querySelector('#ledgerClearChips');
+  if (clearAll) {
+    clearAll.onclick = () => {
+      L.filters = {};
+      L.search = '';
+      const inp = $('#ledgerSearch');
+      if (inp) inp.value = '';
+      renderLedgerBody();
+    };
+  }
+}
+
+function bindLedgerBulkEvents() {
+  const box = document.querySelector('#ledgerBulkHost');
+  if (!box) return;
+  const close = box.querySelector('#ledgerBulkClose');
+  if (close) close.onclick = openLedgerBulkClose;
+  const del = box.querySelector('#ledgerBulkDelete');
+  if (del) del.onclick = () => openLedgerDelete([...L.selected]);
+  const clear = box.querySelector('#ledgerBulkClear');
+  if (clear) clear.onclick = () => { L.selected.clear(); renderLedgerBody(); };
 }
 
 
@@ -5186,12 +5421,16 @@ function hideProgress() {
 // 给非瞬时操作套一层「锁界面 + 进度 + 明细」：
 // 返回 {set(phase,percent,detail), setTitle(text), done()}。set 可多次调用追加明细。
 // 标题可随进度更新（如「已上传 5/16」），否则大标题会一直停在开始时写的 0/N。
-// 详情区保留最近 40 条，并自动滚到底部。
+// 详情区保留最近 60 条，并自动滚到底部；带 ✓ / ✗ 的行分别标绿/标红。
 function beginOperation(title) {
   const state = { title, phase: '准备中', percent: 0, details: [] };
+  const detailHtml = (d) => {
+    const cls = d.startsWith('✓') ? ' progress-ok' : (d.startsWith('✗') ? ' progress-bad' : '');
+    return `<div class="${cls.trim()}">${esc(d)}</div>`;
+  };
   const render = () => {
     const pct = Math.max(0, Math.min(100, Math.round(state.percent)));
-    const list = state.details.slice(-40).map(d => `<div>${esc(d)}</div>`).join('');
+    const list = state.details.slice(-60).map(detailHtml).join('');
     let box = $('#wbProgressMask');
     if (!box) {
       box = document.createElement('div');
@@ -6086,27 +6325,22 @@ async function boot() {
 // 检查更新是否正在进行，避免手动连点叠加请求。
 let updateChecking = false;
 
+/// 检查更新时的阶段进度：阶段 + 明细，而不是一条空转的进度条。
+/// 网络查版本没有真实百分比，用阶段推进 + 明细把每一步交代清楚。
 async function checkUpdate(manual) {
   const bar = $('#updateBar');
-  let ticker = null;
   if (updateChecking) {
     if (manual) toast('正在检查更新，请稍候…');
     return;
   }
   updateChecking = true;
-  // 手动检查时立刻给出反馈：顶部出现“正在检查更新…”和一条走动的进度条。
-  // 先收起可能还在显示的 toast，避免和更新条叠在页面底部互相遮挡。
-  if (manual && bar) {
+  let op = null;
+  if (manual) {
     const t = $('#toast');
     if (t) { clearTimeout(t._timer); t.classList.add('hidden'); }
-    bar.classList.remove('hidden');
-    bar.innerHTML = '<span id="chkText">正在检查更新…</span><span class="update-progress"><i id="chkFill" style="width:6%"></i></span>';
-    ticker = setInterval(() => {
-      const f = document.getElementById('chkFill');
-      if (!f) return;
-      const w = parseFloat(f.style.width) || 6;
-      f.style.width = Math.min(92, w + (92 - w) * 0.12) + '%';
-    }, 180);
+    op = beginOperation('正在检查更新');
+    const curTxt = ((document.getElementById('verNum') || {}).textContent || '').trim();
+    op.set('准备检查', 8, curTxt && curTxt !== '…' ? `当前版本 ${curTxt}` : '正在读取本地版本');
   }
   // 手动检查自动多试几次：办公楼网络/代理常有瞬时抖动，
   // 以前失败一次就提示“请稍后再试”，于是用户要反复点很多次。
@@ -6114,30 +6348,54 @@ async function checkUpdate(manual) {
   let lastReason = 'neterr';
   try {
     for (let i = 1; i <= attempts; i++) {
-      if (i > 1) {
-        const txt = document.getElementById('chkText');
-        if (txt) txt.textContent = `网络波动，正在重试（${i}/${attempts}）…`;
+      if (i === 1) {
+        if (op) op.set('正在查询线上版本', 22, '正在请求 GitHub 发布信息');
+      } else {
+        if (op) op.set(`网络波动，正在重试（${i}/${attempts}）`, 22 + i * 8, `第 ${i} 次请求 GitHub（共 ${attempts} 次）`);
+        else if (bar) {
+          bar.classList.remove('hidden');
+          bar.innerHTML = `<span>网络波动，正在重试（${i}/${attempts}）…</span><span class="update-progress"><i style="width:${22 + i * 8}%"></i></span>`;
+        }
         await new Promise((r) => setTimeout(r, i === 2 ? 1200 : 2500));
       }
       let v = null;
       let r = null;
       try {
-        // ?check=1 才会真的联网查线上版本；不带参数的版本接口只读本地，秒回。
         r = await fetch('/api/version?check=1', { headers: { 'X-Session': sessionToken() }, cache: 'no-store' });
-      } catch (e) { lastReason = 'neterr'; continue; }
-      if (!r.ok) { lastReason = 'neterr'; continue; }
-      try { v = await r.json(); } catch (e) { lastReason = 'neterr'; continue; }
-      if (!v || !v.data) { lastReason = 'neterr'; continue; }
+      } catch (e) {
+        lastReason = 'neterr';
+        if (op) op.set('连接失败', 30, '✗ 无法连接更新服务，准备重试');
+        continue;
+      }
+      if (!r.ok) {
+        lastReason = 'neterr';
+        if (op) op.set('连接失败', 30, '✗ 更新服务返回异常，准备重试');
+        continue;
+      }
+      try { v = await r.json(); } catch (e) {
+        lastReason = 'neterr';
+        if (op) op.set('解析失败', 30, '✗ 返回内容无法解析，准备重试');
+        continue;
+      }
+      if (!v || !v.data) {
+        lastReason = 'neterr';
+        if (op) op.set('解析失败', 30, '✗ 返回内容为空，准备重试');
+        continue;
+      }
       const cur = v.data.current, latest = v.data.latest;
-      // 未接入更新仓库时不能谎称「已是最新」，否则用户会以为更新功能坏了
       if (v.data.update_configured === false) {
+        if (op) { op.set('本地版本', 100, `当前为本地版本 v${cur}，尚未接入自动更新`); op.done(); }
         if (manual) toast('当前为本地版本 v' + cur + '，尚未接入自动更新');
         return;
       }
-      // 查不到线上版本（网络不通/被限流）时，明确说“检查失败”，不能报“已是最新”。
-      // 还有重试机会就先重试，全部失败再统一提示。
-      if (v.data.update_reachable === false) { lastReason = 'unreachable'; continue; }
+      if (v.data.update_reachable === false) {
+        lastReason = 'unreachable';
+        if (op) op.set('未取到线上版本', 35, '✗ 线上版本查询失败，准备重试');
+        continue;
+      }
+      if (op) op.set('已获取线上版本', 96, `当前 v${cur}，线上 v${latest}`);
       if (latest && latest !== cur) {
+        if (op) { op.set('发现新版本', 100, `🎉 发现新版本 v${latest}（当前 v${cur}）`); op.done(); }
         // 更新提示只保留更新条这一处（版本信息 + 立即更新按钮），
         // 不再额外弹 toast——两者都在页面底部居中，会重合互相遮挡。
         if (bar) {
@@ -6148,11 +6406,18 @@ async function checkUpdate(manual) {
           if (btn) btn.onclick = doUpdate;
         }
       } else if (manual) {
+        if (op) { op.set('已是最新版本', 100, `✓ 当前已是最新版本 v${cur}`); op.done(); }
         toast('已是最新版本 v' + cur);
       }
       return;
     }
     // 所有尝试都失败
+    if (op) {
+      op.set('检查失败', 100, lastReason === 'unreachable'
+        ? `✗ 网络不稳（已自动重试 ${attempts - 1} 次），请稍后再试`
+        : '✗ 无法连接更新服务，请稍后再试');
+      op.done();
+    }
     if (manual) {
       toast(lastReason === 'unreachable'
         ? `检查更新失败：网络不稳（已自动重试 ${attempts - 1} 次），请稍后再试`
@@ -6163,15 +6428,10 @@ async function checkUpdate(manual) {
         + '<button class="btn sm" style="margin-left:10px" onclick="document.getElementById(\'updateBar\').classList.add(\'hidden\')">知道了</button>';
     }
   } catch (e) {
+    if (op) { op.set('检查失败', 100, '✗ ' + (e.message || '未知错误')); op.done(); }
     if (manual) toast('检查更新失败：无法连接服务', true);
   } finally {
     updateChecking = false;
-    if (ticker) clearInterval(ticker);
-    // 没发现新版本（进度条还在）就把提示条收起；发现新版本时它已被替换成更新按钮。
-    if (manual && document.getElementById('chkFill') && bar) {
-      bar.classList.add('hidden');
-      bar.innerHTML = '';
-    }
   }
 }
 
@@ -6193,56 +6453,94 @@ function showUpdateError(msg) {
   if (b) b.onclick = doUpdate;
 }
 
-// 自动更新：显示进度条、锁住页面；升级时旧进程会退出，故改为轮询等待新版本起来
+/// 轮询后端更新状态，把阶段、百分比、明细实时反映到进度卡上。
+/// `/api/update/apply` 是同步阻塞的，前端只能靠这个接口看到“卡在哪一步”。
+function startUpdateStatusPolling(op, onSnapshot) {
+  let stopped = false;
+  let lastDetailCount = 0;
+  const tick = async () => {
+    if (stopped) return;
+    try {
+      const r = await fetch('/api/update/status', { headers: { 'X-Session': sessionToken() }, cache: 'no-store' });
+      if (r.ok) {
+        const j = await r.json();
+        const st = j && j.data;
+        if (st) {
+          op.set(st.phase || '正在更新', st.percent || 0);
+          const details = Array.isArray(st.details) ? st.details : [];
+          // 只把新增的明细追加进去，避免每次轮询重复刷屏。
+          for (let i = lastDetailCount; i < details.length; i += 1) op.set(undefined, undefined, details[i]);
+          lastDetailCount = details.length;
+          if (typeof onSnapshot === 'function') onSnapshot(st);
+        }
+      }
+    } catch (e) { /* 服务正在退出/重启时连不上，继续等 */ }
+    if (!stopped) setTimeout(tick, 500);
+  };
+  tick();
+  return () => { stopped = true; };
+}
+
+// 自动更新：显示阶段与明细进度、锁住页面；升级时旧进程会退出，故改为轮询等待新版本起来
 async function doUpdate() {
   const bar = $('#updateBar');
   if (!bar) return;
+  // 进度统一放在居中进度卡里（含阶段、百分比、明细），更新条只留一句状态，
+  // 免得两处进度互相打架。
   bar.classList.remove('hidden');
-  bar.innerHTML = `<span id="upText">正在更新…</span>
-    <span class="update-progress"><i id="upFill" style="width:0%"></i></span>`;
-  const lock = document.createElement('div');
-  lock.className = 'update-lock';
-  lock.innerHTML = '<div class="update-lock-inner">正在自动更新，请稍候…<div class="update-progress"><i id="upFill2" style="width:0%"></i></div></div>';
-  document.body.appendChild(lock);
-  let p = 0;
-  const timer = setInterval(() => {
-    p = Math.min(92, p + Math.max(1, (100 - p) * 0.08));
-    const a = document.getElementById('upFill'); if (a) a.style.width = p + '%';
-    const b = document.getElementById('upFill2'); if (b) b.style.width = p + '%';
-  }, 220);
+  bar.innerHTML = '<span id="upText">正在更新…</span>';
+
+  const op = beginOperation('正在更新程序');
+  op.set('准备更新', 2, '正在启动更新流程');
+  let finished = false;
+  const stopPoll = startUpdateStatusPolling(op, (st) => {
+    if (st.error && !finished) {
+      finished = true;
+      stopPoll();
+      op.set('更新失败', 100, '✗ ' + st.error);
+      setTimeout(() => { op.done(); showUpdateError(st.error); }, 900);
+    }
+  });
   try {
     const r = await fetch('/api/update/apply', { method: 'POST', headers: { 'X-Session': sessionToken() } });
     const j = await r.json().catch(() => ({ ok: false }));
-    clearInterval(timer);
     if (!j.ok && !j.data) {
-      if (lock.parentNode) lock.remove();
+      finished = true;
+      stopPoll();
+      op.done();
       showUpdateError(j.error || '更新失败');
       return;
     }
-    const a = document.getElementById('upFill'); if (a) a.style.width = '100%';
-    const b = document.getElementById('upFill2'); if (b) b.style.width = '100%';
-
     if (!j.data || !j.data.restarting) {
       // 已是最新：不用重启
-      if (lock.parentNode) lock.remove();
+      finished = true;
+      stopPoll();
+      op.set('已是最新版本', 100, `✓ 当前已是最新版本 v${j.data ? j.data.current : ''}`);
+      setTimeout(() => op.done(), 800);
       toast('已是最新版本');
       return;
     }
 
     // 真的要升级：旧进程会立刻退出，exe 被替换后再由脚本拉起新版本。
     // 这段时间页面必然断开，所以改为主动轮询“新服务是否起来”。
-    const inner = lock.querySelector('.update-lock-inner');
-    if (inner) {
-      inner.innerHTML = '正在更新，程序会自动重启…<div class="muted" style="margin-top:10px">'
-        + '旧窗口关闭后重新打开即可；也可等待本页自动连上新版本</div>';
-    }
+    finished = true;
+    stopPoll();
+    op.set('正在重启并替换程序', 96, '✓ 新版本已下载并校验，正在重启程序');
+    op.set('等待新版本启动', 97, '程序会自动重启；旧窗口关闭后也可手动重新打开');
+    const latest = j.data.latest;
     // 主动断开服务存活探测，避免误报“工作台已关闭”
     serverGone = true;
     const started = Date.now();
+    let waited = 0;
     const waitUp = setInterval(async () => {
-      if (Date.now() - started > 120000) {
+      waited += 1;
+      const sec = Math.round((Date.now() - started) / 1000);
+      // 等待期间每几秒在明细里报一次等待时长，避免看起来卡住。
+      if (waited % 6 === 0) op.set('等待新版本启动', 98, `已等待 ${sec} 秒，程序重启中…`);
+      if (Date.now() - started > 180000) {
         clearInterval(waitUp);
-        if (lock.parentNode) lock.remove();
+        op.set('未能自动重连', 100, '✗ 更新完成但未能自动连上新版本');
+        setTimeout(() => op.done(), 1200);
         toast('更新完成但未能自动重连，请重新打开工作台', true);
         return;
       }
@@ -6252,16 +6550,19 @@ async function doUpdate() {
           const vj = await vr.json();
           const now = vj && vj.data && vj.data.current;
           // 版本号变了说明新程序已起来
-          if (now && j.data.latest && now === j.data.latest) {
+          if (now && latest && now === latest) {
             clearInterval(waitUp);
-            location.reload();
+            op.set('更新完成', 100, `✓ 新版本 v${now} 已启动，正在刷新页面`);
+            setTimeout(() => location.reload(), 600);
           }
         }
       } catch (e) { /* 服务还没起来，继续等 */ }
     }, 1500);
   } catch (e) {
-    clearInterval(timer);
-    if (lock.parentNode) lock.remove();
+    finished = true;
+    stopPoll();
+    op.set('更新失败', 100, '✗ ' + (e.message || '未知错误'));
+    setTimeout(() => op.done(), 900);
     showUpdateError('更新失败：' + e.message);
   }
 }

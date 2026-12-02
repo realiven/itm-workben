@@ -23,6 +23,7 @@ const path = require('path');
 const appJs = fs.readFileSync(path.join(__dirname, '..', 'assets', 'app.js'), 'utf8');
 const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'assets', 'index.html'), 'utf8');
 const styleCss = fs.readFileSync(path.join(__dirname, '..', 'assets', 'style.css'), 'utf8');
+const updaterRs = fs.readFileSync(path.join(__dirname, '..', 'src', 'updater.rs'), 'utf8');
 
 console.log('== 前端静态检查 ==');
 
@@ -146,6 +147,24 @@ check('action flash banner exists', /function flash\(/.test(appJs) && /\.action-
 check('staff multi select exists', /function ledgerStaffChips\(/.test(appJs) && /\.staff-chip\s*\{/.test(styleCss));
 check('source rows are read only', /LEDGER_FACT_FIELDS/.test(appJs) && /\.is-locked\s*\{/.test(styleCss));
 check('ledger jump back restores view', /function restoreLedgerView\(/.test(appJs) && /returnToLedgerIfNeeded/.test(appJs));
+
+// 16) 更新也必须有「阶段 + 明细」，不能只放一条空转进度条
+check('update check uses progress card', /beginOperation\('正在检查更新'\)/.test(appJs));
+check('update apply uses progress card', /beginOperation\('正在更新程序'\)/.test(appJs));
+check('update status polling wired', /function startUpdateStatusPolling\(/.test(appJs) && /\/api\/update\/status/.test(appJs));
+check('no fake updater spinner', !/id="upFill2"/.test(appJs));
+check('update details show download size', /已下载 \{mb:\.1\} MB/.test(updaterRs));
+check('progress details color ok/bad', /\.progress-detail \.progress-ok/.test(styleCss) && /\.progress-detail \.progress-bad/.test(styleCss));
+
+// 17) 隐患台账：搜索不整页重绘（修拼音被打断）、Excel 式每列筛选、导出范围可选
+check('search updates only table body', /search\.oninput[\s\S]{0,260}renderLedgerBody\(\)/.test(appJs)
+  && !/search\.oninput[\s\S]{0,260}paintLedger\(\)/.test(appJs));
+check('excel-like filter operators exist', /LEDGER_FILTER_OPS/.test(appJs) && /function ledgerMatchText\(/.test(appJs));
+check('filter value list searchable', /id="lfValueSearch"/.test(appJs));
+check('filter supports date presets', /data-lfpreset/.test(appJs));
+check('export scope is selectable', /name="expScope"/.test(appJs) && /function runLedgerExport\(/.test(appJs));
+check('ledger ui redesigned', /\.ledger-stats\s*\{/.test(styleCss) && /\.ledger-panel\s*\{/.test(styleCss)
+  && /\.ledger-searchbox\s*\{/.test(styleCss) && /\.export-scope\s*\{/.test(styleCss));
 
 console.log(`\n${'='.repeat(46)}`);
 console.log(`TOTAL PASS ${pass}  FAIL ${fail}`);

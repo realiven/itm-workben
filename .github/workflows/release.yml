@@ -24,18 +24,53 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          # 手动触发时按输入的 tag 构建，保证产物与发布说明对应同一个提交。
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Verify tag matches Cargo.toml version
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
         shell: pwsh
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           $cargo = (Select-String -Path weibao-rs/Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' |
             Select-Object -First 1).Matches[0].Groups[1].Value
-          $tag = "${{ github.ref_name }}" -replace '^v', ''
+          $tag = "$env:TAG" -replace '^v', ''
           Write-Host "Cargo.toml=$cargo  tag=$tag"
           if ($cargo -ne $tag) {
             throw "版本不一致：Cargo.toml 是 $cargo，tag 是 $tag。请先改 Cargo.toml 再打 tag。"
           }
+
+      - name: Prepare release notes
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+        shell: pwsh
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          $ver = "$env:TAG" -replace '^v', ''
+          $lines = Get-Content CHANGELOG.md -Encoding UTF8
+          $out = New-Object System.Collections.Generic.List[string]
+          $on = $false
+          $found = $false
+          foreach ($line in $lines) {
+            if (-not $on) {
+              if ($line -match "^\s*##\s+v?$([regex]::Escape($ver))(\s|$)") { $on = $true; $found = $true }
+              continue
+            }
+            if ($line -match '^\s*##\s+') { break }
+            $out.Add($line)
+          }
+          if (-not $found) {
+            $out.Add("本次更新 v$ver")
+            $out.Add("")
+            $out.Add("详细说明见仓库根目录的 CHANGELOG.md。")
+          }
+          while ($out.Count -gt 0 -and [string]::IsNullOrWhiteSpace($out[0])) { $out.RemoveAt(0) }
+          while ($out.Count -gt 0 -and [string]::IsNullOrWhiteSpace($out[$out.Count - 1])) { $out.RemoveAt($out.Count - 1) }
+          $out -join "`n" | Set-Content -Path 'release-notes.md' -Encoding UTF8
+          Write-Host '----- release notes -----'
+          Get-Content 'release-notes.md' -Encoding UTF8
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -121,11 +156,14 @@ jobs:
             dist/SHA256SUMS.txt
 
       - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: ${{ inputs.tag || github.ref_name }}
+          # 用 CHANGELOG 里的用户可读说明，不再自动生成满屏提交信息。
+          body_path: release-notes.md
           files: |
             dist/itm-workben-portable-*.zip
             dist/SHA256SUMS.txt
-          generate_release_notes: true
           fail_on_unmatched_files: true
