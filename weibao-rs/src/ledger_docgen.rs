@@ -652,9 +652,13 @@ fn hazard_advice(
     let auto = auto
         .lines()
         .map(|l| strip_leading_number(l.trim()).trim().to_string())
+        // 每条建议本身以「。」结尾，直接 join("；") 会拼出「。；」。
+        // 先去掉句末标点，再统一用「；」连接，最后补一个句号。
+        .map(|l| l.trim_end_matches(['。', '；', ';', '，', ',']).to_string())
         .filter(|l| !l.is_empty())
         .collect::<Vec<_>>()
         .join("；");
+    let auto = if auto.is_empty() { auto } else { format!("{auto}。") };
     if auto.is_empty() {
         ADVICE_FALLBACK.to_string()
     } else {
@@ -754,6 +758,17 @@ fn footer_xml() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_advice_join_has_no_double_punctuation() {
+        // 一条问题命中两条建议时，用「；」连接；不能出现「。；」。
+        let rec = json!({"整改建议": "", "整改建议来源": "auto"});
+        let library = crate::tenant_docgen::builtin_problem_library();
+        let advice = hazard_advice(&rec, "1F消火栓内缺少水带、灭火器过期", 0, &library);
+        assert!(!advice.contains("。；"), "不应出现「。；」：{advice}");
+        assert!(advice.contains("；"), "多条建议应以「；」连接：{advice}");
+        assert!(advice.ends_with('。'), "结尾应有句号：{advice}");
+    }
 
     #[test]
     fn columns_fill_landscape_content_width() {

@@ -423,6 +423,7 @@ hr.sep { border: none; border-top: 1px solid var(--border); margin: 16px 0; }
   background: var(--surface); border-radius: 14px; padding: 22px 24px;
   width: min(760px, 92vw); max-height: 84vh; overflow-y: auto;
   box-shadow: 0 24px 60px rgba(17, 24, 39, .28);
+  margin: auto; /* 内容超高时也保持上下留白，不贴窗口边缘 */
 }
 .modal h3 { font-size: 17px; color: var(--text); margin-bottom: 14px; font-weight: 700; }
 
@@ -1006,4 +1007,60 @@ textarea.ledger-inline-input { min-height: 60px; resize: vertical; }
 @media (max-width: 860px) {
   .ledger-table-wrap { max-height: none; }
   .ledger-toolbar .ledger-search { max-width: none; }
+}
+
+/* ---------------- 台账：来源条目只读 ---------------- */
+.ledger-cell.is-locked { background: #f8fafc; color: var(--text-2); cursor: default; }
+.ledger-cell.is-locked:hover { background: #f8fafc; }
+.inp-readonly { background: #f3f4f6; color: #6b7280; cursor: default; }
+
+/* ---------------- 销号人员多选 ---------------- */
+.staff-chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+.staff-chip {
+  border: 1px solid var(--border); background: var(--surface); color: var(--text-2);
+  border-radius: 999px; padding: 5px 12px; font-size: 13px; cursor: pointer;
+}
+.staff-chip:hover { border-color: var(--primary); color: var(--primary); }
+.staff-chip.is-on { background: #0f766e; border-color: #0f766e; color: #fff; }
+
+/* ---------------- 顶部居中醒目提示 ---------------- */
+.action-flash {
+  position: fixed; left: 50%; top: 22px; transform: translateX(-50%);
+  z-index: 100000; display: flex; align-items: center; gap: 10px;
+  background: #0f766e; color: #fff; padding: 12px 22px; border-radius: 12px;
+  font-size: 15px; font-weight: 600; box-shadow: 0 12px 30px rgba(15, 118, 110, .35);
+  animation: afIn .18s ease-out;
+}
+.action-flash.is-err { background: #b91c1c; }
+.action-flash.is-out { opacity: 0; transform: translate(-50%, -8px); transition: all .25s; }
+.action-flash .af-ico {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 20px; height: 20px; border-radius: 50%;
+  background: rgba(255, 255, 255, .22); font-size: 13px;
+}
+@keyframes afIn {
+  from { opacity: 0; transform: translate(-50%, -10px); }
+  to { opacity: 1; transform: translate(-50%, 0); }
+}
+
+/* ---------------- 居中确认框（替代原生 confirm/prompt） ---------------- */
+.confirm-mask {
+  position: fixed; inset: 0; z-index: 10001; display: flex;
+  align-items: center; justify-content: center; padding: 24px;
+  background: rgba(17, 24, 39, .35); backdrop-filter: blur(2px);
+}
+.confirm-box {
+  background: var(--surface); border-radius: 14px; padding: 20px 22px;
+  width: min(460px, 92vw); max-height: 84vh; overflow-y: auto;
+  box-shadow: 0 24px 60px rgba(17, 24, 39, .3);
+}
+.confirm-box h3 { font-size: 17px; margin-bottom: 12px; color: var(--text); }
+.confirm-msg { color: var(--text-2); line-height: 1.75; white-space: pre-wrap; }
+.confirm-box .inp { width: 100%; margin-top: 10px; }
+
+/* 保存后短暂高亮刚改过的那一行 */
+.is-flash-row td { animation: rowFlash .9s ease-out; }
+@keyframes rowFlash {
+  from { background: #ccfbf1; }
+  to { background: transparent; }
 }

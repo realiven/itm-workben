@@ -12,7 +12,7 @@ use std::fs;
 use std::path::Path;
 
 /// 当前数据版本。每次改数据结构都要 +1，并在 `MIGRATIONS` 里补上一步。
-pub const CURRENT_DATA_VERSION: u32 = 2;
+pub const CURRENT_DATA_VERSION: u32 = 3;
 
 const SCHEMA_FILE: &str = "schema.json";
 
@@ -142,6 +142,7 @@ fn migrate_to(root: &Path, target: u32) -> Result<String, String> {
     match target {
         1 => migrate_v0_to_v1(root),
         2 => migrate_v1_to_v2(root),
+        3 => migrate_v2_to_v3(root),
         other => Err(format!("没有版本 {other} 的迁移实现")),
     }
 }
@@ -304,6 +305,262 @@ fn migrate_v1_to_v2(root: &Path) -> Result<String, String> {
     Ok(note)
 }
 
+/// v2 → v3：台账改为「源记录单向投影」。
+///
+/// - 项目：从「维保人员」初始化销号人员名单 `人员库`
+/// - 实测记录：每条异常补稳定 `id`（台账用「来源ID」跟踪同一行）
+/// - 承租记录：问题项补等长的 `问题项ID`
+/// - 隐患台账：把旧的独立「楼层」并入问题描述开头，再重算派生楼层
+///
+/// 可重复执行：已经处理过的文件不变。损坏文件只记录、不覆盖。
+fn migrate_v2_to_v3(root: &Path) -> Result<String, String> {
+    let data = root.join("data");
+    let mut changed = 0usize;
+    let mut skipped: Vec<String> = Vec::new();
+
+    let mut project_files = Vec::new();
+    collect_json_files(&data.join("projects"), &mut project_files);
+    for path in project_files {
+        match read_json(&path) {
+            Some(mut v) => {
+                if ensure_staff_library(&mut v) {
+                    write_migrated(&path, &v, &mut changed, &mut skipped);
+                }
+            }
+            None => skipped.push(path.display().to_string()),
+        }
+    }
+
+    let mut record_files = Vec::new();
+    collect_json_files(&data.join("records"), &mut record_files);
+    for path in record_files {
+        match read_json(&path) {
+            Some(mut v) => {
+                if ensure_fire_anomaly_ids(&mut v) {
+                    write_migrated(&path, &v, &mut changed, &mut skipped);
+                }
+            }
+            None => skipped.push(path.display().to_string()),
+        }
+    }
+
+    let mut tenant_record_files = Vec::new();
+    collect_json_files(&data.join("tenant_records"), &mut tenant_record_files);
+    for path in tenant_record_files {
+        match read_json(&path) {
+            Some(mut v) => {
+                if ensure_tenant_problem_ids(&mut v) {
+                    write_migrated(&path, &v, &mut changed, &mut skipped);
+                }
+            }
+            None => skipped.push(path.display().to_string()),
+        }
+    }
+
+    let mut ledger_files = Vec::new();
+    collect_json_files(&data.join("ledger"), &mut ledger_files);
+    for path in ledger_files {
+        match read_json(&path) {
+            Some(mut v) => {
+                if ensure_ledger_floor(&mut v) {
+                    write_migrated(&path, &v, &mut changed, &mut skipped);
+                }
+            }
+            None => skipped.push(path.display().to_string()),
+        }
+    }
+
+    let mut note = format!("台账单向同步：更新 {changed} 个文件");
+    if !skipped.is_empty() {
+        note.push_str(&format!(
+            "；{} 个文件未处理（下次启动重试）：{}",
+            skipped.len(),
+            skipped.join("、")
+        ));
+    }
+    Ok(note)
+}
+
+fn read_json(path: &Path) -> Option<Value> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+}
+
+fn write_migrated(
+    path: &Path,
+    v: &Value,
+    changed: &mut usize,
+    skipped: &mut Vec<String>,
+) {
+    match crate::store::AppState::write_json_atomic(path, v) {
+        Ok(_) => *changed += 1,
+        Err(e) => skipped.push(format!("{}（{e}）", path.display())),
+    }
+}
+
+/// 源条目 id 用内容哈希，保证迁移可重复执行且同步时能算出同一个值。
+fn stable_source_id(kind: &str, system: &str, date: &str, desc: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in format!("{kind}|{system}|{date}|{desc}").as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("an_{kind}_{h:016x}")
+}
+
+fn ensure_staff_library(v: &mut Value) -> bool {
+    let has = v
+        .get("人员库")
+        .and_then(|x| x.as_array())
+        .map(|a| {
+            a.iter().any(|x| {
+                x.as_str()
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false);
+    if has {
+        return false;
+    }
+    let Some(txt) = v.get("维保人员").and_then(|x| x.as_str()) else {
+        return false;
+    };
+    let list: Vec<String> = txt
+        .split(|c: char| c.is_whitespace() || matches!(c, '、' | ',' | '，' | '/'))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if list.is_empty() {
+        return false;
+    }
+    v["人员库"] = json!(list);
+    true
+}
+
+fn ensure_fire_anomaly_ids(v: &mut Value) -> bool {
+    let mut dirty = false;
+    if let Some(map) = v.as_object_mut() {
+        for rec in map.values_mut() {
+            let rec_date = rec
+                .get("日期")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            if let Some(sys) = rec.get_mut("系统").and_then(|x| x.as_array_mut()) {
+                for s in sys {
+                    let sys_name = s
+                        .get("名称")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if let Some(abn) = s.get_mut("异常").and_then(|x| x.as_array_mut()) {
+                        for a in abn {
+                            let has = a
+                                .get("id")
+                                .and_then(|x| x.as_str())
+                                .map(|x| !x.trim().is_empty())
+                                .unwrap_or(false);
+                            if has {
+                                continue;
+                            }
+                            let desc = a.get("描述").and_then(|x| x.as_str()).unwrap_or("");
+                            let date = a
+                                .get("日期")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or(&rec_date);
+                            a["id"] = json!(stable_source_id("fire", &sys_name, date, desc));
+                            dirty = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    dirty
+}
+
+fn ensure_tenant_problem_ids(v: &mut Value) -> bool {
+    let mut dirty = false;
+    if let Some(map) = v.as_object_mut() {
+        for rec in map.values_mut() {
+            let date = rec
+                .get("日期")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let Some(problems) = rec.get("问题项").and_then(|x| x.as_array()).cloned() else {
+                continue;
+            };
+            let old_ids = rec
+                .get("问题项ID")
+                .and_then(|x| x.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let ids: Vec<Value> = problems
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let reuse = old_ids
+                        .get(i)
+                        .and_then(|x| x.as_str())
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string());
+                    let id = reuse.unwrap_or_else(|| {
+                        stable_source_id("tenant", "", &date, p.as_str().unwrap_or(""))
+                    });
+                    json!(id)
+                })
+                .collect();
+            let next = Value::Array(ids);
+            if rec.get("问题项ID") != Some(&next) {
+                rec["问题项ID"] = next;
+                dirty = true;
+            }
+        }
+    }
+    dirty
+}
+
+fn ensure_ledger_floor(v: &mut Value) -> bool {
+    let mut dirty = false;
+    if let Some(recs) = v.get_mut("记录").and_then(|x| x.as_array_mut()) {
+        for e in recs {
+            let floor = e
+                .get("楼层")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let desc = e
+                .get("问题描述")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let derived = crate::ledger::extract_floor(&desc);
+            if derived.is_empty() && !floor.is_empty() {
+                let prefix = crate::ledger::display_floor(&floor);
+                if !prefix.is_empty() {
+                    let new_desc = format!("{prefix}{desc}");
+                    let new_floor = crate::ledger::extract_floor(&new_desc);
+                    e["问题描述"] = json!(new_desc);
+                    e["楼层"] = json!(new_floor);
+                    dirty = true;
+                    continue;
+                }
+            }
+            if derived != floor {
+                e["楼层"] = json!(derived);
+                dirty = true;
+            }
+        }
+    }
+    dirty
+}
+
 fn collect_json_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
     let rd = match fs::read_dir(dir) {
         Ok(rd) => rd,
@@ -448,7 +705,7 @@ mod tests {
         .unwrap();
 
         let rep = ensure_current(&root);
-        assert_eq!(rep.current, 2);
+        assert_eq!(rep.current, CURRENT_DATA_VERSION);
         assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
 
         let proj: Value = serde_json::from_str(

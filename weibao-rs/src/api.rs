@@ -202,6 +202,20 @@ pub fn dispatch(
                             if s.get("状态").and_then(|v| v.as_str()) != Some(want) {
                                 s["状态"] = json!(want);
                             }
+                            // 给每条异常补稳定 id：台账按「来源ID」跟着同一行更新，
+                            // 源里改描述也不会裂成新旧两行。
+                            if let Some(arr) = s.get_mut("异常").and_then(|v| v.as_array_mut()) {
+                                for a in arr.iter_mut() {
+                                    let has_id = a
+                                        .get("id")
+                                        .and_then(|v| v.as_str())
+                                        .map(|x| !x.trim().is_empty())
+                                        .unwrap_or(false);
+                                    if !has_id {
+                                        a["id"] = json!(crate::ledger::new_source_id());
+                                    }
+                                }
+                            }
                         }
                     }
                     let r = &rec_norm;
@@ -508,7 +522,26 @@ pub fn dispatch(
                     let _guard = st.lock_writes();
                     let _export_guard = st.lock_exports();
                     match st.rename_tenant(p, old_clean.trim(), new_clean.trim()) {
-                        Ok(name) => ApiResult::data(json!(name)),
+                        Ok(name) => {
+                            // 台账跟随改名：逐月把新名字的记录同步一遍。
+                            for m in st.tenant_record_months(p) {
+                                if let Ok(recs) = st.load_tenant_record(p, &m) {
+                                    if let Some(rec) = recs.get(&name) {
+                                        if let Err(e) = crate::ledger::sync_tenant_saved(
+                                            st, p, &m, &name, rec,
+                                        ) {
+                                            log(
+                                                st,
+                                                &format!(
+                                                    "同步隐患台账失败（{p}/{m}/{name}）：{e}"
+                                                ),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            ApiResult::data(json!(name))
+                        }
                         Err(e) => ApiResult::err(e),
                     }
                 }
@@ -645,6 +678,43 @@ pub fn dispatch(
                         if status != "异常" {
                             problems.clear();
                         }
+                        // 问题项的稳定 id：按文本对齐复用旧 id，新问题补新 id。
+                        // 台账用「来源ID」引用它们，问题文本改了也能对上同一行。
+                        let mut problem_ids: Vec<String> = Vec::new();
+                        {
+                            let prev_problems = existing
+                                .get(name)
+                                .and_then(|r| r.get("问题项"))
+                                .and_then(|v| v.as_array())
+                                .cloned()
+                                .unwrap_or_default();
+                            let prev_ids = existing
+                                .get(name)
+                                .and_then(|r| r.get("问题项ID"))
+                                .and_then(|v| v.as_array())
+                                .cloned()
+                                .unwrap_or_default();
+                            let mut used = vec![false; prev_problems.len()];
+                            for p in &problems {
+                                let mut reuse: Option<String> = None;
+                                for (i, old) in prev_problems.iter().enumerate() {
+                                    if used[i] {
+                                        continue;
+                                    }
+                                    if old.as_str().map(|s| s.trim()) == Some(p.as_str()) {
+                                        used[i] = true;
+                                        reuse = prev_ids
+                                            .get(i)
+                                            .and_then(|v| v.as_str())
+                                            .filter(|s| !s.trim().is_empty())
+                                            .map(|s| s.to_string());
+                                        break;
+                                    }
+                                }
+                                problem_ids
+                                    .push(reuse.unwrap_or_else(crate::ledger::new_source_id));
+                            }
+                        }
                         // 检查日期可逐户填写，也可留空；没带日期时沿用批量日期。
                         let rec_date_raw = rec
                             .get("日期")
@@ -708,6 +778,7 @@ pub fn dispatch(
                                 "日期": rec_date,
                                 "状态": status,
                                 "问题项": problems,
+                                "问题项ID": problem_ids,
                                 "整改建议": advice,
                                 "整改建议来源": advice_source,
                                 "照片": photos,
@@ -728,14 +799,13 @@ pub fn dispatch(
                     }
                     match st.save_tenant_record(p, m, &all) {
                         Ok(_) => {
-                            // 只同步“异常”的户：正常/未检查不产生台账，也不把历史条目标成源已删除。
+                            // 每一户保存后都同步台账：状态变正常/未检查时问题项已清空，
+                            // 台账里对应的来源条目会标「源已删除」，而不是继续显示旧问题。
                             for (name, rec) in &sync_items {
-                                if rec.get("状态").and_then(|v| v.as_str()) == Some("异常") {
-                                    if let Err(e) =
-                                        crate::ledger::sync_tenant_saved(st, p, m, name, rec)
-                                    {
-                                        log(st, &format!("同步隐患台账失败（{p}/{m}/{name}）：{e}"));
-                                    }
+                                if let Err(e) =
+                                    crate::ledger::sync_tenant_saved(st, p, m, name, rec)
+                                {
+                                    log(st, &format!("同步隐患台账失败（{p}/{m}/{name}）：{e}"));
                                 }
                             }
                             let mut out = serde_json::Map::new();
@@ -1052,15 +1122,10 @@ pub fn dispatch(
                 .and_then(|b| b.get("project"))
                 .and_then(|v| v.as_str());
             let rec = body_json.as_ref().and_then(|b| b.get("record"));
-            let push_source = body_json
-                .as_ref()
-                .and_then(|b| b.get("push_source"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
             match (p, rec) {
                 (Some(p), Some(rec)) if rec.is_object() => {
                     let _guard = st.lock_writes();
-                    match crate::ledger::save_entry(st, p, rec, push_source) {
+                    match crate::ledger::save_entry(st, p, rec) {
                         Ok(v) => ApiResult::data(v),
                         Err(e) => ApiResult::err(e),
                     }
@@ -1085,15 +1150,11 @@ pub fn dispatch(
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
-            let sync_source = body_json
-                .as_ref()
-                .and_then(|b| b.get("sync_source"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
             match p {
                 Some(p) if !ids.is_empty() => {
                     let _guard = st.lock_writes();
-                    match crate::ledger::delete_entries(st, p, &ids, sync_source) {
+                    // 台账删除只软删台账；旧前端可能仍传 sync_source，这里忽略。
+                    match crate::ledger::delete_entries(st, p, &ids) {
                         Ok(n) => ApiResult::data(json!({"删除": n})),
                         Err(e) => ApiResult::err(e),
                     }
@@ -1164,18 +1225,14 @@ pub fn dispatch(
                 .and_then(|v| v.as_array())
                 .cloned()
                 .unwrap_or_default();
-            let push_source = body_json
-                .as_ref()
-                .and_then(|b| b.get("push_source"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
             match p {
                 Some(p) if !rows.is_empty() => {
                     if rows.len() > 20_000 {
                         return fail("一次最多导入 20000 条");
                     }
                     let _guard = st.lock_writes();
-                    match crate::ledger::import_rows(st, p, &rows, push_source) {
+                    // Excel 导入只落台账；旧前端的 push_source 参数忽略。
+                    match crate::ledger::import_rows(st, p, &rows) {
                         Ok(v) => ApiResult::data(v),
                         Err(e) => ApiResult::err(e),
                     }

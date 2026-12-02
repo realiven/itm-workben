@@ -532,7 +532,7 @@ const ADVICE_RULES: &[AdviceRule] = &[
     AdviceRule { pattern: r#"线缆杂乱|线路杂乱|私拉乱接|未穿管"#, advice: "整理电气线路，拆除私拉乱接，规范穿管敷设。", group: "electrical", priority: 3 },
     AdviceRule { pattern: r#"缺少水带|水带.*(丢失|缺失|损坏)|水带连接头"#, advice: "补齐消防水带及连接头，规范盘放并定期检查接口。", group: "hydrant-hose", priority: 3 },
     AdviceRule { pattern: r#"水枪头|缺少水枪|卷盘水枪"#, advice: "补齐消火栓水枪头，检查接口和箱内附件完好。", group: "hydrant-nozzle", priority: 3 },
-    AdviceRule { pattern: r#"消火栓.*(堵塞|遮挡|柜门|箱门|内.*灭火器|堆放)"#, advice: "清理消火栓箱门及箱内违规存放物品，确保箱门可正常开启、器材可取用。", group: "hydrant-obstruction", priority: 3 },
+    AdviceRule { pattern: r#"消火栓.*(堵塞|遮挡|柜门|箱门|堆放|存放|违规存放)"#, advice: "清理消火栓箱门及箱内违规存放物品，确保箱门可正常开启、器材可取用。", group: "hydrant-obstruction", priority: 3 },
     AdviceRule { pattern: r#"消火栓.*(无水|压力不足)"#, advice: "检查管网阀门、水泵和供水，恢复正常压力并试水验证。", group: "hydrant-water", priority: 3 },
     AdviceRule { pattern: r#"灭火器.*(过期|失压|压力不足|失效|收走|未配置)"#, advice: "立即更换、充装或补配灭火器，确保压力指针在绿区，并建立月度检查记录。", group: "extinguisher", priority: 3 },
     AdviceRule { pattern: r#"已通知|负责人.*更换"#, advice: "跟踪灭火器更换或充装结果，完成后留存照片和检查记录。", group: "followup", priority: 3 },
@@ -1396,6 +1396,24 @@ fn tenant_header_xml(label: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extinguisher_expiry_does_not_add_hydrant_storage_advice() {
+        // “消火栓内 2 具灭火器过期”说的是灭火器过期，不是箱内违规存放。
+        // 旧规则里的 消火栓.*内.*灭火器 会误命中，导致多出一条“清理箱门”的建议。
+        let lib = builtin_problem_library();
+        let advice = recommend_advice(&["1F东北角消火栓内2具灭火器过期".to_string()], &lib);
+        assert!(advice.contains("灭火器"), "{advice}");
+        assert!(!advice.contains("违规存放"), "不应串到箱内违规存放：{advice}");
+        assert!(!advice.contains("。；"), "建议里不应出现「。；」：{advice}");
+    }
+
+    #[test]
+    fn hydrant_storage_advice_still_fires_for_real_storage() {
+        let lib = builtin_problem_library();
+        let advice = recommend_advice(&["1F消火栓内堆放灭火器".to_string()], &lib);
+        assert!(advice.contains("违规存放"), "{advice}");
+    }
 
     #[test]
     fn template_fields_merge_with_defaults() {

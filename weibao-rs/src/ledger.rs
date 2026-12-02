@@ -1,19 +1,21 @@
-//! 隐患台账：数据、去重合并、与楼栋实测/承租单位的双向同步、历史回填。
+//! 隐患台账：数据、去重合并、源记录到台账的单向同步、历史回填。
 //!
 //! 设计要点：
 //! - 台账按项目独立存放：data/ledger/<项目>.json
 //! - 7 列与用户提供的 Excel 表头一致；来源、系统、照片等放在隐藏字段里，
 //!   不污染导出列。
-//! - 来源同步用「来源键」定位一条源隐患；源记录保存后自动补台账，
-//!   台账里手工新增/编辑时再回写源记录。两边都靠楼栋名区分归属：
-//!   楼栋名在项目楼栋清单里 → 楼栋实测；在承租单位清单里 → 承租单位；
-//!   两边都不在 → 只存台账，不同步。
-//! - 删除台账条目默认只做软删除（已删除=true），源记录是否一起删由调用方决定。
+//! - **严格单向**：楼栋实测 / 承租单位记录是「当时检查的事实快照」，台账只能
+//!   读取、不能回写或删除它们。源记录保存/删除后自动同步到台账；台账里对
+//!   来源条目只允许改「销号日期 / 维修人员 / 备注」三个整改闭环字段。
+//! - 源 → 台账用「来源ID」（源异常项/问题项的稳定 id）定位；早期数据没有 id
+//!   时退回「来源键」或原始描述匹配。
+//! - 楼层不作为独立事实：一律从「问题描述」开头派生（extract_floor），
+//!   台账列只用于显示、筛选和导出。
+//! - 删除台账条目只做软删除（已删除=true），永远不碰源记录。
 
 use crate::store::AppState;
-use crate::tenant_docgen;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -187,6 +189,11 @@ pub fn new_id() -> String {
         .as_millis();
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
     format!("lg_{ms:x}_{n:x}")
+}
+
+/// 源条目（实测异常项 / 承租单位问题项）的稳定 id，台账用「来源ID」引用它。
+pub fn new_source_id() -> String {
+    format!("an_{}", &new_id()[3..])
 }
 
 fn clean_text(s: &str, max: usize) -> String {
@@ -534,8 +541,8 @@ fn floor_compatible(a: &str, b: &str) -> bool {
     !fa.is_disjoint(&fb)
 }
 
-fn extract_floor(text: &str) -> String {
-    let re = regex::Regex::new(r"^\s*(B\d+|\d+\s*F|第?\d+层|第?[一二三四五六七八九十两]+层|楼顶|顶楼|各层|全楼|设备层|地下室)")
+pub(crate) fn extract_floor(text: &str) -> String {
+    let re = regex::Regex::new(r"^\s*(B\d+|\d+\s*F|\d+\s*[-~—–至]\s*\d+\s*层|第?\d+层|第?[一二三四五六七八九十两]+层|楼顶|顶楼|各层|全楼|设备层|地下室)")
         .unwrap();
     let Some(cap) = re.captures(text) else {
         return String::new();
@@ -545,33 +552,20 @@ fn extract_floor(text: &str) -> String {
     n.trim_end_matches('层').to_string()
 }
 
-fn display_floor(s: &str) -> String {
+pub(crate) fn display_floor(s: &str) -> String {
     let t = s.trim();
     if t.is_empty() {
         return String::new();
+    }
+    // 已经是楼层写法（含“层”、楼顶/各层/全楼）就原样保留，
+    // 避免“5-9层”被 normalize_floor_words 拆成“5-9F”。
+    if t.ends_with('层') || matches!(t, "楼顶" | "顶楼" | "各层" | "全楼" | "设备层" | "地下室") {
+        return t.to_string();
     }
     if t.chars().all(|c| c.is_ascii_digit()) {
         return format!("{t}F");
     }
     normalize_floor_words(t)
-}
-
-fn strip_floor_prefix(s: &str) -> String {
-    let re = regex::Regex::new(
-        r"^\s*(?:B\d+|\d+\s*F|第?\d+层|第?[一二三四五六七八九十两]+层|楼顶|顶楼)\s*",
-    )
-    .unwrap();
-    re.replace(s, "").to_string()
-}
-
-/// 承租单位的问题项可能带“1F/一层”前缀，也可能不带；比较时两边都去掉前缀。
-fn tenant_problem_matches(a: &str, b: &str) -> bool {
-    let na = norm_text(a);
-    let nb = norm_text(b);
-    if na == nb {
-        return true;
-    }
-    norm_text(&strip_floor_prefix(a)) == norm_text(&strip_floor_prefix(b))
 }
 
 fn strip_meta_prefix(s: &str) -> Option<&'static str> {
@@ -598,7 +592,9 @@ pub fn normalize_entry(input: &Value, is_import: bool) -> Result<Value, String> 
     let mut e = json!({
         "发现日期": get("发现日期"),
         "楼宇名称": get("楼宇名称"),
-        "楼层": get("楼层"),
+        // 楼层只有一个事实来源 = 问题描述文本。客户端传来的楼层一律忽略，
+        // 避免台账楼层和描述里的楼层各写各的。
+        "楼层": extract_floor(get("问题描述").as_str()),
         "问题描述": get("问题描述"),
         "销号日期": get("销号日期"),
         "维修人员": get("维修人员"),
@@ -631,7 +627,7 @@ pub fn normalize_entry(input: &Value, is_import: bool) -> Result<Value, String> 
         e["维修人员"] = json!("");
     }
     for k in [
-        "id", "来源", "来源键", "来源月份", "来源系统", "来源记录", "原始数据",
+        "id", "来源", "来源ID", "来源键", "来源月份", "来源系统", "来源记录", "原始数据",
         "已删除", "源已删除", "手工修改", "创建时间", "更新时间", "删除时间",
     ] {
         if let Some(v) = input.get(k) {
@@ -664,6 +660,9 @@ fn merge_entry(mut existing: Value, incoming: &Value) -> Value {
         if let Some(v) = incoming.get("楼层").filter(|v| !v.as_str().unwrap_or("").is_empty()) {
             existing["楼层"] = v.clone();
         }
+    } else if let Some(v) = incoming.get("楼层").filter(|v| !v.as_str().unwrap_or("").is_empty()) {
+        // 楼层是描述派生值，描述变了就跟着变，不再保留旧值。
+        existing["楼层"] = v.clone();
     }
     if existing["销号日期"].as_str().unwrap_or("").is_empty() {
         if let Some(v) = incoming.get("销号日期").filter(|v| !v.as_str().unwrap_or("").is_empty()) {
@@ -690,7 +689,7 @@ fn merge_entry(mut existing: Value, incoming: &Value) -> Value {
     let inc_src = incoming["来源"].as_str().unwrap_or("");
     let has_key = !existing["来源键"].as_str().unwrap_or("").is_empty();
     if !has_key && !incoming["来源键"].as_str().unwrap_or("").is_empty() {
-        for k in ["来源", "来源键", "来源月份", "来源系统", "来源记录"] {
+        for k in ["来源", "来源ID", "来源键", "来源月份", "来源系统", "来源记录"] {
             if let Some(v) = incoming.get(k) {
                 existing[k] = v.clone();
             }
@@ -804,119 +803,197 @@ fn find_duplicate(entries: &[Value], incoming: &Value) -> Option<usize> {
     best.map(|(i, _)| i)
 }
 
-fn source_key_base(
-    kind: &str,
-    month: &str,
-    building: &str,
-    system: &str,
-    date: &str,
-    desc: &str,
-) -> String {
-    let mut h: u64 = 0xcbf29ce484222325;
-    let text = format!(
-        "{}|{}|{}|{}|{}",
-        norm_text(desc),
-        date,
-        norm_building(building),
+/// 台账里引用源条目的稳定 id。源里一条描述拆成多条台账时，第 2 条起加 #n。
+fn source_ref(id: &str, part_index: usize) -> String {
+    if part_index == 0 {
+        id.to_string()
+    } else {
+        format!("{id}#{}", part_index + 1)
+    }
+}
+
+/// 来源键只用来做旧数据兜底和前端展示，真正的定位靠「来源ID」。
+fn source_key(kind: &str, building: &str, month: &str, system: &str, source_id: &str) -> String {
+    format!(
+        "{kind}|{}|{}|{}|{}",
+        AppState::safe(building),
         month,
-        system
-    );
+        AppState::safe(system),
+        source_id
+    )
+}
+
+/// 旧源记录没有 id 时，用内容生成一个确定性的 id，保证多次同步稳定。
+fn legacy_source_id(kind: &str, system: &str, date: &str, desc: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let text = format!("{kind}|{system}|{date}|{}", norm_text(desc));
     for b in text.as_bytes() {
         h ^= *b as u64;
         h = h.wrapping_mul(0x100000001b3);
     }
-    format!(
-        "{kind}|{}|{}|{}|{date}|{h:016x}",
-        AppState::safe(building),
-        month,
-        AppState::safe(system)
-    )
+    format!("legacy_{h:016x}")
 }
 
-fn next_key(entries: &[Value], base: &str) -> String {
-    let n = entries
-        .iter()
-        .filter(|e| {
-            e["来源键"]
-                .as_str()
-                .map(|k| k == base || k.starts_with(&format!("{base}#")))
-                .unwrap_or(false)
-        })
-        .count();
-    if n == 0 {
-        base.to_string()
-    } else {
-        format!("{base}#{}", n + 1)
+/// 一条待同步的源事实。台账只从它读取，永远不反向写回源记录。
+struct SourceItem {
+    source_id: String,
+    date: String,
+    building: String,
+    floor: String,
+    desc: String,
+    system: String,
+    original: String,
+}
+
+impl SourceItem {
+    fn to_entry(&self, source: &str, kind: &str, month: &str) -> Value {
+        let mut e = json!({
+            "发现日期": self.date,
+            "楼宇名称": self.building,
+            "楼层": self.floor,
+            "问题描述": self.desc,
+            "销号日期": "",
+            "维修人员": "",
+            "备注": "",
+            "来源": source,
+            "来源ID": self.source_id,
+            "来源月份": month,
+            "来源系统": self.system,
+            "原始数据": {"源描述": self.original, "源日期": self.date},
+        });
+        e["来源键"] = json!(source_key(
+            kind,
+            &self.building,
+            month,
+            &self.system,
+            &self.source_id
+        ));
+        e["来源记录"] = if kind == "fire" {
+            json!({"月份": month, "楼栋": self.building, "系统": self.system})
+        } else {
+            json!({"月份": month, "承租单位": self.building})
+        };
+        e
     }
 }
 
-/// 同步源记录时选键：如果台账里已有同一来源、同月、同楼、同描述的条目，
-/// 继续用它的 base 键，避免每次保存都把同一条隐患复制成 #2、#3……
-fn pick_source_key(
-    entries: &[Value],
-    base: &str,
+/// 把一次源记录保存后的全部事实同步进台账。
+/// - 先按「来源ID」原地更新，保留销号日期/维修人员/备注；
+/// - 旧数据没有 id 时按来源键、原始描述兜底并补绑；
+/// - 本次源里不存在的老条目标「源已删除」，行本身保留；
+/// - 台账里的手工 / Excel 条目不受影响。
+fn upsert_source_items(
+    ledger: &mut Value,
     source: &str,
+    kind: &str,
     month: &str,
-    building: &str,
-    desc: &str,
-) -> String {
-    let target = norm_text(desc);
-    let same = entries.iter().any(|e| {
-        !is_deleted(e)
-            && e["来源键"].as_str() == Some(base)
-            && e["来源"].as_str() == Some(source)
-            && e["来源月份"].as_str() == Some(month)
-            && e["楼宇名称"].as_str() == Some(building)
-            && norm_text(e["问题描述"].as_str().unwrap_or("")) == target
-    });
-    if same {
-        base.to_string()
-    } else {
-        next_key(entries, base)
-    }
-}
+    scope_building: &str,
+    items: &[SourceItem],
+    mark_deleted: bool,
+) -> usize {
+    let entries = entries_mut(ledger);
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut changed = 0usize;
 
-fn upsert_source_entry(entries: &mut Vec<Value>, mut incoming: Value, key: &str) -> (bool, String) {
-    if incoming.get("id").and_then(|v| v.as_str()).unwrap_or("").is_empty() {
-        incoming["id"] = json!(new_id());
-    }
-    // 先按来源键找
-    if let Some(i) = entries
-        .iter()
-        .position(|e| e["来源键"].as_str() == Some(key) && !is_deleted(e))
-    {
-        let old = entries[i].clone();
-        let mut merged = merge_entry(old, &incoming);
-        merged["来源"] = incoming["来源"].clone();
-        merged["来源键"] = json!(key);
-        for k in ["来源月份", "来源系统", "来源记录"] {
-            if let Some(v) = incoming.get(k) {
-                merged[k] = v.clone();
+    for item in items {
+        let mut incoming = item.to_entry(source, kind, month);
+        if incoming
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .is_empty()
+        {
+            incoming["id"] = json!(new_id());
+        }
+        incoming["源已删除"] = json!(false);
+        let key = incoming["来源键"].as_str().unwrap_or("").to_string();
+        seen.insert(item.source_id.clone());
+
+        // 1) 稳定 id 命中：源里改了描述，也更新同一行。
+        let by_id = entries.iter().position(|e| {
+            !is_deleted(e)
+                && e["来源"].as_str() == Some(source)
+                && e["来源ID"].as_str() == Some(item.source_id.as_str())
+        });
+        // 2) 旧台账没有 来源ID：按来源键兜底。
+        let by_key = entries.iter().position(|e| {
+            !is_deleted(e)
+                && e["来源"].as_str() == Some(source)
+                && e["来源键"].as_str() == Some(key.as_str())
+        });
+        // 3) 更老的数据：按同月同楼（同系统）的原始描述兜底。
+        let by_desc = entries.iter().position(|e| {
+            if is_deleted(e) || e["来源"].as_str() != Some(source) {
+                return false;
+            }
+            if e["来源ID"].as_str().map(|s| !s.is_empty()).unwrap_or(false) {
+                return false;
+            }
+            if e["来源月份"].as_str() != Some(month)
+                || e["楼宇名称"].as_str() != Some(item.building.as_str())
+            {
+                return false;
+            }
+            if kind == "fire" && e["来源系统"].as_str() != Some(item.system.as_str()) {
+                return false;
+            }
+            e["原始数据"]["源描述"].as_str() == Some(item.original.as_str())
+                || e["问题描述"].as_str() == Some(item.desc.as_str())
+        });
+
+        let found = by_id.or(by_key).or(by_desc);
+        match found {
+            Some(i) => {
+                let mut e = entries[i].clone();
+                // 源掌握的事实字段：每次同步都以源为准。
+                for k in ["发现日期", "楼宇名称", "楼层", "问题描述"] {
+                    e[k] = incoming[k].clone();
+                }
+                for k in [
+                    "来源",
+                    "来源ID",
+                    "来源键",
+                    "来源月份",
+                    "来源系统",
+                    "来源记录",
+                    "原始数据",
+                ] {
+                    e[k] = incoming[k].clone();
+                }
+                e["源已删除"] = json!(false);
+                e["更新时间"] = json!(now_stamp());
+                entries[i] = e;
+            }
+            None => {
+                entries.push(incoming);
+                changed += 1;
             }
         }
-        merged["源已删除"] = json!(false);
-        entries[i] = merged;
-        return (false, key.to_string());
     }
-    // 再按同一次检查的去重规则找 Excel 导入/手工条目
-    if let Some(i) = find_duplicate(entries, &incoming) {
-        let old = entries[i].clone();
-        let mut merged = merge_entry(old, &incoming);
-        merged["来源"] = incoming["来源"].clone();
-        merged["来源键"] = json!(key);
-        for k in ["来源月份", "来源系统", "来源记录"] {
-            if let Some(v) = incoming.get(k) {
-                merged[k] = v.clone();
+
+    if mark_deleted {
+        for e in entries.iter_mut() {
+            if is_deleted(e) || e["来源"].as_str() != Some(source) {
+                continue;
+            }
+            if e["来源月份"].as_str() != Some(month)
+                || e["楼宇名称"].as_str() != Some(scope_building)
+            {
+                continue;
+            }
+            // 来源ID 为空 = 老数据且这次没匹配上，也视为源里已不存在。
+            let gone = e["来源ID"]
+                .as_str()
+                .map(|s| s.is_empty() || !seen.contains(s))
+                .unwrap_or(true);
+            if gone && e["源已删除"].as_bool() != Some(true) {
+                e["源已删除"] = json!(true);
+                e["更新时间"] = json!(now_stamp());
+                changed += 1;
             }
         }
-        merged["源已删除"] = json!(false);
-        entries[i] = merged;
-        return (false, key.to_string());
     }
-    incoming["来源键"] = json!(key);
-    incoming["源已删除"] = json!(false);
-    entries.push(incoming);
-    (true, key.to_string())
+    changed
 }
 
 /// 源描述可能一条里写了多个问题（用；。换行分隔），拆成单条。
@@ -975,24 +1052,22 @@ pub fn sync_fire_saved(
     Ok(n)
 }
 
-fn sync_fire_into(
-    ledger: &mut Value,
-    month: &str,
-    building: &str,
-    record: &Value,
-    mark_deleted: bool,
-) -> usize {
+/// 把一条楼栋记录展开成待同步的源事实。异常自带的 id 是稳定引用；
+/// 老数据没有 id 时用内容生成确定性 id，保证多次同步不漂移。
+fn fire_source_items(record: &Value, building: &str) -> Vec<SourceItem> {
     let rec_date = fire_record_date(record);
-    let entries = entries_mut(ledger);
-    let mut keys: HashSet<String> = HashSet::new();
-    let mut changed = 0;
-    let mut systems = record
+    let mut items = Vec::new();
+    let systems = record
         .get("系统")
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
-    for sys in systems.iter_mut() {
-        let sys_name = sys.get("名称").and_then(|v| v.as_str()).unwrap_or(OTHER_SYSTEM).to_string();
+    for sys in systems {
+        let sys_name = sys
+            .get("名称")
+            .and_then(|v| v.as_str())
+            .unwrap_or(OTHER_SYSTEM)
+            .to_string();
         let anomalies = sys
             .get("异常")
             .and_then(|v| v.as_array())
@@ -1015,59 +1090,52 @@ fn sync_fire_into(
                 .filter(|s| valid_date(s))
                 .unwrap_or(&rec_date)
                 .to_string();
-            let floor = a
-                .get("楼层")
+            let id = a
+                .get("id")
                 .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_string())
+                .map(|s| s.trim())
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| extract_floor(&desc));
-            for part in split_source_issue(&desc) {
-                let base = source_key_base("fire", month, building, &sys_name, &date, &part);
-                let key = pick_source_key(entries, &base, "楼栋实测", month, building, &part);
-                keys.insert(key.clone());
-                let incoming = json!({
-                    "发现日期": date,
-                    "楼宇名称": building,
-                    "楼层": floor,
-                    "问题描述": part,
-                    "销号日期": "",
-                    "维修人员": "",
-                    "备注": "",
-                    "来源": "楼栋实测",
-                    "来源月份": month,
-                    "来源系统": sys_name,
-                    "来源记录": {"月份": month, "楼栋": building, "系统": sys_name},
-                    "原始数据": {"源描述": desc, "源日期": date},
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| legacy_source_id("fire", &sys_name, &date, &desc));
+            let anomaly_floor = a.get("楼层").and_then(|v| v.as_str()).unwrap_or("");
+            for (i, part) in split_source_issue(&desc).into_iter().enumerate() {
+                // 楼层从这一句自己的开头取；没有就退回源异常上的楼层字段。
+                let mut floor = extract_floor(&part);
+                if floor.is_empty() {
+                    floor = display_floor(anomaly_floor);
+                }
+                items.push(SourceItem {
+                    source_id: source_ref(&id, i),
+                    date: date.clone(),
+                    building: building.to_string(),
+                    floor,
+                    desc: part,
+                    system: sys_name.clone(),
+                    original: desc.clone(),
                 });
-                let (added, _) = upsert_source_entry(entries, incoming, &key);
-                if added {
-                    changed += 1;
-                }
             }
         }
     }
-    if mark_deleted {
-        for e in entries.iter_mut() {
-            if is_deleted(e) {
-                continue;
-            }
-            if e["来源"].as_str() != Some("楼栋实测") {
-                continue;
-            }
-            if e["来源月份"].as_str() != Some(month) || e["楼宇名称"].as_str() != Some(building) {
-                continue;
-            }
-            let key = e["来源键"].as_str().unwrap_or("");
-            if !key.is_empty() && !keys.contains(key) {
-                if e["源已删除"].as_bool() != Some(true) {
-                    e["源已删除"] = json!(true);
-                    e["更新时间"] = json!(now_stamp());
-                    changed += 1;
-                }
-            }
-        }
-    }
-    changed
+    items
+}
+
+fn sync_fire_into(
+    ledger: &mut Value,
+    month: &str,
+    building: &str,
+    record: &Value,
+    mark_deleted: bool,
+) -> usize {
+    let items = fire_source_items(record, building);
+    upsert_source_items(
+        ledger,
+        "楼栋实测",
+        "fire",
+        month,
+        building,
+        &items,
+        mark_deleted,
+    )
 }
 
 pub fn sync_tenant_saved(
@@ -1083,13 +1151,9 @@ pub fn sync_tenant_saved(
     Ok(n)
 }
 
-fn sync_tenant_into(
-    ledger: &mut Value,
-    month: &str,
-    tenant: &str,
-    record: &Value,
-    mark_deleted: bool,
-) -> usize {
+/// 把一条承租单位记录展开成待同步的源事实。问题项是字符串数组，
+/// 稳定 id 存在与它等长的「问题项ID」数组里（保存时由后端维护）。
+fn tenant_source_items(record: &Value, tenant: &str) -> Vec<SourceItem> {
     let date = record
         .get("日期")
         .and_then(|v| v.as_str())
@@ -1101,10 +1165,13 @@ fn sync_tenant_into(
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
-    let entries = entries_mut(ledger);
-    let mut keys: HashSet<String> = HashSet::new();
-    let mut changed = 0;
-    for p in problems {
+    let ids = record
+        .get("问题项ID")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut items = Vec::new();
+    for (idx, p) in problems.iter().enumerate() {
         let Some(text) = p.as_str() else { continue };
         let text = text.trim();
         if text.is_empty() {
@@ -1114,51 +1181,50 @@ fn sync_tenant_into(
         if strip_meta_prefix(text).is_some() {
             continue;
         }
-        let floor = extract_floor(text);
-        for part in split_source_issue(text) {
-            let base = source_key_base("tenant", month, tenant, "", &date, &part);
-            let key = pick_source_key(entries, &base, "承租单位", month, tenant, &part);
-            keys.insert(key.clone());
-            let incoming = json!({
-                "发现日期": date,
-                "楼宇名称": tenant,
-                "楼层": floor,
-                "问题描述": part,
-                "销号日期": "",
-                "维修人员": "",
-                "备注": "",
-                "来源": "承租单位",
-                "来源月份": month,
-                "来源系统": "",
-                "来源记录": {"月份": month, "承租单位": tenant},
-                "原始数据": {"源描述": text, "源日期": date},
+        let id = ids
+            .get(idx)
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| legacy_source_id("tenant", "", &date, text));
+        let whole_floor = extract_floor(text);
+        for (i, part) in split_source_issue(text).into_iter().enumerate() {
+            let mut floor = extract_floor(&part);
+            if floor.is_empty() {
+                floor = whole_floor.clone();
+            }
+            items.push(SourceItem {
+                source_id: source_ref(&id, i),
+                date: date.clone(),
+                building: tenant.to_string(),
+                floor,
+                desc: part,
+                system: String::new(),
+                original: text.to_string(),
             });
-            let (added, _) = upsert_source_entry(entries, incoming, &key);
-            if added {
-                changed += 1;
-            }
         }
     }
-    if mark_deleted {
-        for e in entries.iter_mut() {
-            if is_deleted(e) {
-                continue;
-            }
-            if e["来源"].as_str() != Some("承租单位") {
-                continue;
-            }
-            if e["来源月份"].as_str() != Some(month) || e["楼宇名称"].as_str() != Some(tenant) {
-                continue;
-            }
-            let key = e["来源键"].as_str().unwrap_or("");
-            if !key.is_empty() && !keys.contains(key) && e["源已删除"].as_bool() != Some(true) {
-                e["源已删除"] = json!(true);
-                e["更新时间"] = json!(now_stamp());
-                changed += 1;
-            }
-        }
-    }
-    changed
+    items
+}
+
+fn sync_tenant_into(
+    ledger: &mut Value,
+    month: &str,
+    tenant: &str,
+    record: &Value,
+    mark_deleted: bool,
+) -> usize {
+    let items = tenant_source_items(record, tenant);
+    upsert_source_items(
+        ledger,
+        "承租单位",
+        "tenant",
+        month,
+        tenant,
+        &items,
+        mark_deleted,
+    )
 }
 
 // ==================== 台账 → 源记录 ====================
@@ -1188,446 +1254,20 @@ fn project_tenant_units(st: &AppState, project: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn find_building<'a>(list: &'a [String], name: &str) -> Option<&'a String> {
-    let n = norm_building(name);
-    list.iter().find(|b| norm_building(b) == n)
-}
-
-fn ensure_fire_record(
-    st: &AppState,
-    project: &str,
-    month: &str,
-    building: &str,
-    date: &str,
-) -> Result<BTreeMap<String, Value>, String> {
-    let mut recs = st.load_record(project, month)?;
-    if !recs.contains_key(building) {
-        let proj = st.load_project(project).ok().unwrap_or_else(|| json!({}));
-        let systems: Vec<Value> = proj
-            .get("楼栋")
-            .and_then(|v| v.as_array())
-            .and_then(|arr| {
-                arr.iter()
-                    .find(|b| b.get("名称").and_then(|v| v.as_str()) == Some(building))
-                    .and_then(|b| b.get("系统").and_then(|v| v.as_array()))
-            })
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|s| s.get("名称").and_then(|v| v.as_str()))
-                    .map(|n| json!({"名称": n, "状态": "正常", "异常": []}))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut systems = systems;
-        if !systems.iter().any(|s| s["名称"].as_str() == Some(OTHER_SYSTEM)) {
-            systems.push(json!({"名称": OTHER_SYSTEM, "状态": "正常", "异常": []}));
-        }
-        recs.insert(
-            building.to_string(),
-            json!({"日期": date, "照片": [], "系统": systems}),
-        );
-    }
-    Ok(recs)
-}
-
-fn fire_upsert(
-    st: &AppState,
-    project: &str,
-    date: &str,
-    building: &str,
-    system_hint: &str,
-    desc: &str,
-    floor: &str,
-    old_desc: &str,
-) -> Result<(String, String), String> {
-    let month = month_of(date);
-    if !crate::docgen::valid_month(&month) {
-        return Err("发现日期对应的月份不正确".into());
-    }
-    let mut recs = ensure_fire_record(st, project, &month, building, date)?;
-    let rec = recs.get_mut(building).expect("记录已创建");
-    if rec.get("日期").and_then(|v| v.as_str()).unwrap_or("").is_empty() {
-        rec["日期"] = json!(date);
-    }
-    let mut systems = rec
-        .get("系统")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    let want = if system_hint.trim().is_empty() {
-        OTHER_SYSTEM.to_string()
-    } else {
-        system_hint.trim().to_string()
-    };
-    // 先在所有系统里找旧条目（编辑时描述可能已变）
-    let mut found: Option<(usize, usize)> = None;
-    if !old_desc.trim().is_empty() {
-        let old_norm = norm_text(old_desc);
-        for (si, s) in systems.iter().enumerate() {
-            if let Some(arr) = s.get("异常").and_then(|v| v.as_array()) {
-                for (ai, a) in arr.iter().enumerate() {
-                    let t = a.get("描述").and_then(|v| v.as_str()).unwrap_or("");
-                    if norm_text(t) == old_norm {
-                        found = Some((si, ai));
-                        break;
-                    }
-                }
-            }
-            if found.is_some() {
-                break;
-            }
-        }
-    }
-    if found.is_none() {
-        let new_norm = norm_text(desc);
-        for (si, s) in systems.iter().enumerate() {
-            if let Some(arr) = s.get("异常").and_then(|v| v.as_array()) {
-                for (ai, a) in arr.iter().enumerate() {
-                    let t = a.get("描述").and_then(|v| v.as_str()).unwrap_or("");
-                    if norm_text(t) == new_norm {
-                        found = Some((si, ai));
-                        break;
-                    }
-                }
-            }
-            if found.is_some() {
-                break;
-            }
-        }
-    }
-    let mut anomaly = json!({"描述": desc});
-    if !floor.trim().is_empty() {
-        anomaly["楼层"] = json!(floor.trim());
-    }
-    anomaly["日期"] = json!(date);
-    match found {
-        Some((si, ai)) => {
-            let old_system = systems[si]["名称"].as_str().unwrap_or("").to_string();
-            if old_system == want {
-                systems[si]["异常"][ai] = anomaly;
-                systems[si]["状态"] = json!("部分异常");
-            } else {
-                if let Some(arr) = systems[si].get_mut("异常").and_then(|v| v.as_array_mut()) {
-                    arr.remove(ai);
-                }
-                systems[si]["状态"] = json!(if systems[si]["异常"].as_array().map(|a| a.is_empty()).unwrap_or(true) {"正常"} else {"部分异常"});
-                push_anomaly(&mut systems, &want, anomaly);
-            }
-        }
-        None => push_anomaly(&mut systems, &want, anomaly),
-    }
-    rec["系统"] = json!(systems);
-    st.save_record(project, &month, &recs)
-        .map_err(|e| format!("写回楼栋实测失败：{e}"))?;
-    // 来源键按「同一描述在记录里出现的第几条」编号，不依赖台账里已有的旧键，
-    // 避免每次保存键值往后漂移、把同一条隐患越复制越多。
-    let target = norm_text(desc);
-    let count = recs
-        .get(building)
-        .and_then(|r| r.get("系统").and_then(|v| v.as_array()))
-        .map(|systems| {
-            systems
-                .iter()
-                .flat_map(|s| s.get("异常").and_then(|v| v.as_array()).into_iter().flatten())
-                .filter(|a| norm_text(a.get("描述").and_then(|v| v.as_str()).unwrap_or("")) == target)
-                .count()
-        })
-        .unwrap_or(1)
-        .max(1);
-    let base = source_key_base("fire", &month, building, &want, date, desc);
-    let key = if count <= 1 {
-        base
-    } else {
-        format!("{base}#{count}")
-    };
-    Ok((want, key))
-}
-
-fn push_anomaly(systems: &mut Vec<Value>, system: &str, anomaly: Value) {
-    if let Some(s) = systems.iter_mut().find(|s| s["名称"].as_str() == Some(system)) {
-        if let Some(arr) = s.get_mut("异常").and_then(|v| v.as_array_mut()) {
-            arr.push(anomaly);
-        } else {
-            s["异常"] = json!([anomaly]);
-        }
-        s["状态"] = json!("部分异常");
-        return;
-    }
-    systems.push(json!({"名称": system, "状态": "部分异常", "异常": [anomaly]}));
-}
-
-fn fire_remove(
-    st: &AppState,
-    project: &str,
-    month: &str,
-    building: &str,
-    system: &str,
-    desc: &str,
-) -> Result<(), String> {
-    let mut recs = st.load_record(project, month)?;
-    let Some(rec) = recs.get_mut(building) else {
-        return Ok(());
-    };
-    let Some(systems) = rec.get_mut("系统").and_then(|v| v.as_array_mut()) else {
-        return Ok(());
-    };
-    let target = norm_text(desc);
-    let mut changed = false;
-    for s in systems.iter_mut() {
-        if !system.is_empty() && s["名称"].as_str() != Some(system) {
-            continue;
-        }
-        if let Some(arr) = s.get_mut("异常").and_then(|v| v.as_array_mut()) {
-            let before = arr.len();
-            arr.retain(|a| norm_text(a.get("描述").and_then(|v| v.as_str()).unwrap_or("")) != target);
-            if arr.len() != before {
-                changed = true;
-                s["状态"] = json!(if arr.is_empty() { "正常" } else { "部分异常" });
-            }
-        }
-    }
-    if changed {
-        st.save_record(project, month, &recs)
-            .map_err(|e| format!("写回楼栋实测失败：{e}"))?;
-    }
-    Ok(())
-}
-
-fn tenant_upsert(
-    st: &AppState,
-    project: &str,
-    date: &str,
-    tenant: &str,
-    desc: &str,
-    floor: &str,
-    old_desc: &str,
-) -> Result<(String, String), String> {
-    let month = month_of(date);
-    if !crate::docgen::valid_month(&month) {
-        return Err("发现日期对应的月份不正确".into());
-    }
-    let mut recs = st.load_tenant_record(project, &month)?;
-    let rec = recs
-        .entry(tenant.to_string())
-        .or_insert_with(|| json!({"日期": date, "状态": "异常", "问题项": [], "整改建议": "", "整改建议来源": "auto", "照片": []}));
-    if rec.get("日期").and_then(|v| v.as_str()).unwrap_or("").is_empty() {
-        rec["日期"] = json!(date);
-    }
-    let mut problems: Vec<String> = rec
-        .get("问题项")
-        .and_then(|v| v.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
-                .filter(|s| !s.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
-    let prefix = display_floor(floor);
-    let mut text = desc.trim().to_string();
-    if !prefix.is_empty() {
-        let pn = norm_text(&prefix);
-        if !norm_text(&text).starts_with(&pn) {
-            text = format!("{prefix}{text}");
-        }
-    }
-    let text_for_key = text.clone();
-    let mut replaced = false;
-    for p in problems.iter_mut() {
-        if (!old_desc.trim().is_empty() && tenant_problem_matches(p, old_desc))
-            || tenant_problem_matches(p, &text)
-        {
-            *p = text.clone();
-            replaced = true;
-            break;
-        }
-    }
-    if !replaced {
-        problems.push(text);
-    }
-    {
-        let mut seen = HashSet::new();
-        problems.retain(|p| seen.insert(norm_text(p)));
-    }
-    rec["状态"] = json!("异常");
-    rec["问题项"] = json!(problems);
-    // 自动补整改建议（只在原来没有或来源为 auto 时）
-    let advice_src = rec.get("整改建议来源").and_then(|v| v.as_str()).unwrap_or("auto");
-    let advice_empty = rec.get("整改建议").and_then(|v| v.as_str()).unwrap_or("").trim().is_empty();
-    if advice_empty || advice_src == "auto" {
-        let library = tenant_docgen::load_problem_library(st);
-        let advice = tenant_docgen::recommend_advice(&problems, &library);
-        if !advice.is_empty() {
-            rec["整改建议"] = json!(advice);
-            rec["整改建议来源"] = json!("auto");
-        }
-    }
-    st.save_tenant_record(project, &month, &recs)
-        .map_err(|e| format!("写回承租单位检查失败：{e}"))?;
-    let target = norm_text(&text_for_key);
-    let count = recs
-        .get(tenant)
-        .and_then(|r| r.get("问题项").and_then(|v| v.as_array()))
-        .map(|arr| {
-            arr.iter()
-                .filter(|x| norm_text(x.as_str().unwrap_or("")) == target)
-                .count()
-        })
-        .unwrap_or(1)
-        .max(1);
-    let base = source_key_base("tenant", &month, tenant, "", date, &text_for_key);
-    let key = if count <= 1 {
-        base
-    } else {
-        format!("{base}#{count}")
-    };
-    Ok((String::new(), key))
-}
-
-fn tenant_remove(
-    st: &AppState,
-    project: &str,
-    month: &str,
-    tenant: &str,
-    desc: &str,
-) -> Result<(), String> {
-    let mut recs = st.load_tenant_record(project, &month)?;
-    let Some(rec) = recs.get_mut(tenant) else {
-        return Ok(());
-    };
-    let target = norm_text(desc);
-    if let Some(arr) = rec.get_mut("问题项").and_then(|v| v.as_array_mut()) {
-        arr.retain(|x| norm_text(x.as_str().unwrap_or("")) != target);
-        if arr.is_empty() {
-            rec["状态"] = json!("正常");
-            rec["整改建议"] = json!("");
-        }
-    }
-    st.save_tenant_record(project, &month, &recs)
-        .map_err(|e| format!("写回承租单位检查失败：{e}"))?;
-    Ok(())
-}
-
-fn write_ledger_source(
-    st: &AppState,
-    project: &str,
-    old: Option<&Value>,
-    new: &mut Value,
-    allow_create: bool,
-) -> Result<(), String> {
-    let building = new["楼宇名称"].as_str().unwrap_or("").to_string();
-    let date = new["发现日期"].as_str().unwrap_or("").to_string();
-    let desc = new["问题描述"].as_str().unwrap_or("").to_string();
-    let floor = new["楼层"].as_str().unwrap_or("").to_string();
-    let buildings = project_buildings(st, project);
-    let tenants = project_tenant_units(st, project);
-    let target_fire = find_building(&buildings, &building).cloned();
-    let target_tenant = find_building(&tenants, &building).cloned();
-
-    let old_src = old
-        .and_then(|e| e.get("来源"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let old_key = old
-        .and_then(|e| e.get("来源键"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let old_month = old
-        .and_then(|e| e.get("来源月份"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let old_building = old
-        .and_then(|e| e.get("楼宇名称"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let old_desc = old
-        .and_then(|e| e.get("问题描述"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let old_system = old
-        .and_then(|e| e.get("来源系统"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-
-    // 旧来源先移除（换了楼栋/类型，或描述变了）
-    let same_fire = old_src == "楼栋实测"
-        && target_fire.as_deref() == Some(old_building.as_str())
-        && old_month == month_of(&date);
-    let same_tenant = old_src == "承租单位"
-        && target_tenant.as_deref() == Some(old_building.as_str())
-        && old_month == month_of(&date);
-    if old_src == "楼栋实测" && (!same_fire || norm_text(&old_desc) != norm_text(&desc)) {
-        fire_remove(st, project, &old_month, &old_building, &old_system, &old_desc)?;
-    }
-    if old_src == "承租单位" && (!same_tenant || norm_text(&old_desc) != norm_text(&desc)) {
-        tenant_remove(st, project, &old_month, &old_building, &old_desc)?;
-    }
-
-    // 新来源写入
-    let can_push = old_src == "楼栋实测" || old_src == "承租单位" || allow_create;
-    if can_push {
-        if let Some(b) = target_fire {
-            let system_hint = if old_src == "楼栋实测" { old_system.as_str() } else { "" };
-            let (system, key) = fire_upsert(st, project, &date, &b, system_hint, &desc, &floor, &old_desc)?;
-            new["来源"] = json!("楼栋实测");
-            new["来源键"] = json!(key);
-            new["来源月份"] = json!(month_of(&date));
-            new["来源系统"] = json!(system);
-            new["来源记录"] = json!({"月份": month_of(&date), "楼栋": b});
-            return Ok(());
-        }
-        if let Some(t) = target_tenant {
-            let (_, key) = tenant_upsert(st, project, &date, &t, &desc, &floor, &old_desc)?;
-            new["来源"] = json!("承租单位");
-            new["来源键"] = json!(key);
-            new["来源月份"] = json!(month_of(&date));
-            new["来源系统"] = json!("");
-            new["来源记录"] = json!({"月份": month_of(&date), "承租单位": t});
-            return Ok(());
-        }
-    }
-    // 不在两类来源里：如果是手工条目，保留“手工”；如果是旧来源但目标没了，清掉来源键
-    if target_fire.is_none() && target_tenant.is_none() {
-        if old_src == "楼栋实测" || old_src == "承租单位" {
-            new["来源"] = json!("手工");
-            new["来源键"] = json!("");
-            new["来源月份"] = json!("");
-            new["来源系统"] = json!("");
-        }
-    }
-    let _ = old_key;
-    Ok(())
-}
-
-fn remove_source_of_entry(st: &AppState, project: &str, entry: &Value) -> Result<(), String> {
-    let src = entry["来源"].as_str().unwrap_or("");
-    let month = entry["来源月份"].as_str().unwrap_or("");
-    let building = entry["楼宇名称"].as_str().unwrap_or("");
-    let desc = entry["问题描述"].as_str().unwrap_or("");
-    let system = entry["来源系统"].as_str().unwrap_or("");
-    if !crate::docgen::valid_month(month) {
-        return Ok(());
-    }
-    match src {
-        "楼栋实测" => fire_remove(st, project, month, building, system, desc),
-        "承租单位" => tenant_remove(st, project, month, building, desc),
-        _ => Ok(()),
-    }
-}
 
 // ==================== 对外操作 ====================
 
-pub fn save_entry(
-    st: &AppState,
-    project: &str,
-    input: &Value,
-    push_source: bool,
-) -> Result<Value, String> {
+/// 是否来自检查记录（这类条目的问题事实只读）。
+fn is_source_kind(src: &str) -> bool {
+    src == "楼栋实测" || src == "承租单位"
+}
+
+/// 保存一条台账条目。
+///
+/// 来源条目的「发现日期 / 楼宇名称 / 楼层 / 问题描述」由源记录决定，这里强制沿用
+/// 旧值，只允许修改「销号日期 / 维修人员 / 备注」——台账永远不会改写检查时的原始
+/// 记录。手工 / Excel 条目没有源记录，字段仍可自由编辑。
+pub fn save_entry(st: &AppState, project: &str, input: &Value) -> Result<Value, String> {
     if let Err(e) = st.load_project(project) {
         return Err(e);
     }
@@ -1640,17 +1280,47 @@ pub fn save_entry(
     };
     let mut entry = normalize_entry(input, false)?;
     if let Some(o) = &old {
-        // 保留创建时间和来源信息
+        // 保留创建时间
         if let Some(v) = o.get("创建时间") {
             entry["创建时间"] = v.clone();
         }
-        if entry["来源"].as_str().unwrap_or("").is_empty() {
+        let src = o["来源"].as_str().unwrap_or("");
+        if is_source_kind(src) {
+            // 来源事实字段 + 来源标记全部沿用旧值，客户端改什么都不生效。
+            for k in [
+                "发现日期",
+                "楼宇名称",
+                "楼层",
+                "问题描述",
+                "来源",
+                "来源ID",
+                "来源键",
+                "来源月份",
+                "来源系统",
+                "来源记录",
+                "原始数据",
+                "源已删除",
+            ] {
+                entry[k] = o.get(k).cloned().unwrap_or(json!(""));
+            }
+        } else if entry["来源"].as_str().unwrap_or("").is_empty() {
             entry["来源"] = o["来源"].clone();
         }
+    } else {
+        // 新建条目只能落成手工 / Excel 导入；不允许凭空伪造「来源条目」。
+        if is_source_kind(entry["来源"].as_str().unwrap_or("")) {
+            entry["来源"] = json!("手工");
+        }
+        for k in ["来源ID", "来源键", "来源月份", "来源系统", "来源记录", "原始数据"] {
+            entry[k] = json!("");
+        }
+        entry["源已删除"] = json!(false);
     }
-    let allow_create = old.is_none() && entry["来源"].as_str() != Some("Excel导入");
-    if push_source {
-        write_ledger_source(st, project, old.as_ref(), &mut entry, allow_create)?;
+    // 字段锁定后重新校验一次销号日期，避免用客户端传来的假日期绕过校验。
+    let date = entry["发现日期"].as_str().unwrap_or("");
+    let close = entry["销号日期"].as_str().unwrap_or("");
+    if !close.is_empty() && close < date {
+        return Err("销号日期不能早于发现日期".into());
     }
     let entries = entries_mut(&mut ledger);
     if let Some(i) = entries.iter().position(|e| e["id"] == entry["id"]) {
@@ -1666,23 +1336,10 @@ pub fn save_entry(
     Ok(entry)
 }
 
-pub fn delete_entries(
-    st: &AppState,
-    project: &str,
-    ids: &[String],
-    sync_source: bool,
-) -> Result<usize, String> {
+/// 删除台账条目：只做软删除（已删除=true），永远不碰源记录。
+pub fn delete_entries(st: &AppState, project: &str, ids: &[String]) -> Result<usize, String> {
     let mut ledger = load(st, project)?;
     let mut n = 0;
-    let targets: Vec<Value> = entries(&ledger)
-        .into_iter()
-        .filter(|e| ids.iter().any(|id| e["id"].as_str() == Some(id.as_str())))
-        .collect();
-    if sync_source {
-        for e in &targets {
-            let _ = remove_source_of_entry(st, project, e);
-        }
-    }
     for e in entries_mut(&mut ledger).iter_mut() {
         if ids.iter().any(|id| e["id"].as_str() == Some(id.as_str())) && !is_deleted(e) {
             e["已删除"] = json!(true);
@@ -1724,12 +1381,7 @@ pub fn batch_patch(
     Ok(n)
 }
 
-pub fn import_rows(
-    st: &AppState,
-    project: &str,
-    rows: &[Value],
-    push_source: bool,
-) -> Result<Value, String> {
+pub fn import_rows(st: &AppState, project: &str, rows: &[Value]) -> Result<Value, String> {
     if let Err(e) = st.load_project(project) {
         return Err(e);
     }
@@ -1747,6 +1399,26 @@ pub fn import_rows(
         if input.get("原始数据").is_none() {
             input["原始数据"] = json!({"Excel行号": row_no, "原始楼层": raw.get("楼层").cloned().unwrap_or(json!("")), "原始描述": raw.get("问题描述").cloned().unwrap_or(json!(""))});
         }
+        // 楼层只从问题描述派生。导入表的楼层列如果描述里没写，就先并进描述开头，
+        // 保证「描述 = 唯一事实」，导出时再由描述派生出楼层列。
+        let raw_floor = input
+            .get("楼层")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let desc = input
+            .get("问题描述")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if !raw_floor.is_empty() && extract_floor(&desc).is_empty() {
+            let prefix = display_floor(&raw_floor);
+            if !prefix.is_empty() {
+                input["问题描述"] = json!(format!("{prefix}{desc}"));
+            }
+        }
         let entry = match normalize_entry(&input, true) {
             Ok(e) => e,
             Err(e) => {
@@ -1762,19 +1434,8 @@ pub fn import_rows(
             let old = entries[idx].clone();
             entries[idx] = merge_entry(old, &entry);
             merged += 1;
-            if push_source {
-                // 导入时默认不写源；用户显式勾选才写
-                let mut e = entries[idx].clone();
-                if write_ledger_source(st, project, None, &mut e, true).is_ok() {
-                    entries[idx] = e;
-                }
-            }
         } else {
-            let mut e = entry;
-            if push_source {
-                write_ledger_source(st, project, None, &mut e, true)?;
-            }
-            entries.push(e);
+            entries.push(entry);
             added += 1;
         }
     }
@@ -1923,20 +1584,37 @@ pub fn export_rows(
     Ok(out)
 }
 
+/// 项目里的销号人员名单。优先用人库数组；老项目没有时从「维保人员」文本拆分。
+pub fn staff_library(st: &AppState, project: &str) -> Vec<String> {
+    let Ok(p) = st.load_project(project) else {
+        return Vec::new();
+    };
+    if let Some(arr) = p.get("人员库").and_then(|v| v.as_array()) {
+        let list: Vec<String> = arr
+            .iter()
+            .filter_map(|x| x.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !list.is_empty() {
+            return list;
+        }
+    }
+    p.get("维保人员")
+        .and_then(|v| v.as_str())
+        .map(|s| {
+            s.split(|c: char| c.is_whitespace() || matches!(c, '、' | ',' | '，' | '/'))
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub fn meta(st: &AppState, project: &str, ledger: &Value) -> Value {
     let buildings = project_buildings(st, project);
     let tenants = project_tenant_units(st, project);
-    let staff = st
-        .load_project(project)
-        .ok()
-        .and_then(|p| p.get("维保人员").and_then(|v| v.as_str()).map(|s| s.to_string()))
-        .unwrap_or_default();
-    let staff: Vec<String> = regex::Regex::new(r"[\s、,，/]+")
-        .unwrap()
-        .split(&staff)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
+    let staff = staff_library(st, project);
     let mut floors: Vec<String> = Vec::new();
     let mut systems: Vec<String> = Vec::new();
     for e in entries(ledger) {
@@ -1955,6 +1633,8 @@ pub fn meta(st: &AppState, project: &str, ledger: &Value) -> Value {
     json!({
         "楼栋": buildings,
         "承租单位": tenants,
+        // 人员库 = 可多选的销号人员名单；维修人员 保留给旧前端兼容。
+        "人员库": staff,
         "维修人员": staff,
         "楼层": floors,
         "系统": systems,
@@ -2190,7 +1870,8 @@ mod tests {
     }
 
     #[test]
-    fn sync_round_trip_between_ledger_and_sources() {
+    fn source_records_are_read_only_from_ledger() {
+        use std::collections::BTreeMap;
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -2202,6 +1883,7 @@ mod tests {
             &json!({
                 "项目名称":"测试项目",
                 "维保人员":"张三 李四",
+                "人员库":["谢赛赛","刘通"],
                 "楼栋":[{"名称":"1#楼","系统":[{"名称":"消火栓系统"}]}]
             }),
         )
@@ -2209,80 +1891,115 @@ mod tests {
         st.save_tenant_base("测试项目", &json!({"承租单位":["老食堂"], "检查问题项":[]}))
             .unwrap();
 
-        // 台账新增 → 写入楼栋实测
-        let fire = save_entry(
+        // 1) 实测记录保存 → 台账自动出现，带来源ID，楼层从描述派生
+        let mut recs: BTreeMap<String, Value> = BTreeMap::new();
+        recs.insert(
+            "1#楼".to_string(),
+            json!({
+                "日期":"2026-12-01","照片":[],
+                "系统":[{"名称":"消火栓系统","状态":"部分异常","异常":[
+                    {"id":"an_a","描述":"2F灭火器过期","楼层":"2F"}
+                ]}]
+            }),
+        );
+        st.save_record("测试项目", "2026-12", &recs).unwrap();
+        sync_fire_saved(&st, "测试项目", "2026-12", "1#楼", &recs["1#楼"]).unwrap();
+        let row = entries(&load(&st, "测试项目").unwrap())
+            .into_iter()
+            .find(|e| e["问题描述"] == "2F灭火器过期")
+            .expect("实测记录应同步出台账行");
+        assert_eq!(row["来源"], "楼栋实测");
+        assert_eq!(row["来源ID"], "an_a");
+        assert_eq!(row["楼层"], "2F");
+        let row_id = row["id"].as_str().unwrap().to_string();
+
+        // 2) 台账只改销号三字段，同时试图篡改描述/楼层 → 事实字段一律不生效
+        let saved = save_entry(
             &st,
             "测试项目",
             &json!({
-                "发现日期":"2026-12-01","楼宇名称":"1#楼","楼层":"2",
-                "问题描述":"灭火器过期","销号日期":"","维修人员":"","备注":""
+                "id": row_id,
+                "发现日期":"2026-12-01","楼宇名称":"1#楼",
+                "楼层":"9F","问题描述":"被篡改的描述",
+                "销号日期":"2026-12-02","维修人员":"谢赛赛、刘通","备注":"已更换"
             }),
-            true,
         )
         .unwrap();
-        assert_eq!(fire["来源"], "楼栋实测");
-        let recs = st.load_record("测试项目", "2026-12").unwrap();
-        let anomalies: Vec<String> = recs["1#楼"]["系统"]
-            .as_array()
+        assert_eq!(saved["问题描述"], "2F灭火器过期");
+        assert_eq!(saved["楼层"], "2F");
+        assert_eq!(saved["销号日期"], "2026-12-02");
+        assert_eq!(saved["维修人员"], "谢赛赛、刘通");
+
+        // 3) 台账编辑绝未写回源记录
+        let recs2 = st.load_record("测试项目", "2026-12").unwrap();
+        assert_eq!(
+            recs2["1#楼"]["系统"][0]["异常"][0]["描述"],
+            "2F灭火器过期"
+        );
+
+        // 4) 源里改描述（同 id）→ 台账同一行更新，销号信息保留
+        let mut recs3 = recs2.clone();
+        recs3
+            .get_mut("1#楼")
             .unwrap()
+            .get_mut("系统")
+            .unwrap()[0]["异常"][0]["描述"] = json!("2F灭火器过期已收走");
+        st.save_record("测试项目", "2026-12", &recs3).unwrap();
+        sync_fire_saved(&st, "测试项目", "2026-12", "1#楼", &recs3["1#楼"]).unwrap();
+        let rows = entries(&load(&st, "测试项目").unwrap());
+        let row2 = rows
             .iter()
-            .flat_map(|s| s["异常"].as_array().cloned().unwrap_or_default())
-            .filter_map(|a| a["描述"].as_str().map(|s| s.to_string()))
-            .collect();
-        assert!(anomalies.iter().any(|x| x == "灭火器过期"));
+            .find(|e| e["id"].as_str() == Some(row_id.as_str()))
+            .expect("应按来源ID原地更新同一行");
+        assert_eq!(row2["问题描述"], "2F灭火器过期已收走");
+        assert_eq!(row2["销号日期"], "2026-12-02");
+        assert_eq!(row2["维修人员"], "谢赛赛、刘通");
+        assert_eq!(
+            rows.iter().filter(|e| e["来源"] == "楼栋实测").count(),
+            1,
+            "源里改描述不应复制成两行"
+        );
 
-        // 源记录新增异常 → 自动补台账
-        let mut rec = recs.get("1#楼").cloned().unwrap();
-        rec["系统"].as_array_mut().unwrap().push(json!({
-            "名称":"其他","状态":"部分异常","异常":[{"描述":"疏散指示不亮","楼层":"3"}]
-        }));
-        let mut recs2 = recs.clone();
-        recs2.insert("1#楼".to_string(), rec.clone());
-        st.save_record("测试项目", "2026-12", &recs2).unwrap();
-        sync_fire_saved(&st, "测试项目", "2026-12", "1#楼", &rec).unwrap();
-        let ledger = load(&st, "测试项目").unwrap();
-        assert!(entries(&ledger)
-            .iter()
-            .any(|e| e["问题描述"] == "疏散指示不亮"));
-        assert!(entries(&ledger)
-            .iter()
-            .all(|e| !e["id"].as_str().unwrap_or("").is_empty()));
+        // 5) 删除台账条目 → 源记录原样保留
+        delete_entries(&st, "测试项目", &[row_id.clone()]).unwrap();
+        let recs4 = st.load_record("测试项目", "2026-12").unwrap();
+        assert_eq!(
+            recs4["1#楼"]["系统"][0]["异常"][0]["描述"],
+            "2F灭火器过期已收走"
+        );
 
-        // 台账新增 → 写入承租单位检查
-        let tenant = save_entry(
-            &st,
-            "测试项目",
-            &json!({
-                "发现日期":"2026-12-02","楼宇名称":"老食堂","楼层":"1F",
-                "问题描述":"灭火器过期","销号日期":"","维修人员":"","备注":""
+        // 6) 承租单位：异常保存后同步；改成正常清空问题项 → 台账标源已删除
+        let mut trs: BTreeMap<String, Value> = BTreeMap::new();
+        trs.insert(
+            "老食堂".to_string(),
+            json!({
+                "日期":"2026-12-02","状态":"异常","问题项":["1F灭火器过期"],
+                "问题项ID":["q1"],"整改建议":"","整改建议来源":"auto","照片":[]
             }),
-            true,
-        )
-        .unwrap();
-        assert_eq!(tenant["来源"], "承租单位");
-        let trs = st.load_tenant_record("测试项目", "2026-12").unwrap();
-        let problems: Vec<String> = trs["老食堂"]["问题项"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|x| x.as_str().map(|s| s.to_string()))
-            .collect();
-        assert!(problems.iter().any(|x| x == "1F灭火器过期"));
+        );
+        st.save_tenant_record("测试项目", "2026-12", &trs).unwrap();
+        sync_tenant_saved(&st, "测试项目", "2026-12", "老食堂", &trs["老食堂"]).unwrap();
+        let trow = entries(&load(&st, "测试项目").unwrap())
+            .into_iter()
+            .find(|e| e["来源"] == "承租单位")
+            .unwrap();
+        assert_eq!(trow["来源ID"], "q1");
+        assert_eq!(trow["楼层"], "1F");
 
-        // 源记录新增问题项 → 自动补台账；重复同步不复制
-        let mut trec = trs.get("老食堂").cloned().unwrap();
-        trec["问题项"].as_array_mut().unwrap().push(json!("2F疏散指示不亮"));
-        let mut all = trs.clone();
-        all.insert("老食堂".to_string(), trec.clone());
-        st.save_tenant_record("测试项目", "2026-12", &all).unwrap();
-        sync_tenant_saved(&st, "测试项目", "2026-12", "老食堂", &trec).unwrap();
-        let before = entries(&load(&st, "测试项目").unwrap()).len();
-        sync_tenant_saved(&st, "测试项目", "2026-12", "老食堂", &trec).unwrap();
-        let after = entries(&load(&st, "测试项目").unwrap()).len();
-        assert_eq!(before, after);
-        assert!(entries(&load(&st, "测试项目").unwrap())
-            .iter()
-            .any(|e| e["问题描述"] == "2F疏散指示不亮"));
+        let mut trs2 = trs.clone();
+        {
+            let rec = trs2.get_mut("老食堂").unwrap();
+            rec["状态"] = json!("正常");
+            rec["问题项"] = json!([]);
+            rec["问题项ID"] = json!([]);
+        }
+        st.save_tenant_record("测试项目", "2026-12", &trs2).unwrap();
+        sync_tenant_saved(&st, "测试项目", "2026-12", "老食堂", &trs2["老食堂"]).unwrap();
+        let trow = entries(&load(&st, "测试项目").unwrap())
+            .into_iter()
+            .find(|e| e["来源"] == "承租单位")
+            .unwrap();
+        assert_eq!(trow["源已删除"], true);
 
         let _ = std::fs::remove_dir_all(&root);
     }

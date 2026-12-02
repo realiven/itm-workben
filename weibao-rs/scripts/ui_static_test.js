@@ -131,6 +131,22 @@ check('tenant ledger export endpoint wired', /\/api\/tenant\/export\/ledger/.tes
 check('tenant ledger export wrapped with progress', /beginOperation\('正在导出隐患排查整改台账'/.test(appJs));
 check('tenant ledger can export again', /tLedgerAgain[\s\S]{0,80}doTenantLedgerExport/.test(appJs));
 
+// 15) 台账单向同步：不允许任何「台账回写检查记录」的入口，确认框必须居中
+check('no ledger push_source path', !/push_source|ledgerPushDefault|lePush/.test(appJs));
+check('no ledger sync_source path', !/sync_source|ldSyncSource/.test(appJs));
+const confirmCalls = appJs
+  .split('\n')
+  .filter((l) => !l.trim().startsWith('//') && /\bconfirm\(/.test(l));
+check('no native confirm dialog', confirmCalls.length === 0, confirmCalls.slice(0, 3));
+check('no native prompt dialog', !/\bprompt\(/.test(appJs));
+check('centered askConfirm exists', /function askConfirm\(/.test(appJs));
+check('centered askPrompt exists', /function askPrompt\(/.test(appJs));
+check('confirm overlay style exists', /\.confirm-mask\s*\{/.test(styleCss));
+check('action flash banner exists', /function flash\(/.test(appJs) && /\.action-flash\s*\{/.test(styleCss));
+check('staff multi select exists', /function ledgerStaffChips\(/.test(appJs) && /\.staff-chip\s*\{/.test(styleCss));
+check('source rows are read only', /LEDGER_FACT_FIELDS/.test(appJs) && /\.is-locked\s*\{/.test(styleCss));
+check('ledger jump back restores view', /function restoreLedgerView\(/.test(appJs) && /returnToLedgerIfNeeded/.test(appJs));
+
 console.log(`\n${'='.repeat(46)}`);
 console.log(`TOTAL PASS ${pass}  FAIL ${fail}`);
 if (failures.length) {
