@@ -255,6 +255,7 @@ fn describe_path(path: &str) -> String {
         ["tenant_records", name, f] => format!("承租单位检查记录 · {} · {} 月", name, f.trim_end_matches(".json")),
         ["tenant_photos", ..] => format!("承租单位照片 · {}", parts[parts.len() - 1]),
         ["tenant_report_templates", f] => format!("承租单位报告模板：{}", f.trim_end_matches(".json")),
+        ["ledger", f] => format!("隐患台账：{}", f.trim_end_matches(".json")),
         _ => "其他数据文件".to_string(),
     }
 }

@@ -23,7 +23,7 @@ const S = {
 // 支持 ?page=rules 这类直达链接；正常打开时不传参数，不改变原有记忆。
 (() => {
   const p = new URLSearchParams(location.search).get('page');
-  if (p && ['home', 'fire', 'tenant', 'baseinfo', 'rules'].includes(p)) S.page = p;
+  if (p && ['home', 'fire', 'tenant', 'ledger', 'baseinfo', 'rules', 'data'].includes(p)) S.page = p;
 })();
 
 // ==================== 工具 ====================
@@ -244,10 +244,10 @@ const TENANT_HAZARD_STATE_WORDS = [
   '故障', '损坏', '缺失', '缺少', '丢失', '过期', '失压', '压力不足', '失效', '收走', '未配置',
   '不亮', '不能', '无法', '不动作', '不正常', '未整改', '未做', '未封堵', '未穿管', '私拉乱接',
   '乱接', '杂乱', '裸露', '老化', '发热', '超负荷', '违规', '住人', '停用', '挪用', '遮挡',
-  '堵塞', '封堵', '锁闭', '堆放', '占用', '积水', '积油', '泄漏', '未关闭', '未固定', '穿墙',
+  '堵塞', '封堵', '锁闭', '上锁', '堆放', '占用', '积水', '积油', '泄漏', '未关闭', '未固定', '穿墙',
   '超长', '无熄火', '未清洗', '未明确', '未开展', '无人值班', '记录不全', '不全', '未设置',
   '不符合', '不足', '脱落', '松动', '被埋压', '不响', '声音不足', '误报', '被拆除', '无水', '不会使用', '不熟悉', '不掌握', '不懂得',
-  '没有', '未保持', '未按', '未落实', '未建立', '未填写', '未记录',
+  '没有', '未保持', '未按', '未落实', '未建立', '未填', '未填写', '未记录',
   '超出', '提前', '超期', '不一致', '不达标', '不规范', '不完整', '不清晰', '不灵敏',
   '变形', '锈蚀', '腐蚀', '破损', '开裂', '掉落', '倾斜', '下沉', '结冰', '未年检',
   '未检测', '未维保', '未保养', '未验收',
@@ -826,6 +826,7 @@ async function render() {
     if (S.page === 'home') await renderHome(main);
     else if (S.page === 'fire') await renderFire(main);
     else if (S.page === 'tenant') await renderTenant(main);
+    else if (S.page === 'ledger') await renderLedger(main);
     else if (S.page === 'rules') await renderRules(main);
     else if (S.page === 'data') await renderDataPage(main);
     else await renderBaseinfo(main);
@@ -2922,6 +2923,925 @@ async function showTenantTemplate() {
 }
 
 // ==================== 基础信息页 ====================
+// ==================== 隐患台账 ====================
+// 与 Excel 表头一致的 7 列；来源、系统等放在隐藏字段里，不占导出列。
+const LEDGER_FIELDS = ['发现日期', '楼宇名称', '楼层', '问题描述', '销号日期', '维修人员', '备注'];
+const LEDGER_SOURCE_CLASS = {
+  '楼栋实测': 'src-fire',
+  '承租单位': 'src-tenant',
+  'Excel导入': 'src-excel',
+  '手工': 'src-manual',
+};
+let L = null;
+
+function ledgerEmptyFilter() {
+  return { text: '', values: null, from: '', to: '', status: '' };
+}
+
+function ledgerState(project, data) {
+  return {
+    project,
+    rows: Array.isArray(data && data['记录']) ? data['记录'] : [],
+    meta: (data && data['元数据']) || {},
+    stats: (data && data['统计']) || {},
+    filters: {},
+    sort: { key: '发现日期', dir: 'desc' },
+    search: '',
+    selected: new Set(),
+    focusSearch: false,
+  };
+}
+
+function ledgerIsTenant(name) {
+  const list = (L && L.meta && L.meta['承租单位']) || [];
+  const n = String(name || '').trim();
+  return list.some((x) => String(x || '').trim() === n);
+}
+
+function ledgerDaysOpen(row) {
+  if (row['销号日期']) return 0;
+  const raw = String(row['发现日期'] || '');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(raw)) return 0;
+  const d = new Date(raw + 'T00:00:00');
+  if (isNaN(d.getTime())) return 0;
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  return Math.max(0, Math.floor((today - d) / 86400000));
+}
+
+function ledgerIsLong(row) {
+  return !row['销号日期'] && ledgerDaysOpen(row) > 30;
+}
+
+function ledgerFilterActive(f) {
+  return !!(f && (f.text || (f.values && f.values.length) || f.from || f.to || f.status));
+}
+
+function ledgerFilterChipLabel(f) {
+  const parts = [];
+  if (f.text) parts.push('含“' + f.text + '”');
+  if (f.values && f.values.length) {
+    parts.push(f.values.includes('__NONE__') ? '无匹配' : '已选 ' + f.values.length + ' 项');
+  }
+  if (f.from || f.to) parts.push((f.from || '…') + ' ~ ' + (f.to || '…'));
+  if (f.status) {
+    parts.push(f.status === 'open' ? '未销号' : f.status === 'closed' ? '已销号' : '超30天未销号');
+  }
+  return parts.join(' · ');
+}
+
+function ledgerFilteredRows() {
+  if (!L) return [];
+  const q = String(L.search || '').trim().toLowerCase();
+  const rows = L.rows.filter((row) => {
+    if (q) {
+      const hay = LEDGER_FIELDS.map((f) => String(row[f] || '')).join(' ').toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    for (const field of LEDGER_FIELDS) {
+      const f = L.filters[field];
+      if (!f) continue;
+      const val = String(row[field] || '').trim();
+      if (f.text && !val.toLowerCase().includes(String(f.text).trim().toLowerCase())) return false;
+      if (f.values && f.values.length) {
+        const key = val || '__EMPTY__';
+        if (!f.values.includes(key)) return false;
+      }
+      if (field === '发现日期' || field === '销号日期') {
+        if (f.from && (!val || val < f.from)) return false;
+        if (f.to && (!val || val > f.to)) return false;
+      }
+      if (field === '销号日期' && f.status) {
+        if (f.status === 'open' && val) return false;
+        if (f.status === 'closed' && !val) return false;
+        if (f.status === 'long' && !ledgerIsLong(row)) return false;
+      }
+    }
+    return true;
+  });
+  return ledgerSortRows(rows);
+}
+
+function ledgerSortRows(rows) {
+  const key = L.sort.key;
+  const dir = L.sort.dir === 'asc' ? 1 : -1;
+  const dateKey = key === '发现日期' || key === '销号日期';
+  return rows.slice().sort((a, b) => {
+    const av = String(a[key] || '').trim();
+    const bv = String(b[key] || '').trim();
+    if (!av && !bv) return 0;
+    if (!av) return 1;
+    if (!bv) return -1;
+    let c;
+    if (dateKey) c = av < bv ? -1 : av > bv ? 1 : 0;
+    else c = nameCmp(av, bv);
+    return c * dir;
+  });
+}
+
+function ledgerUniqueValues(field) {
+  const map = new Map();
+  for (const row of L.rows) {
+    const v = String(row[field] || '').trim();
+    const k = v || '__EMPTY__';
+    map.set(k, (map.get(k) || 0) + 1);
+  }
+  const keys = [...map.keys()];
+  keys.sort((a, b) => {
+    if (a === '__EMPTY__') return 1;
+    if (b === '__EMPTY__') return -1;
+    return nameCmp(a, b);
+  });
+  return keys.map((k) => ({ key: k, count: map.get(k), label: k === '__EMPTY__' ? '（空白）' : k }));
+}
+
+function ledgerSourceBadge(row) {
+  const src = row['来源'] || '手工';
+  const cls = LEDGER_SOURCE_CLASS[src] || 'src-manual';
+  const deleted = row['源已删除'] ? '<span class="ledger-src-deleted">源已删除</span>' : '';
+  return `<span class="ledger-src ${cls}" title="来源：${esc(src)}">${esc(src)}</span>${deleted}`;
+}
+
+function ledgerMetricsHtml() {
+  let closed = 0;
+  let open = 0;
+  let long = 0;
+  let thisMonth = 0;
+  const month = todayStr().slice(0, 7);
+  for (const row of L.rows) {
+    if (row['销号日期']) closed++;
+    else {
+      open++;
+      if (ledgerIsLong(row)) long++;
+    }
+    if (String(row['发现日期'] || '').startsWith(month)) thisMonth++;
+  }
+  return `<div class="metrics metrics-6 ledger-metrics">
+    <div class="metric info"><div class="k">台账总数</div><div class="v">${L.rows.length}</div></div>
+    <div class="metric warn"><div class="k">未销号</div><div class="v">${open}</div></div>
+    <div class="metric ok"><div class="k">已销号</div><div class="v">${closed}</div></div>
+    <div class="metric warn"><div class="k">超30天未销号</div><div class="v">${long}</div></div>
+    <div class="metric info"><div class="k">本月新增</div><div class="v">${thisMonth}</div></div>
+    <div class="metric"><div class="k">来源已删除</div><div class="v">${L.stats['源记录已删除'] || 0}</div></div>
+  </div>`;
+}
+
+function ledgerDatalistsHtml() {
+  const buildings = (L.meta['楼栋'] || []).concat(L.meta['承租单位'] || []);
+  const floors = (L.meta['楼层'] || []).concat(['1F', '2F', '3F', '4F', '5F', '6F', '7F', 'B1', '楼顶', '全楼', '各层']);
+  const staff = L.meta['维修人员'] || [];
+  const uniq = (arr) => [...new Set(arr.map((x) => String(x || '').trim()).filter(Boolean))];
+  return `<datalist id="ledgerBuildingOptions">${uniq(buildings).map((x) => `<option value="${esc(x)}"></option>`).join('')}</datalist>
+    <datalist id="ledgerFloorOptions">${uniq(floors).map((x) => `<option value="${esc(x)}"></option>`).join('')}</datalist>
+    <datalist id="ledgerStaffOptions">${uniq(staff).map((x) => `<option value="${esc(x)}"></option>`).join('')}</datalist>`;
+}
+
+function ledgerRowHtml(row) {
+  const id = esc(row.id || '');
+  const selected = L.selected.has(row.id);
+  const open = !row['销号日期'];
+  const long = ledgerIsLong(row);
+  const cls = ['ledger-row', open ? 'is-open' : 'is-closed', long ? 'is-long' : '', row['源已删除'] ? 'is-source-deleted' : '', selected ? 'is-selected' : ''].filter(Boolean).join(' ');
+  const date = esc(row['发现日期'] || '');
+  const building = esc(row['楼宇名称'] || '');
+  const floor = row['楼层'] ? esc(row['楼层']) : '<span class="muted">—</span>';
+  const desc = esc(row['问题描述'] || '');
+  const close = row['销号日期'] || '';
+  const staff = row['维修人员'] ? esc(row['维修人员']) : '<span class="muted">未指派</span>';
+  const note = row['备注'] ? esc(row['备注']) : '<span class="muted">—</span>';
+  const closeHtml = close
+    ? `<span class="ledger-date">${esc(close)}</span><span class="pill pill-ok ledger-pill">已销号</span>`
+    : `<span class="pill pill-warn ledger-pill">未销号</span><span class="ledger-days ${long ? 'is-long' : ''}">${ledgerDaysOpen(row)} 天</span>`;
+  return `<tr class="${cls}" data-id="${id}">
+    <td class="ledger-check-cell"><input type="checkbox" class="ledger-row-check" data-id="${id}" ${selected ? 'checked' : ''}></td>
+    <td class="ledger-cell" data-edit data-id="${id}" data-field="发现日期" title="双击编辑"><span class="cell-text">${date}</span></td>
+    <td class="ledger-cell" data-edit data-id="${id}" data-field="楼宇名称" title="双击编辑"><span class="cell-text">${building}</span>${ledgerSourceBadge(row)}</td>
+    <td class="ledger-cell" data-edit data-id="${id}" data-field="楼层" title="双击编辑"><span class="cell-text">${floor}</span></td>
+    <td class="ledger-cell ledger-desc-cell" data-edit data-id="${id}" data-field="问题描述" title="双击编辑"><div class="ledger-problem">${desc}</div></td>
+    <td class="ledger-cell" data-edit data-id="${id}" data-field="销号日期" title="双击编辑">${closeHtml}</td>
+    <td class="ledger-cell" data-edit data-id="${id}" data-field="维修人员" title="双击编辑"><span class="cell-text">${staff}</span></td>
+    <td class="ledger-cell" data-edit data-id="${id}" data-field="备注" title="双击编辑"><span class="cell-text ledger-note">${note}</span></td>
+    <td class="ledger-ops"><button class="btn sm" data-editrow="${id}">编辑</button><button class="btn sm" data-delrow="${id}">删除</button></td>
+  </tr>`;
+}
+
+function ledgerTableHtml(rows) {
+  const sortMark = (key) => (L.sort.key === key ? (L.sort.dir === 'asc' ? ' ▲' : ' ▼') : '');
+  const filterBtn = (field) => {
+    const active = ledgerFilterActive(L.filters[field]);
+    return `<button type="button" class="ledger-filter-btn ${active ? 'active' : ''}" data-filter="${field}" title="筛选${field}">▾</button>`;
+  };
+  const heads = [
+    ['发现日期', 'ledger-col-date'],
+    ['楼宇名称', 'ledger-col-building'],
+    ['楼层', 'ledger-col-floor'],
+    ['问题描述', 'ledger-col-desc'],
+    ['销号日期', 'ledger-col-close'],
+    ['维修人员', 'ledger-col-staff'],
+    ['备注', 'ledger-col-note'],
+  ];
+  const body = rows.length
+    ? rows.map(ledgerRowHtml).join('')
+    : `<tr><td colspan="9" class="ledger-empty">${L.rows.length ? '没有符合当前筛选条件的记录。' : '台账还是空的：可以新增、导入 Excel，或从历史记录补录。'}</td></tr>`;
+  return `<div class="table-wrap ledger-table-wrap">
+    <table class="tbl ledger-tbl">
+      <colgroup>
+        <col style="width:36px"><col style="width:96px"><col style="width:120px"><col style="width:62px">
+        <col><col style="width:100px"><col style="width:104px"><col style="width:132px"><col style="width:96px">
+      </colgroup>
+      <thead><tr>
+        <th class="ledger-check-cell"><input type="checkbox" id="ledgerCheckAll" title="全选当前筛选结果"></th>
+        ${heads.map(([f, c]) => `<th class="${c}" data-sort="${f}">${f}${sortMark(f)} ${filterBtn(f)}</th>`).join('')}
+        <th class="ledger-ops">操作</th>
+      </tr></thead>
+      <tbody>${body}</tbody>
+    </table>
+  </div>`;
+}
+
+function ledgerChipsHtml() {
+  const chips = [];
+  if (L.search) chips.push(`<button type="button" class="ledger-chip" data-clearchip="__search">搜索：${esc(L.search)} ✕</button>`);
+  for (const field of LEDGER_FIELDS) {
+    const f = L.filters[field];
+    if (!ledgerFilterActive(f)) continue;
+    chips.push(`<button type="button" class="ledger-chip" data-clearchip="${field}">${field}：${esc(ledgerFilterChipLabel(f))} ✕</button>`);
+  }
+  return chips.length ? `<div class="ledger-chips">${chips.join('')}<button type="button" class="btn sm" id="ledgerClearChips">清除全部</button></div>` : '';
+}
+
+function ledgerHtml() {
+  const rows = ledgerFilteredRows();
+  const sel = L.selected.size;
+  const bulk = sel
+    ? `<div class="ledger-bulkbar" id="ledgerBulkBar"><b>已选 ${sel} 条</b><button type="button" class="btn sm" id="ledgerBulkClose">批量销号</button><button type="button" class="btn sm danger" id="ledgerBulkDelete">删除</button><button type="button" class="btn sm" id="ledgerBulkClear">取消选择</button></div>`
+    : '';
+  return `<h1 class="page-title">📒 隐患台账</h1>
+    <div class="page-desc">按发现日期排序；每列都可筛选；双击单元格直接修改。导出 Excel 只导出当前筛选结果。</div>
+    ${ledgerMetricsHtml()}
+    <div class="ledger-toolbar">
+      <input id="ledgerSearch" class="inp ledger-search" placeholder="搜索楼宇、楼层、问题、人员、备注……" value="${esc(L.search)}">
+      <button type="button" class="btn sm" id="ledgerClear">清除筛选</button>
+      <span class="ledger-count" id="ledgerCount">显示 ${rows.length} / ${L.rows.length} 条</span>
+      <span class="spacer"></span>
+      <button type="button" class="btn" id="ledgerImport">📥 导入 Excel</button>
+      <button type="button" class="btn" id="ledgerBackfill" title="把现有楼栋实测和承租单位检查里的隐患补进台账">↻ 从历史记录补录</button>
+      <button type="button" class="btn primary" id="ledgerExport">⬇️ 导出 Excel</button>
+      <button type="button" class="btn primary" id="ledgerAdd">＋ 新增隐患</button>
+    </div>
+    ${bulk}
+    ${ledgerChipsHtml()}
+    ${ledgerTableHtml(rows)}
+    <div class="ledger-foot">共 ${L.rows.length} 条；当前显示 ${rows.length} 条。排序：${esc(L.sort.key)} ${L.sort.dir === 'asc' ? '升序' : '降序'}。双击单元格可编辑。</div>
+    ${ledgerDatalistsHtml()}`;
+}
+
+function paintLedger() {
+  const main = $('#main');
+  if (!main || !L) return;
+  const wrap = main.querySelector('.ledger-table-wrap');
+  const scrollTop = wrap ? wrap.scrollTop : 0;
+  main.innerHTML = ledgerHtml();
+  bindLedgerEvents(main);
+  const wrap2 = main.querySelector('.ledger-table-wrap');
+  if (wrap2) wrap2.scrollTop = scrollTop;
+  if (L.focusSearch) {
+    const inp = $('#ledgerSearch');
+    if (inp) {
+      inp.focus();
+      try { inp.setSelectionRange(inp.value.length, inp.value.length); } catch (e) {}
+    }
+    L.focusSearch = false;
+  }
+}
+
+async function renderLedger(main) {
+  if (!S.project) {
+    main.innerHTML = `<h1 class="page-title">📒 隐患台账</h1><div class="alert info">请先在左上角选择项目。</div>`;
+    return;
+  }
+  main.innerHTML = '<div class="loading">加载中……</div>';
+  const r = await api('/api/ledger?project=' + encodeURIComponent(S.project));
+  if (!r.ok) {
+    main.innerHTML = `<h1 class="page-title">📒 隐患台账</h1><div class="alert err">读取台账失败：${esc(r.error || '未知错误')}</div>`;
+    return;
+  }
+  L = ledgerState(S.project, r.data);
+  paintLedger();
+}
+
+async function reloadLedger(keepView) {
+  if (!L) return false;
+  const old = keepView ? {
+    filters: L.filters,
+    sort: L.sort,
+    search: L.search,
+    selected: L.selected,
+  } : null;
+  const r = await api('/api/ledger?project=' + encodeURIComponent(S.project));
+  if (!r.ok) {
+    toast(r.error || '刷新台账失败', true);
+    return false;
+  }
+  L = ledgerState(S.project, r.data);
+  if (old) {
+    L.filters = old.filters;
+    L.sort = old.sort;
+    L.search = old.search;
+    L.selected = old.selected;
+  }
+  paintLedger();
+  return true;
+}
+
+function closeLedgerFilterPop() {
+  document.querySelectorAll('.ledger-filter-pop').forEach((el) => el.remove());
+}
+
+function ledgerFilterPopHtml(field, draft) {
+  const dateField = field === '发现日期' || field === '销号日期';
+  const textOnly = field === '问题描述' || field === '备注';
+  let h = `<div class="lf-head"><b>筛选：${esc(field)}</b><button type="button" class="lf-x" id="lfClose">✕</button></div>`;
+  h += `<input class="inp lf-text" id="lfText" placeholder="输入关键词……" value="${esc(draft.text)}">`;
+  if (dateField) {
+    h += `<div class="lf-dates"><label>从 <input type="date" class="inp" id="lfFrom" value="${esc(draft.from)}"></label><label>至 <input type="date" class="inp" id="lfTo" value="${esc(draft.to)}"></label></div>`;
+  }
+  if (field === '销号日期') {
+    h += `<div class="lf-status">
+      <label><input type="radio" name="lfStatus" value="" ${!draft.status ? 'checked' : ''}> 全部</label>
+      <label><input type="radio" name="lfStatus" value="open" ${draft.status === 'open' ? 'checked' : ''}> 未销号</label>
+      <label><input type="radio" name="lfStatus" value="closed" ${draft.status === 'closed' ? 'checked' : ''}> 已销号</label>
+      <label><input type="radio" name="lfStatus" value="long" ${draft.status === 'long' ? 'checked' : ''}> 超30天未销号</label>
+    </div>`;
+  }
+  if (!textOnly) {
+    const vals = ledgerUniqueValues(field);
+    const selected = draft.values ? new Set(draft.values) : null;
+    h += `<div class="lf-tools"><button type="button" class="btn sm" id="lfAll">全选</button><button type="button" class="btn sm" id="lfNone">清空</button></div><div class="lf-list">`;
+    if (!vals.length) h += `<div class="muted" style="padding:8px">没有可选值</div>`;
+    for (const v of vals) {
+      const checked = selected ? selected.has(v.key) : true;
+      h += `<label class="lf-item"><input type="checkbox" class="lf-check" value="${esc(v.key)}" ${checked ? 'checked' : ''}><span>${esc(v.label)}</span><em>${v.count}</em></label>`;
+    }
+    h += `</div>`;
+  }
+  h += `<div class="lf-foot"><button type="button" class="btn sm" id="lfReset">清除此列</button><span class="spacer"></span><button type="button" class="btn primary sm" id="lfApply">应用</button></div>`;
+  return `<div class="ledger-filter-pop" id="ledgerFilterPop">${h}</div>`;
+}
+
+function openLedgerFilter(field, btn) {
+  closeLedgerFilterPop();
+  const cur = L.filters[field] || ledgerEmptyFilter();
+  const draft = {
+    text: cur.text || '',
+    values: cur.values ? [...cur.values] : null,
+    from: cur.from || '',
+    to: cur.to || '',
+    status: cur.status || '',
+  };
+  const holder = document.createElement('div');
+  holder.innerHTML = ledgerFilterPopHtml(field, draft);
+  const pop = holder.firstElementChild;
+  document.body.appendChild(pop);
+  const rect = btn.getBoundingClientRect();
+  pop.style.left = Math.max(8, Math.min(rect.left - 20, window.innerWidth - pop.offsetWidth - 12)) + 'px';
+  pop.style.top = Math.min(rect.bottom + 6, window.innerHeight - pop.offsetHeight - 12) + 'px';
+
+  const text = pop.querySelector('#lfText');
+  text.oninput = () => { draft.text = text.value; };
+  const from = pop.querySelector('#lfFrom');
+  if (from) from.onchange = () => { draft.from = from.value; };
+  const to = pop.querySelector('#lfTo');
+  if (to) to.onchange = () => { draft.to = to.value; };
+  pop.querySelectorAll('input[name="lfStatus"]').forEach((el) => {
+    el.onchange = () => { if (el.checked) draft.status = el.value; };
+  });
+  const boxes = () => [...pop.querySelectorAll('.lf-check')];
+  const syncBoxes = () => {
+    const bs = boxes();
+    if (!bs.length) return;
+    const checked = bs.filter((b) => b.checked).map((b) => b.value);
+    draft.values = checked.length === bs.length ? null : (checked.length ? checked : ['__NONE__']);
+  };
+  boxes().forEach((b) => { b.onchange = syncBoxes; });
+  const allBtn = pop.querySelector('#lfAll');
+  if (allBtn) allBtn.onclick = () => { boxes().forEach((b) => { b.checked = true; }); draft.values = null; };
+  const noneBtn = pop.querySelector('#lfNone');
+  if (noneBtn) noneBtn.onclick = () => { boxes().forEach((b) => { b.checked = false; }); draft.values = ['__NONE__']; };
+  pop.querySelector('#lfClose').onclick = closeLedgerFilterPop;
+  pop.querySelector('#lfReset').onclick = () => {
+    delete L.filters[field];
+    closeLedgerFilterPop();
+    paintLedger();
+  };
+  pop.querySelector('#lfApply').onclick = () => {
+    syncBoxes();
+    if (ledgerFilterActive(draft)) L.filters[field] = draft;
+    else delete L.filters[field];
+    closeLedgerFilterPop();
+    paintLedger();
+  };
+  setTimeout(() => {
+    const outside = (e) => {
+      if (!pop.contains(e.target) && e.target !== btn) {
+        document.removeEventListener('click', outside, true);
+        closeLedgerFilterPop();
+      }
+    };
+    document.addEventListener('click', outside, true);
+  }, 0);
+}
+
+function ledgerPushDefault(row) {
+  if (!row || !row.id) return true;
+  return !!(row['来源键'] || row['来源'] === '楼栋实测' || row['来源'] === '承租单位');
+}
+
+function startLedgerInlineEdit(cell) {
+  const id = cell.dataset.id;
+  const field = cell.dataset.field;
+  const row = L.rows.find((r) => r.id === id);
+  if (!row) return;
+  const isDate = field === '发现日期' || field === '销号日期';
+  const isLong = field === '问题描述' || field === '备注';
+  const el = document.createElement(isLong ? 'textarea' : 'input');
+  if (isDate) el.type = 'date';
+  else el.type = 'text';
+  if (field === '楼宇名称') el.setAttribute('list', 'ledgerBuildingOptions');
+  if (field === '楼层') el.setAttribute('list', 'ledgerFloorOptions');
+  if (field === '维修人员') el.setAttribute('list', 'ledgerStaffOptions');
+  el.className = 'ledger-inline-input';
+  el.value = row[field] || '';
+  cell.innerHTML = '';
+  cell.appendChild(el);
+  el.focus();
+  if (el.select) el.select();
+
+  let finished = false;
+  const finish = async (save) => {
+    if (finished) return;
+    finished = true;
+    const value = el.value;
+    if (!save || value === (row[field] || '')) {
+      paintLedger();
+      return;
+    }
+    const record = { ...row, [field]: value };
+    const r = await api('/api/ledger/save', {
+      project: S.project,
+      record,
+      push_source: ledgerPushDefault(row),
+    });
+    if (!r.ok) {
+      toast(r.error || '保存失败', true);
+      paintLedger();
+      return;
+    }
+    await reloadLedger(true);
+    toast('已保存');
+  };
+  el.onblur = () => finish(true);
+  el.onkeydown = (e) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      finish(false);
+    } else if (e.key === 'Enter' && (!isLong || e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      el.blur();
+    }
+  };
+}
+
+function ledgerSplitForInput(text, building, floor) {
+  const raw = String(text || '').trim();
+  if (!raw) return [];
+  let state = { floor: '' };
+  if (ledgerIsTenant(building)) {
+    const nf = normalizeFloorText(floor || '');
+    if (/^(B\d+|\d+F)$/i.test(nf)) state = { floor: nf };
+  }
+  return splitTenantProblemInput(raw, state);
+}
+
+function ledgerSplitPreviewHtml(items, editing) {
+  if (!items || !items.length) return '';
+  if (items.length === 1) {
+    return `<span class="muted">${editing ? '保存时按原文一条记录。' : '将添加 1 条隐患。'}</span>`;
+  }
+  return `<span class="muted">${editing ? '编辑时按原文保存；如要拆分，请新增。' : '将自动拆分为 ' + items.length + ' 条：'}</span>`
+    + items.map((p) => `<span class="tag tag-split">${esc(p)}</span>`).join(' ');
+}
+
+function openLedgerEditor(id) {
+  const row = id ? L.rows.find((r) => r.id === id) : {
+    '发现日期': todayStr(),
+    '楼宇名称': '',
+    '楼层': '',
+    '问题描述': '',
+    '销号日期': '',
+    '维修人员': '',
+    '备注': '',
+  };
+  if (!row) return;
+  const editing = !!id;
+  const push = ledgerPushDefault(row);
+  showModal(`<h3>${editing ? '✏️ 编辑隐患' : '＋ 新增隐患'}</h3>
+    <div class="alert info">${editing ? '修改后会同步回对应楼栋实测/承租单位记录（可在下面取消勾选）。' : '可以一次粘贴多条，用换行、；、。或、分隔；点保存时按语义自动拆分。'}</div>
+    <div class="grid2">
+      <label class="field">发现日期 *<input type="date" id="leDate" class="inp" value="${esc(row['发现日期'] || '')}"></label>
+      <label class="field">楼宇名称 *<input id="leBuilding" class="inp" list="ledgerBuildingOptions" value="${esc(row['楼宇名称'] || '')}" placeholder="楼栋名或承租单位名"></label>
+      <label class="field">楼层<input id="leFloor" class="inp" list="ledgerFloorOptions" value="${esc(row['楼层'] || '')}" placeholder="如 3、B1、楼顶"></label>
+      <label class="field">销号日期<input type="date" id="leClose" class="inp" value="${esc(row['销号日期'] || '')}"></label>
+      <label class="field">维修人员<input id="leStaff" class="inp" list="ledgerStaffOptions" value="${esc(row['维修人员'] || '')}"></label>
+    </div>
+    <label class="field">问题描述 *<textarea id="leProblem" class="inp" style="height:120px" placeholder="可一次输入多条，如：一层灭火器过期、安全出口堵塞">${esc(row['问题描述'] || '')}</textarea></label>
+    <div id="leSplitPreview" class="ledger-split-preview"></div>
+    <label class="field">备注<textarea id="leNote" class="inp" style="height:70px">${esc(row['备注'] || '')}</textarea></label>
+    <label class="check-item"><input type="checkbox" id="lePush" ${push ? 'checked' : ''}><span>同时写入楼栋实测 / 承租单位记录</span></label>
+    <div class="muted" style="margin-top:4px">楼栋名在项目楼栋清单里 → 写入楼栋实测；在承租单位清单里 → 写入月检查；两边都不在 → 只存台账。</div>
+    <div class="toolbar"><div class="spacer"></div><button type="button" class="btn" id="leCancel">取消</button><button type="button" class="btn primary" id="leSave">保存</button></div>`);
+
+  const problem = $('#leProblem');
+  const preview = $('#leSplitPreview');
+  const updatePreview = () => {
+    const items = ledgerSplitForInput(problem.value, $('#leBuilding').value, $('#leFloor').value);
+    preview.innerHTML = ledgerSplitPreviewHtml(items, editing);
+  };
+  problem.oninput = updatePreview;
+  $('#leBuilding').oninput = updatePreview;
+  $('#leFloor').oninput = updatePreview;
+  updatePreview();
+
+  $('#leCancel').onclick = closeModal;
+  $('#leSave').onclick = async () => {
+    const rec = {
+      ...row,
+      '发现日期': $('#leDate').value.trim(),
+      '楼宇名称': $('#leBuilding').value.trim(),
+      '楼层': $('#leFloor').value.trim(),
+      '问题描述': problem.value.trim(),
+      '销号日期': $('#leClose').value.trim(),
+      '维修人员': $('#leStaff').value.trim(),
+      '备注': $('#leNote').value.trim(),
+    };
+    if (!rec['发现日期']) { toast('请选择发现日期', true); return; }
+    if (!rec['楼宇名称']) { toast('请填写楼宇名称', true); return; }
+    if (!rec['问题描述']) { toast('请填写问题描述', true); return; }
+    if (rec['销号日期'] && rec['销号日期'] < rec['发现日期']) {
+      toast('销号日期不能早于发现日期', true);
+      return;
+    }
+    const pushSource = $('#lePush').checked;
+    let items = [rec['问题描述']];
+    if (!editing) {
+      items = ledgerSplitForInput(rec['问题描述'], rec['楼宇名称'], rec['楼层']);
+      if (items.length > 1 && !confirm(`这段内容将拆分为 ${items.length} 条隐患，确定保存吗？`)) return;
+    }
+    const btn = $('#leSave');
+    btn.disabled = true;
+    btn.textContent = '保存中…';
+    let saved = 0;
+    let firstErr = '';
+    for (const text of items) {
+      const r = await api('/api/ledger/save', {
+        project: S.project,
+        record: { ...rec, '问题描述': text },
+        push_source: pushSource,
+      });
+      if (!r.ok) { firstErr = r.error || '保存失败'; break; }
+      saved++;
+    }
+    if (firstErr) {
+      btn.disabled = false;
+      btn.textContent = '保存';
+      toast(firstErr, true);
+      return;
+    }
+    closeModal();
+    await reloadLedger(true);
+    toast(saved > 1 ? `已添加 ${saved} 条隐患` : '已保存');
+  };
+}
+
+function openLedgerBulkClose() {
+  const ids = [...L.selected];
+  if (!ids.length) return;
+  showModal(`<h3>批量销号（${ids.length} 条）</h3>
+    <div class="alert info">只更新填写的字段；维修人员留空不会清除原值。</div>
+    <div class="grid2">
+      <label class="field">销号日期<input type="date" id="lbDate" class="inp" value="${todayStr()}"></label>
+      <label class="field">维修人员<input id="lbStaff" class="inp" list="ledgerStaffOptions" placeholder="可留空"></label>
+    </div>
+    <div class="toolbar"><div class="spacer"></div><button type="button" class="btn" id="lbCancel">取消</button><button type="button" class="btn primary" id="lbSave">确定销号</button></div>`);
+  $('#lbCancel').onclick = closeModal;
+  $('#lbSave').onclick = async () => {
+    const date = $('#lbDate').value.trim();
+    const staff = $('#lbStaff').value.trim();
+    if (!date && !staff) { toast('销号日期和维修人员至少填一项', true); return; }
+    const patch = {};
+    if (date) patch['销号日期'] = date;
+    if (staff) patch['维修人员'] = staff;
+    const btn = $('#lbSave');
+    btn.disabled = true;
+    btn.textContent = '保存中…';
+    const r = await api('/api/ledger/batch', { project: S.project, ids, patch });
+    if (!r.ok) {
+      btn.disabled = false;
+      btn.textContent = '确定销号';
+      toast(r.error || '批量销号失败', true);
+      return;
+    }
+    closeModal();
+    L.selected.clear();
+    await reloadLedger(true);
+    toast(`已销号 ${r.data['更新'] || ids.length} 条`);
+  };
+}
+
+function openLedgerDelete(ids) {
+  const rows = L.rows.filter((r) => ids.includes(r.id));
+  const hasSource = rows.some((r) => r['来源键'] || r['来源'] === '楼栋实测' || r['来源'] === '承租单位');
+  showModal(`<h3>删除 ${rows.length} 条隐患</h3>
+    <div class="alert warn">删除后台账里不再显示。建议先导出备份；数据文件仍可在备份与恢复里找回。</div>
+    ${hasSource ? '<label class="check-item"><input type="checkbox" id="ldSyncSource"><span>同时从楼栋实测 / 承租单位记录中删除这些隐患（不可恢复）</span></label>' : ''}
+    <div class="toolbar"><div class="spacer"></div><button type="button" class="btn" id="ldCancel">取消</button><button type="button" class="btn danger" id="ldOk">确定删除</button></div>`);
+  $('#ldCancel').onclick = closeModal;
+  $('#ldOk').onclick = async () => {
+    const sync = hasSource && $('#ldSyncSource').checked;
+    const btn = $('#ldOk');
+    btn.disabled = true;
+    btn.textContent = '删除中…';
+    const r = await api('/api/ledger/delete', { project: S.project, ids, sync_source: sync });
+    if (!r.ok) {
+      btn.disabled = false;
+      btn.textContent = '确定删除';
+      toast(r.error || '删除失败', true);
+      return;
+    }
+    closeModal();
+    ids.forEach((id) => L.selected.delete(id));
+    await reloadLedger(true);
+    toast(`已删除 ${r.data['删除'] || ids.length} 条`);
+  };
+}
+
+function fileToBase64(file) {
+  return new Promise((resolve, reject) => {
+    const fr = new FileReader();
+    fr.onload = () => resolve(String(fr.result || '').split(',')[1] || '');
+    fr.onerror = () => reject(fr.error || new Error('读取文件失败'));
+    fr.readAsDataURL(file);
+  });
+}
+
+function buildLedgerImportRows(raw, autoSplit) {
+  const out = [];
+  for (const r of raw || []) {
+    const desc = String(r['问题描述'] || '').trim();
+    if (!desc) { out.push({ ...r }); continue; }
+    // 楼层列里误填了 Excel 日期序列号时，从描述开头的“5-9层”恢复真实楼层。
+    let floor = String(r['楼层'] || '').trim();
+    if (/^\d{5,}$/.test(floor)) {
+      const m = desc.match(/^(\d+-\d+)\s*层/);
+      if (m) floor = m[1];
+    }
+    let items = [desc];
+    if (autoSplit) {
+      let state = { floor: '' };
+      if (ledgerIsTenant(r['楼宇名称'])) {
+        const nf = normalizeFloorText(floor);
+        if (/^(B\d+|\d+F)$/i.test(nf)) state = { floor: nf };
+      }
+      items = splitTenantProblemInput(desc, state);
+      if (!items.length) items = [desc];
+    }
+    for (const item of items) {
+      const fm = String(item).match(/^(B\d+|\d+F)/i);
+      const itemFloor = fm ? fm[1].toUpperCase() : floor;
+      out.push({
+        ...r,
+        '楼层': itemFloor,
+        '问题描述': item,
+        '原始数据': { Excel行号: r['_行号'], 原始楼层: r['楼层'] || '', 原始描述: desc },
+      });
+    }
+  }
+  return out;
+}
+
+function openLedgerImport() {
+  showModal(`<h3>📥 导入 Excel 隐患台账</h3>
+    <div class="alert info">读取名为「隐患台账」的工作表（找不到就用第一张表）；按表头名识别列。导入前会先在下方预览，不会直接写入。</div>
+    <label class="field">选择 Excel 文件（.xlsx）<input type="file" id="liFile" class="inp" accept=".xlsx"></label>
+    <label class="check-item"><input type="checkbox" id="liSplit" checked><span>一个单元格里写了多条时，按语义自动拆分成多条</span></label>
+    <label class="check-item"><input type="checkbox" id="liPush"><span>同时写入楼栋实测 / 承租单位记录（历史台账一般不用勾）</span></label>
+    <div id="liPreview" class="ledger-import-preview"><div class="muted">还没有选择文件。</div></div>
+    <div class="toolbar"><div class="spacer"></div><button type="button" class="btn" id="liCancel">取消</button><button type="button" class="btn primary" id="liStart" disabled>开始导入</button></div>`);
+  let raw = [];
+  let filename = '';
+  const preview = $('#liPreview');
+  const start = $('#liStart');
+  const renderPreview = () => {
+    const autoSplit = $('#liSplit').checked;
+    const rows = buildLedgerImportRows(raw, autoSplit);
+    start.disabled = !rows.length;
+    if (!raw.length) {
+      preview.innerHTML = '<div class="muted">还没有选择文件。</div>';
+      return;
+    }
+    const head = raw.slice(0, 10).map((r) => `<tr>
+      <td>${esc(r['_行号'] || '')}</td><td>${esc(r['发现日期'] || '')}</td><td>${esc(r['楼宇名称'] || '')}</td>
+      <td>${esc(r['楼层'] || '')}</td><td class="ledger-preview-desc">${esc(r['问题描述'] || '')}</td></tr>`).join('');
+    const examples = [];
+    const seen = new Set();
+    for (const r of rows) {
+      if (examples.length >= 8) break;
+      const key = r['楼宇名称'] + '|' + r['问题描述'];
+      if (seen.has(key)) continue;
+      seen.add(key);
+      examples.push(r);
+    }
+    preview.innerHTML = `<div class="alert info">文件：${esc(filename)}　原始 ${raw.length} 行；${autoSplit ? '自动拆分后' : '不拆分'}共 <b>${rows.length}</b> 条。</div>
+      <div class="table-wrap ledger-import-table"><table class="tbl"><thead><tr><th>行号</th><th>发现日期</th><th>楼宇</th><th>楼层</th><th>问题描述</th></tr></thead><tbody>${head}</tbody></table></div>
+      <div class="ledger-import-examples"><div class="muted" style="margin:8px 0 4px">拆分示例：</div>${examples.map((r) => `<span class="tag tag-split">${esc(r['楼宇名称'])} · ${esc(r['问题描述'])}</span>`).join(' ')}</div>`;
+  };
+  $('#liSplit').onchange = renderPreview;
+  $('#liCancel').onclick = closeModal;
+  $('#liFile').onchange = async (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (!file) return;
+    preview.innerHTML = '<div class="alert info">正在解析 Excel……</div>';
+    try {
+      const b64 = await fileToBase64(file);
+      const r = await api('/api/ledger/import_xlsx', { filename: file.name, data: b64 });
+      if (!r.ok) {
+        preview.innerHTML = `<div class="alert err">解析失败：${esc(r.error || '未知错误')}</div>`;
+        return;
+      }
+      raw = r.data['rows'] || [];
+      filename = file.name;
+      if (!raw.length) {
+        preview.innerHTML = '<div class="alert err">没有读到数据行。请确认工作表里有「发现日期 / 楼宇名称 / 问题描述」表头。</div>';
+        return;
+      }
+      renderPreview();
+    } catch (err) {
+      preview.innerHTML = `<div class="alert err">读取文件失败：${esc(err.message || err)}</div>`;
+    }
+  };
+  start.onclick = async () => {
+    const autoSplit = $('#liSplit').checked;
+    const rows = buildLedgerImportRows(raw, autoSplit);
+    if (!rows.length) return;
+    start.disabled = true;
+    start.textContent = '导入中…';
+    const r = await api('/api/ledger/import_rows', {
+      project: S.project,
+      rows,
+      push_source: $('#liPush').checked,
+    });
+    if (!r.ok) {
+      start.disabled = false;
+      start.textContent = '开始导入';
+      toast(r.error || '导入失败', true);
+      return;
+    }
+    const d = r.data || {};
+    const errors = Array.isArray(d['错误']) ? d['错误'] : [];
+    closeModal();
+    await reloadLedger(true);
+    toast(`导入完成：新增 ${d['新增'] || 0} 条，合并 ${d['合并'] || 0} 条，跳过 ${d['跳过'] || 0} 条`);
+    if (errors.length) {
+      showModal(`<h3>导入完成，有 ${errors.length} 行需要核对</h3><div class="alert warn">${errors.map((e) => `<div>${esc(e)}</div>`).join('')}</div><div class="toolbar"><div class="spacer"></div><button class="btn" onclick="closeModal()">关闭</button></div>`);
+    }
+  };
+  renderPreview();
+}
+
+async function doLedgerBackfill() {
+  const btn = $('#ledgerBackfill');
+  if (btn) { btn.disabled = true; btn.textContent = '补录中…'; }
+  const op = beginOperation('正在从历史记录补录隐患台账');
+  op.set('正在扫描楼栋实测和承租单位记录', 20, '只补台账，不改源记录');
+  const r = await api('/api/ledger/backfill', { project: S.project });
+  op.set(r.ok ? '补录完成' : '补录失败', 100, (r.ok ? '✓ ' : '✗ ') + (r.ok ? '已更新台账' : (r.error || '未知错误')));
+  op.done();
+  if (btn) { btn.disabled = false; btn.textContent = '↻ 从历史记录补录'; }
+  if (!r.ok) { toast(r.error || '补录失败', true); return; }
+  const d = r.data || {};
+  await reloadLedger(true);
+  toast(`补录完成：楼栋记录 ${d['楼栋记录'] || 0} 条、承租记录 ${d['承租记录'] || 0} 条；台账现有 ${d['台账总数'] || 0} 条`);
+}
+
+async function doLedgerExport() {
+  const rows = ledgerFilteredRows();
+  if (!rows.length) { toast('当前筛选没有可导出的数据', true); return; }
+  const ids = rows.map((r) => r.id);
+  const btn = $('#ledgerExport');
+  if (btn) { btn.disabled = true; btn.textContent = '生成中…'; }
+  const op = beginOperation('正在导出隐患台账 Excel');
+  op.set('准备导出参数', 10, `当前筛选 ${rows.length} 条`);
+  op.set('正在写入 Excel', 55, '表头、冻结首行、自动筛选');
+  const r = await api('/api/ledger/export', { project: S.project, ids });
+  op.set(r.ok ? '导出完成' : '导出失败', 100, (r.ok ? '✓ ' : '✗ ') + (r.ok ? '文件已生成' : (r.error || '未知错误')));
+  op.done();
+  if (btn) { btn.disabled = false; btn.textContent = '⬇️ 导出 Excel'; }
+  if (!r.ok) { toast(r.error || '导出失败', true); return; }
+  const kb = (r.data.size || 0) / 1024;
+  const sizeTxt = kb >= 1024 ? (kb / 1024).toFixed(1) + ' MB' : kb.toFixed(0) + ' KB';
+  showModal(`<h3>✅ 隐患台账已生成</h3>
+    <div class="export-result">
+      <div class="er-icon">📊</div>
+      <div class="er-info"><div class="er-name">${esc(r.data.filename)}</div><div class="er-meta">${sizeTxt} · 当前筛选 ${rows.length} 条</div></div>
+    </div>
+    <div class="toolbar"><div class="spacer"></div><a class="btn primary" href="${esc(r.data.path)}" download>⬇️ 下载 Excel</a><button class="btn" onclick="closeModal()">关闭</button></div>`);
+}
+
+function bindLedgerEvents(main) {
+  const search = main.querySelector('#ledgerSearch');
+  if (search) {
+    let timer = null;
+    search.oninput = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        L.search = search.value;
+        L.focusSearch = true;
+        paintLedger();
+      }, 240);
+    };
+  }
+  const clear = main.querySelector('#ledgerClear');
+  if (clear) clear.onclick = () => { L.filters = {}; L.search = ''; paintLedger(); };
+  const clearChips = main.querySelector('#ledgerClearChips');
+  if (clearChips) clearChips.onclick = () => { L.filters = {}; L.search = ''; paintLedger(); };
+  const add = main.querySelector('#ledgerAdd');
+  if (add) add.onclick = () => openLedgerEditor(null);
+  const imp = main.querySelector('#ledgerImport');
+  if (imp) imp.onclick = openLedgerImport;
+  const backfill = main.querySelector('#ledgerBackfill');
+  if (backfill) backfill.onclick = doLedgerBackfill;
+  const exp = main.querySelector('#ledgerExport');
+  if (exp) exp.onclick = doLedgerExport;
+  const bulkClose = main.querySelector('#ledgerBulkClose');
+  if (bulkClose) bulkClose.onclick = openLedgerBulkClose;
+  const bulkDelete = main.querySelector('#ledgerBulkDelete');
+  if (bulkDelete) bulkDelete.onclick = () => openLedgerDelete([...L.selected]);
+  const bulkClear = main.querySelector('#ledgerBulkClear');
+  if (bulkClear) bulkClear.onclick = () => { L.selected.clear(); paintLedger(); };
+  const checkAll = main.querySelector('#ledgerCheckAll');
+  if (checkAll) {
+    const visible = ledgerFilteredRows().map((r) => r.id);
+    checkAll.checked = visible.length > 0 && visible.every((id) => L.selected.has(id));
+    checkAll.onchange = () => {
+      const ids = ledgerFilteredRows().map((r) => r.id);
+      if (checkAll.checked) ids.forEach((id) => L.selected.add(id));
+      else ids.forEach((id) => L.selected.delete(id));
+      paintLedger();
+    };
+  }
+  main.querySelectorAll('.ledger-row-check').forEach((box) => {
+    box.onchange = () => {
+      if (box.checked) L.selected.add(box.dataset.id);
+      else L.selected.delete(box.dataset.id);
+      paintLedger();
+    };
+  });
+  main.querySelectorAll('[data-clearchip]').forEach((el) => {
+    el.onclick = () => {
+      const k = el.dataset.clearchip;
+      if (k === '__search') L.search = '';
+      else delete L.filters[k];
+      paintLedger();
+    };
+  });
+  main.querySelectorAll('th[data-sort]').forEach((th) => {
+    th.onclick = (e) => {
+      if (e.target.closest('[data-filter]')) return;
+      const key = th.dataset.sort;
+      if (L.sort.key === key) L.sort.dir = L.sort.dir === 'asc' ? 'desc' : 'asc';
+      else L.sort = { key, dir: key === '发现日期' ? 'desc' : 'asc' };
+      paintLedger();
+    };
+  });
+  main.querySelectorAll('[data-filter]').forEach((btn) => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      openLedgerFilter(btn.dataset.filter, btn);
+    };
+  });
+  main.addEventListener('click', (e) => {
+    const editRow = e.target.closest('[data-editrow]');
+    if (editRow) { openLedgerEditor(editRow.dataset.editrow); return; }
+    const delRow = e.target.closest('[data-delrow]');
+    if (delRow) { openLedgerDelete([delRow.dataset.delrow]); return; }
+  });
+  main.addEventListener('dblclick', (e) => {
+    const cell = e.target.closest('[data-edit]');
+    if (cell) startLedgerInlineEdit(cell);
+  });
+}
+
+
 // ==================== 隐患规则库 ====================
 async function renderRules(main) {
   // 每次进入页面都从服务端取一次，保证多窗口/多账号改完能立即看到。
@@ -4644,7 +5564,7 @@ async function boot() {
   // 支持 ?page=home/fire/baseinfo 直接打开指定页（便于刷新/收藏/自动化检查）
   const qp = new URLSearchParams(location.search);
   const qpPage = qp.get('page');
-  if (['home', 'fire', 'tenant', 'baseinfo'].includes(qpPage)) S.page = qpPage;
+  if (['home', 'fire', 'tenant', 'ledger', 'baseinfo'].includes(qpPage)) S.page = qpPage;
   document.querySelectorAll('.nav-item').forEach(el => {
     el.onclick = () => go(el.dataset.page);
   });
@@ -4673,6 +5593,7 @@ async function boot() {
     S.tenantMonth = '';
     S.tenantDate = '';
     T = null;
+    L = null;
     saveState();
     render();
   };

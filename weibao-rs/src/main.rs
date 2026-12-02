@@ -17,6 +17,7 @@ mod browser;
 mod docgen;
 #[cfg(windows)]
 mod instance;
+mod ledger;
 mod ledger_docgen;
 mod pdf;
 mod schema;
@@ -29,6 +30,7 @@ mod tray;
 #[cfg(windows)]
 mod window;
 mod web;
+mod xlsx;
 
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::PathBuf;
@@ -80,17 +82,26 @@ fn main() {
     println!("联齐消防工作台 v{}", env!("CARGO_PKG_VERSION"));
     println!("数据目录：{}", root.display());
 
-    // 单实例：若已有旧实例，先请求它保存/释放写锁后退出，再接管启动新实例。
+    // 单实例：已有实例在跑时只把它的窗口叫到前台，绝不再开第二个网页。
     #[cfg(windows)]
     let _instance = match instance::acquire_or_takeover(&root, restart_wait) {
         instance::Startup::Primary(guard) => guard,
         instance::Startup::Existing(url) => {
-            if let Some(url) = url {
+            if let Some(_url) = url {
                 if !no_browser {
-                    // 已有实例可能开着内嵌窗口：先让它把窗口叫到前台。
-                    // 叫不出来（旧版本、窗口还没建好）再退回系统浏览器。
-                    if !instance::request_show(&root) {
-                        let _ = open::that(&url);
+                    // 旧窗口可能还在启动中，稍等重试几次再放弃。
+                    let mut shown = false;
+                    for _ in 0..6 {
+                        if instance::request_show(&root) {
+                            shown = true;
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(300));
+                    }
+                    if !shown {
+                        instance::message_box(
+                            "工作台已在运行，但窗口暂时叫不出来。\n请点任务栏或托盘里的工作台图标。",
+                        );
                     }
                 }
             } else {

@@ -215,7 +215,13 @@ pub fn dispatch(
                     }
                     recs.insert(b.to_string(), r.clone());
                     match st.save_record(p, m, &recs) {
-                        Ok(_) => ApiResult::ok(),
+                        Ok(_) => {
+                            // 源记录保存后自动补台账；台账失败不影响实测记录本身。
+                            if let Err(e) = crate::ledger::sync_fire_saved(st, p, m, b, r) {
+                                log(st, &format!("同步隐患台账失败（{p}/{m}/{b}）：{e}"));
+                            }
+                            ApiResult::ok()
+                        }
                         Err(e) => ApiResult::err(format!("保存失败：{e}")),
                     }
                 }
@@ -239,7 +245,13 @@ pub fn dispatch(
                     };
                     recs.remove(b);
                     match st.save_record(p, m, &recs) {
-                        Ok(_) => ApiResult::ok(),
+                        Ok(_) => {
+                            // 台账是历史账，不随源记录物理删除；只标记来源已删除。
+                            if let Err(e) = crate::ledger::mark_fire_source_deleted(st, p, m, b) {
+                                log(st, &format!("标记台账来源删除失败（{p}/{m}/{b}）：{e}"));
+                            }
+                            ApiResult::ok()
+                        }
                         Err(e) => ApiResult::err(format!("删除失败：{e}")),
                     }
                 }
@@ -707,11 +719,25 @@ pub fn dispatch(
                         Ok(v) => v,
                         Err(e) => return fail(e),
                     };
+                    let sync_items: Vec<(String, Value)> = incoming
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
                     for (k, v) in incoming {
                         all.insert(k, v);
                     }
                     match st.save_tenant_record(p, m, &all) {
                         Ok(_) => {
+                            // 只同步“异常”的户：正常/未检查不产生台账，也不把历史条目标成源已删除。
+                            for (name, rec) in &sync_items {
+                                if rec.get("状态").and_then(|v| v.as_str()) == Some("异常") {
+                                    if let Err(e) =
+                                        crate::ledger::sync_tenant_saved(st, p, m, name, rec)
+                                    {
+                                        log(st, &format!("同步隐患台账失败（{p}/{m}/{name}）：{e}"));
+                                    }
+                                }
+                            }
                             let mut out = serde_json::Map::new();
                             for (k, v) in &all {
                                 let mut rv = v.clone();
@@ -770,6 +796,9 @@ pub fn dispatch(
                                 for f in st.list_tenant_photos(p, m, t) {
                                     st.delete_tenant_photo(p, m, t, &f);
                                 }
+                            }
+                            if let Err(e) = crate::ledger::mark_tenant_source_deleted(st, p, m, t) {
+                                log(st, &format!("标记台账来源删除失败（{p}/{m}/{t}）：{e}"));
                             }
                             ApiResult::ok()
                         }
@@ -1005,6 +1034,207 @@ pub fn dispatch(
             match (p, m) {
                 (Some(p), Some(m)) => crate::ledger_docgen::export_word(st, p, m, sort),
                 _ => ApiResult::err("缺少参数"),
+            }
+        }
+
+        // ---------- 隐患台账 ----------
+        "/api/ledger" => match q.get("project") {
+            Some(p) => match crate::ledger::payload(st, p) {
+                Ok(v) => ApiResult::data(v),
+                Err(e) => ApiResult::err(e),
+            },
+            None => ApiResult::err("缺少 project"),
+        },
+
+        "/api/ledger/save" => {
+            let p = body_json
+                .as_ref()
+                .and_then(|b| b.get("project"))
+                .and_then(|v| v.as_str());
+            let rec = body_json.as_ref().and_then(|b| b.get("record"));
+            let push_source = body_json
+                .as_ref()
+                .and_then(|b| b.get("push_source"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            match (p, rec) {
+                (Some(p), Some(rec)) if rec.is_object() => {
+                    let _guard = st.lock_writes();
+                    match crate::ledger::save_entry(st, p, rec, push_source) {
+                        Ok(v) => ApiResult::data(v),
+                        Err(e) => ApiResult::err(e),
+                    }
+                }
+                (Some(_), Some(_)) => ApiResult::err("台账记录格式不正确"),
+                _ => ApiResult::err("缺少参数"),
+            }
+        }
+
+        "/api/ledger/delete" => {
+            let p = body_json
+                .as_ref()
+                .and_then(|b| b.get("project"))
+                .and_then(|v| v.as_str());
+            let ids = body_json
+                .as_ref()
+                .and_then(|b| b.get("ids"))
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let sync_source = body_json
+                .as_ref()
+                .and_then(|b| b.get("sync_source"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            match p {
+                Some(p) if !ids.is_empty() => {
+                    let _guard = st.lock_writes();
+                    match crate::ledger::delete_entries(st, p, &ids, sync_source) {
+                        Ok(n) => ApiResult::data(json!({"删除": n})),
+                        Err(e) => ApiResult::err(e),
+                    }
+                }
+                Some(_) => ApiResult::err("请选择要删除的条目"),
+                None => ApiResult::err("缺少 project"),
+            }
+        }
+
+        "/api/ledger/batch" => {
+            let p = body_json
+                .as_ref()
+                .and_then(|b| b.get("project"))
+                .and_then(|v| v.as_str());
+            let ids = body_json
+                .as_ref()
+                .and_then(|b| b.get("ids"))
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let patch = body_json
+                .as_ref()
+                .and_then(|b| b.get("patch"))
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            match p {
+                Some(p) if !ids.is_empty() => {
+                    let _guard = st.lock_writes();
+                    match crate::ledger::batch_patch(st, p, &ids, &patch) {
+                        Ok(n) => ApiResult::data(json!({"更新": n})),
+                        Err(e) => ApiResult::err(e),
+                    }
+                }
+                Some(_) => ApiResult::err("请选择要修改的条目"),
+                None => ApiResult::err("缺少 project"),
+            }
+        }
+
+        "/api/ledger/backfill" => {
+            let p = body_json
+                .as_ref()
+                .and_then(|b| b.get("project"))
+                .and_then(|v| v.as_str());
+            match p {
+                Some(p) => {
+                    let _guard = st.lock_writes();
+                    match crate::ledger::backfill(st, p) {
+                        Ok(v) => ApiResult::data(v),
+                        Err(e) => ApiResult::err(e),
+                    }
+                }
+                None => ApiResult::err("缺少 project"),
+            }
+        }
+
+        "/api/ledger/import_rows" => {
+            let p = body_json
+                .as_ref()
+                .and_then(|b| b.get("project"))
+                .and_then(|v| v.as_str());
+            let rows = body_json
+                .as_ref()
+                .and_then(|b| b.get("rows"))
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let push_source = body_json
+                .as_ref()
+                .and_then(|b| b.get("push_source"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            match p {
+                Some(p) if !rows.is_empty() => {
+                    if rows.len() > 20_000 {
+                        return fail("一次最多导入 20000 条");
+                    }
+                    let _guard = st.lock_writes();
+                    match crate::ledger::import_rows(st, p, &rows, push_source) {
+                        Ok(v) => ApiResult::data(v),
+                        Err(e) => ApiResult::err(e),
+                    }
+                }
+                Some(_) => ApiResult::err("没有可导入的数据"),
+                None => ApiResult::err("缺少 project"),
+            }
+        }
+
+        // 解析 Excel，只返回预览行；真正写入走 /api/ledger/import_rows。
+        "/api/ledger/import_xlsx" => {
+            let data = body_json
+                .as_ref()
+                .and_then(|b| b.get("data"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let filename = body_json
+                .as_ref()
+                .and_then(|b| b.get("filename"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("导入.xlsx");
+            if data.len() > 80 * 1024 * 1024 {
+                return fail("Excel 文件过大（base64 后超过 80MB）");
+            }
+            match crate::xlsx::decode_base64(data) {
+                Ok(bytes) => match crate::xlsx::parse_ledger(&bytes) {
+                    Ok(rows) => ApiResult::data(json!({
+                        "filename": filename,
+                        "rows": rows,
+                        "行数": rows.len(),
+                    })),
+                    Err(e) => ApiResult::err(e),
+                },
+                Err(e) => ApiResult::err(e),
+            }
+        }
+
+        "/api/ledger/export" => {
+            let p = body_json
+                .as_ref()
+                .and_then(|b| b.get("project"))
+                .and_then(|v| v.as_str());
+            let ids = body_json
+                .as_ref()
+                .and_then(|b| b.get("ids"))
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            match p {
+                Some(p) if !ids.is_empty() => match crate::ledger::export_xlsx(st, p, &ids) {
+                    Ok(v) => ApiResult::data(v),
+                    Err(e) => ApiResult::err(e),
+                },
+                Some(_) => ApiResult::err("当前筛选没有可导出的数据"),
+                None => ApiResult::err("缺少 project"),
             }
         }
 

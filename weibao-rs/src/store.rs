@@ -80,6 +80,7 @@ impl AppState {
         let _ = fs::create_dir_all(self.data_dir().join("tenant_records"));
         let _ = fs::create_dir_all(self.data_dir().join("tenant_photos"));
         let _ = fs::create_dir_all(self.data_dir().join("tenant_report_templates"));
+        let _ = fs::create_dir_all(self.data_dir().join("ledger"));
     }
 
     pub fn data_dir(&self) -> PathBuf {
@@ -385,6 +386,12 @@ impl AppState {
                 "tenant_photos",
             ),
             (self.tenant_template_path(name), "tenant_report_template.json"),
+            (
+                self.data_dir()
+                    .join("ledger")
+                    .join(format!("{}.json", Self::safe(name))),
+                "ledger.json",
+            ),
         ];
 
         // 导出报告的文件名以「项目名称」开头（不是文件夹名），两者可能不同；
@@ -408,13 +415,14 @@ impl AppState {
                 let fname = e.file_name().to_string_lossy().to_string();
                 // 精确匹配「项目名 + 报告名」：避免项目名互为前缀时误归档别人的报告
                 let is_report = prefixes.iter().any(|p| {
-                    ["实测记录", "承租单位月检查报告"]
+                    ["实测记录", "承租单位月检查报告", "隐患台账"]
                         .iter()
                         .any(|m| fname.starts_with(&format!("{p}{m}")))
                 });
                 if is_report
                     && (fname.to_lowercase().ends_with(".docx")
-                        || fname.to_lowercase().ends_with(".pdf"))
+                        || fname.to_lowercase().ends_with(".pdf")
+                        || fname.to_lowercase().ends_with(".xlsx"))
                 {
                     items.push((e.path(), format!("输出件/{fname}")));
                 }
@@ -948,12 +956,21 @@ impl AppState {
         let tp_new = self.data_dir().join("tenant_photos").join(&new);
         let tt_old = self.tenant_template_path(old);
         let tt_new = self.tenant_template_path(&new);
+        let lg_old = self
+            .data_dir()
+            .join("ledger")
+            .join(format!("{}.json", Self::safe(old)));
+        let lg_new = self
+            .data_dir()
+            .join("ledger")
+            .join(format!("{}.json", &new));
         if rec_new.exists()
             || ph_new.exists()
             || tb_new.exists()
             || tr_new.exists()
             || tp_new.exists()
             || tt_new.exists()
+            || lg_new.exists()
         {
             return Err("目标名称的数据目录已存在".into());
         }
@@ -970,6 +987,7 @@ impl AppState {
             (tr_old, tr_new),
             (tp_old, tp_new),
             (tt_old, tt_new),
+            (lg_old, lg_new),
         ];
         let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
         for (from, to) in moves {
