@@ -5240,17 +5240,31 @@ async function renderDataPage(main) {
     <div class="card">
       <div class="card-row">
         <div>
-          <div class="card-title" style="margin:0">🔄 异地同步（全自动）</div>
-          <div class="muted" style="margin:4px 0 0">两台电脑各点一次下面的按钮，之后打开软件就会自动连上、自动同步。删除照片和承租记录也会同步，不需要填地址、不需要自己装东西。</div>
+          <div class="card-title" style="margin:0">🔄 局域网直连同步</div>
+          <div class="muted" style="margin:4px 0 0">同一 WiFi / 办公室内，两台电脑会自动找到对方并同步；照片直接在两台之间传，不经过任何服务器。异地时把一台的连接码复制给另一台，粘贴一次即可。</div>
         </div>
-        <span class="pill" id="s2NetBadge">未开启</span>
+        <span class="pill" id="s2NetBadge">等待连接</span>
       </div>
 
-      <div style="margin-top:14px">
-        <button class="btn primary" id="s2SetupBtn" style="min-width:220px">⚡ 一键开启异地同步</button>
-        <div class="muted" id="s2SetupHint" style="margin-top:6px">第一次会下载一个组网组件（约 50MB，弹一次管理员授权），并在浏览器里登录一次；以后永远不会再问。</div>
+      <div class="grid2" style="margin-top:14px">
+        <div>
+          <label class="field">本机连接码（复制给另一台）</label>
+          <div class="card-row" style="gap:6px">
+            <input id="s2Code" class="inp grow" type="text" readonly>
+            <button class="btn sm" id="s2CopyCode">复制</button>
+            <button class="btn sm" id="s2ResetCode">重新生成</button>
+          </div>
+          <div class="muted" id="s2DirectInfo" style="margin-top:6px">正在检测本机地址…</div>
+        </div>
+        <div>
+          <label class="field">粘贴另一台的连接码</label>
+          <div class="card-row" style="gap:6px">
+            <input id="s2CodeInput" class="inp grow" placeholder="ITM1-...">
+            <button class="btn primary" id="s2ConnectCode">连接</button>
+          </div>
+          <div class="muted" style="margin-top:6px">同一局域网通常不用填，程序会自动发现；异地时才需要粘贴一次。</div>
+        </div>
       </div>
-      <div id="s2NetSteps" style="margin-top:10px"></div>
 
       <div class="toolbar" style="margin-top:14px">
         <button class="btn" id="s2Discover">🔍 重新查找设备</button>
@@ -5272,7 +5286,7 @@ async function renderDataPage(main) {
             <label class="check-item" style="margin-top:6px"><input type="checkbox" id="s2Photos" checked><span>同步现场照片</span></label>
           </div>
           <div>
-            <label class="field">同步密钥（自动配对时自动交换，不用手填）</label>
+            <label class="field">同步密钥（配对时自动交换，不用手填）</label>
             <div class="card-row" style="gap:6px">
               <input id="s2Key" class="inp grow" type="text" autocomplete="off">
               <button class="btn sm" id="s2ResetKey">重新生成</button>
@@ -5374,61 +5388,95 @@ async function renderDataPage(main) {
   initAutoSync();
 }
 
-// ---------- 异地同步（全自动） ----------
+// ---------- 局域网直连同步 ----------
 let _s2Timer = null;
+let _s2Direct = null;
 
 async function initAutoSync() {
-  if (!$('#s2SetupBtn')) return;
-  const r = await api('/api/sync2/config');
-  if (!r.ok) {
-    toast(r.error || '读取同步配置失败', true);
-    return;
-  }
-  // 加载配置期间用户可能已经切走了页面，DOM 不在了就别再操作。
-  if (!$('#s2SetupBtn')) return;
-  const d = r.data || {};
+  if (!$('#s2Code')) return;
+  const [cfgR, dirR] = await Promise.all([
+    api('/api/sync2/config'),
+    api('/api/sync2/direct/status'),
+  ]);
+  if (!$('#s2Code')) return;
+  const d = cfgR.ok ? (cfgR.data || {}) : {};
   $('#s2Enabled').checked = !!d.enabled;
   $('#s2Port').value = d.port || 17878;
   $('#s2Key').value = d.key || '';
   $('#s2Peer').value = (Array.isArray(d.peer_list) ? d.peer_list : []).join('，');
   $('#s2Photos').checked = d.sync_photos !== false;
   renderS2Status(d);
-  $('#s2SetupBtn').onclick = () => setupNetSync();
+  if (dirR.ok) renderDirect(dirR.data || {});
+
+  $('#s2CopyCode').onclick = () => copySyncCode();
+  $('#s2ResetCode').onclick = () => resetSyncCode();
+  $('#s2ConnectCode').onclick = () => connectByCode();
   $('#s2Discover').onclick = () => discoverDevices();
   $('#s2Save').onclick = () => saveAutoSync();
   $('#s2Test').onclick = () => testAutoSync();
   $('#s2Run').onclick = () => runAutoSync();
   $('#s2ResetKey').onclick = () => resetAutoSyncKey();
-  bindS2NetActions();
   loadSync2History();
   startSync2Poll();
 }
 
-// 「去登录」按钮是动态生成的，用事件委托，避免每次重绘都重新绑定。
-function bindS2NetActions() {
-  const box = $('#s2NetSteps');
-  if (!box) return;
-  box.onclick = (e) => {
-    const t = e.target.closest('[data-net-act]');
-    if (!t) return;
-    const act = t.dataset.netAct;
-    if (act === 'login') {
-      api('/api/sync2/net/login', {}).then(() => startSync2Poll());
-    } else if (act === 'retry') {
-      setupNetSync();
-    }
-  };
+function renderDirect(n) {
+  _s2Direct = n;
+  if (!$('#s2Code')) return;
+  $('#s2Code').value = n.code || '';
+  const bits = [];
+  bits.push(n.ipv6 ? `公网 IPv6：${n.ipv6}` : '公网 IPv6：没有');
+  if (n.public_ip) bits.push(`公网 IPv4：${n.public_ip}（外部默认连不进来）`);
+  if (n.lan_ip) bits.push(`局域网：${n.lan_ip}`);
+  bits.push(`判断：${n.note || '未知'}`);
+  $('#s2DirectInfo').textContent = bits.join(' · ');
 }
 
-async function setupNetSync() {
-  const r = await api('/api/sync2/net/setup', {});
+async function copySyncCode() {
+  const v = $('#s2Code').value;
+  try {
+    await navigator.clipboard.writeText(v);
+    toast('连接码已复制，发给另一台电脑');
+  } catch (e) {
+    $('#s2Code').select();
+    document.execCommand('copy');
+    toast('连接码已复制');
+  }
+}
+
+async function resetSyncCode() {
+  if (!(await askConfirm('重新生成后，另一台需要重新粘贴新连接码。继续？'))) return;
+  const r = await api('/api/sync2/direct/reset-token', {});
   if (!r.ok) {
-    toast(r.error || '开启失败', true);
+    toast(r.error || '生成失败', true);
     return;
   }
-  renderS2Net(r.data || {});
-  startSync2Poll();
-  toast('已开始检查组网组件，请按提示操作');
+  renderDirect(r.data || {});
+  toast('已生成新连接码');
+}
+
+async function connectByCode() {
+  const code = $('#s2CodeInput').value.trim();
+  if (!code) {
+    toast('请先粘贴另一台的连接码', true);
+    return;
+  }
+  const btn = $('#s2ConnectCode');
+  btn.disabled = true;
+  btn.textContent = '正在连接…';
+  try {
+    const r = await api('/api/sync2/direct/connect', { code });
+    if (!r.ok) {
+      toast(r.error || '连接失败', true);
+      return;
+    }
+    $('#s2CodeInput').value = '';
+    toast('连接成功，已开始同步');
+    startSync2Poll();
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '连接';
+  }
 }
 
 async function discoverDevices() {
@@ -5439,64 +5487,11 @@ async function discoverDevices() {
   }
   const d = r.data || {};
   if (d.names && d.names.length) {
-    toast(`已找到并连接：${d.names.join('、')}`);
-    startSync2Poll();
-  } else if (!d.scanned) {
-    toast('还没有连上组网，请先点「一键开启异地同步」');
+    toast(`已找到：${d.names.join('、')}`);
   } else {
-    toast('暂时没找到运行本软件的电脑，请确认另一台也打开了软件');
+    toast('没找到同局域网的电脑，请确认另一台也打开了软件、连接码一致');
   }
-}
-
-function renderS2Net(n) {
-  if (!$('#s2NetBadge')) return;
-  n = n || {};
-  const running = !!n.running;
-  const installed = !!n.installed;
-  const badge = $('#s2NetBadge');
-  const btn = $('#s2SetupBtn');
-  const hint = $('#s2SetupHint');
-  const steps = $('#s2NetSteps');
-  if (!btn || !hint || !steps) return;
-
-  const phase = n.phase || '';
-  badge.textContent = running
-    ? '已连接'
-    : n.busy
-      ? (phase || '处理中')
-      : installed
-        ? (n.backend_state === 'NeedsLogin' ? '等待登录' : '已安装')
-        : '未开启';
-  badge.className = 'pill ' + (running ? 'pill-ok' : 'pill-muted');
-
-  btn.style.display = '';
-  btn.disabled = false;
-  hint.style.display = '';
-  if (running) {
-    btn.style.display = 'none';
-    hint.style.display = 'none';
-    steps.innerHTML = `<div class="alert info" style="margin:0">组网已连接，本机虚拟地址 <b>${esc(n.ip || '')}</b>。两台都开启后会自动找到对方并开始同步。</div>`;
-  } else if (n.busy) {
-    btn.disabled = true;
-    btn.textContent = '正在处理…';
-    hint.textContent = '不要关闭软件，安装或登录完成后会自动继续。';
-    steps.innerHTML = `<div class="alert info" style="margin:0">${esc(phase || '处理中')}…</div>
-      ${n.login_url ? `<div class="muted" style="margin-top:6px">浏览器没有自动打开？<a href="${esc(n.login_url)}" target="_blank" rel="noopener">点这里登录</a></div>` : ''}`;
-  } else if (n.error) {
-    btn.textContent = '⚡ 重试开启异地同步';
-    steps.innerHTML = `<div class="alert warn" style="margin:0">${esc(n.error)}</div>`;
-  } else if (installed && n.backend_state === 'NeedsLogin') {
-    btn.style.display = 'none';
-    steps.innerHTML = `<div class="alert info" style="margin:0">组网组件已装好，还差登录一步。
-      <button class="btn sm primary" data-net-act="login" style="margin-left:8px">去登录</button></div>`;
-  } else if (installed) {
-    btn.textContent = '⚡ 开启异地同步';
-    steps.innerHTML = '<div class="muted">组网组件已就绪，点上面的按钮即可。</div>';
-  } else {
-    btn.textContent = '⚡ 一键开启异地同步';
-    hint.textContent = '第一次会下载一个组网组件（约 50MB，弹一次管理员授权），并在浏览器里登录一次；以后永远不会再问。';
-    steps.innerHTML = '';
-  }
+  startSync2Poll();
 }
 
 function renderS2Devices(d) {
@@ -5508,7 +5503,7 @@ function renderS2Devices(d) {
   }
   const peers = Array.isArray(d.peers) ? d.peers : [];
   if (!peers.length) {
-    box.innerHTML = '<div class="muted">还没有找到另一台电脑。两台都点过「一键开启异地同步」后，最多等一分钟会自动连上。</div>';
+    box.innerHTML = '<div class="muted">还没有连接另一台电脑。同一 WiFi 下会自动发现；异地请把本机连接码发给另一台，或粘贴对方的连接码。</div>';
     return;
   }
   box.innerHTML = peers.map((p) => `
@@ -5530,7 +5525,7 @@ function renderS2Status(d) {
   else if (!d.enabled) label = '未启用';
   else if (onlineCount > 0) label = `已连接 ${onlineCount} 台`;
   else if (peerCount > 0) label = '等待另一台开机';
-  else label = '等待配对';
+  else label = '等待连接';
   $('#s2State').textContent = label;
 
   const ips = Array.isArray(d.local_ips) && d.local_ips.length ? d.local_ips.join(' / ') : '未获取到本机 IP';
@@ -5546,8 +5541,6 @@ function renderS2Status(d) {
     html += `<div class="muted">${esc(d.phase || '正在同步')}${d.total ? ` · ${d.done}/${d.total}` : ''}</div>
       <div class="progress-track" style="margin-top:6px"><i style="width:${pct}%"></i></div>`;
   } else if (d.last_error && d.enabled) {
-    // 另一台电脑没开是常态，不是错误。只有密钥错、地址错这类
-    // 需要人去改的问题才用黄色警告，其余显示成“等待另一台上线”。
     const err = String(d.last_error || '');
     const offline = /连接对端失败|connection timed out|积极拒绝|拒绝|超时|timed out/i.test(err);
     const keyBad = /密钥/.test(err);
@@ -5561,7 +5554,7 @@ function renderS2Status(d) {
   } else if (d.last_sync) {
     html += `<div class="muted">上次同步：${esc(d.last_sync_text || '')} · ${esc(d.last_result || '')}</div>`;
   } else {
-    html += `<div class="muted">${d.enabled ? '还没有同步过，两台都连上后会自动开始。' : '点上面的「一键开启异地同步」，两台各点一次即可。'}</div>`;
+    html += `<div class="muted">${d.enabled ? '还没有同步过，两台都连上后会自动开始。' : '两台电脑在同一 WiFi 时会自动连接；异地请复制连接码给对方。'}</div>`;
   }
   box.innerHTML = html;
 }
@@ -5577,10 +5570,10 @@ function startSync2Poll() {
     try {
       const [a, b] = await Promise.all([
         api('/api/sync2/status'),
-        api('/api/sync2/net/status'),
+        api('/api/sync2/direct/status'),
       ]);
       if (a.ok) renderS2Status(a.data || {});
-      if (b.ok) renderS2Net(b.data || {});
+      if (b.ok) renderDirect(b.data || {});
     } catch (e) { /* 页面关闭/服务重启时忽略 */ }
   };
   tick();
@@ -5634,7 +5627,6 @@ async function testAutoSync() {
 }
 
 async function runAutoSync() {
-  // 先把当前界面上的配置存下来，避免“改了地址但同步还在用旧地址”。
   const d = await saveAutoSync(true);
   if (!d) return;
   const r = await api('/api/sync2/run', {});
@@ -6697,6 +6689,7 @@ async function boot() {
   // 后台查更新（不阻塞）
   checkUpdate();
   initVersionBox();
+  initSyncBar();
   // 定时自动检测新版本：只提醒，绝不自动升级。
   // 升级必须用户点「立即更新」确认，避免正在录入数据时被擅自重启、没来得及保存。
   setInterval(() => {
@@ -6985,6 +6978,141 @@ function initVersionBox() {
     })
     .catch(() => {});
 }
+
+// ---------- 左下角同步状态 ----------
+let _syncBarTimer = null;
+
+function initSyncBar() {
+  const bar = $('#syncBar');
+  if (!bar) return;
+  bar.onclick = () => showSyncDetail();
+  const tick = async () => {
+    try {
+      const r = await api('/api/sync2/status');
+      if (r.ok) renderSyncBar(r.data || {});
+    } catch (e) { /* 服务重启时忽略 */ }
+  };
+  tick();
+  if (_syncBarTimer) clearInterval(_syncBarTimer);
+  _syncBarTimer = setInterval(tick, 3000);
+}
+
+function renderSyncBar(d) {
+  const dot = $('#syncDot');
+  const text = $('#syncBarText');
+  if (!dot || !text) return;
+  let label;
+  let cls = 'sync-dot';
+  if (d.running) {
+    label = `正在同步${d.total ? ` ${d.done}/${d.total}` : ''}`;
+    cls += ' syncing';
+  } else if (!d.enabled) {
+    label = '同步未启用';
+    cls += ' off';
+  } else if ((d.online_count || 0) > 0) {
+    label = `局域网同步 · 已连接 ${d.online_count} 台`;
+    cls += ' ok';
+  } else if ((d.peer_count || 0) > 0) {
+    label = '同步 · 等待另一台开机';
+    cls += ' wait';
+  } else {
+    label = '同步 · 等待连接';
+    cls += ' wait';
+  }
+  dot.className = cls;
+  text.textContent = label;
+}
+
+async function syncNow() {
+  const r = await api('/api/sync2/run', {});
+  if (!r.ok) {
+    toast(r.error || '启动同步失败', true);
+    return;
+  }
+  toast('已开始同步');
+}
+
+async function showSyncDetail() {
+  const [s, dir, hist] = await Promise.all([
+    api('/api/sync2/status'),
+    api('/api/sync2/direct/status'),
+    api('/api/sync2/history'),
+  ]);
+  const d = s.ok ? (s.data || {}) : {};
+  const n = dir.ok ? (dir.data || {}) : {};
+  const items = hist.ok && Array.isArray(hist.data) ? hist.data.slice(0, 20) : [];
+  const peers = Array.isArray(d.peers) ? d.peers : [];
+  const devices = Array.isArray(n.devices) ? n.devices : [];
+
+  const peerHtml = peers.length
+    ? peers.map((p) => `<div style="display:flex;justify-content:space-between;gap:10px;padding:6px 0;border-bottom:1px solid var(--border)">
+        <div><b>${esc(p.name || p.addr)}</b><div class="muted">${esc(p.addr)} · ${p.last_sync_text ? '上次同步 ' + esc(p.last_sync_text) : '尚未同步'}</div></div>
+        <span class="pill ${p.online ? 'pill-ok' : 'pill-muted'}">${p.online ? '在线' : '离线'}</span>
+      </div>`).join('')
+    : '<div class="muted">还没有配对成功的电脑。</div>';
+  const devHtml = devices.length
+    ? devices.map((x) => `<div class="muted" style="padding:3px 0">${esc(x.name)} · ${esc(x.addr)} · ${x.online ? '在线' : '离线'}</div>`).join('')
+    : '<div class="muted">局域网内暂未发现同连接码的设备。</div>';
+  const histHtml = items.length
+    ? items.map((it) => `<div style="display:flex;gap:8px;padding:4px 0;border-bottom:1px solid var(--border)">
+        <span class="pill ${it.kind === '删除' || it.kind === '失败' || it.kind === '冲突' ? 'pill-warn' : 'pill-muted'}">${esc(it.kind || '')}</span>
+        <span class="muted" style="white-space:nowrap">${esc(it.time || '')}</span>
+        <span>${esc(it.note || it.path || '')}</span>
+      </div>`).join('')
+    : '<div class="muted">还没有同步记录。</div>';
+
+  const progress = d.running
+    ? `<div class="muted">${esc(d.phase || '正在同步')}${d.total ? ` · ${d.done}/${d.total}` : ''}</div>
+       <div class="progress-track" style="margin-top:6px"><i style="width:${d.total ? Math.round((d.done * 100) / d.total) : 0}%"></i></div>`
+    : `<div class="muted">${d.last_sync ? '上次同步：' + esc(d.last_sync_text || '') + ' · ' + esc(d.last_result || '') : '还没有同步过。'}</div>
+       ${d.last_error ? `<div class="alert warn" style="margin:8px 0 0">${esc(d.last_error)}</div>` : ''}`;
+
+  showModal(`
+    <div class="card-row" style="align-items:flex-start">
+      <div>
+        <h3 style="margin:0">🔄 同步详情</h3>
+        <div class="muted" style="margin-top:4px">同步方式：局域网直连（照片不经过任何服务器）</div>
+      </div>
+      <button class="btn sm" onclick="closeModal()">关闭</button>
+    </div>
+
+    <div class="card" style="margin-top:12px">
+      <div class="card-title">本机</div>
+      <div class="muted">${esc(d.name || '本机')} · 端口 ${d.port || 17878}</div>
+      <div class="muted">局域网 IP：${esc(n.lan_ip || '未获取')}</div>
+      <div class="muted">公网 IPv6：${esc(n.ipv6 || '没有')}</div>
+      <div class="muted">公网 IPv4：${esc(n.public_ip || '未获取')}</div>
+      <div class="muted">判断：${esc(n.note || '')}</div>
+      <div style="margin-top:8px"><span class="muted">连接码：</span><code style="font-size:12px;word-break:break-all">${esc(n.code || '')}</code></div>
+    </div>
+
+    <div class="card" style="margin-top:12px">
+      <div class="card-title">已配对电脑（${peers.length}）</div>
+      ${peerHtml}
+    </div>
+
+    <div class="card" style="margin-top:12px">
+      <div class="card-title">局域网发现（${devices.length}）</div>
+      ${devHtml}
+    </div>
+
+    <div class="card" style="margin-top:12px">
+      <div class="card-title">当前状态</div>
+      ${progress}
+    </div>
+
+    <div class="card" style="margin-top:12px">
+      <div class="card-title">最近同步记录</div>
+      <div style="max-height:260px;overflow:auto">${histHtml}</div>
+    </div>
+
+    <div class="toolbar" style="margin-top:12px">
+      <button class="btn" onclick="syncNow()">立即同步</button>
+      <button class="btn" onclick="closeModal(); go('data')">打开同步设置</button>
+    </div>
+  `);
+}
+
 
 // 关标签页/刷新前提示未保存的承租检查数据
 window.addEventListener('beforeunload', (e) => {

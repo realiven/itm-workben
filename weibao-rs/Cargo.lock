@@ -2441,7 +2441,7 @@ dependencies = [
 
 [[package]]
 name = "weibao-workbench"
-version = "1.0.31"
+version = "1.0.32"
 dependencies = [
  "image",
  "open",

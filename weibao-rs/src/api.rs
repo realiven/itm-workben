@@ -1942,24 +1942,37 @@ pub fn dispatch(
             ApiResult::data(json!({"started": true}))
         }
 
-        // ---------- 异地组网（自动安装/登录 Tailscale） ----------
-        "/api/sync2/net/status" => ApiResult::data(crate::net::status_json()),
+        // ---------- 直连同步（局域网自动发现 + 连接码） ----------
+        "/api/sync2/direct/status" => ApiResult::data(crate::netdirect::status_json(&st.root)),
 
-        "/api/sync2/net/setup" => {
-            let mut cfg = crate::sync2::load_config(&st.root);
-            cfg.enabled = true;
-            if let Err(e) = crate::sync2::save_config(&st.root, &cfg) {
-                return fail(e);
+        "/api/sync2/direct/connect" => {
+            let code = body_json
+                .as_ref()
+                .and_then(|b| b.get("code"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if code.is_empty() {
+                return fail("请先粘贴另一台电脑的连接码");
             }
-            log_op(st, "开启异地同步：检查组网组件");
-            crate::net::start_setup();
-            ApiResult::data(crate::net::status_json())
+            let r = crate::netdirect::connect_with_code(st, code);
+            if r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                ApiResult::data(r)
+            } else {
+                ApiResult::err(
+                    r.get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("连接失败"),
+                )
+            }
         }
 
-        "/api/sync2/net/login" => {
-            log_op(st, "打开异地组网登录");
-            crate::net::start_login();
-            ApiResult::data(crate::net::status_json())
+        "/api/sync2/direct/reset-token" => {
+            let c = crate::sync2::reset_pair_token(&st.root);
+            log_op(st, "重新生成同步连接码");
+            let mut v = crate::netdirect::status_json(&st.root);
+            v["pair_token"] = json!(c.pair_token);
+            ApiResult::data(v)
         }
 
         "/api/sync2/discover" => {

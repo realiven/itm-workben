@@ -19,7 +19,7 @@ mod docgen;
 mod instance;
 mod ledger;
 mod ledger_docgen;
-mod net;
+mod netdirect;
 mod pdf;
 mod schema;
 mod store;

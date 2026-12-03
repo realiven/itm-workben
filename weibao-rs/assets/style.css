@@ -1173,3 +1173,37 @@ table.ledger-tbl tbody td { padding: 10px 8px; border-bottom: 1px solid #eef2f7;
   .ledger-table-wrap { max-height: none; }
   .ledger-hint { display: none; }
 }
+
+/* ===== 同步状态条（左侧栏底部，检查更新上方） ===== */
+.sync-bar {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 7px 9px;
+  margin-bottom: 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 12px;
+  cursor: pointer;
+  text-align: left;
+}
+.sync-bar:hover { border-color: var(--border-strong); background: var(--surface); }
+.sync-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #9ca3af;
+  flex: none;
+}
+.sync-dot.ok { background: #059669; }
+.sync-dot.syncing { background: #0f766e; animation: syncPulse 1.2s infinite; }
+.sync-dot.wait { background: #d97706; }
+.sync-dot.off { background: #9ca3af; }
+.sync-bar-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@keyframes syncPulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}

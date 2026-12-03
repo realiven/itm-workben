@@ -100,6 +100,9 @@ pub struct Config {
     /// 自动发现同 Tailscale 网络里的其它本软件（默认开）。
     #[serde(default = "default_true")]
     pub auto_discover: bool,
+    /// 连接码：只有令牌一致的两台电脑才会自动配对。
+    #[serde(default)]
+    pub pair_token: String,
     #[serde(default = "default_true")]
     pub sync_photos: bool,
 }
@@ -121,9 +124,16 @@ impl Default for Config {
             peers: Vec::new(),
             trusted: Vec::new(),
             auto_discover: true,
+            pair_token: random_hex(12),
             sync_photos: true,
         }
     }
+}
+
+/// 给发现模块用：本机机器 id 和电脑名。
+pub(crate) fn machine_info(root: &Path) -> (String, String) {
+    let m = machine(root);
+    (m.id, m.name)
 }
 
 /// 老配置里的单个 peer 合并进 peers，去重后返回所有对端。
@@ -163,6 +173,10 @@ pub fn load_config(root: &Path) -> Config {
                 c.key = random_hex(20);
                 let _ = save_config(root, &c);
             }
+            if c.pair_token.is_empty() {
+                c.pair_token = random_hex(12);
+                let _ = save_config(root, &c);
+            }
             c
         }
         None => {
@@ -188,6 +202,13 @@ pub fn reset_key(root: &Path) -> Config {
     c.key = random_hex(20);
     // 旧密钥作废；保留对端地址，自动发现会在下一轮用 401 探测到并重新配对。
     c.trusted.clear();
+    let _ = save_config(root, &c);
+    c
+}
+
+pub fn reset_pair_token(root: &Path) -> Config {
+    let mut c = load_config(root);
+    c.pair_token = random_hex(12);
     let _ = save_config(root, &c);
     c
 }
@@ -1419,7 +1440,7 @@ fn describe_path(path: &str) -> String {
 
 // ---------- HTTP 客户端 ----------
 
-fn split_peer(peer: &str, default_port: u16) -> Result<(String, u16), String> {
+pub(crate) fn split_peer(peer: &str, default_port: u16) -> Result<(String, u16), String> {
     let peer = peer
         .trim()
         .trim_start_matches("http://")
@@ -1428,7 +1449,21 @@ fn split_peer(peer: &str, default_port: u16) -> Result<(String, u16), String> {
     if peer.is_empty() {
         return Err("还没有填写对端地址".into());
     }
-    // 支持 host:port；IPv6 暂不支持（Tailscale 用 IPv4 或域名）。
+    // [IPv6]:port 或 [IPv6]
+    if let Some(rest) = peer.strip_prefix('[') {
+        if let Some((host, tail)) = rest.split_once(']') {
+            if host.is_empty() {
+                return Err("IPv6 地址不完整".into());
+            }
+            let port = tail
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .unwrap_or(default_port);
+            return Ok((host.to_string(), port));
+        }
+        return Err("IPv6 地址缺少右方括号".into());
+    }
+    // host:port（IPv4 / 域名，恰好一个冒号）
     if let Some((host, port)) = peer.rsplit_once(':') {
         if !host.is_empty() && !host.contains(':') {
             if let Ok(p) = port.parse::<u16>() {
@@ -1436,7 +1471,39 @@ fn split_peer(peer: &str, default_port: u16) -> Result<(String, u16), String> {
             }
         }
     }
+    // 裸 IPv6（多个冒号）：整串当地址，用默认端口
     Ok((peer.to_string(), default_port))
+}
+
+/// IPv6 地址拼端口时必须加方括号，否则 to_socket_addrs 解析不了。
+fn peer_socket(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// 域名可能同时解析出 IPv6/IPv4，逐个尝试，别只认 IPv4。
+fn connect_any(host: &str, port: u16) -> Result<TcpStream, String> {
+    let addr = peer_socket(host, port);
+    let addrs: Vec<_> = addr
+        .to_socket_addrs()
+        .map_err(|e| format!("无法解析对端地址：{e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err("对端地址没有可用的网络地址".to_string());
+    }
+    let mut last = String::new();
+    for a in addrs {
+        match TcpStream::connect_timeout(&a, Duration::from_secs(6)) {
+            Ok(s) => return Ok(s),
+            Err(e) => last = e.to_string(),
+        }
+    }
+    Err(format!(
+        "连接对端失败：{last}（检查地址、端口和防火墙）"
+    ))
 }
 
 fn http_get(
@@ -1446,19 +1513,12 @@ fn http_get(
     key: &str,
     timeout: Duration,
 ) -> Result<(u16, Vec<u8>), String> {
-    let addr = format!("{host}:{port}");
-    let sock = addr
-        .to_socket_addrs()
-        .map_err(|e| format!("无法解析对端地址：{e}"))?
-        .find(|a| a.is_ipv4())
-        .ok_or_else(|| "对端地址没有可用的 IPv4".to_string())?;
-    let mut stream =
-        TcpStream::connect_timeout(&sock, Duration::from_secs(6))
-            .map_err(|e| format!("连接对端失败：{e}（检查地址、端口和防火墙）"))?;
+    let mut stream = connect_any(host, port)?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nX-Sync-Key: {key}\r\nConnection: close\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: {}\r\nX-Sync-Key: {key}\r\nConnection: close\r\n\r\n",
+        peer_socket(host, port)
     );
     use std::io::Write;
     stream
@@ -1547,18 +1607,12 @@ fn http_post_json(
     body: &[u8],
     timeout: Duration,
 ) -> Result<(u16, Vec<u8>), String> {
-    let addr = format!("{host}:{port}");
-    let sock = addr
-        .to_socket_addrs()
-        .map_err(|e| format!("无法解析地址：{e}"))?
-        .find(|a| a.is_ipv4())
-        .ok_or_else(|| "地址没有可用的 IPv4".to_string())?;
-    let mut stream = TcpStream::connect_timeout(&sock, Duration::from_secs(6))
-        .map_err(|e| format!("连接失败：{e}"))?;
+    let mut stream = connect_any(host, port)?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     let head = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        peer_socket(host, port),
         body.len()
     );
     use std::io::Write;
@@ -2201,26 +2255,17 @@ pub fn run_once(st: &AppState) -> Result<Value, String> {
 
 // ---------- 自动发现与配对 ----------
 
-/// 探测某个地址是不是本软件（只读 hello，不带密钥）。
-fn probe_app(host: &str, port: u16) -> Option<Value> {
-    match http_get(host, port, "/sync2/hello", "", Duration::from_secs(4)) {
-        Ok((200, body)) => serde_json::from_slice::<Value>(&body)
-            .ok()
-            .filter(|v| v.get("app").and_then(|x| x.as_str()) == Some("itm-workben")),
-        _ => None,
-    }
-}
-
 /// 与一台新设备交换密钥。双方各自记下对方密钥，之后互相信任，不用手填。
-fn pair_with(root: &Path, host: &str, port: u16) -> Result<(), String> {
+pub(crate) fn pair_with(root: &Path, host: &str, port: u16) -> Result<(), String> {
     let cfg = load_config(root);
     let m = machine(root);
     let query = format!(
-        "/sync2/pair?key={}&name={}&machine={}&port={}",
+        "/sync2/pair?key={}&name={}&machine={}&port={}&token={}",
         url_encode(&cfg.key),
         url_encode(&m.name),
         url_encode(&m.id),
-        cfg.port
+        cfg.port,
+        url_encode(&cfg.pair_token)
     );
     let (status, resp) = http_get(host, port, &query, "", Duration::from_secs(8))?;
     if status != 200 {
@@ -2237,7 +2282,7 @@ fn pair_with(root: &Path, host: &str, port: u16) -> Result<(), String> {
         return Err("对方没有返回密钥".into());
     }
     let mut cfg = load_config(root);
-    let addr = format!("{host}:{port}");
+    let addr = peer_socket(host, port);
     if !cfg.peers.iter().any(|p| p == &addr) {
         if cfg.peers.len() >= 32 {
             cfg.peers.remove(0);
@@ -2255,67 +2300,10 @@ fn pair_with(root: &Path, host: &str, port: u16) -> Result<(), String> {
 }
 
 /// 在同 Tailscale 网络里找运行本软件的设备，自动配对并开始同步。
-pub fn discover(st: &AppState) -> Value {
-    let root = st.root.as_path();
-    let cfg = load_config(root);
-    if !cfg.auto_discover {
-        return json!({"ok": true, "found": 0, "scanned": 0, "note": "自动发现已关闭"});
-    }
-    let ips = crate::net::tailscale_peer_ips();
-    let me = machine(root);
-    let mut names: Vec<String> = Vec::new();
-    for ip in &ips {
-        let already = {
-            let c = load_config(root);
-            c.peers.iter().any(|p| {
-                p == ip
-                    || p.strip_prefix(ip.as_str())
-                        .map(|rest| rest.starts_with(':'))
-                        .unwrap_or(false)
-            })
-        };
-        if already {
-            // 密钥被「重新生成」过时，对方已经不认我们了。这里主动探一下：
-            // 能连上但返回 401，就自动重新交换一次密钥，用户不用管。
-            if let Ok((code, _)) =
-                http_get(ip, cfg.port, "/sync2/ping", &cfg.key, Duration::from_secs(3))
-            {
-                if code == 401 && pair_with(root, ip, cfg.port).is_ok() {
-                    crate::api::log_op(st, &format!("自动同步：{ip} 密钥已更新，重新配对成功"));
-                    names.push(ip.clone());
-                }
-            }
-            continue;
-        }
-        let Some(hello) = probe_app(ip, cfg.port) else {
-            continue;
-        };
-        if hello.get("machine").and_then(|x| x.as_str()) == Some(me.id.as_str()) {
-            continue;
-        }
-        let name = hello
-            .get("name")
-            .and_then(|x| x.as_str())
-            .unwrap_or("另一台电脑")
-            .to_string();
-        match pair_with(root, ip, cfg.port) {
-            Ok(()) => {
-                crate::api::log_op(
-                    st,
-                    &format!("自动同步：发现「{name}」（{ip}），已自动配对"),
-                );
-                names.push(name);
-            }
-            Err(e) => crate::api::log_warn(
-                st,
-                &format!("自动同步：与 {ip} 配对失败：{e}"),
-            ),
-        }
-    }
-    if !names.is_empty() {
-        kick();
-    }
-    json!({"ok": true, "found": names.len(), "names": names, "scanned": ips.len()})
+pub fn discover(_st: &AppState) -> Value {
+    // 局域网广播与配对由 netdirect 后台线程持续处理；
+    // 这里只在用户点「重新查找」时补发一次广播并返回当前设备。
+    crate::netdirect::discover_now()
 }
 
 // ---------- 常驻服务 ----------
@@ -2345,30 +2333,38 @@ fn respond_json(req: tiny_http::Request, code: u16, v: Value) {
     let _ = req.respond(resp);
 }
 
-/// 只接受局域网 / Tailscale 网段来的自动配对，公网 IP 一律拒绝。
-fn is_private_ip(ip: &std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(v4) => {
-            let o = v4.octets();
-            // 100.64.0.0/10 是 Tailscale 使用的运营商级 NAT 网段。
-            v4.is_private() || v4.is_loopback() || (o[0] == 100 && (64..=127).contains(&o[1]))
-        }
-        std::net::IpAddr::V6(v6) => v6.is_loopback(),
+/// 同时监听 IPv4 和 IPv6。Windows 的 IPv6 socket 默认只收 v6，
+/// 所以不能只绑 [::]，必须两个都绑。
+fn serve(st: Arc<AppState>, port: u16) {
+    {
+        let st = st.clone();
+        std::thread::spawn(move || match tiny_http::Server::http(("0.0.0.0", port)) {
+            Ok(s) => {
+                crate::api::log(&st, &format!("自动同步服务已监听 0.0.0.0:{port}"));
+                serve_on(st, s);
+            }
+            Err(e) => crate::api::log_warn(
+                &st,
+                &format!("自动同步端口 {port}（IPv4）启动失败：{e}（端口可能被占用）"),
+            ),
+        });
     }
+    std::thread::spawn(move || {
+        let addr = std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port));
+        match tiny_http::Server::http(addr) {
+            Ok(s) => {
+                crate::api::log(&st, &format!("自动同步服务已监听 [::]:{port}"));
+                serve_on(st, s);
+            }
+            Err(e) => crate::api::log_warn(
+                &st,
+                &format!("自动同步端口 {port}（IPv6）未启用：{e}"),
+            ),
+        }
+    });
 }
 
-fn serve(st: Arc<AppState>, port: u16) {
-    let server = match tiny_http::Server::http(("0.0.0.0", port)) {
-        Ok(s) => s,
-        Err(e) => {
-            crate::api::log_warn(
-                &st,
-                &format!("自动同步端口 {port} 启动失败：{e}（端口可能被占用）"),
-            );
-            return;
-        }
-    };
-    crate::api::log(&st, &format!("自动同步服务已监听 0.0.0.0:{port}"));
+fn serve_on(st: Arc<AppState>, server: tiny_http::Server) {
     for mut req in server.incoming_requests() {
         let url = req.url().to_string();
         let (path, query) = match url.split_once('?') {
@@ -2404,14 +2400,6 @@ fn serve(st: Arc<AppState>, port: u16) {
                 respond_json(req, 400, json!({"ok": false, "error": "无法识别来源地址"}));
                 continue;
             };
-            if !is_private_ip(&remote.ip()) {
-                respond_json(
-                    req,
-                    403,
-                    json!({"ok": false, "error": "只接受局域网或 Tailscale 内的配对"}),
-                );
-                continue;
-            }
             let mut buf = Vec::new();
             let _ = req.as_reader().read_to_end(&mut buf);
             let body: Value = serde_json::from_slice(&buf).unwrap_or(json!({}));
@@ -2429,7 +2417,19 @@ fn serve(st: Arc<AppState>, port: u16) {
                 continue;
             }
             let mut cfg = load_config(&st.root);
-            // 用对端地址的“源 IP + 本机端口”登记。对方端口与本机不同时，
+            // 连接码校验：没有正确令牌就不许配对。局域网/公网都适用，
+            // 令牌只通过连接码或同一局域网的广播指纹识别，不再暴露密钥。
+            let pair_token = body
+                .get("token")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .or_else(|| query_param(query, "token"))
+                .unwrap_or_default();
+            if !constant_eq(&pair_token, &cfg.pair_token) {
+                respond_json(req, 403, json!({"ok": false, "error": "连接码不正确"}));
+                continue;
+            }
+            // 用对端地址的“源 IP + 对方端口”登记。对方端口与本机不同时，
             // 对方会在自己的 pair 请求里带上它自己的端口。
             let peer_port = body
                 .get("port")
@@ -2437,7 +2437,7 @@ fn serve(st: Arc<AppState>, port: u16) {
                 .or_else(|| query_param(query, "port").and_then(|p| p.parse().ok()))
                 .filter(|p| (1024..=65535).contains(p))
                 .unwrap_or(cfg.port as u64) as u16;
-            let addr = format!("{}:{}", remote.ip(), peer_port);
+            let addr = peer_socket(&remote.ip().to_string(), peer_port);
             if !cfg.peers.iter().any(|p| p == &addr) {
                 if cfg.peers.len() >= 32 {
                     cfg.peers.remove(0);
@@ -2575,43 +2575,44 @@ pub fn start(st: Arc<AppState>) {
         let st = st.clone();
         std::thread::spawn(move || serve(st, port));
     }
-    std::thread::spawn(move || {
-        let mut last_discover = 0u64;
-        loop {
-            let cfg = load_config(&st.root);
-            let kicked = KICK.swap(false, Ordering::Relaxed);
-            // 已开启自动同步时，主动在同账号里找运行本软件的设备；
-            // 新电脑第一次登录后最迟一分钟就能被自动接进来。
-            if cfg.enabled && cfg.auto_discover
-                && (last_discover == 0 || now_secs().saturating_sub(last_discover) >= 60)
-            {
-                last_discover = now_secs();
-                let _ = discover(&st);
+    // 局域网自动发现：持续广播、自动配对，不依赖任何第三方。
+    crate::netdirect::start(st.clone());
+    std::thread::spawn(move || loop {
+        let cfg = load_config(&st.root);
+        let kicked = KICK.swap(false, Ordering::Relaxed);
+        let peers = peer_list(&cfg);
+        if cfg.enabled && !peers.is_empty() {
+            let due = {
+                let s = status_slot()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                // 对端在线时 20 秒一轮，保存后立即触发；对端离线时降到 60 秒，
+                // 避免一整天没人开机时每 20 秒无意义地连一次。
+                let interval = if s.peer_online { 20 } else { 60 };
+                s.last_attempt == 0
+                    || now_secs().saturating_sub(s.last_attempt) >= interval
+            };
+            if kicked || due {
+                let _ = run_once(&st);
             }
-            let peers = peer_list(&cfg);
-            if cfg.enabled && !peers.is_empty() {
-                let due = {
-                    let s = status_slot()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    // 对端在线时 20 秒一轮，保存后立即触发；对端离线时降到 60 秒，
-                    // 避免一整天没人开机时每 20 秒无意义地连一次。
-                    let interval = if s.peer_online { 20 } else { 60 };
-                    s.last_attempt == 0
-                        || now_secs().saturating_sub(s.last_attempt) >= interval
-                };
-                if kicked || due {
-                    let _ = run_once(&st);
-                }
-            }
-            std::thread::sleep(Duration::from_secs(2));
         }
+        std::thread::sleep(Duration::from_secs(2));
     });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_peer_supports_ipv6_and_ipv4() {
+        assert_eq!(split_peer("[2408:8207::1]:17878", 1).unwrap(), ("2408:8207::1".to_string(), 17878));
+        assert_eq!(split_peer("[2408:8207::1]", 17878).unwrap(), ("2408:8207::1".to_string(), 17878));
+        assert_eq!(split_peer("2408:8207::1", 17878).unwrap(), ("2408:8207::1".to_string(), 17878));
+        assert_eq!(split_peer("192.168.1.5:17879", 1).unwrap(), ("192.168.1.5".to_string(), 17879));
+        assert_eq!(split_peer("192.168.1.5", 17878).unwrap(), ("192.168.1.5".to_string(), 17878));
+        assert!(split_peer("  ", 1).is_err());
+    }
 
     fn entry(path: &str, hash: &str, mtime: u64, deleted: u64) -> Entry {
         Entry {
