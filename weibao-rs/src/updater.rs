@@ -1126,6 +1126,13 @@ fn apply_inner(root: &Path) -> Result<(String, String), String> {
 
 #[cfg(test)]
 mod tests {
+    /// 这几个测试共用全局 UPDATE_STATUS，并行跑会互相覆盖，统一串行。
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     use super::*;
 
     #[test]
@@ -1209,7 +1216,9 @@ mod tests {
     }
 
     #[test]
-    fn status_tracks_phase_percent_and_details() {        status_begin();
+    fn status_tracks_phase_percent_and_details() {
+        let _g = serial();
+        status_begin();
         let s = status_snapshot();
         assert_eq!(s["running"], true);
         assert_eq!(s["percent"], 0);
@@ -1233,6 +1242,7 @@ mod tests {
 
     #[test]
     fn status_failure_sets_error_and_stops() {
+        let _g = serial();
         status_begin();
         status_fail("下载更新包失败");
         let s = status_snapshot();
@@ -1245,6 +1255,7 @@ mod tests {
 
     #[test]
     fn status_details_are_capped() {
+        let _g = serial();
         status_begin();
         for i in 0..120 {
             status_set("下载中", 30, Some(format!("分块 {i}")));
