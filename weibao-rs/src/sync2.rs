@@ -1506,26 +1506,101 @@ fn connect_any(host: &str, port: u16) -> Result<TcpStream, String> {
     ))
 }
 
-fn http_get(
-    host: &str,
-    port: u16,
-    path: &str,
-    key: &str,
-    timeout: Duration,
-) -> Result<(u16, Vec<u8>), String> {
-    let mut stream = connect_any(host, port)?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-    let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {}\r\nX-Sync-Key: {key}\r\nConnection: close\r\n\r\n",
-        peer_socket(host, port)
-    );
-    use std::io::Write;
-    stream
-        .write_all(req.as_bytes())
-        .map_err(|e| format!("发送请求失败：{e}"))?;
+/// 读 HTTP 响应体时的缓冲读取器：把「已经随响应头一起读进来的字节」和
+/// 后续 socket 读取统一起来，让上层可以按「读一行 / 读 N 字节」的方式解析。
+struct RespReader<'a> {
+    stream: &'a mut TcpStream,
+    buf: Vec<u8>,
+    pos: usize,
+}
 
-    let mut buf = Vec::with_capacity(8192);
+impl<'a> RespReader<'a> {
+    fn new(stream: &'a mut TcpStream, initial: Vec<u8>) -> Self {
+        Self {
+            stream,
+            buf: initial,
+            pos: 0,
+        }
+    }
+
+    /// 缓冲区剩余字节；没有就再读一次，返回 false 表示对端已关闭。
+    fn ensure(&mut self) -> Result<bool, String> {
+        if self.pos < self.buf.len() {
+            return Ok(true);
+        }
+        let mut tmp = [0u8; 16384];
+        loop {
+            match self.stream.read(&mut tmp) {
+                Ok(0) => return Ok(false),
+                Ok(n) => {
+                    self.buf.clear();
+                    self.pos = 0;
+                    self.buf.extend_from_slice(&tmp[..n]);
+                    return Ok(true);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("读取数据失败：{e}")),
+            }
+        }
+    }
+
+    /// 读一行（去掉行尾 \r\n），chunked 的分块长度行和结尾空行都用它。
+    fn read_line(&mut self) -> Result<String, String> {
+        let mut out = Vec::new();
+        loop {
+            if let Some(off) = self.buf[self.pos..].iter().position(|&b| b == b'\n') {
+                let end = self.pos + off;
+                out.extend_from_slice(&self.buf[self.pos..end]);
+                self.pos = end + 1;
+                if out.last() == Some(&b'\r') {
+                    out.pop();
+                }
+                return String::from_utf8(out)
+                    .map_err(|_| "对端响应格式不正确（分块长度行不是文本）".to_string());
+            }
+            out.extend_from_slice(&self.buf[self.pos..]);
+            self.pos = self.buf.len();
+            if !self.ensure()? {
+                return Err("对端提前关闭连接（分块数据不完整）".into());
+            }
+        }
+    }
+
+    /// 读最多 n 字节，返回实际读到的字节数（对端提前关闭时可能小于 n）。
+    fn read_bytes(&mut self, n: usize, out: &mut Vec<u8>) -> Result<usize, String> {
+        let mut remaining = n;
+        while remaining > 0 {
+            if !self.ensure()? {
+                break;
+            }
+            let avail = self.buf.len() - self.pos;
+            let take = avail.min(remaining);
+            out.extend_from_slice(&self.buf[self.pos..self.pos + take]);
+            self.pos += take;
+            remaining -= take;
+        }
+        Ok(n - remaining)
+    }
+
+    /// 没有长度信息时读到连接关闭。
+    fn read_to_end(&mut self, out: &mut Vec<u8>) -> Result<(), String> {
+        loop {
+            if !self.ensure()? {
+                return Ok(());
+            }
+            out.extend_from_slice(&self.buf[self.pos..]);
+            self.pos = self.buf.len();
+        }
+    }
+}
+
+/// 读一个完整的 HTTP 响应：状态行 + 头 + body。
+/// 支持 Content-Length、Transfer-Encoding: chunked（tiny_http 对超过 32KB
+/// 的响应会自动改用 chunked）、以及无长度信息时读到连接关闭。
+fn read_http_response(
+    stream: &mut TcpStream,
+    mut buf: Vec<u8>,
+) -> Result<(u16, Vec<u8>), String> {
     let mut tmp = [0u8; 16384];
     let header_end = loop {
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -1549,28 +1624,96 @@ fn http_get(
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
-    let len: u64 = head
-        .lines()
-        .find_map(|l| {
-            let low = l.to_ascii_lowercase();
-            low.strip_prefix("content-length:")
-                .and_then(|v| v.trim().parse().ok())
-        })
-        .unwrap_or(0);
-    if len > MAX_FILE_BYTES {
+    let content_length: Option<u64> = head.lines().find_map(|l| {
+        let low = l.to_ascii_lowercase();
+        low.strip_prefix("content-length:")
+            .and_then(|v| v.trim().parse().ok())
+    });
+    let chunked = head.lines().any(|l| {
+        let low = l.to_ascii_lowercase();
+        low.strip_prefix("transfer-encoding:")
+            .map(|v| v.to_ascii_lowercase().contains("chunked"))
+            .unwrap_or(false)
+    });
+    if content_length.map_or(false, |n| n > MAX_FILE_BYTES) {
         return Err("对端文件过大".into());
     }
-    let mut body = buf[header_end..].to_vec();
-    while (body.len() as u64) < len {
-        let n = stream
-            .read(&mut tmp)
-            .map_err(|e| format!("读取数据失败：{e}"))?;
-        if n == 0 {
-            break;
+
+    let initial = buf.split_off(header_end);
+    let mut reader = RespReader::new(stream, initial);
+    let mut body = Vec::new();
+    if chunked {
+        read_chunked_body(&mut reader, &mut body)?;
+    } else if let Some(len) = content_length {
+        let got = reader.read_bytes(len as usize, &mut body)?;
+        if (got as u64) < len {
+            return Err(format!("对端数据不完整（收到 {got}/{len} 字节）"));
         }
-        body.extend_from_slice(&tmp[..n]);
+    } else {
+        reader.read_to_end(&mut body)?;
     }
     Ok((status, body))
+}
+
+/// 解析 chunked 编码：每块是「十六进制长度\r\n数据\r\n」，长度 0 表示结束。
+fn read_chunked_body(reader: &mut RespReader, body: &mut Vec<u8>) -> Result<(), String> {
+    loop {
+        let line = reader.read_line()?;
+        let size_text = line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_text, 16)
+            .map_err(|_| format!("对端响应格式不正确（分块长度「{size_text}」无法解析）"))?;
+        if size == 0 {
+            // 结尾：读掉 trailer（若有）直到空行
+            loop {
+                let t = reader.read_line()?;
+                if t.is_empty() {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+        if (body.len() + size) as u64 > MAX_FILE_BYTES {
+            return Err("对端文件过大".into());
+        }
+        let got = reader.read_bytes(size, body)?;
+        if got < size {
+            return Err("对端数据不完整（分块数据提前结束）".into());
+        }
+        // 每块数据后面应跟 \r\n（容忍只有 \n 的实现）
+        let mut eol = Vec::with_capacity(2);
+        if reader.read_bytes(1, &mut eol)? < 1 {
+            return Err("对端数据不完整（缺少分块结束符）".into());
+        }
+        if eol[0] == b'\r' {
+            let mut lf = Vec::with_capacity(1);
+            if reader.read_bytes(1, &mut lf)? < 1 || lf[0] != b'\n' {
+                return Err("对端响应格式不正确（分块结束符错误）".into());
+            }
+        } else if eol[0] != b'\n' {
+            return Err("对端响应格式不正确（分块结束符错误）".into());
+        }
+    }
+}
+
+fn http_get(
+    host: &str,
+    port: u16,
+    path: &str,
+    key: &str,
+    timeout: Duration,
+) -> Result<(u16, Vec<u8>), String> {
+    let mut stream = connect_any(host, port)?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {}\r\nX-Sync-Key: {key}\r\nConnection: close\r\n\r\n",
+        peer_socket(host, port)
+    );
+    use std::io::Write;
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("发送请求失败：{e}"))?;
+    read_http_response(&mut stream, Vec::with_capacity(8192))
 }
 
 fn get_file(
@@ -1622,49 +1765,7 @@ fn http_post_json(
     stream
         .write_all(body)
         .map_err(|e| format!("发送数据失败：{e}"))?;
-    let mut buf = Vec::with_capacity(4096);
-    let mut tmp = [0u8; 16384];
-    let header_end = loop {
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos + 4;
-        }
-        let n = stream
-            .read(&mut tmp)
-            .map_err(|e| format!("读取响应失败：{e}"))?;
-        if n == 0 {
-            return Err("对方提前关闭连接".into());
-        }
-        buf.extend_from_slice(&tmp[..n]);
-        if buf.len() > 64 * 1024 {
-            return Err("响应头过大".into());
-        }
-    };
-    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
-    let status: u16 = head
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    let len: u64 = head
-        .lines()
-        .find_map(|l| {
-            let low = l.to_ascii_lowercase();
-            low.strip_prefix("content-length:")
-                .and_then(|v| v.trim().parse().ok())
-        })
-        .unwrap_or(0);
-    let mut resp = buf[header_end..].to_vec();
-    while (resp.len() as u64) < len {
-        let n = stream
-            .read(&mut tmp)
-            .map_err(|e| format!("读取数据失败：{e}"))?;
-        if n == 0 {
-            break;
-        }
-        resp.extend_from_slice(&tmp[..n]);
-    }
-    Ok((status, resp))
+    read_http_response(&mut stream, Vec::with_capacity(4096))
 }
 
 fn url_encode(s: &str) -> String {
@@ -1774,6 +1875,15 @@ pub fn status_json(root: &Path) -> Value {
             })
         })
         .collect();
+    // 状态条用的「真失败」判断：对方关机只是等待，不算失败；
+    // 清单格式错误、密钥错误、下载失败等才是用户需要立刻知道的问题（QA-004）。
+    let sync_failed = s
+        .peers
+        .iter()
+        .any(|p| !p.last_error.is_empty() && !p.last_error.contains("连接对端失败"))
+        || (s.peers.is_empty()
+            && !s.last_error.is_empty()
+            && !s.last_error.contains("连接对端失败"));
     json!({
         "enabled": cfg.enabled,
         "port": cfg.port,
@@ -1793,6 +1903,7 @@ pub fn status_json(root: &Path) -> Value {
         "last_sync_text": if s.last_sync == 0 { "尚未同步".to_string() } else { fmt_time(s.last_sync) },
         "last_result": s.last_result,
         "last_error": s.last_error,
+        "sync_failed": sync_failed,
         "phase": s.phase,
         "total": s.total,
         "done": s.done,
@@ -2257,15 +2368,27 @@ pub fn run_once(st: &AppState) -> Result<Value, String> {
 
 /// 与一台新设备交换密钥。双方各自记下对方密钥，之后互相信任，不用手填。
 pub(crate) fn pair_with(root: &Path, host: &str, port: u16) -> Result<(), String> {
+    pair_with_token(root, host, port, None)
+}
+
+/// 同 `pair_with`，但可以指定本次使用的配对令牌（用于粘贴连接码）。
+/// 只有配对成功、拿到对方密钥后才写入配置——失败时本机配置一个字节都不改。
+pub(crate) fn pair_with_token(
+    root: &Path,
+    host: &str,
+    port: u16,
+    token: Option<&str>,
+) -> Result<(), String> {
     let cfg = load_config(root);
     let m = machine(root);
+    let token_used = token.unwrap_or(&cfg.pair_token);
     let query = format!(
         "/sync2/pair?key={}&name={}&machine={}&port={}&token={}",
         url_encode(&cfg.key),
         url_encode(&m.name),
         url_encode(&m.id),
         cfg.port,
-        url_encode(&cfg.pair_token)
+        url_encode(token_used)
     );
     let (status, resp) = http_get(host, port, &query, "", Duration::from_secs(8))?;
     if status != 200 {
@@ -2294,6 +2417,10 @@ pub(crate) fn pair_with(root: &Path, host: &str, port: u16) -> Result<(), String
             cfg.trusted.remove(0);
         }
         cfg.trusted.push(their_key);
+    }
+    // 连接码里的令牌在配对成功这一刻才正式采用。
+    if let Some(t) = token {
+        cfg.pair_token = t.to_string();
     }
     cfg.enabled = true;
     save_config(root, &cfg)

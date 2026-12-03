@@ -1202,6 +1202,7 @@ table.ledger-tbl tbody td { padding: 10px 8px; border-bottom: 1px solid #eef2f7;
 .sync-dot.syncing { background: #0f766e; animation: syncPulse 1.2s infinite; }
 .sync-dot.wait { background: #d97706; }
 .sync-dot.off { background: #9ca3af; }
+.sync-dot.error { background: #dc2626; }
 .sync-bar-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @keyframes syncPulse {
   0%, 100% { opacity: 1; }

@@ -7009,6 +7009,11 @@ function renderSyncBar(d) {
   } else if (!d.enabled) {
     label = '同步未启用';
     cls += ' off';
+  } else if (d.sync_failed) {
+    // 同步真的失败了（不是对方关机），优先于「已连接」显示，
+    // 避免用户误以为数据已经同步而删掉本机数据（QA-004）。
+    label = '同步失败 · 点击查看';
+    cls += ' error';
   } else if ((d.online_count || 0) > 0) {
     label = `局域网同步 · 已连接 ${d.online_count} 台`;
     cls += ' ok';

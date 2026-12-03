@@ -226,18 +226,14 @@ pub fn connect_with_code(st: &AppState, code: &str) -> Value {
     if addrs.is_empty() {
         return json!({"ok": false, "error": "连接码里没有可用地址，请在另一台重新生成"});
     }
-    let mut cfg = crate::sync2::load_config(&st.root);
-    cfg.pair_token = token;
-    cfg.enabled = true;
-    if let Err(e) = crate::sync2::save_config(&st.root, &cfg) {
-        return json!({"ok": false, "error": e});
-    }
+    let cfg = crate::sync2::load_config(&st.root);
     let mut last = String::new();
     for addr in &addrs {
         let Ok((host, port)) = crate::sync2::split_peer(addr, cfg.port) else {
             continue;
         };
-        match crate::sync2::pair_with(&st.root, &host, port) {
+        // 令牌随配对成功一起落盘；任一步失败都保持本机原配置不变（QA-002）。
+        match crate::sync2::pair_with_token(&st.root, &host, port, Some(&token)) {
             Ok(()) => {
                 crate::api::log_op(st, &format!("直连同步：已通过连接码连接 {addr}"));
                 crate::sync2::kick();
