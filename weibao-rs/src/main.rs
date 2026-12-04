@@ -48,6 +48,7 @@ fn main() {
     let mut no_tray = false;
     let mut no_shortcut = false;
     let mut no_window = false;
+    let mut no_sync = false;
     let mut restart_wait = false;
     let mut i = 1;
     while i < args.len() {
@@ -71,6 +72,13 @@ fn main() {
             // 仍用系统浏览器打开，不用内嵌窗口。给老机器和排障留的口子。
             "--no-window" => {
                 no_window = true;
+                i += 1;
+            }
+            // 测试/排障专用：彻底不启动自动同步（不监听同步端口、不广播发现、不配对）。
+            // 手工起的临时实例如果忘了写隔离 .sync 配置，会按局域网自动配对到真实电脑，
+            // 把真实数据拉进来、甚至把测试数据推过去；这个开关从根上避免。
+            "--no-sync" => {
+                no_sync = true;
                 i += 1;
             }
             "--restart-wait" => {
@@ -216,7 +224,12 @@ fn main() {
 
     // 常驻自动同步：独立端口 + 共享密钥。即使本机没开「自动拉取」，
     // 也启动监听，方便另一台电脑来拉；不配置对端就不会主动连别人。
-    sync2::start(state.clone());
+    // --no-sync 时完全跳过：测试实例绝不能和真实电脑自动配对。
+    if no_sync {
+        println!("自动同步：已通过 --no-sync 禁用");
+    } else {
+        sync2::start(state.clone());
+    }
 
     // 默认内嵌窗口：
     //   --no-browser  完全不出界面（测试/服务模式）

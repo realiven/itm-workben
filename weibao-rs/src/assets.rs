@@ -2,6 +2,8 @@
 
 pub const INDEX_HTML: &str = include_str!("../assets/index.html");
 pub const APP_JS: &str = include_str!("../assets/app.js");
+/// 汉字拼音首字母表（自动生成），供搜索/筛选支持 dx -> 电信。
+pub const PINYIN_JS: &str = include_str!("../assets/pinyin.js");
 pub const STYLE_CSS: &str = include_str!("../assets/style.css");
 pub const APP_ICON: &[u8] = include_bytes!("../assets/app.ico");
 /// 界面内展示用的 192px PNG（登录页 / 侧边栏品牌位）。

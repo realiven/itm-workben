@@ -186,14 +186,45 @@ pub fn write_info(root: &Path, port: u16, token: &str, url: &str) -> std::io::Re
     crate::store::AppState::write_json_atomic(&info_path(root), &value)
 }
 
+/// 图标内容指纹（FNV-1a）。文件名带上它，图标一换路径就变，
+/// 资源管理器不会继续拿旧缓存显示桌面图标。
+fn short_sig(bytes: &[u8]) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
 pub fn write_icon(root: &Path) -> Option<PathBuf> {
-    let p = root.join("itm-workben.ico");
-    if let Ok(meta) = fs::metadata(&p) {
-        if meta.len() == crate::assets::APP_ICON.len() as u64 {
-            return Some(p);
+    let data = crate::assets::APP_ICON;
+    let sig = short_sig(data);
+    // 保留固定文件名给更新包/说明书引用；快捷方式指向带指纹的副本。
+    let stable = root.join("itm-workben.ico");
+    if fs::read(&stable).map(|b| b != data).unwrap_or(true) {
+        let _ = fs::write(&stable, data);
+    }
+    let versioned = root.join(format!("itm-workben-{}.ico", &sig[..12]));
+    if !versioned.is_file() {
+        fs::write(&versioned, data).ok()?;
+        // 清掉以前留下的旧图标副本，目录里只保留当前一个。
+        // 只认 12 位十六进制指纹，避免误删 itm-workben-dev.ico 这类文件。
+        if let Ok(rd) = fs::read_dir(root) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                let is_sig_icon = name
+                    .strip_prefix("itm-workben-")
+                    .and_then(|s| s.strip_suffix(".ico"))
+                    .map(|s| s.len() == 12 && s.chars().all(|c| c.is_ascii_hexdigit()))
+                    .unwrap_or(false);
+                if is_sig_icon && e.path() != versioned {
+                    let _ = fs::remove_file(e.path());
+                }
+            }
         }
     }
-    fs::write(&p, crate::assets::APP_ICON).ok().map(|_| p)
+    Some(versioned)
 }
 
 // ---------- 桌面快捷方式（原生 COM，不调用 PowerShell） ----------
@@ -268,10 +299,16 @@ pub fn ensure_desktop_shortcut(root: &Path, icon: Option<&Path>, version: &str) 
         Err(_) => return,
     };
 
-    // 版本标记文件：记录上次创建快捷方式时的版本，用于判断“更新后首次运行”
+    // 标记文件：版本、图标内容指纹、exe 路径任一变化都重建快捷方式。
+    // 只记版本不够：同一版本里换图标、或把程序目录搬走后，旧快捷方式会一直留着。
     let stamp = root.join("data").join(".shortcut-version");
     let prev = fs::read_to_string(&stamp).unwrap_or_default();
-    let need = !lnk.exists() || prev.trim() != version;
+    let icon_sig = icon
+        .and_then(|p| fs::read(p).ok())
+        .map(|b| short_sig(&b))
+        .unwrap_or_default();
+    let stamp_text = format!("{version}|{icon_sig}|{}", exe.display());
+    let need = !lnk.exists() || prev.trim() != stamp_text;
     if !need {
         return;
     }
@@ -316,7 +353,7 @@ pub fn ensure_desktop_shortcut(root: &Path, icon: Option<&Path>, version: &str) 
                     std::mem::transmute(*pvtbl.add(VTBL_PERSIST_SAVE));
                 let lnk_w = wide(&lnk.to_string_lossy());
                 if save(pf, lnk_w.as_ptr(), 1) >= 0 {
-                    let _ = fs::write(&stamp, version);
+                    let _ = fs::write(&stamp, &stamp_text);
                 }
                 Release(pf);
             }
@@ -326,6 +363,16 @@ pub fn ensure_desktop_shortcut(root: &Path, icon: Option<&Path>, version: &str) 
         if created {
             CoUninitialize();
         }
+
+        // 通知资源管理器重新读取图标缓存；否则快捷方式换了图标，
+        // 桌面上仍可能继续显示旧的。
+        use windows_sys::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
+        SHChangeNotify(
+            SHCNE_ASSOCCHANGED as i32,
+            SHCNF_IDLIST,
+            std::ptr::null(),
+            std::ptr::null(),
+        );
     }
 }
 

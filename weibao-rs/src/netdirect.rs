@@ -215,7 +215,21 @@ fn parse_code(code: &str) -> Option<(String, Vec<String>)> {
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
         .collect();
+    // 连接码被截断/改坏时，解码结果里可能夹带控制字符或乱码。
+    // 这里直接判为格式错误，避免把底层解析错误原文（如 NUL byte）抛给用户。
+    if addrs.is_empty() || addrs.iter().any(|a| !addr_looks_valid(a)) {
+        return None;
+    }
     Some((token, addrs))
+}
+
+/// 连接码里的地址只允许 IP / 主机名 / IPv6 方括号和端口这些字符。
+fn addr_looks_valid(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '[' | ']')
+        })
 }
 
 /// 用户粘贴另一台的连接码：采用对方的令牌，并依次尝试码里的地址。
@@ -242,7 +256,9 @@ pub fn connect_with_code(st: &AppState, code: &str) -> Value {
             Err(e) => last = e,
         }
     }
-    json!({"ok": false, "error": format!("连接码里的地址都连不上：{last}")})
+    // 失败原因只写日志，给用户的提示保持可读，不暴露 socket/解析错误原文。
+    crate::api::log_op(st, &format!("直连同步：连接码地址均失败：{last}"));
+    json!({"ok": false, "error": "连接码里的地址都连不上，请确认两台电脑在同一网络、对方工作台已打开后重试"})
 }
 
 // ---------- 局域网发现 ----------
@@ -453,6 +469,16 @@ mod tests {
         assert!(parse_code("nope").is_none());
         assert!(parse_code("ITM1-!!!").is_none());
         assert!(parse_code("ITM1-").is_none());
+    }
+
+    #[test]
+    fn code_rejects_corrupted_address() {
+        // 连接码被改坏后解码出的地址夹带控制字符：应判格式错误，不能把解析错误抛给用户。
+        let payload = "abc123def456|192.168.1.5:17878\u{0}BAD";
+        let enc = b64url_encode(payload.as_bytes());
+        assert!(parse_code(&format!("ITM1-{enc}")).is_none());
+        assert!(!addr_looks_valid("192.168.1.5:17878\u{0}BAD"));
+        assert!(addr_looks_valid("[2408:8207::1]:17878"));
     }
 
     #[test]

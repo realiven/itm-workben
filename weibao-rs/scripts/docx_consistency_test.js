@@ -3,8 +3,9 @@
 // 用户明确要求：「同一个工作台导出的数据不能有两套模板」。
 // 这个脚本把该要求变成可执行断言，以后谁改歪了会立刻失败。
 //
-// 定稿模板（2026-11-29）：
-// - 汇总表是单层六列主表（嵌套表格会被 Word 判损坏）
+// 定稿模板（v1.2.1）：
+// - 汇总表是单层 12 列网格（嵌套表格会被 Word 判损坏）
+// - 标题三栏各跨 4 列；正文「标签 2 列 + 内容 10 列」；照片行每张跨 3 列
 // - 标题行三格各跨 2 列：日期 | 名称 | 结论；日期左对齐并与正文标签同起点，
 //   名称/结论在各自栏内居中
 // - 正文每节为「标签 1 列 + 内容 5 列」两格结构（标签与首条同排）
@@ -104,10 +105,10 @@ function tableProps(tbl) {
 }
 
 function isSummaryTable(cols, rows) {
-  if (cols.length !== 6 || rows.length === 0) return false;
+  if (cols.length !== 12 || rows.length === 0) return false;
   if (new Set(cols).size !== 1) return false;
   const r0 = rows[0];
-  return r0.length === 3 && r0.every(c => c.span === 2)
+  return r0.length === 3 && r0.every(c => c.span === 4)
     && r0[0].jc === 'left' && r0[1].jc === 'center' && r0[2].jc === 'center';
 }
 
@@ -121,15 +122,16 @@ function findSummary(xml) {
 
 const ALLOWED = new Map([
   // 首格（日期）左对齐，后两格居中；逐格精确校验见 checkHeaderAlign。
-  ['2,2,2', new Set(['left', 'center'])],
-  // 卡片正文：左侧标签格 + 右侧内容格（不再用制表位模拟缩进）
-  ['1,5', new Set(['left'])],
-  ['6', new Set(['left'])],
-  ['3,3', new Set(['left'])],
+  ['4,4,4', new Set(['left', 'center'])],
+  // 卡片正文：左侧标签 2 列 + 右侧内容 10 列
+  ['2,10', new Set(['left'])],
+  ['12', new Set(['left'])],
+  // 照片行：每张跨 3 列（最多 4 张）
+  ['3,3,3,3', new Set(['left'])],
 ]);
 
 function checkHeaderAlign(label, t) {
-  const headers = t.rows.filter(r => r.map(c => c.span).join(',') === '2,2,2');
+  const headers = t.rows.filter(r => r.map(c => c.span).join(',') === '4,4,4');
   const bad = headers.filter(r => r[0].jc !== 'left' || r[1].jc !== 'center' || r[2].jc !== 'center');
   check(`${label} 标题行日期左对齐/名称结论居中`, headers.length > 0 && bad.length === 0,
     { headers: headers.length, bad: bad.slice(0, 3).map(r => r.map(c => c.jc)) });
@@ -145,7 +147,7 @@ function checkTemplate(label, t) {
     const expected = ALLOWED.get(pat);
     if (![...jcs].every(j => expected.has(j))) badAlign.push({ row: i + 1, pat, jc: [...jcs] });
   }
-  const isHeader = (r) => r.map(c => c.span).join(',') === '2,2,2';
+  const isHeader = (r) => r.map(c => c.span).join(',') === '4,4,4';
   const headerFills = [...new Set(t.rows.filter(isHeader).flat().map(c => c.fill).filter(Boolean))].sort();
   const otherFills = [...new Set(t.rows.filter(r => !isHeader(r)).flat().map(c => c.fill).filter(Boolean))].sort();
   const patterns = [...new Set(t.rows.map(r => r.map(c => c.span).join(',')))].sort();
@@ -157,7 +159,7 @@ function checkTemplate(label, t) {
 }
 
 function checkDateFirst(label, t) {
-  const headers = t.rows.filter(r => r.map(c => c.span).join(',') === '2,2,2');
+  const headers = t.rows.filter(r => r.map(c => c.span).join(',') === '4,4,4');
   const ok = headers.length > 0 && headers.every(r =>
     /^(检查日期：|实测日期：|—)/.test(r[0].text));
   check(`${label} 日期在第一栏`, ok, { headers: headers.length, first: headers[0]?.map(c => c.text) });
@@ -236,8 +238,8 @@ async function call(p, body) {
 
   const a = findSummary(xmlA);
   const b = findSummary(xmlB);
-  check('实测记录有六列汇总表', !!a, a?.cols);
-  check('承租报告有六列汇总表', !!b, b?.cols);
+  check('实测记录有十二列汇总表', !!a, a?.cols);
+  check('承租报告有十二列汇总表', !!b, b?.cols);
   if (!a || !b) {
     console.log(`\n${'='.repeat(50)}`);
     console.log(`TOTAL PASS ${pass}  FAIL ${fail}`);

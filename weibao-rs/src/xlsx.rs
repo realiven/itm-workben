@@ -20,13 +20,19 @@ const HEADERS: [&str; 7] = [
     "楼层",
     "问题描述",
     "销号日期",
-    "维修人员",
+    "整改人",
     "备注",
 ];
 
+/// 界面/表头显示名 -> 内部数据字段名。
+/// 「整改人」是新叫法，旧数据和同步仍用「维修人员」，导入两种表头都认。
+fn field_key(header: &str) -> &str {
+    if header == "整改人" { "维修人员" } else { header }
+}
+
 const COL_WIDTHS: [u32; 7] = [12, 16, 9, 52, 12, 16, 26];
 
-/// 写出隐患台账 .xlsx。rows 里的字段名就是中文表头。
+/// 写出隐患台账 .xlsx。表头用展示名，数据按内部字段取值。
 pub fn write_ledger(path: &Path, rows: &[Value]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建输出目录失败：{e}"))?;
@@ -98,9 +104,10 @@ fn sheet_xml(rows: &[Value]) -> String {
         out.push_str(&format!(r#"<row r="{r}">"#));
         for (ci, h) in HEADERS.iter().enumerate() {
             let col = col_name(ci);
-            let text = row.get(h).and_then(|v| v.as_str()).unwrap_or("").trim();
+            let key = field_key(h);
+            let text = row.get(key).and_then(|v| v.as_str()).unwrap_or("").trim();
             let cell_ref = format!("{col}{r}");
-            if (*h == "发现日期" || *h == "销号日期") && !text.is_empty() {
+            if (key == "发现日期" || key == "销号日期") && !text.is_empty() {
                 if let Some(serial) = date_serial(text) {
                     out.push_str(&format!(
                         r#"<c r="{cell_ref}" s="1"><v>{serial}</v></c>"#
@@ -112,7 +119,7 @@ fn sheet_xml(rows: &[Value]) -> String {
                 out.push_str(&format!(r#"<c r="{cell_ref}" s="3"/>"#));
                 continue;
             }
-            let style = if *h == "问题描述" || *h == "备注" { 4 } else { 3 };
+            let style = if key == "问题描述" || key == "备注" { 4 } else { 3 };
             out.push_str(&format!(
                 r#"<c r="{cell_ref}" s="{style}" t="inlineStr"><is><t xml:space="preserve">{v}</t></is></c>"#,
                 v = xml_escape(text)
@@ -380,6 +387,10 @@ fn parse_rows(sheet: &str, shared: &[String], date_styles: &[bool]) -> Result<Ve
                         let target: String = h.chars().filter(|c| !c.is_whitespace()).collect();
                         if clean == target {
                             map.insert((*h).to_string(), *col);
+                            map.insert(field_key(h).to_string(), *col);
+                        } else if clean == "维修人员" {
+                            // 旧模板：表头仍写「维修人员」，同样映射到内部字段。
+                            map.insert("维修人员".to_string(), *col);
                         }
                     }
                 }
@@ -387,6 +398,7 @@ fn parse_rows(sheet: &str, shared: &[String], date_styles: &[bool]) -> Result<Ve
                 if map.len() < 3 {
                     for (i, h) in HEADERS.iter().enumerate() {
                         map.insert((*h).to_string(), i);
+                        map.insert(field_key(h).to_string(), i);
                     }
                 }
                 header = Some(map);

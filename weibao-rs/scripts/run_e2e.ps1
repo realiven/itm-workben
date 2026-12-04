@@ -1,4 +1,4 @@
-param(
+﻿param(
     [int]$Port = 8599,
     [switch]$Keep,
     [switch]$SkipWord
@@ -25,8 +25,12 @@ $tmp = Join-Path $env:TEMP ("itm-e2e-" + $stamp)
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
 $app = Join-Path $tmp 'app.exe'
 Copy-Item $exe $app -Force
+# exe 运行时需要同目录的 WebView2Loader.dll；漏拷会在端口监听前就退出。
+$dll = "$root\assets\WebView2Loader.dll"
+if (Test-Path $dll) { Copy-Item $dll $tmp -Force }
 
-$proc = Start-Process -FilePath $app -ArgumentList '--no-browser', '--no-tray', '--no-shortcut', '--port', $Port -WorkingDirectory $tmp -PassThru
+# 隔离：临时目录 + --no-sync，绝不自动配对局域网真实电脑。
+$proc = Start-Process -FilePath $app -ArgumentList '--no-browser', '--no-tray', '--no-shortcut', '--no-sync', '--port', $Port -WorkingDirectory $tmp -PassThru
 try {
     $ready = $false
     for ($i = 0; $i -lt 60; $i++) {

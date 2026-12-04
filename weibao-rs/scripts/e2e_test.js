@@ -79,6 +79,10 @@ const TINY_JPEG = '/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLD
 
   let r = await call('/api/version');
   const ver = r.json.data || {};
+  // 脚本里有些断言只适用于 1.2.1+（复用令牌、整改人入库等）。
+  // 在旧版（如 in-use 1.2.0）上跑时按能力跳过，不能记成产品 FAIL。
+  const vp = String(ver.current || '0').split('.').map((x) => parseInt(x, 10) || 0);
+  const is121 = vp[0] > 1 || (vp[0] === 1 && (vp[1] > 2 || (vp[1] === 2 && vp[2] >= 1)));
   check('version exposes current', !!ver.current, ver);
   check(
     'version exposes data_version',
@@ -94,6 +98,22 @@ const TINY_JPEG = '/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLD
   r = await call('/api/project/create', { name: proj });
   check('create project', r.json.ok, r);
   await call('/api/project/create', { name: other });
+
+  if (!is121) {
+    console.log(`SKIP 1.2.1-only assertions（当前版本 ${ver.current}）`);
+  } else {
+    // 自动登录带旧令牌时应复用，不再每次轮换（会话过期旧弹窗恢复的前提）。
+    r = await call('/api/auth/auto', {});
+    check('auto login reuses current valid token', r.json.ok && r.json.data.token === SESSION, r);
+
+    // 台账新增整改人：只追加到项目人员库，且重复添加不会出现两条。
+    r = await call('/api/project/staff/add', { project: proj, name: '整改人甲' });
+    check('staff added to project library', r.json.ok && r.json.data.includes('整改人甲'), r);
+    r = await call('/api/project/staff/add', { project: proj, name: '整改人甲' });
+    check('staff add is deduped', r.json.ok && r.json.data.filter((x) => x === '整改人甲').length === 1, r);
+    r = await call('/api/project?name=' + encodeURIComponent(proj));
+    check('staff persisted in project', r.json.ok && (r.json.data['人员库'] || []).includes('整改人甲'), r);
+  }
 
   r = await call('/api/tenant/base/save', {
     project: proj,

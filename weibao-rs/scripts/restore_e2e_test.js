@@ -32,14 +32,17 @@ async function call(path, body) {
   const A = 'RESTORE_A_' + Date.now();
   const B = 'RESTORE_B_' + Date.now();
 
-  // 1) 建立基线数据：两个项目 + A 的承租基础信息
+  // 1) 建立基线数据：A、B 两个项目 + A 的承租基础信息。
+  //    先记录“当前已有项目”，后面只校验相对变化，绝不假设初始为 0 或 2。
+  r = await call('/api/projects');
+  const baseProjects = Array.isArray(r.json.data) ? r.json.data.slice() : [];
   await call('/api/project/create', { name: A });
   await call('/api/project/create', { name: B });
   r = await call('/api/tenant/base/save', { project: A, data: { '承租单位': ['甲', '乙'], '检查问题项': ['问题X'] } });
   check('seed tenant base', r.json.ok, r);
   r = await call('/api/projects');
-  const before = JSON.parse(JSON.stringify(r.json.data));
-  check('baseline has 2 projects', before.length === 2, before);
+  const before = JSON.parse(JSON.stringify(r.json.data || []));
+  check('baseline includes A and B', before.includes(A) && before.includes(B), before);
 
   // 2) 备份：下载 zip
   const bk = await fetch(BASE + '/api/backup', { headers: { 'X-Session': SESSION } });
@@ -50,11 +53,12 @@ async function call(path, body) {
   fs.writeFileSync('restore-test-backup.zip', buf);
   console.log('backup bytes = ' + buf.length);
 
-  // 3) 篡改：删除 A、删掉 B、再看现状
+  // 3) 篡改：删掉 A、B，确认它们确实消失（不假设总数为 0，可能还有别的项目）
   await call('/api/project/delete', { name: A });
   await call('/api/project/delete', { name: B });
   r = await call('/api/projects');
-  check('after tamper 0 projects', r.json.data.length === 0, r.json.data);
+  const tampered = r.json.data || [];
+  check('after tamper A and B gone', !tampered.includes(A) && !tampered.includes(B), tampered);
 
   // 4) 恢复：上传 zip
   const rs = await fetch(BASE + '/api/restore', {

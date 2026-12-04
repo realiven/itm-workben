@@ -56,5 +56,13 @@ check('保留「未配置」', out4[0].includes('未配置'), out4);
 const out5 = splitTenantProblemInput('1F西门安全出口灯具故障不点亮、东门缺少安全出口灯具', { floor: '' });
 check('楼层继承：两条都带 1F', out5.every((x) => x.startsWith('1F')), out5);
 
+// 6) QA-001 回归：B1 用「消防栓」（非标写法）+「破裂」也必须独立成条
+const case6 = '3F 走廊灭火器压力不足、5F 安全出口指示灯不亮、B1 消防栓箱玻璃破裂';
+const out6 = splitTenantProblemInput(case6, { floor: '' });
+check('QA-001：3 个楼层拆成 3 条', out6.length === 3, out6);
+check('QA-001：楼层分别识别为 3F/5F/B1',
+  out6[0] && out6[0].startsWith('3F') && out6[1] && out6[1].startsWith('5F') && out6[2] && out6[2].startsWith('B1'), out6);
+check('QA-001：B1 消火栓箱玻璃破裂保留完整', out6[2] && out6[2].includes('消防栓箱玻璃破裂'), out6);
+
 console.log(`\nTOTAL PASS ${pass}  FAIL ${fail}`);
 process.exit(fail ? 1 : 0);

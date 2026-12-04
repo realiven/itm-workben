@@ -72,6 +72,58 @@ pub fn dispatch(
             None => ApiResult::err("缺少 name"),
         },
 
+        // 台账里输入了名单外的新整改人：只把名字追加到项目「人员库」，
+        // 不整份覆盖项目，避免和基础信息页正在编辑的其他字段互相打架。
+        "/api/project/staff/add" => {
+            let project = body_json
+                .as_ref()
+                .and_then(|b| b.get("project"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let name = body_json
+                .as_ref()
+                .and_then(|b| b.get("name"))
+                .and_then(|v| v.as_str())
+                .map(|s| clean_controls(s, false).trim().to_string())
+                .unwrap_or_default();
+            if project.is_empty() {
+                return fail("缺少 project");
+            }
+            if name.is_empty() {
+                return fail("姓名不能为空");
+            }
+            if name.chars().count() > 40 {
+                return fail("姓名最多 40 字");
+            }
+            let mut proj = match st.load_project(&project) {
+                Ok(v) => v,
+                Err(e) => return fail(e),
+            };
+            let mut staff: Vec<String> = proj
+                .get("人员库")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let existed = staff.iter().any(|x| x == &name);
+            if !existed {
+                staff.push(name.clone());
+                proj["人员库"] = json!(staff.clone());
+                let _guard = st.lock_writes();
+                if let Err(e) = st.save_project(&project, &proj) {
+                    return fail(format!("保存整改人名单失败：{e}"));
+                }
+                log_op(st, &format!("新增整改人：{name}（项目：{project}）"));
+            }
+            ApiResult::data(json!(staff))
+        }
+
         "/api/project/create" => match body_json.as_ref().and_then(|b| b.get("name")).and_then(|v| v.as_str()) {
             Some(name) => {
                 let name_clean = clean_controls(name, false);
@@ -1703,18 +1755,27 @@ pub fn dispatch(
         // 起不到保护作用的口令只剩麻烦。这里直接发一个正常会话令牌，
         // 后续接口的鉴权逻辑完全不变（令牌丢了页面刷新会再拿一个）。
         "/api/auth/auto" => {
-            let accs = crate::auth::accounts(&st.root).unwrap_or_default();
-            let user = accs
-                .iter()
-                .find(|a| a.admin)
-                .or_else(|| accs.first())
-                .map(|a| a.username.clone());
-            match user {
-                Some(u) => ApiResult::data(json!({
-                    "token": st.sessions.create(&u),
+            // 带着仍然有效的令牌来自动登录时直接复用，不再每次发新令牌。
+            // 否则并发 401 的多个请求会互相把对方的会话轮换掉，旧弹窗永远登录不上。
+            if let Some(u) = token.and_then(|t| st.sessions.user_of(t)) {
+                ApiResult::data(json!({
+                    "token": token.unwrap_or(""),
                     "username": u,
-                })),
-                None => ApiResult::err("本机还没有账号，请重新启动工作台"),
+                }))
+            } else {
+                let accs = crate::auth::accounts(&st.root).unwrap_or_default();
+                let user = accs
+                    .iter()
+                    .find(|a| a.admin)
+                    .or_else(|| accs.first())
+                    .map(|a| a.username.clone());
+                match user {
+                    Some(u) => ApiResult::data(json!({
+                        "token": st.sessions.create(&u),
+                        "username": u,
+                    })),
+                    None => ApiResult::err("本机还没有账号，请重新启动工作台"),
+                }
             }
         }
         "/api/auth/login" => {
@@ -2109,20 +2170,77 @@ pub fn dispatch(
             if !path.is_file() {
                 return fail("文件不存在，可能已被移动或删除");
             }
-            #[cfg(windows)]
-            {
-                let _ = std::process::Command::new("explorer")
-                    .arg(format!("/select,\"{}\"", path.display()))
-                    .spawn();
-                ApiResult::ok()
+            match reveal_in_explorer(&path) {
+                Ok(_) => ApiResult::ok(),
+                Err(e) => ApiResult::err(e),
             }
-            #[cfg(not(windows))]
-            {
-                let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| st.outputs_dir());
-                match open::that(&dir) {
-                    Ok(_) => ApiResult::ok(),
-                    Err(e) => ApiResult::err(format!("打开文件夹失败：{e}")),
+        }
+
+        // 下载副本：复制 outputs 里的成品到系统「下载」文件夹，并记下位置，
+        // 让结果页能直接显示“副本在哪、点开就能看”。
+        "/api/outputs/download-copy" => {
+            let file = body_json
+                .as_ref()
+                .and_then(|b| b.get("file"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let pure_name = Path::new(&file)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if file.is_empty() || pure_name != file {
+                return fail("文件名不正确");
+            }
+            let src = st.outputs_dir().join(&file);
+            if !src.is_file() {
+                return fail("文件不存在，可能已被移动或删除");
+            }
+            match copy_to_downloads(&st.root, &file, &src) {
+                Ok((name, path, size)) => {
+                    log_op(st, &format!("下载副本：{name}（{} KB）", size / 1024));
+                    ApiResult::data(json!({
+                        "filename": name,
+                        "path": path.to_string_lossy(),
+                        "size": size,
+                    }))
                 }
+                Err(e) => ApiResult::err(e),
+            }
+        }
+
+        // 最近下载的副本：关了导出弹窗也能从界面点开，不用自己翻文件夹。
+        "/api/downloads/list" => ApiResult::data(json!(list_downloads(&st.root))),
+
+        // 用系统默认程序打开文件（下载副本后可点文件名直接打开）。
+        "/api/file/open" => {
+            let p = body_json
+                .as_ref()
+                .and_then(|b| b.get("path"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            match allow_user_file(st, p) {
+                Some(path) => match open::that(&path) {
+                    Ok(_) => ApiResult::ok(),
+                    Err(e) => ApiResult::err(format!("打开文件失败：{e}")),
+                },
+                None => ApiResult::err("文件不在可打开的位置"),
+            }
+        }
+
+        // 在资源管理器里定位任意一个导出/下载文件。
+        "/api/file/reveal" => {
+            let p = body_json
+                .as_ref()
+                .and_then(|b| b.get("path"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            match allow_user_file(st, p) {
+                Some(path) => match reveal_in_explorer(&path) {
+                    Ok(_) => ApiResult::ok(),
+                    Err(e) => ApiResult::err(e),
+                },
+                None => ApiResult::err("文件不在可定位的位置"),
             }
         }
 
@@ -2166,11 +2284,9 @@ pub fn dispatch(
             ))
         }
 
-        // 打开系统下载文件夹（备份结果用）。
+        // 打开系统下载文件夹（备份/副本结果用）。
         "/api/downloads/open" => {
-            let dir = std::env::var("USERPROFILE")
-                .map(|h| PathBuf::from(h).join("Downloads"))
-                .unwrap_or_else(|_| std::env::temp_dir());
+            let dir = downloads_dir();
             let _ = std::fs::create_dir_all(&dir);
             match open::that(&dir) {
                 Ok(_) => ApiResult::ok(),
@@ -2934,6 +3050,184 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
+/// 系统「下载」文件夹。优先用 Windows Known Folder（OneDrive 重定向也能对上），
+/// 失败再退回 USERPROFILE\Downloads。
+fn downloads_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Com::CoTaskMemFree;
+        use windows_sys::Win32::UI::Shell::{FOLDERID_Downloads, SHGetKnownFolderPath};
+        unsafe {
+            let mut p: *mut u16 = std::ptr::null_mut();
+            if SHGetKnownFolderPath(&FOLDERID_Downloads, 0, std::ptr::null_mut(), &mut p) >= 0
+                && !p.is_null() {
+                let mut len = 0usize;
+                while *p.add(len) != 0 {
+                    len += 1;
+                }
+                let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, len));
+                CoTaskMemFree(p as *const core::ffi::c_void);
+                if !s.trim().is_empty() {
+                    return PathBuf::from(s);
+                }
+            }
+        }
+    }
+    std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .map(|h| PathBuf::from(h).join("Downloads"))
+        .unwrap_or_else(|_| std::env::temp_dir())
+}
+
+/// 在资源管理器里选中文件。
+/// 必须用 raw_arg 原样传 `/select,"路径"`：std::process 会自动给参数再加一层
+/// 引号并转义里面的引号，结果 explorer 认不出 /select，只会打开「此电脑」。
+fn reveal_in_explorer(path: &Path) -> Result<(), String> {
+    if !path.is_file() {
+        return Err("文件不存在，可能已被移动或删除".into());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("explorer")
+            .raw_arg(format!("/select,\"{}\"", path.display()))
+            .spawn()
+            .map_err(|e| format!("打开文件位置失败：{e}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let dir = path.parent().unwrap_or(path);
+        open::that(dir).map_err(|e| format!("打开文件夹失败：{e}"))
+    }
+}
+
+/// 只允许打开 outputs 或系统下载文件夹里的文件，防止被拿来读任意路径。
+fn allow_user_file(st: &AppState, raw: &str) -> Option<PathBuf> {
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(raw);
+    if !p.is_absolute() {
+        return None;
+    }
+    let canon = p.canonicalize().ok()?;
+    if !canon.is_file() {
+        return None;
+    }
+    let ok_outputs = st
+        .outputs_dir()
+        .canonicalize()
+        .map(|d| canon.starts_with(d))
+        .unwrap_or(false);
+    let dl = downloads_dir();
+    let ok_downloads = dl
+        .canonicalize()
+        .map(|d| canon.starts_with(d))
+        .unwrap_or(false);
+    if ok_outputs || ok_downloads {
+        Some(canon)
+    } else {
+        None
+    }
+}
+
+fn download_log_path(root: &Path) -> PathBuf {
+    // 放在 .sync 下：它只是本机记录，里面的绝对路径不该同步到别的电脑。
+    root.join("data").join(".sync").join("downloads.json")
+}
+
+fn read_download_log(root: &Path) -> Vec<Value> {
+    std::fs::read(download_log_path(root))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Vec<Value>>(&b).ok())
+        .unwrap_or_default()
+}
+
+fn record_download(root: &Path, filename: &str, path: &Path, size: u64) {
+    let mut items = read_download_log(root);
+    items.retain(|x| {
+        x.get("path")
+            .and_then(|v| v.as_str())
+            .map(|p| p != path.to_string_lossy())
+            .unwrap_or(true)
+    });
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    items.insert(
+        0,
+        json!({
+            "filename": filename,
+            "path": path.to_string_lossy(),
+            "size": size,
+            "ts": now,
+        }),
+    );
+    items.truncate(50);
+    let p = download_log_path(root);
+    if let Some(parent) = p.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(bytes) = serde_json::to_vec(&items) {
+        let _ = std::fs::write(p, bytes);
+    }
+}
+
+fn unique_download_target(dir: &Path, filename: &str) -> PathBuf {
+    let p = Path::new(filename);
+    let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let ext = p.extension().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    for n in 2..1000 {
+        let name = if ext.is_empty() {
+            format!("{stem} ({n})")
+        } else {
+            format!("{stem} ({n}).{ext}")
+        };
+        let candidate = dir.join(name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dir.join(format!("{stem}-{}.{}", std::process::id(), ext))
+}
+
+/// 复制成品到系统下载文件夹：同名已存在就覆盖；被占用（比如 Word 正开着）
+/// 则自动改用「文件名 (2)」，绝不因为一个锁文件让下载失败。
+fn copy_to_downloads(root: &Path, filename: &str, src: &Path) -> Result<(String, PathBuf, u64), String> {
+    let dir = downloads_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建下载文件夹失败：{e}"))?;
+    let mut target = dir.join(filename);
+    let size = match std::fs::copy(src, &target) {
+        Ok(n) => n,
+        Err(_) => {
+            target = unique_download_target(&dir, filename);
+            std::fs::copy(src, &target).map_err(|e| format!("复制到下载文件夹失败：{e}"))?
+        }
+    };
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| filename.to_string());
+    record_download(root, &name, &target, size);
+    Ok((name, target, size))
+}
+
+fn list_downloads(root: &Path) -> Vec<Value> {
+    let mut items: Vec<Value> = read_download_log(root)
+        .into_iter()
+        .filter(|x| {
+            x.get("path")
+                .and_then(|v| v.as_str())
+                .map(|p| Path::new(p).is_file())
+                .unwrap_or(false)
+        })
+        .collect();
+    items.truncate(20);
+    items
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

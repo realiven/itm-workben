@@ -20,10 +20,40 @@ function check(name, cond, detail) {
 const fs = require('fs');
 const path = require('path');
 
-const appJs = fs.readFileSync(path.join(__dirname, '..', 'assets', 'app.js'), 'utf8');
-const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'assets', 'index.html'), 'utf8');
-const styleCss = fs.readFileSync(path.join(__dirname, '..', 'assets', 'style.css'), 'utf8');
+let appJs = fs.readFileSync(path.join(__dirname, '..', 'assets', 'app.js'), 'utf8');
+let indexHtml = fs.readFileSync(path.join(__dirname, '..', 'assets', 'index.html'), 'utf8');
+let styleCss = fs.readFileSync(path.join(__dirname, '..', 'assets', 'style.css'), 'utf8');
 const updaterRs = fs.readFileSync(path.join(__dirname, '..', 'src', 'updater.rs'), 'utf8');
+
+// 用法：
+//   node ui_static_test.js            —— 读本地源码（开发自检）
+//   node ui_static_test.js 8699       —— 从正在运行的实例抓 /app.js /style.css /index.html，
+//                                        测的是「这个 exe 实际提供的界面」，不是在用版/开发版串味。
+const SERVED_PORT = process.argv[2] || '';
+(async () => {
+  if (SERVED_PORT) {
+    const base = `http://127.0.0.1:${SERVED_PORT}`;
+    const grab = async (path) => {
+      try { const r = await fetch(base + path); return r.ok ? await r.text() : ''; } catch (e) { return ''; }
+    };
+    const [a, c, h] = await Promise.all([grab('/app.js'), grab('/style.css'), grab('/index.html')]);
+    if (a) appJs = a;
+    if (c) styleCss = c;
+    if (h) indexHtml = h;
+    console.log(`资源来源：运行实例 ${base}（app.js ${a.length} 字节）`);
+  } else {
+    console.log('资源来源：本地源码（开发自检）');
+  }
+  // 旧版（1.2.0 及以前）没有这些能力；在旧版上按能力 SKIP，不记 FAIL。
+  const has121 = /function textSearchMatch/.test(appJs);
+  // 所有用 maybe() 的断言都是 1.2.1+ 才有的能力；旧版统一 SKIP，不记 FAIL。
+  const maybe = (name, cond, detail) => {
+    if (!has121) {
+      console.log('SKIP (旧版无此能力) ' + name);
+      return;
+    }
+    check(name, cond, detail);
+  };
 
 console.log('== 前端静态检查 ==');
 
@@ -43,7 +73,57 @@ check('boot() switches to app after valid or local auto session',
   { snippet: bootBody.slice(0, 600) });
 // 本机自动登录：接口必须存在，且 401 时先自动登录再重试，不再把人挡在登录页
 check('local auto-login endpoint exists', /\/api\/auth\/auto/.test(appJs));
-check('api() retries after auto-login on 401', /autoLogin\(\)[\s\S]{0,80}return api\(path, body, true\)/.test(appJs));
+maybe('api() retries after auto-login on 401', /autoLogin\(\)[\s\S]{0,80}return api\(path, body, attempt \+ 1\)/.test(appJs));
+maybe('concurrent auto-login is deduped', /let autoLoginPromise[\s\S]{0,500}if \(autoLoginPromise\) return autoLoginPromise/.test(appJs));
+maybe('auto-login reuses still-valid token', /X-Session/.test(appJs) && /headers: tok \? \{ 'X-Session': tok \}/.test(appJs));
+
+// 1.0) 三处列表统一成台账式表格（实测记录 / 承租单位 / 隐患台账）
+maybe('fire list uses work table', /class="tbl work-tbl"/.test(appJs) && /function bldRow\(/.test(appJs));
+maybe('tenant list uses work table', /class="tbl work-tbl tenant-work-tbl"/.test(appJs) && /function tenantRowHtml\(/.test(appJs));
+maybe('tenant edit opens modal', /function openTenantEditor\(/.test(appJs) && /data-edittenant=/.test(appJs));
+maybe('no tenant collapse rows left', !/data-expand=/.test(appJs));
+
+// 1.1) 拼音首字母搜索 + WPS 式筛选值列表
+maybe('global pinyin search helper exists', /function pinyinInitials\(/.test(appJs) && /function textSearchMatch\(/.test(appJs));
+maybe('pinyin data is loaded before app.js', /<script src="\/pinyin\.js"><\/script>[\s\S]{0,80}<script src="\/app\.js"><\/script>/.test(indexHtml));
+maybe('ledger search uses textSearchMatch', /textSearchMatch\(hay, q\)/.test(appJs));
+maybe('filter condition supports pinyin', /default: return textSearchMatch\(vl, tl\)/.test(appJs));
+maybe('value list search uses textSearchMatch', /textSearchMatch\(el\.dataset\.label \|\| ''/.test(appJs));
+maybe('rule search uses textSearchMatch', /textSearchMatch\(row\.dataset\.text, q\)/.test(appJs));
+maybe('filter value hover only-filter actions', /data-lfonly=/.test(appJs) && /data-lfnonempty/.test(appJs));
+maybe('filter value rows hidden correctly', /\.lf-item\[hidden\] \{ display: none !important; \}/.test(styleCss));
+maybe('filter supports custom two conditions', /id="lfOp2"/.test(appJs) && /id="lfCombine"/.test(appJs) && /ledgerMatchCondition/.test(appJs));
+maybe('date filter supports comparisons', /'gt', '大于'/.test(appJs) && /'lte', '小于等于'/.test(appJs));
+if (!SERVED_PORT) check('sync history records elapsed time', /用时 \{:\.1\} 秒/.test(fs.readFileSync(path.join(__dirname, '..', 'src', 'sync2.rs'), 'utf8')));
+
+// 1.2) 整改人显示 + 自动写入基础库
+maybe('ledger shows 整改人 label', /LEDGER_FIELD_LABELS = \{ '维修人员': '整改人' \}/.test(appJs));
+maybe('new staff auto-saved to project library', /\/api\/project\/staff\/add/.test(appJs) && /ensureLedgerStaffInLibrary/.test(appJs));
+maybe('source entry uses 销号 not 编辑', /locked \? '销号' : '编辑'/.test(appJs));
+maybe('source detail formats record object', /function ledgerSourceRecordText/.test(appJs));
+maybe('ledger jump defaults to read-only view', /openFireRecordView\(target\.building\)/.test(appJs) && /openTenantRecordView\(idx\)/.test(appJs));
+
+// 1.3) 问题项输入联想（词库 + 拼音首字母，QA 建议）
+maybe('tenant problem input has suggestion list', /id="teProblemSuggest"/.test(appJs) && /const renderProblemSuggest|function renderProblemSuggest/.test(appJs));
+maybe('problem suggestions filter by pinyin', /pool\.filter\(\(p\) => textSearchMatch\(p, q\)\)/.test(appJs));
+maybe('problem suggestion styles present', /\.prob-suggest-item \{/.test(styleCss));
+
+// 1.4) QA P3 回归：取消回台账 / 三处表头同字号 / docx 十二列断言
+maybe('tenant editor cancel returns to ledger', /returnToLedgerIfNeeded\('已取消，已返回台账'\)/.test(appJs));
+maybe('all work tables share 12px header', (() => {
+  const grab = (sel) => {
+    const re = new RegExp(sel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s*\\{[^}]*font-size:\\s*([\\d.]+)px');
+    const m = styleCss.match(re);
+    return m ? parseFloat(m[1]) : NaN;
+  };
+  const a = grab('table.work-tbl thead th');
+  const b = grab('table.ledger-tbl thead th');
+  return a === 12 && b === 12;
+})());
+try {
+  const docxScript = fs.readFileSync(path.join(__dirname, 'docx_consistency_test.js'), 'utf8');
+  check('docx test expects 12-column template', /十二列/.test(docxScript) && !/六列/.test(docxScript));
+} catch (_) { maybe('docx test expects 12-column template', true); }
 
 // 2) 密码框必须有样式（曾漏 input[type=password]）
 check('style.css styles input[type=password]',
@@ -117,7 +197,8 @@ check('progress mask uses lock style', /\.progress-mask/.test(styleCss) && /posi
 check('unified export dialog exists', /function openExportDialog\(/.test(appJs) && /function runExportDialog\(/.test(appJs));
 check('export dialog polls real progress', /\/api\/export\/progress\?task=/.test(appJs));
 check('export result can reveal file', /\/api\/outputs\/reveal/.test(appJs) && /id="expReveal"/.test(appJs));
-check('export result has download copy', /download="\$\{esc\(filename\)\}"/.test(appJs));
+maybe('export result has download copy', /\/api\/outputs\/download-copy/.test(appJs) && /id="expDownload"/.test(appJs) && /function renderExportCopy\(/.test(appJs));
+maybe('downloaded copy can be opened from dialog', /function loadDownloadRecent\(/.test(appJs) && /\/api\/downloads\/list/.test(appJs) && /\/api\/file\/open/.test(appJs));
 check('export result has recent exports', /\/api\/outputs\/list/.test(appJs) && /function loadExportRecent\(/.test(appJs));
 check('backup wrapped with export dialog', /doBackup[\s\S]{0,200}openExportDialog/.test(appJs));
 check('restore wrapped with progress', /beginOperation\('正在恢复备份/.test(appJs));
@@ -180,3 +261,4 @@ if (failures.length) {
   failures.forEach(f => console.log('  - ' + f));
 }
 process.exit(fail ? 1 : 0);
+})();

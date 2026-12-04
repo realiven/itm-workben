@@ -810,6 +810,42 @@ fn union_array(l: &Value, r: &Value) -> Value {
     Value::Array(out)
 }
 
+/// 把 JSON 规范化成与数组顺序无关的字符串，只用于判断“内容是否相同”。
+///
+/// 台账记录、照片、异常数组的**顺序**在不同电脑上可能不同（各自追加的结果），
+/// 但只要集合和字段一致，就不该反复合并。合并结果又总是以本地顺序为准，
+/// 于是两边字节永远不同、每 20 秒合并一次。这里先做顺序无关比较，
+/// 只差顺序时不再进入字段合并。
+fn canonical_json(v: &Value) -> String {
+    match v {
+        Value::Array(a) => {
+            let mut items: Vec<String> = a.iter().map(canonical_json).collect();
+            items.sort();
+            format!("[{}]", items.join(","))
+        }
+        Value::Object(m) => {
+            // serde_json 默认 Map 是 BTreeMap，键本身有序。
+            let body = m
+                .iter()
+                .map(|(k, v)| {
+                    format!(
+                        "{}:{}",
+                        serde_json::to_string(k).unwrap_or_default(),
+                        canonical_json(v)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{{{body}}}")
+        }
+        _ => serde_json::to_string(v).unwrap_or_default(),
+    }
+}
+
+fn same_json_ignoring_order(a: &Value, b: &Value) -> bool {
+    a == b || canonical_json(a) == canonical_json(b)
+}
+
 /// 合并两段文本：一方为空取另一方；一方包含另一方取更完整的；
 /// 两边都改且互不包含时保留两段（去重后拼接），绝不静默丢掉一边。
 fn merge_text(l: &str, r: &str) -> (String, bool) {
@@ -1391,8 +1427,16 @@ fn merge_ledger_records(
             let rc = re.get("创建时间").and_then(|v| v.as_str()).unwrap_or("");
             if !lc.is_empty() && !rc.is_empty() && lc != rc {
                 // 两台电脑各自新建了不同隐患，偏偏 id 撞车：两条都要留下。
-                let mut extra = re.clone();
                 let nid = format!("{rid}-x{}", short_hash(&format!("{rc}|{rd}")));
+                // 已经保留过这一条就不要再 push。以前每轮都无条件 push，
+                // 两边各自给对方的条目改名，数组会一轮比一轮长，永远合不完。
+                if out
+                    .iter()
+                    .any(|x| x.get("id").and_then(|v| v.as_str()) == Some(nid.as_str()))
+                {
+                    continue;
+                }
+                let mut extra = re.clone();
                 extra["id"] = json!(nid);
                 items.push(format!("保留两条：{} / {}", ledger_brief(&le), ledger_brief(&extra)));
                 out.push(extra);
@@ -2192,6 +2236,7 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
     let root = st.root.as_path();
     let (host, port) = split_peer(peer, cfg.port)?;
     let me = machine(root);
+    let started = std::time::Instant::now();
 
     with_status(|s| {
         s.phase = "连接对端".into();
@@ -2317,6 +2362,49 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
                     }
                     let _g = st.lock_writes();
                     if let (Some(lv), Some(rv)) = (lv, rv) {
+                        // 内容相同、只有数组顺序不同：不要再按字段合并。
+                        // 合并总是“本地顺序优先”，两边顺序不同就会永远合不完。
+                        // 用机器 id 小的一方的字节作为标准，两边执行同一规则后
+                        // 落到完全相同的文件，下一轮指纹就一致了。
+                        if same_json_ignoring_order(&lv, &rv) {
+                            // 谁来定顺序：两边版本相同时按机器 id 小的一方；
+                            // 版本不同则直接采用对端字节。这样即使只升级了一台，
+                            // 旧版那台看到的文件和自己完全一样，也不会继续每轮刷合并。
+                            let take_remote = if remote.version != env!("CARGO_PKG_VERSION") {
+                                true
+                            } else {
+                                remote.machine < me.id
+                            };
+                            if take_remote && bytes != local_bytes {
+                                if let Err(e) = write_atomic(&local_path, &bytes) {
+                                    add_history(
+                                        root,
+                                        "失败",
+                                        &entry.path,
+                                        &format!("顺序对齐写入失败：{e}"),
+                                    );
+                                } else {
+                                    let mtime = fs::metadata(&local_path)
+                                        .ok()
+                                        .and_then(|m| m.modified().ok())
+                                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                                        .map(|d| d.as_secs())
+                                        .unwrap_or(local_mtime);
+                                    idx.insert(
+                                        entry.path.clone(),
+                                        CacheEntry {
+                                            size: bytes.len() as u64,
+                                            mtime,
+                                            hash: entry.hash.clone(),
+                                        },
+                                    );
+                                    pulled += 1;
+                                    changed_files.push(describe_path(&entry.path));
+                                }
+                            }
+                            with_status(|s| s.done = i + 1);
+                            continue;
+                        }
                         let remote_newer = entry.mtime >= local_mtime;
                         let mut details: Vec<Value> = Vec::new();
                         let mut notes: Vec<String> = Vec::new();
@@ -2361,6 +2449,7 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
                             save_merge_conflicts(root, &entry.path, &details);
                         }
                         let merged_bytes = serde_json::to_vec(&merged).unwrap_or_default();
+                        let mut wrote = false;
                         if merged_bytes != local_bytes {
                             if let Err(e) = write_atomic(&local_path, &merged_bytes) {
                                 add_history(
@@ -2371,6 +2460,7 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
                                 );
                                 continue;
                             }
+                            wrote = true;
                             let size = merged_bytes.len() as u64;
                             let mtime = fs::metadata(&local_path)
                                 .ok()
@@ -2422,7 +2512,7 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
                             let mut hist_items = notes.clone();
                             hist_items.truncate(60);
                             add_history_items(root, "合并", &entry.path, &note, hist_items);
-                        } else {
+                        } else if wrote {
                             add_history_items(
                                 root,
                                 "合并",
@@ -2518,8 +2608,10 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
                 String::new()
             }
         );
+        let elapsed_secs = started.elapsed().as_secs_f64();
         if pulled > 0 {
-            // 汇总里直接列文件，用户不用再点进去猜“1 项”是什么。
+            // 汇总里直接列文件，用户不用再点进去猜“1 项”是什么；
+            // 同时带上本轮耗时，大文件同步时用户能直观看到进度花了多久。
             let mut items = changed_files.clone();
             for d in &deleted_files {
                 items.push(format!("删除：{d}"));
@@ -2530,12 +2622,13 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
                 "更新",
                 "",
                 &format!(
-                    "同步更新 {pulled} 项{}",
+                    "同步更新 {pulled} 项{}，用时 {:.1} 秒",
                     if deleted > 0 {
                         format!("，删除 {deleted} 项")
                     } else {
                         String::new()
-                    }
+                    },
+                    elapsed_secs
                 ),
                 items,
             );
@@ -3382,5 +3475,53 @@ mod tests {
         );
         assert_eq!(c, 0);
         assert_eq!(m["记录"][0]["_同步时间"], 200);
+    }
+
+    #[test]
+    fn json_equality_ignores_array_order() {
+        let a = json!({"记录": [{"id": "a"}, {"id": "b"}], "版本": 1});
+        let b = json!({"版本": 1, "记录": [{"id": "b"}, {"id": "a"}]});
+        assert_eq!(a, a);
+        assert!(same_json_ignoring_order(&a, &b));
+        let c = json!({"版本": 1, "记录": [{"id": "b"}, {"id": "c"}]});
+        assert!(!same_json_ignoring_order(&a, &c));
+    }
+
+    #[test]
+    fn ledger_order_only_difference_is_semantically_stable() {
+        let file = "ledger/p.json";
+        let l = json!({"版本": 1, "记录": [
+            {"id": "a", "问题描述": "A", "_同步时间": 100},
+            {"id": "b", "问题描述": "B", "_同步时间": 101}
+        ]});
+        let r = json!({"版本": 1, "记录": [
+            {"id": "b", "问题描述": "B", "_同步时间": 101},
+            {"id": "a", "问题描述": "A", "_同步时间": 100}
+        ]});
+        assert!(same_json_ignoring_order(&l, &r));
+        let (m1, c1, _) = merge_ledger_file(file, &l, &r, true, &ItemTombs::new(), 100, 101);
+        let (m2, c2, _) = merge_ledger_file(file, &r, &l, true, &ItemTombs::new(), 101, 100);
+        assert_eq!(c1, 0);
+        assert_eq!(c2, 0);
+        // 两边合并结果不再产生新的业务差异，下一轮会按机器 id 对齐字节。
+        assert!(same_json_ignoring_order(&m1, &m2));
+    }
+
+    #[test]
+    fn ledger_id_collision_extra_does_not_multiply() {
+        let file = "ledger/p.json";
+        let l = json!({"记录": [{
+            "id": "same", "创建时间": "20261201_100000", "_同步时间": 100,
+            "问题描述": "4F 应急灯脱落"
+        }]});
+        let r = json!({"记录": [{
+            "id": "same", "创建时间": "20261202_090000", "_同步时间": 200,
+            "问题描述": "5F 应急灯脱落"
+        }]});
+        let (m1, _, _) = merge_ledger_file(file, &l, &r, true, &ItemTombs::new(), 100, 200);
+        assert_eq!(m1["记录"].as_array().unwrap().len(), 2);
+        // 再合一次同一份数据，不能每轮又 push 一条同名副本。
+        let (m2, _, _) = merge_ledger_file(file, &m1, &r, true, &ItemTombs::new(), 100, 200);
+        assert_eq!(m2["记录"].as_array().unwrap().len(), 2);
     }
 }

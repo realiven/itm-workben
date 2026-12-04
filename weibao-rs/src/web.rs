@@ -100,6 +100,10 @@ fn handle(mut req: Request, st: &Arc<AppState>) {
             reply_html(req, "application/javascript; charset=utf-8", assets::APP_JS);
             return;
         }
+        "/pinyin.js" => {
+            reply_html(req, "application/javascript; charset=utf-8", assets::PINYIN_JS);
+            return;
+        }
         "/style.css" => {
             reply_html(req, "text/css; charset=utf-8", assets::STYLE_CSS);
             return;
