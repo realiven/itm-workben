@@ -66,13 +66,13 @@ const HEADERS: [&str; 12] = [
     "备注",
 ];
 
-struct HazardRow {
-    tenant: String,
-    date: String,
-    problem: String,
-    advice: String,
-    level: String,
-    deadline: String,
+pub(crate) struct HazardRow {
+    pub tenant: String,
+    pub date: String,
+    pub problem: String,
+    pub advice: String,
+    pub level: String,
+    pub deadline: String,
 }
 
 // ---------- 隐患等级 / 整改时限 ----------
@@ -209,25 +209,29 @@ pub(crate) fn rectify_deadline(problem: &str, level: &str) -> &'static str {
     classify(problem, deadline_rules(), fallback)
 }
 
-pub fn export_word(st: &AppState, project: &str, month: &str, sort_key: &str) -> ApiResult {
-    let _export_guard = st.lock_exports();
+pub(crate) struct LedgerSheetData {
+    pub pname: String,
+    pub latest: String,
+    pub rows: Vec<HazardRow>,
+    pub hazard_tenants: Vec<String>,
+}
+
+/// 读取并整理「12 列台账 + 照片页」所需数据；Word 与 Excel 两个导出版本共用，
+/// 保证两边单位顺序、隐患等级、整改建议完全一致。
+pub(crate) fn collect_sheet_data(
+    st: &AppState,
+    project: &str,
+    month: &str,
+    sort_key: &str,
+) -> Result<LedgerSheetData, String> {
     if !docgen::valid_month(month) {
-        return ApiResult::err("月份格式不正确（应为 YYYY-MM）");
+        return Err("月份格式不正确（应为 YYYY-MM）".into());
     }
-    let proj = match st.load_project(project) {
-        Ok(p) => p,
-        Err(e) => return ApiResult::err(e),
-    };
-    let base = match st.load_tenant_base(project) {
-        Ok(v) => v,
-        Err(e) => return ApiResult::err(e),
-    };
-    let recs = match st.load_tenant_record(project, month) {
-        Ok(r) => r,
-        Err(e) => return ApiResult::err(e),
-    };
+    let proj = st.load_project(project)?;
+    let base = st.load_tenant_base(project)?;
+    let recs = st.load_tenant_record(project, month)?;
     if recs.is_empty() {
-        return ApiResult::err("本月还没有录入承租单位检查数据");
+        return Err("本月还没有录入承租单位检查数据".into());
     }
 
     // 与月检查工作台、承租单位报告共用同一套顺序。
@@ -293,33 +297,63 @@ pub fn export_word(st: &AppState, project: &str, month: &str, sort_key: &str) ->
         }
     }
     if rows.is_empty() {
-        return ApiResult::err("本月没有需要列入台账的隐患（没有异常承租单位）");
+        return Err("本月没有需要列入台账的隐患（没有异常承租单位）".into());
     }
-
-    // 先把照片缩略图并行生成好，避免首次导出逐张串行解码。
-    prepare_thumbnails(st, project, month, &hazard_tenants);
 
     let pname = proj
         .get("项目名称")
         .and_then(|v| v.as_str())
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
-        .unwrap_or(project);
+        .unwrap_or(project)
+        .to_string();
     let latest = latest_check_date(&recs);
+    Ok(LedgerSheetData {
+        pname,
+        latest,
+        rows,
+        hazard_tenants,
+    })
+}
+
+pub fn export_word(
+    st: &AppState,
+    project: &str,
+    month: &str,
+    sort_key: &str,
+    task: Option<&str>,
+) -> ApiResult {
+    let _export_guard = st.lock_exports();
+    st.export_task_report(task, 5, "正在读取承租单位检查记录");
+    let data = match collect_sheet_data(st, project, month, sort_key) {
+        Ok(d) => d,
+        Err(e) => return ApiResult::err(e),
+    };
+
+    // 先把照片缩略图并行生成好，避免首次导出逐张串行解码。
+    st.export_task_report(task, 22, "正在整理隐患行");
+    prepare_thumbnails(st, project, month, &data.hazard_tenants, task);
+    st.export_task_report(task, 62, "照片准备完成，正在排版");
+
+    let pname = &data.pname;
+    let latest = &data.latest;
+    let rows = &data.rows;
 
     let mut doc = DocBuilder::new();
     doc.media_base = month.to_string();
     let mut media: Vec<(String, PathBuf)> = Vec::new();
 
-    build_title_block(&mut doc, pname, &latest);
-    build_table(&mut doc, &rows);
+    build_title_block(&mut doc, pname, latest);
+    st.export_task_report(task, 66, "正在写入 12 列台账表格");
+    build_table(&mut doc, rows);
+    st.export_task_report(task, 74, "正在排版隐患内容与照片");
     build_hazard_pages(
         &mut doc,
         st,
         project,
         pname,
         month,
-        &rows,
+        rows,
         &mut media,
     );
 
@@ -328,6 +362,7 @@ pub fn export_word(st: &AppState, project: &str, month: &str, sort_key: &str) ->
     let file_base = AppState::safe(pname);
     let out_path = out_dir.join(format!("{file_base}校园安全隐患排查整改台账{mm}.docx"));
 
+    st.export_task_report(task, 92, "正在打包 Word 台账");
     match docgen::write_package_with_styles(
         &out_path,
         &doc,
@@ -698,7 +733,13 @@ fn display_date(date: &str) -> String {
     format!("{}年{}月{}日", &date[..4], m, d)
 }
 
-fn prepare_thumbnails(st: &AppState, project: &str, month: &str, tenants: &[String]) {
+pub(crate) fn prepare_thumbnails(
+    st: &AppState,
+    project: &str,
+    month: &str,
+    tenants: &[String],
+    task: Option<&str>,
+) {
     let mut jobs: Vec<(String, String)> = Vec::new();
     for name in tenants {
         for fname in st.list_tenant_photos(project, month, name) {
@@ -719,15 +760,25 @@ fn prepare_thumbnails(st: &AppState, project: &str, month: &str, tenants: &[Stri
     }
     const WORKERS: usize = 8;
     let chunk = jobs.len().div_ceil(WORKERS);
+    let total = jobs.len();
+    st.export_task_detail(task, &format!("需要生成 {total} 张照片缩略图"));
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    let done_ref = &done;
     std::thread::scope(|s| {
         for part in jobs.chunks(chunk.max(1)) {
             s.spawn(move || {
                 for (tenant, fname) in part {
                     let _ = st.tenant_fit_thumb(project, month, tenant, fname, 2400);
+                    let n = done_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if n % 5 == 0 || n == total {
+                        let pct = 22 + (n * 38 / total.max(1)) as u8;
+                        st.export_task_report(task, pct, &format!("正在生成照片缩略图 {n}/{total}"));
+                    }
                 }
             });
         }
     });
+    st.export_task_detail(task, "照片缩略图生成完成");
 }
 
 const EMPTY_HEADER_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -930,7 +981,7 @@ mod tests {
         .unwrap();
 
         let st = AppState::new(dir.clone());
-        let r = export_word(&st, "台账项目", "2026-11", "base");
+        let r = export_word(&st, "台账项目", "2026-11", "base", None);
         assert!(r.ok, "{:?}", r.error);
         let data = r.data.unwrap();
         let filename = data["filename"].as_str().unwrap();

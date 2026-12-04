@@ -377,6 +377,25 @@ table.tbl tbody tr:hover td { background: #fbfbfc; }
 }
 .export-result .er-meta { font-size: 12px; color: var(--muted); margin-top: 3px; }
 .export-result .er-btns { display: flex; gap: 8px; flex: 0 0 auto; }
+
+/* ---------------- 统一导出弹窗 ---------------- */
+.export-head { display: flex; align-items: flex-start; gap: 12px; }
+.export-head .export-icon { font-size: 26px; line-height: 1; flex: 0 0 auto; }
+.export-head h3 { margin: 0; }
+.export-head-text .muted { margin-top: 4px; font-size: 12.5px; line-height: 1.6; }
+.export-opts { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; margin: 16px 0 4px; }
+.export-opts .field { display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; color: var(--text-2); }
+.export-opts .inp { width: 100%; }
+.export-actions { margin-top: 16px; flex-wrap: wrap; }
+.export-progress { margin-top: 18px; }
+.export-progress .progress-phase { font-size: 13.5px; font-weight: 600; color: var(--text); }
+.export-progress .progress-track { margin-top: 12px; }
+.export-progress .progress-detail { min-height: 70px; max-height: 180px; }
+.export-progress #expElapsed { margin-top: 10px; font-size: 12px; }
+.export-result .er-path { margin-top: 4px; font-size: 12px; color: #0f766e; word-break: break-all; }
+.export-recent { margin-top: 18px; padding-top: 12px; border-top: 1px solid var(--border); font-size: 12.5px; }
+.export-recent-row { display: flex; align-items: center; gap: 10px; padding: 5px 0; }
+.export-recent-row .name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* 加载中：文字隐掉、显示旋转指示器；
    如果按钮带了 data-busy-hint，就把它显示在指示器右侧，
    让用户明确看到「保存中」而不是以为界面卡住了。 */
@@ -955,11 +974,6 @@ table.ledger-tbl td.ledger-cell:hover { box-shadow: inset 0 0 0 1px #c7d2fe; }
   font: inherit; color: var(--text); background: #fff; outline: none;
 }
 textarea.ledger-inline-input { min-height: 60px; resize: vertical; }
-.ledger-filter-btn {
-  border: none; background: transparent; color: var(--muted);
-  cursor: pointer; padding: 0 2px; margin-left: 2px; font-size: 12px;
-}
-.ledger-filter-btn:hover, .ledger-filter-btn.active { color: #1d4ed8; }
 .ledger-filter-pop {
   position: fixed; z-index: 1200; width: 300px; max-width: calc(100vw - 24px);
   background: #fff; border: 1px solid var(--border); border-radius: 10px;
@@ -1116,9 +1130,17 @@ table.ledger-tbl tbody td { padding: 10px 8px; border-bottom: 1px solid #eef2f7;
 .ledger-row.is-selected:hover td { background: #dbeafe; }
 .ledger-cell.is-locked, .ledger-cell.is-locked:hover { background: transparent; box-shadow: none; cursor: default; }
 .ledger-ops .btn { padding: 3px 9px; font-size: 12px; margin-right: 4px; }
-.ledger-filter-btn { margin-left: 4px; opacity: .5; }
-.ledger-filter-btn:hover, .ledger-filter-btn.active { opacity: 1; color: #0f766e; }
-.ledger-filter-btn.active { background: #ccfbf1; border-radius: 4px; }
+.ledger-filter-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 24px; height: 24px; padding: 0; margin-left: 4px;
+  border: 1px solid transparent; border-radius: 6px;
+  background: transparent; color: var(--muted); opacity: .75;
+  cursor: pointer; vertical-align: middle;
+}
+.ledger-filter-btn svg { width: 14px; height: 14px; display: block; fill: currentColor; }
+.ledger-filter-btn:hover { opacity: 1; color: #0f766e; background: #f1f5f9; border-color: var(--border); }
+.ledger-filter-btn.active { opacity: 1; color: #fff; background: #0f766e; border-color: #0f766e; }
+.ledger-filter-btn:focus-visible { outline: 2px solid #0f766e; outline-offset: 1px; }
 .ledger-bulkbar {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
   background: #ecfdf5; border: 1px solid #99f6e4; color: #065f46;

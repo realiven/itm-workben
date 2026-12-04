@@ -131,8 +131,10 @@ pub fn export_word(
     project: &str,
     month: &str,
     sections: Option<&Vec<Value>>,
+    task: Option<&str>,
 ) -> ApiResult {
     let _export_guard = st.lock_exports();
+    st.export_task_report(task, 5, "正在读取项目和实测记录");
     if !valid_month(month) {
         return ApiResult::err("月份格式不正确（应为 YYYY-MM）");
     }
@@ -196,6 +198,7 @@ pub fn export_word(
         });
 
     let month_label = month_label(month);
+    st.export_task_report(task, 20, "正在整理楼栋与章节");
     let out_dir = st.outputs_dir();
     let mm = month_compact(month);
     let pname = proj
@@ -215,6 +218,7 @@ pub fn export_word(
     doc.media_base = month.to_string();
 
     // 封面
+    st.export_task_report(task, 28, "正在生成封面与汇总");
     build_cover(&mut doc, &proj, &month_label, st);
 
     // 汇总
@@ -232,11 +236,14 @@ pub fn export_word(
     let with_detail = secs.iter().any(|s| s == "detail");
     let with_photos = secs.iter().any(|s| s == "photos");
     if with_photos {
+        st.export_task_report(task, 32, "正在准备现场照片（首次较慢）");
         // 关键性能步骤：先并行生成缺失的 3:4 缩略图缓存
         // （266 张原图串行解码要 3 分钟；8 线程并行 + 写缓存后，第二次导出 <2 秒）
-        prepare_thumbnails(st, project, month, &buildings);
+        prepare_thumbnails(st, project, month, &buildings, task);
+        st.export_task_report(task, 66, "照片准备完成，正在排版");
     }
     if with_detail {
+        st.export_task_report(task, 70, "正在写入实测明细");
         page_break(&mut doc);
         build_detail(
             &mut doc,
@@ -247,16 +254,20 @@ pub fn export_word(
             month,
             &mut media,
         );
+        st.export_task_report(task, 84, "实测明细排版完成");
     }
 
     // 仅导出照片（API 自定义 sections）时，保留独立的影像章节与精确分页。
     // 常规「全套 / 仅明细」都已把照片并进各楼栋明细，不再重复这一节。
     if with_photos && !with_detail {
+        st.export_task_report(task, 70, "正在写入现场影像章节");
         page_break(&mut doc);
         build_photos(&mut doc, &buildings, st, project, month, &mut media);
+        st.export_task_report(task, 86, "现场影像排版完成");
     }
 
     // 写出 zip
+    st.export_task_report(task, 92, "正在打包 Word 文件");
     match write_docx(&out_path, &doc, &media, &month_label) {
         Ok(_) => ApiResult::data(json!({
             "filename": out_path.file_name().map(|n| n.to_string_lossy().to_string()),
@@ -1744,6 +1755,7 @@ fn prepare_thumbnails(
     project: &str,
     month: &str,
     buildings: &[(String, Value)],
+    task: Option<&str>,
 ) {
     let mut jobs: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
     for (bname, _) in buildings {
@@ -1769,15 +1781,26 @@ fn prepare_thumbnails(
     }
     const WORKERS: usize = 8;
     let chunk = jobs.len().div_ceil(WORKERS);
+    let total = jobs.len();
+    st.export_task_detail(task, &format!("需要生成 {total} 张照片缩略图"));
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    let done_ref = &done;
     std::thread::scope(|s| {
         for part in jobs.chunks(chunk.max(1)) {
             s.spawn(move || {
                 for (src, thumb) in part {
                     let _ = make_thumb_file(src, thumb, EMBED_THUMB_WIDTH);
+                    let n = done_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if n % 10 == 0 || n == total {
+                        // 缩略图阶段占 32% → 65%，按已完成张数推进。
+                        let pct = 32 + (n * 33 / total.max(1)) as u8;
+                        st.export_task_report(task, pct, &format!("正在生成照片缩略图 {n}/{total}"));
+                    }
                 }
             });
         }
     });
+    st.export_task_detail(task, "照片缩略图生成完成");
 }
 
 /// 生成 3:4 裁剪缩略图文件（宽 = width*2，高 = 宽*4/3）

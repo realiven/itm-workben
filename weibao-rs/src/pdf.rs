@@ -19,7 +19,8 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// 把 outputs 目录下的 `docx_name` 转成同名 pdf。
 /// 返回 (pdf 文件名, 字节数)。
-pub fn convert(st: &AppState, docx_name: &str) -> Result<(String, u64), String> {
+pub fn convert(st: &AppState, docx_name: &str, task: Option<&str>) -> Result<(String, u64), String> {
+    st.export_task_report(task, 10, "正在准备转换");
     let name = docx_name.trim();
     if name.is_empty()
         || name.contains('/')
@@ -57,10 +58,12 @@ pub fn convert(st: &AppState, docx_name: &str) -> Result<(String, u64), String> 
     bytes.extend_from_slice(body.as_bytes());
     std::fs::write(&script, bytes).map_err(|e| format!("写入转换脚本失败：{e}"))?;
 
+    st.export_task_report(task, 25, "正在启动 Word / WPS");
     let result = run_powershell(&script, &st.root.join(".convert_pdf.log"));
     let _ = std::fs::remove_file(&script);
     result?;
 
+    st.export_task_report(task, 92, "正在完成 PDF 文件");
     let meta = std::fs::metadata(&pdf).map_err(|_| "转换没有生成 PDF".to_string())?;
     if meta.len() == 0 {
         let _ = std::fs::remove_file(&pdf);

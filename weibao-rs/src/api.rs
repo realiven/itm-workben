@@ -6,6 +6,21 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use tiny_http::Method;
 
+/// 前端生成的导出任务 id：只允许短字母数字/下划线/短横线，避免被当任意 map key。
+fn export_task_id(body_json: &Option<Value>) -> Option<&str> {
+    body_json
+        .as_ref()
+        .and_then(|b| b.get("task"))
+        .and_then(|v| v.as_str())
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 64
+                && s
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        })
+}
+
 pub fn dispatch(
     path: &str,
     query: &str,
@@ -491,9 +506,18 @@ pub fn dispatch(
                             }
                         }
                     }
+                    // 基础信息页已不再维护「检查问题项」；未传该字段时保留历史值，
+                    // 避免用户保存承租单位时把旧数据清空。
+                    let problems = if d.get("检查问题项").is_some() {
+                        sanitize_string_list(d.get("检查问题项"), 300, 120)
+                    } else {
+                        st.load_tenant_base(p)
+                            .map(|b| sanitize_string_list(b.get("检查问题项"), 300, 120))
+                            .unwrap_or_default()
+                    };
                     let value = json!({
                         "承租单位": units,
-                        "检查问题项": sanitize_string_list(d.get("检查问题项"), 300, 120),
+                        "检查问题项": problems,
                     });
                     let _guard = st.lock_writes();
                     match st.save_tenant_base(p, &value) {
@@ -1166,7 +1190,10 @@ pub fn dispatch(
                 .unwrap_or("");
             match (p, m) {
                 (Some(p), Some(m)) => {
-                    let r = crate::tenant_docgen::export_word(st, p, m, sort);
+                    let task = export_task_id(&body_json);
+                    st.export_task_begin(task);
+                    let r = crate::tenant_docgen::export_word(st, p, m, sort, task);
+                    st.export_task_finish(task, r.ok, r.error.as_deref().unwrap_or(""));
                     if r.ok {
                         log_op(st, &format!("导出承租单位 Word 报告：{p} / {m}"));
                     } else {
@@ -1179,6 +1206,45 @@ pub fn dispatch(
                         );
                     }
                     r
+                }
+                _ => ApiResult::err("缺少参数"),
+            }
+        }
+
+        // 隐患台账 Excel 版：12 列横版 + 按单位连排的隐患内容与照片，内容同 Word 版。
+        "/api/tenant/export/ledger-xlsx" => {
+            let p = body_json
+                .as_ref()
+                .and_then(|b| b.get("project"))
+                .and_then(|v| v.as_str());
+            let m = body_json
+                .as_ref()
+                .and_then(|b| b.get("month"))
+                .and_then(|v| v.as_str());
+            let sort = body_json
+                .as_ref()
+                .and_then(|b| b.get("sort"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            match (p, m) {
+                (Some(p), Some(m)) => {
+                    let task = export_task_id(&body_json);
+                    st.export_task_begin(task);
+                    match crate::ledger_xlsx::export(st, p, m, sort, task) {
+                        Ok(v) => {
+                            st.export_task_finish(task, true, "");
+                            log_op(st, &format!("导出隐患整改台账 Excel：{p} / {m}"));
+                            ApiResult::data(v)
+                        }
+                        Err(e) => {
+                            st.export_task_finish(task, false, &e);
+                            log_warn(
+                                st,
+                                &format!("导出隐患整改台账 Excel 失败：{p} / {m}：{e}"),
+                            );
+                            ApiResult::err(e)
+                        }
+                    }
                 }
                 _ => ApiResult::err("缺少参数"),
             }
@@ -1201,7 +1267,10 @@ pub fn dispatch(
                 .unwrap_or("");
             match (p, m) {
                 (Some(p), Some(m)) => {
-                    let r = crate::ledger_docgen::export_word(st, p, m, sort);
+                    let task = export_task_id(&body_json);
+                    st.export_task_begin(task);
+                    let r = crate::ledger_docgen::export_word(st, p, m, sort, task);
+                    st.export_task_finish(task, r.ok, r.error.as_deref().unwrap_or(""));
                     if r.ok {
                         log_op(st, &format!("导出隐患排查整改台账：{p} / {m}"));
                     } else {
@@ -1419,16 +1488,24 @@ pub fn dispatch(
                 })
                 .unwrap_or_default();
             match p {
-                Some(p) if !ids.is_empty() => match crate::ledger::export_xlsx(st, p, &ids) {
-                    Ok(v) => {
-                        log_op(
-                            st,
-                            &format!("导出隐患台账 Excel：{p}，{} 条", ids.len()),
-                        );
-                        ApiResult::data(v)
+                Some(p) if !ids.is_empty() => {
+                    let task = export_task_id(&body_json);
+                    st.export_task_begin(task);
+                    match crate::ledger::export_xlsx(st, p, &ids, task) {
+                        Ok(v) => {
+                            st.export_task_finish(task, true, "");
+                            log_op(
+                                st,
+                                &format!("导出隐患台账 Excel：{p}，{} 条", ids.len()),
+                            );
+                            ApiResult::data(v)
+                        }
+                        Err(e) => {
+                            st.export_task_finish(task, false, &e);
+                            ApiResult::err(e)
+                        }
                     }
-                    Err(e) => ApiResult::err(e),
-                },
+                }
                 Some(_) => ApiResult::err("当前筛选没有可导出的数据"),
                 None => ApiResult::err("缺少 project"),
             }
@@ -1512,7 +1589,10 @@ pub fn dispatch(
             let sections = body_json.as_ref().and_then(|b| b.get("sections")).and_then(|v| v.as_array());
             match (p, m) {
                 (Some(p), Some(m)) => {
-                    let r = crate::docgen::export_word(st, p, m, sections);
+                    let task = export_task_id(&body_json);
+                    st.export_task_begin(task);
+                    let r = crate::docgen::export_word(st, p, m, sections, task);
+                    st.export_task_finish(task, r.ok, r.error.as_deref().unwrap_or(""));
                     if r.ok {
                         log_op(st, &format!("导出消防维保 Word：{p} / {m}"));
                     } else {
@@ -1537,9 +1617,12 @@ pub fn dispatch(
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             // 转换会写固定脚本并读同名 docx；与导出/删图串行，避免两边同时动同一份文件
+            let task = export_task_id(&body_json);
+            st.export_task_begin(task);
             let _export_guard = st.lock_exports();
-            match crate::pdf::convert(st, file) {
+            match crate::pdf::convert(st, file, task) {
                 Ok((name, size)) => {
+                    st.export_task_finish(task, true, "");
                     log_op(st, &format!("Word 转 PDF：{name}（{} KB）", size / 1024));
                     let path = st.outputs_dir().join(&name);
                     ApiResult::data(json!({
@@ -1548,7 +1631,10 @@ pub fn dispatch(
                         "path": crate::docgen::download_url(&path, &st.root),
                     }))
                 }
-                Err(e) => ApiResult::err(e),
+                Err(e) => {
+                    st.export_task_finish(task, false, &e);
+                    ApiResult::err(e)
+                }
             }
         }
 
@@ -1994,6 +2080,104 @@ pub fn dispatch(
             ApiResult::data(log_tail(st, date, limit))
         }
 
+        // 导出任务进度：导出接口仍是同步的，前端在等待期间轮询这里拿真实阶段。
+        "/api/export/progress" => match q.get("task") {
+            Some(task) => match st.export_task_snapshot(task) {
+                Some(v) => ApiResult::data(v),
+                None => ApiResult::err("任务不存在或已过期"),
+            },
+            None => ApiResult::err("缺少 task"),
+        },
+
+        // 导出结果定位：在资源管理器里选中 outputs 下的文件，而不是让用户自己找。
+        "/api/outputs/reveal" => {
+            let file = body_json
+                .as_ref()
+                .and_then(|b| b.get("file"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            // 只接受 outputs 目录里的纯文件名，拒绝路径分隔符和 ..
+            let pure_name = Path::new(&file)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if file.is_empty() || pure_name != file {
+                return fail("文件名不正确");
+            }
+            let path = st.outputs_dir().join(&file);
+            if !path.is_file() {
+                return fail("文件不存在，可能已被移动或删除");
+            }
+            #[cfg(windows)]
+            {
+                let _ = std::process::Command::new("explorer")
+                    .arg(format!("/select,\"{}\"", path.display()))
+                    .spawn();
+                ApiResult::ok()
+            }
+            #[cfg(not(windows))]
+            {
+                let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| st.outputs_dir());
+                match open::that(&dir) {
+                    Ok(_) => ApiResult::ok(),
+                    Err(e) => ApiResult::err(format!("打开文件夹失败：{e}")),
+                }
+            }
+        }
+
+        // 最近导出：弹窗底部列出来，关了也能找回文件。
+        "/api/outputs/list" => {
+            let mut items: Vec<(u64, Value)> = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(st.outputs_dir()) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if !p.is_file() {
+                        continue;
+                    }
+                    let ext = p
+                        .extension()
+                        .and_then(|x| x.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if !matches!(ext.as_str(), "docx" | "xlsx" | "pdf") {
+                        continue;
+                    }
+                    let Ok(meta) = std::fs::metadata(&p) else { continue };
+                    let modified = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    items.push((
+                        modified,
+                        json!({
+                            "filename": p.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+                            "size": meta.len(),
+                            "modified": modified,
+                        }),
+                    ));
+                }
+            }
+            items.sort_by(|a, b| b.0.cmp(&a.0));
+            ApiResult::data(Value::Array(
+                items.into_iter().take(20).map(|x| x.1).collect(),
+            ))
+        }
+
+        // 打开系统下载文件夹（备份结果用）。
+        "/api/downloads/open" => {
+            let dir = std::env::var("USERPROFILE")
+                .map(|h| PathBuf::from(h).join("Downloads"))
+                .unwrap_or_else(|_| std::env::temp_dir());
+            let _ = std::fs::create_dir_all(&dir);
+            match open::that(&dir) {
+                Ok(_) => ApiResult::ok(),
+                Err(e) => ApiResult::err(format!("打开下载文件夹失败：{e}")),
+            }
+        }
+
         // 打开日志文件夹：用户要把日志发给维护人员时，不用自己去找
         // 程序目录下的 data\logs。
         "/api/log/open" => {
@@ -2050,6 +2234,8 @@ fn is_quiet_path(path: &str) -> bool {
             | "/api/sync/host-status"
             // 自动同步页每 2 秒轮询一次状态；记访问日志会一天刷几万条。
             | "/api/sync2/status"
+            // 导出期间每 400ms 轮询一次进度，同样不记访问日志。
+            | "/api/export/progress"
     )
 }
 

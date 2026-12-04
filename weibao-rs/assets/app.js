@@ -1028,7 +1028,7 @@ async function renderHome(main) {
             <span class="quick-ico">📝</span>
             <span><b>新增楼栋实测</b><small>选择楼栋，录入日期、照片和系统状态</small></span>
           </button>
-          <button class="quick-item" data-go="fire">
+          <button class="quick-item" data-go="fire" data-export="1">
             <span class="quick-ico">📄</span>
             <span><b>导出 Word</b><small>生成汇总、总览、明细和现场影像</small></span>
           </button>
@@ -1053,7 +1053,18 @@ async function renderHome(main) {
     ` : `<div class="alert info">该项目还没有任何实测记录，点击上方「开始录入实测」。</div>`}
   `;
   $('#goFire').onclick = () => go('fire');
-  document.querySelectorAll('[data-go]').forEach(el => { el.onclick = () => go(el.dataset.go); });
+  document.querySelectorAll('[data-go]').forEach(el => {
+    el.onclick = async () => {
+      await go(el.dataset.go);
+      if (!el.dataset.export) return;
+      // render() 是异步的：等消防页的导出按钮真正出现、且本月有记录再打开弹窗。
+      for (let i = 0; i < 30; i++) {
+        const b = $('#exportBtn');
+        if (b) { if (!b.disabled) doExport(); return; }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+    };
+  });
 }
 
 // ==================== 消防维保页 ====================
@@ -1155,8 +1166,6 @@ async function renderFire(main) {
       <div class="step ${buildings.length && doneCount === buildings.length ? 'active' : ''}"><span>3</span> 导出 Word</div>
     </div>
 
-    <div id="exportArea"></div>
-
     <div class="card">
       <div class="card-head">
         <div>
@@ -1236,128 +1245,28 @@ function bldCard(name, rec, orphan = false) {
   </div>`;
 }
 
-// 导出结果里的「转成 PDF」：转换中显示进度条，成功后按钮变成下载链接。
-function bindPdfButtons(scope) {
-  (scope || document).querySelectorAll('[data-pdf]').forEach((btn) => {
-    btn.onclick = async () => {
-      const file = btn.dataset.pdf;
-      const original = btn.textContent;
-      const card = btn.closest('.export-result') || btn.parentElement;
-      btn.disabled = true;
-      btn.textContent = '⏳ 正在转换 PDF…';
-
-      // 非瞬时操作：锁界面 + 进度 + 阶段明细。转换拿不到真实百分比，
-      // 用阶段推进 + 先快后慢的模拟进度，收尾补到 100%。
-      const op = beginOperation('正在转换成 PDF');
-      op.set('准备转换', 5, '文件：' + file);
-      let p = 5;
-      const stages = [
-        [30, '正在启动 Word / WPS'],
-        [55, '正在打开文档并排版'],
-        [78, '正在按打印质量输出 PDF'],
-      ];
-      let si = 0;
-      const tick = setInterval(() => {
-        p = Math.min(90, p + Math.max(1, (100 - p) * 0.07));
-        while (si < stages.length && p >= stages[si][0]) {
-          op.set(stages[si][1], stages[si][0], '✓ ' + stages[si][1]);
-          si++;
-        }
-        if (si >= stages.length) op.set(undefined, p);
-      }, 220);
-      const finish = (ok, text) => {
-        clearInterval(tick);
-        op.set(text, 100, (ok ? '✓ ' : '✗ ') + text);
-        op.done();
-      };
-
-      try {
-        const r = await api('/api/convert/pdf', { file });
-        if (!r.ok) {
-          finish(false, '转换失败');
-          toast(r.error || 'PDF 转换失败', true);
-          return;
-        }
-        finish(true, 'PDF 已生成');
-        const kb = (r.data.size || 0) / 1024;
-        const txt = kb >= 1024 ? `${(kb / 1024).toFixed(1)} MB` : `${kb.toFixed(0)} KB`;
-        btn.outerHTML = `<a class="btn primary" href="${esc(r.data.path)}" download>⬇️ 下载 PDF（${txt}）</a>`;
-        toast('PDF 已生成');
-        return;
-      } catch (e) {
-        finish(false, '转换失败');
-        toast('PDF 转换失败：' + (e && e.message ? e.message : e), true);
-      } finally {
-        if (btn.isConnected) { btn.disabled = false; btn.textContent = original; }
-      }
-    };
-  });
-}
-
 async function doExport() {
-  const btn = $('#exportBtn');
-  const area = $('#exportArea');
-  btn.disabled = true;
-  btn.classList.add('loading');
-  btn.textContent = '⏳ 正在生成…';
   const secMap = { all: null, summary: ['summary', 'overview'], detail: ['detail', 'photos'] };
-  const sections = secMap[$('#secSel').value];
-  area.innerHTML = `<div class="alert info">🔄 正在生成 Word 文档，请稍候……</div>`;
-
-  // 非瞬时操作：锁界面 + 进度 + 阶段明细。后端是同步接口，用阶段推进体现进度。
-  const op = beginOperation('正在导出 Word 文档');
-  op.set('准备导出参数', 5, '项目：' + (S.project || '') + '　月份：' + (S.month || ''));
-  let p = 5;
-  const stages = [
-    [25, '正在排版汇总表和总览'],
-    [50, '正在写入每月明细'],
-    [72, '正在嵌入现场照片（照片多时较慢）'],
-    [88, '正在打包 Word 文件'],
-  ];
-  let si = 0;
-  const timer = setInterval(() => {
-    p = Math.min(p + 3, 90);
-    while (si < stages.length && p >= stages[si][0]) {
-      op.set(stages[si][1], stages[si][0], '✓ ' + stages[si][1]);
-      si++;
-    }
-    if (si >= stages.length) op.set(undefined, p);
-  }, 200);
-
-  const t0 = Date.now();
-  const r = await api('/api/export/word', { project: S.project, month: S.month, sections });
-  clearInterval(timer);
-  const sec = Math.round((Date.now() - t0) / 1000);
-  op.set('导出完成', 100, '✓ 用时 ' + sec + ' 秒');
-  op.done();
-
-  btn.classList.remove('loading');
-  btn.textContent = '📄 导出 Word 文档';
-
-  if (!r.ok) {
-    area.innerHTML = `<div class="alert err">导出失败：${esc(r.error || '未知错误')}</div>`;
-    btn.disabled = false;
-    return;
-  }
-  const kb = (r.data.size || 0) / 1024;
-  const sizeTxt = kb >= 1024 ? `${(kb / 1024).toFixed(1)} MB` : `${kb.toFixed(0)} KB`;
-  area.innerHTML = `
-    <div class="export-result">
-      <div class="er-icon">📄</div>
-      <div class="er-info">
-        <div class="er-name">${esc(r.data.filename)}</div>
-        <div class="er-meta">${sizeTxt} · 用时 ${sec} 秒 · ${esc(S.project)} ${esc(S.month)}</div>
-      </div>
-      <div class="er-btns">
-        <a class="btn primary" id="dlBtn" href="${esc(r.data.path)}" download>⬇️ 下载</a>
-        <button class="btn" data-pdf="${esc(r.data.filename)}">📄 转成 PDF</button>
-        <button class="btn" id="againBtn">↻ 再导一次</button>
-      </div>
-    </div>`;
-  bindPdfButtons(area);
-  $('#againBtn').onclick = () => doExport();
-  btn.disabled = false;
-  toast('导出完成');
+  const secLabel = { all: '全套（汇总 + 总览 + 明细 + 照片）', summary: '仅汇总', detail: '仅明细（含照片）' };
+  const monthOptions = Array.from($('#monthSel').options).map((o) => o.value);
+  const secOptions = Array.from($('#secSel').options).map((o) => [o.value, o.textContent]);
+  openExportDialog({
+    icon: '📄',
+    title: '导出消防维保 Word 报告',
+    summary: `项目：${esc(S.project || '')}`,
+    kind: 'docx',
+    pdf: true,
+    optionsHtml: `<div class="export-opts">
+      <label class="field">月份
+        <select class="inp" id="expMonth">${monthOptions.map((m) => `<option value="${esc(m)}" ${m === S.month ? 'selected' : ''}>${esc(m)}</option>`).join('')}</select>
+      </label>
+      <label class="field">内容
+        <select class="inp" id="expSec">${secOptions.map(([v, t]) => `<option value="${esc(v)}" ${v === $('#secSel').value ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select>
+      </label>
+    </div>`,
+    prepare: () => ({ month: $('#expMonth').value, sections: secMap[$('#expSec').value] }),
+    run: (task, p) => api('/api/export/word', { project: S.project, month: p.month, sections: p.sections, task }),
+  });
 }
 
 // ==================== 编辑楼栋 ====================
@@ -2067,7 +1976,6 @@ async function renderTenant(main) {
   const months = monthsResp.data || [];
   const fireMonths = fireMonthsResp.ok ? (fireMonthsResp.data || []) : [];
   const configured = Array.isArray(base['承租单位']) ? base['承租单位'] : [];
-  const problems = Array.isArray(base['检查问题项']) ? base['检查问题项'] : [];
 
   // 月份下拉同时包含消防实测月份，方便补录没有承租单位记录的历史月份。
   const allMonths = [...new Set([...months, ...fireMonths])];
@@ -2143,7 +2051,6 @@ async function renderTenant(main) {
     date: S.tenantDate,
     proj,
     base,
-    problems: problems.length ? problems : TENANT_PROBLEM_PRESET,
     configured,
     rows,
     dirty: false,
@@ -2194,8 +2101,9 @@ async function renderTenant(main) {
         <button class="btn" id="tplBtn">⚙️ 报告模板</button>
         <button class="btn" id="tenantRuleBtn">📚 规则库</button>
         <div class="export-group">
-          <button class="btn primary" id="tenantExportBtn">📄 导出 Word</button>
-          <button class="btn" id="tenantLedgerBtn" title="横版仿宋 12 列表格 + 隐患清单与现场照片">📋 导出隐患排查整改台账</button>
+          <button class="btn primary" id="tenantExportBtn">📄 导出报告</button>
+          <button class="btn" id="tenantLedgerBtn" title="横版仿宋 12 列表格 + 隐患清单与现场照片">📋 导出 word 版台账</button>
+          <button class="btn" id="tenantLedgerXlsxBtn" title="与 Word 版台账内容一致，可直接在 Excel 中编辑">📊 导出 Excel 版台账</button>
         </div>
       </div>
     </div>
@@ -2205,8 +2113,6 @@ async function renderTenant(main) {
       <div class="step ${checked ? 'active' : ''}"><span>2</span> 逐户检查</div>
       <div class="step ${checked === rows.length ? 'active' : ''}"><span>3</span> 导出报告</div>
     </div>
-
-    <div id="tenantExportArea"></div>
 
     <div class="metrics metrics-6">
       <div class="metric"><div class="k">🏬 承租单位</div><div class="v" id="tMetricTotal">${rows.length}</div></div>
@@ -2313,6 +2219,14 @@ async function renderTenant(main) {
 
   document.querySelector('#tenantExportBtn').onclick = () => doTenantExport();
   document.querySelector('#tenantLedgerBtn').onclick = () => doTenantLedgerExport();
+  document.querySelector('#tenantLedgerXlsxBtn').onclick = () => {
+    if (!T) return;
+    if (!T.rows.some((r) => r.rec.状态 === '异常')) {
+      toast('本月没有异常承租单位，暂无可导出的隐患台账', true);
+      return;
+    }
+    openTenantLedgerDialog('xlsx', T.project, T.month);
+  };
 
   document.querySelector('#tenantSave').onclick = () => saveTenantRecords(true);
   bindTenantList();
@@ -2664,7 +2578,7 @@ async function deleteTenantPhoto(rowIdx, filename) {
 }
 
 function setTenantPageBusy(busy) {
-  ['#tenantSave', '#tenantExportBtn', '#tenantLedgerBtn', '#applyDateAll', '#tenantAllNormal', '#tDate', '#tMonthSel', '#tplBtn', '#tenantRuleBtn'].forEach((sel) => {
+  ['#tenantSave', '#tenantExportBtn', '#tenantLedgerBtn', '#tenantLedgerXlsxBtn', '#applyDateAll', '#tenantAllNormal', '#tDate', '#tMonthSel', '#tplBtn', '#tenantRuleBtn'].forEach((sel) => {
     const el = document.querySelector(sel);
     if (el) el.disabled = busy;
   });
@@ -2754,70 +2668,21 @@ async function doTenantExport() {
     if (!ok) return;
   }
   if (!T || T.project !== project || T.month !== month) return;
-  const btn = document.querySelector('#tenantExportBtn');
-  const area = document.querySelector('#tenantExportArea');
-  if (!area) return;
-  const monthSel = document.querySelector('#tMonthSel');
-  if (monthSel) monthSel.disabled = true;
-  if (btn) {
-    btn.disabled = true;
-    btn.classList.add('loading');
-    btn.textContent = '⏳ 正在生成…';
-  }
-  area.innerHTML = `<div class="alert info">🔄 正在生成承租单位报告，请稍候……</div>`;
-  // 非瞬时操作：锁界面 + 进度 + 阶段明细。
-  const op = beginOperation('正在导出承租单位报告');
-  op.set('准备导出参数', 5, '项目：' + project + '　月份：' + month);
-  let p = 5;
-  const stages = [
-    [25, '正在读取承租单位与问题项'],
-    [48, '正在写入月检查明细'],
-    [70, '正在生成照片缩略图（首次较慢）'],
-    [88, '正在打包 Word 文件'],
-  ];
-  let si = 0;
-  const timer = setInterval(() => {
-    p = Math.min(p + 6, 90);
-    while (si < stages.length && p >= stages[si][0]) {
-      op.set(stages[si][1], stages[si][0], '✓ ' + stages[si][1]);
-      si++;
-    }
-    if (si >= stages.length) op.set(undefined, p);
-  }, 200);
-  const t0 = Date.now();
-  const r = await api('/api/tenant/export/word', { project, month, sort: S.tenantSort || 'base' });
-  clearInterval(timer);
-  const sec = Math.round((Date.now() - t0) / 1000);
-  op.set(r.ok ? '导出完成' : '导出失败', 100, (r.ok ? '✓ ' : '✗ ') + '用时 ' + sec + ' 秒');
-  op.done();
-  if (monthSel) monthSel.disabled = false;
-  if (btn) {
-    btn.disabled = false;
-    btn.classList.remove('loading');
-    btn.textContent = '📄 导出 Word';
-  }
-  if (!T || T.project !== project || T.month !== month) return;
-  if (!r.ok) {
-    area.innerHTML = `<div class="alert err">导出失败：${esc(r.error || '未知错误')}</div>`;
-    return;
-  }
-  const kb = (r.data.size || 0) / 1024;
-  const sizeTxt = kb >= 1024 ? `${ (kb / 1024).toFixed(1) } MB` : `${kb.toFixed(0)} KB`;
-  area.innerHTML = `<div class="export-result">
-      <div class="er-icon">📄</div>
-      <div class="er-info">
-        <div class="er-name">${esc(r.data.filename)}</div>
-        <div class="er-meta">${sizeTxt} · 用时 ${sec} 秒 · ${esc(project)} ${esc(month)}</div>
-      </div>
-      <div class="er-btns">
-        <a class="btn primary" href="${esc(r.data.path)}" download>⬇️ 下载</a>
-        <button class="btn" data-pdf="${esc(r.data.filename)}">📄 转成 PDF</button>
-        <button class="btn" id="tExpAgain">↻ 再导一次</button>
-      </div>
-    </div>`;
-  bindPdfButtons(area);
-  document.querySelector('#tExpAgain').onclick = () => doTenantExport();
-  toast('Word 报告已生成');
+  const monthOptions = Array.from(document.querySelectorAll('#tMonthSel option')).map((o) => o.value);
+  openExportDialog({
+    icon: '📄',
+    title: '导出承租单位检查报告',
+    summary: `项目：${esc(project)}`,
+    kind: 'docx',
+    pdf: true,
+    optionsHtml: `<div class="export-opts">
+      <label class="field">月份
+        <select class="inp" id="expMonth">${monthOptions.map((m) => `<option value="${esc(m)}" ${m === month ? 'selected' : ''}>${esc(m)}</option>`).join('')}</select>
+      </label>
+    </div>`,
+    prepare: () => ({ month: $('#expMonth').value }),
+    run: (task, p) => api('/api/tenant/export/word', { project, month: p.month, sort: S.tenantSort || 'base', task }),
+  });
 }
 
 async function doTenantLedgerExport() {
@@ -2834,74 +2699,23 @@ async function doTenantLedgerExport() {
     if (!ok) return;
   }
   if (!T || T.project !== project || T.month !== month) return;
-  const btn = document.querySelector('#tenantLedgerBtn');
-  const wordBtn = document.querySelector('#tenantExportBtn');
-  const area = document.querySelector('#tenantExportArea');
-  if (!area) return;
-  const monthSel = document.querySelector('#tMonthSel');
-  if (monthSel) monthSel.disabled = true;
-  [btn, wordBtn].forEach((b) => {
-    if (b) b.disabled = true;
+  openTenantLedgerDialog('word', project, month);
+}
+
+/// 承租单位页的「导出 word 版台账 / Excel 版台账」共用一个弹窗，只换标题和接口。
+function openTenantLedgerDialog(kind, project, month) {
+  const isXlsx = kind === 'xlsx';
+  openExportDialog({
+    icon: isXlsx ? '📊' : '📋',
+    title: isXlsx ? '导出 Excel 版隐患台账' : '导出 Word 版隐患台账',
+    summary: `项目：${esc(project)} · 12 列横版 + 隐患内容与现场照片`,
+    kind: isXlsx ? 'xlsx' : 'docx',
+    pdf: !isXlsx,
+    optionsHtml: `<div class="alert info">内容与 Word 版一致：按承租单位连排隐患内容，照片每行 3 张；Word/Excel 都按横版 A4 排版。</div>`,
+    prepare: () => ({}),
+    run: (task) => api(isXlsx ? '/api/tenant/export/ledger-xlsx' : '/api/tenant/export/ledger',
+      { project, month, sort: S.tenantSort || 'base', task }),
   });
-  if (btn) {
-    btn.classList.add('loading');
-    btn.textContent = '⏳ 正在生成…';
-  }
-  area.innerHTML = `<div class="alert info">🔄 正在生成隐患排查整改台账，请稍候……</div>`;
-  const op = beginOperation('正在导出隐患排查整改台账');
-  op.set('准备导出参数', 5, '项目：' + project + '　月份：' + month);
-  let p = 5;
-  const stages = [
-    [25, '正在读取异常承租单位与隐患'],
-    [48, '正在写入 12 列台账表格'],
-    [70, '正在生成隐患照片缩略图（首次较慢）'],
-    [88, '正在打包 Word 文件'],
-  ];
-  let si = 0;
-  const timer = setInterval(() => {
-    p = Math.min(p + 6, 90);
-    while (si < stages.length && p >= stages[si][0]) {
-      op.set(stages[si][1], stages[si][0], '✓ ' + stages[si][1]);
-      si++;
-    }
-    if (si >= stages.length) op.set(undefined, p);
-  }, 200);
-  const t0 = Date.now();
-  const r = await api('/api/tenant/export/ledger', { project, month, sort: S.tenantSort || 'base' });
-  clearInterval(timer);
-  const sec = Math.round((Date.now() - t0) / 1000);
-  op.set(r.ok ? '导出完成' : '导出失败', 100, (r.ok ? '✓ ' : '✗ ') + '用时 ' + sec + ' 秒');
-  op.done();
-  if (monthSel) monthSel.disabled = false;
-  [btn, wordBtn].forEach((b) => {
-    if (b) b.disabled = false;
-  });
-  if (btn) {
-    btn.classList.remove('loading');
-    btn.textContent = '📋 导出隐患排查整改台账';
-  }
-  if (!T || T.project !== project || T.month !== month) return;
-  if (!r.ok) {
-    area.innerHTML = `<div class="alert err">导出失败：${esc(r.error || '未知错误')}</div>`;
-    return;
-  }
-  const kb = (r.data.size || 0) / 1024;
-  const sizeTxt = kb >= 1024 ? `${(kb / 1024).toFixed(1)} MB` : `${kb.toFixed(0)} KB`;
-  area.innerHTML = `<div class="export-result">
-      <div class="er-icon">📋</div>
-      <div class="er-info">
-        <div class="er-name">${esc(r.data.filename)}</div>
-        <div class="er-meta">${sizeTxt} · 用时 ${sec} 秒 · ${esc(project)} ${esc(month)}</div>
-      </div>
-      <div class="er-btns">
-        <a class="btn primary" href="${esc(r.data.path)}" download>⬇️ 下载</a>
-        <button class="btn" data-pdf="${esc(r.data.filename)}">📄 转成 PDF</button>
-        <button class="btn" id="tLedgerAgain">↻ 再导一次</button>
-      </div>
-    </div>`;
-  bindPdfButtons(area);
-  document.querySelector('#tLedgerAgain').onclick = () => doTenantLedgerExport();
-  toast('隐患排查整改台账已生成');
 }
 
 async function showTenantTemplate() {
@@ -3229,7 +3043,7 @@ function ledgerTableHtml(rows) {
   const sortMark = (key) => (L.sort.key === key ? (L.sort.dir === 'asc' ? ' ▲' : ' ▼') : '');
   const filterBtn = (field) => {
     const active = ledgerFilterActive(L.filters[field]);
-    return `<button type="button" class="ledger-filter-btn ${active ? 'active' : ''}" data-filter="${field}" title="筛选${field}">▾</button>`;
+    return `<button type="button" class="ledger-filter-btn ${active ? 'active' : ''}" data-filter="${field}" title="筛选${field}" aria-label="筛选${field}" aria-expanded="false"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.2 3.2h11.6L9.3 8.6v4.1l-2.6 1.2V8.6L2.2 3.2z"/></svg></button>`;
   };
   const heads = [
     ['发现日期', 'ledger-col-date'],
@@ -3250,8 +3064,8 @@ function ledgerTableHtml(rows) {
   return `<div class="table-wrap ledger-table-wrap">
     <table class="tbl ledger-tbl">
       <colgroup>
-        <col style="width:34px"><col style="width:92px"><col style="width:110px"><col style="width:52px">
-        <col><col style="width:96px"><col style="width:100px"><col style="width:104px"><col style="width:120px">
+        <col style="width:34px"><col style="width:96px"><col style="width:116px"><col style="width:62px">
+        <col><col style="width:96px"><col style="width:100px"><col style="width:96px"><col style="width:120px">
       </colgroup>
       <thead><tr>
         <th class="ledger-check-cell"><input type="checkbox" id="ledgerCheckAll" title="全选当前筛选结果"></th>
@@ -3308,7 +3122,7 @@ function ledgerHtml() {
       <span class="ledger-count" id="ledgerCount">显示 ${rows.length} / ${L.rows.length} 条</span>
       <button type="button" class="btn sm" id="ledgerClear">清除全部筛选</button>
       <span class="spacer"></span>
-      <span class="ledger-hint">点列头排序，点列名旁的 ▾ 按该列筛选</span>
+        <span class="ledger-hint">点列头排序，点列名旁的漏斗图标按该列筛选</span>
     </div>
     <div id="ledgerChipsHost">${ledgerChipsHtml()}</div>
     <div id="ledgerBulkHost">${ledgerBulkBarHtml()}</div>
@@ -3491,6 +3305,7 @@ async function reloadLedger(keepView) {
 
 function closeLedgerFilterPop() {
   document.querySelectorAll('.ledger-filter-pop').forEach((el) => el.remove());
+  document.querySelectorAll('.ledger-filter-btn').forEach((b) => b.setAttribute('aria-expanded', 'false'));
 }
 
 function ledgerFilterPopHtml(field, draft) {
@@ -3565,6 +3380,7 @@ function openLedgerFilter(field, btn) {
   holder.innerHTML = ledgerFilterPopHtml(field, draft);
   const pop = holder.firstElementChild;
   document.body.appendChild(pop);
+  btn.setAttribute('aria-expanded', 'true');
   const rect = btn.getBoundingClientRect();
   pop.style.left = Math.max(8, Math.min(rect.left - 20, window.innerWidth - pop.offsetWidth - 12)) + 'px';
   pop.style.top = Math.min(rect.bottom + 6, window.innerHeight - pop.offsetHeight - 12) + 'px';
@@ -4185,48 +4001,31 @@ async function doLedgerExport() {
   const total = L.rows.length;
   const active = ledgerHasActiveFilter();
   if (!filtered.length && !total) { toast('台账还是空的，没有可导出的数据', true); return; }
-  showModal(`<h3>⬇️ 导出隐患台账 Excel</h3>
-    <div class="alert info">7 列与导入模板一致：发现日期、楼宇名称、楼层、问题描述、销号日期、维修人员、备注。</div>
-    <div class="export-scope">
+  // 点击后马上给反馈，避免窄窗口下弹框渲染慢半拍被当成「没反应」而重复点击。
+  const btn = $('#ledgerExport');
+  if (btn) { btn.disabled = true; btn.textContent = '打开导出选项…'; }
+  await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 0)));
+  if (btn) { btn.disabled = false; btn.textContent = '⬇️ 导出 Excel'; }
+  openExportDialog({
+    icon: '📊',
+    title: '导出隐患台账 Excel',
+    summary: '7 列与导入模板一致：发现日期、楼宇名称、楼层、问题描述、销号日期、维修人员、备注。',
+    kind: 'xlsx',
+    pdf: false,
+    optionsHtml: `<div class="export-scope">
       <label class="scope-item"><input type="radio" name="expScope" value="filtered" ${active ? 'checked' : ''} ${filtered.length ? '' : 'disabled'}>
         <div><b>当前筛选结果</b><span>${filtered.length} 条${active ? '（已应用搜索/筛选）' : '（当前没有筛选，等同全部）'}</span></div></label>
       <label class="scope-item"><input type="radio" name="expScope" value="all" ${active ? '' : 'checked'}>
         <div><b>全部台账</b><span>${total} 条</span></div></label>
-    </div>
-    <div class="toolbar"><div class="spacer"></div>
-      <button type="button" class="btn" id="expCancel">取消</button>
-      <button type="button" class="btn primary" id="expOk">生成 Excel</button>
-    </div>`);
-  $('#expCancel').onclick = closeModal;
-  $('#expOk').onclick = async () => {
-    const scope = (document.querySelector('input[name="expScope"]:checked') || {}).value || 'all';
-    const rows = scope === 'filtered' ? filtered : L.rows.slice();
-    if (!rows.length) { toast('所选范围没有数据', true); return; }
-    closeModal();
-    await runLedgerExport(rows, scope === 'filtered' ? '当前筛选' : '全部台账');
-  };
-}
-
-async function runLedgerExport(rows, scopeLabel) {
-  const ids = rows.map((r) => r.id);
-  const btn = $('#ledgerExport');
-  if (btn) { btn.disabled = true; btn.textContent = '生成中…'; }
-  const op = beginOperation('正在导出隐患台账 Excel');
-  op.set('准备导出参数', 10, `${scopeLabel} ${rows.length} 条`);
-  op.set('正在写入 Excel', 55, '表头、冻结首行、自动筛选');
-  const r = await api('/api/ledger/export', { project: S.project, ids });
-  op.set(r.ok ? '导出完成' : '导出失败', 100, (r.ok ? '✓ ' : '✗ ') + (r.ok ? '文件已生成' : (r.error || '未知错误')));
-  op.done();
-  if (btn) { btn.disabled = false; btn.textContent = '⬇️ 导出 Excel'; }
-  if (!r.ok) { toast(r.error || '导出失败', true); return; }
-  const kb = (r.data.size || 0) / 1024;
-  const sizeTxt = kb >= 1024 ? (kb / 1024).toFixed(1) + ' MB' : kb.toFixed(0) + ' KB';
-  showModal(`<h3>✅ 隐患台账已生成</h3>
-    <div class="export-result">
-      <div class="er-icon">📊</div>
-      <div class="er-info"><div class="er-name">${esc(r.data.filename)}</div><div class="er-meta">${sizeTxt} · ${scopeLabel} ${rows.length} 条</div></div>
-    </div>
-    <div class="toolbar"><div class="spacer"></div><a class="btn primary" href="${esc(r.data.path)}" download>⬇️ 下载 Excel</a><button class="btn" onclick="closeModal()">关闭</button></div>`);
+    </div>`,
+    prepare: () => {
+      const scope = (document.querySelector('input[name="expScope"]:checked') || {}).value || 'all';
+      const rows = scope === 'filtered' ? filtered : L.rows.slice();
+      if (!rows.length) { toast('所选范围没有数据', true); return false; }
+      return { ids: rows.map((r) => r.id), scopeLabel: scope === 'filtered' ? '当前筛选' : '全部台账', count: rows.length };
+    },
+    run: (task, p) => api('/api/ledger/export', { project: S.project, ids: p.ids, task }),
+  });
 }
 
 function bindLedgerShellEvents(main) {
@@ -4375,28 +4174,6 @@ async function renderRules(main) {
   const specificCount = TENANT_ADVICE_RULES.filter((r) => r[3] >= 3).length;
   const generalCount = ruleCount - specificCount;
   const groupLabel = (g) => TENANT_GROUP_LABELS[g] || g;
-  const baseResp = S.project
-    ? await api(`/api/tenant/base?project=${encodeURIComponent(S.project)}`)
-    : { ok: false };
-  const projectProblems = (baseResp.ok && Array.isArray(baseResp.data['检查问题项']))
-    ? baseResp.data['检查问题项'].map(cleanProblemText).filter(Boolean)
-    : [];
-  const projectProblemRows = projectProblems.map((phrase, i) => {
-    const exact = TENANT_ADVICE_MAP[phrase];
-    const matched = tenantRuleMatches(phrase);
-    const groups = matched.length
-      ? matched.map((h) => `${groupLabel(h.group)}${h.priority >= 3 ? '' : '（通用）'}`).join('、')
-      : '—';
-    const advice = exact || tenantAdviceFor([phrase]);
-    const source = exact ? '词库直配' : '规则生成';
-    const searchText = `${phrase} ${advice} ${groups} ${source}`.toLowerCase();
-    return `<tr data-rule-row data-text="${esc(searchText)}">
-      <td class="rule-idx">${i + 1}</td>
-      <td class="rule-phrase"><b>${esc(phrase)}</b><div class="muted">${source}</div></td>
-      <td style="white-space:pre-wrap">${esc(advice)}</td>
-      <td class="rule-groups">${esc(groups)}</td>
-    </tr>`;
-  }).join('');
 
   const phraseRows = TENANT_PROBLEM_LIBRARY.map(([phrase, advice], i) => {
     const matched = tenantRuleMatches(cleanProblemText(phrase));
@@ -4458,22 +4235,8 @@ async function renderRules(main) {
     </div>
 
     <div class="rule-tabs">
-      <button type="button" class="rule-tab" data-rule-tab="project">当前项目 <b>${projectProblems.length}</b></button>
       <button type="button" class="rule-tab active" data-rule-tab="phrase">高频短语 <b>${phraseCount}</b></button>
       <button type="button" class="rule-tab" data-rule-tab="rules">匹配规则 <b>${ruleCount}</b></button>
-    </div>
-
-    <div data-rule-panel="project" hidden>
-      <h2 class="section">当前项目检查问题项 <span class="section-sub">${projectProblems.length} 条 · ${esc(S.project || '未选项目')}</span></h2>
-      ${projectProblems.length
-        ? `<div class="table-wrap">
-            <table class="tbl rule-table rule-table-phrase">
-              <colgroup><col style="width:46px"><col style="width:250px"><col><col style="width:210px"></colgroup>
-              <tr><th>#</th><th>项目检查问题项</th><th>实际预填建议</th><th>可命中规则分组</th></tr>
-              ${projectProblemRows}
-            </table>
-          </div>`
-        : `<div class="alert info">当前项目还没有自定义检查问题项；可切换到「高频短语」查看系统内置词库。</div>`}
     </div>
 
     <div data-rule-panel="phrase">
@@ -4641,10 +4404,6 @@ async function renderBaseinfo(main) {
   }
   const tbase = tbaseResp.data || {};
   const tenants = Array.isArray(tbase['承租单位']) ? tbase['承租单位'] : [];
-  const tenantProblems = Array.isArray(tbase['检查问题项']) ? tbase['检查问题项'] : [];
-  // 后端读取时已并入内置库新增项（只读合并，不写盘）；
-  // 这里记录“项目文件里实际存了多少条”，用于提示“还差 N 条需点同步写入”。
-  const tenantProblemsStored = Math.max(0, tenantProblems.length - Number(tbase['内置库新增'] || 0));
 
   main.innerHTML = `
     <div class="page-head">
@@ -4697,34 +4456,14 @@ async function renderBaseinfo(main) {
     </div>
 
     <h2 class="section">承租单位月检查基础数据 <span class="section-sub" id="tenantBaseCount"></span></h2>
-    <div class="grid2">
-      <div class="card">
-        <div class="card-title">🏬 承租单位</div>
-        <div class="muted" style="margin:4px 0 10px">只需要单位名称，检查时逐户勾选；不用填地址、联系人等。</div>
-        <div class="card-row">
-          <input type="text" id="tAddUnit" placeholder="例如：1号商铺、食堂" class="grow" maxlength="80">
-          <button class="btn primary" id="tAddUnitBtn">➕ 添加</button>
-        </div>
-        <div class="tag-list" style="margin-top:10px" id="tUnitList"></div>
+    <div class="card">
+      <div class="card-title">🏬 承租单位</div>
+      <div class="muted" style="margin:4px 0 10px">只需要单位名称，检查时逐户勾选；不用填地址、联系人等。</div>
+      <div class="card-row">
+        <input type="text" id="tAddUnit" placeholder="例如：1号商铺、食堂" class="grow" maxlength="80">
+        <button class="btn primary" id="tAddUnitBtn">➕ 添加</button>
       </div>
-      <div class="card">
-        <div class="card-title collapsible-head" id="tProblemHead" role="button" tabindex="0" aria-expanded="false">
-          <span>🧾 检查问题项 <span class="muted" id="tProblemHeadCount"></span></span>
-          <span class="collapse-caret" data-caret>▸</span>
-        </div>
-        <div class="muted" style="margin:4px 0 0">这里维护的短语会参与整改建议自动匹配；展开后可维护或一键同步内置高频隐患库。</div>
-        <div id="tProblemBody" hidden>
-          <div class="card-row" style="margin-top:10px">
-            <input type="text" id="tAddProblem" placeholder="例如：灭火器压力不足" class="grow" maxlength="120">
-            <button class="btn primary" id="tAddProblemBtn">➕ 添加</button>
-          </div>
-          <div class="toolbar" style="margin:10px 0 0">
-            <button class="btn sm" id="tLoadPreset">📋 同步高频隐患库（${TENANT_PROBLEM_PRESET.length} 条）</button>
-            <span class="muted" id="tPresetHint"></span>
-          </div>
-          <div class="tag-list" style="margin-top:10px" id="tProblemList"></div>
-        </div>
-      </div>
+      <div class="tag-list" style="margin-top:10px" id="tUnitList"></div>
     </div>
 
     <h2 class="section">楼栋与系统配置 <span class="section-sub">${buildings.length} 栋</span></h2>
@@ -4800,42 +4539,21 @@ async function renderBaseinfo(main) {
   // 整页重绘会把滚动条拉回顶部，也会丢掉封面上尚未保存的输入。
   const tenantBaseState = {
     units: tenants.slice(),
-    problems: tenantProblems.slice(),
   };
   const renderTenantBaseLists = () => {
     const unitBox = $('#tUnitList');
-    const problemBox = $('#tProblemList');
     if (unitBox) {
       unitBox.innerHTML = tenantBaseState.units.length
         ? tenantBaseState.units.map((u, i) => `<span class="tag tag-unit">${esc(u)} <button data-moveunit="${i}" data-dir="-1" title="上移" ${i === 0 ? 'disabled' : ''}>↑</button> <button data-moveunit="${i}" data-dir="1" title="下移" ${i === tenantBaseState.units.length - 1 ? 'disabled' : ''}>↓</button> <button data-renameunit="${i}" title="重命名">✏️</button> <button data-delunit="${i}" title="删除">×</button></span>`).join('')
         : '<span class="muted">还没有承租单位，先在上面添加。</span>';
     }
-    if (problemBox) {
-      problemBox.innerHTML = tenantBaseState.problems.length
-        ? tenantBaseState.problems.map((it, i) => `<span class="tag">${esc(it)} <button data-delproblem="${i}" title="删除">×</button></span>`).join('')
-        : '<span class="muted">还没有检查问题项，可点上方按钮载入常用项。</span>';
-    }
     const count = $('#tenantBaseCount');
-    if (count) count.textContent = `${tenantBaseState.units.length} 家 · ${tenantBaseState.problems.length} 个问题项`;
-    // 折叠状态下的摘要：不必展开也能知道库里有多少条、还差多少条。
-    const hc = $('#tProblemHeadCount');
-    if (hc) hc.textContent = `${tenantBaseState.problems.length} / 内置 ${TENANT_PROBLEM_PRESET.length}`;
-    const hint = $('#tPresetHint');
-    if (hint) {
-      const missing = TENANT_PROBLEM_PRESET.filter((x) => !tenantBaseState.problems.includes(x)).length
-        || Math.max(0, TENANT_PROBLEM_PRESET.length - tenantProblemsStored);
-      const extra = tenantBaseState.problems.filter((x) => !TENANT_PROBLEM_PRESET.includes(x)).length;
-      hint.textContent = missing
-        ? `内置库还有 ${missing} 条未写入本项目${extra ? `，另有 ${extra} 条自定义项` : ''}`
-        : `已与内置库一致${extra ? `，另有 ${extra} 条自定义项` : ''}`;
-    }
+    if (count) count.textContent = `${tenantBaseState.units.length} 家`;
   };
   let tenantBaseSaving = false;
   const setTenantBaseBusy = (busy) => {
-    ['#tAddUnitBtn', '#tAddProblemBtn', '#tLoadPreset'].forEach((sel) => {
-      const btn = $(sel);
-      if (btn) btn.disabled = busy;
-    });
+    const btn = $('#tAddUnitBtn');
+    if (btn) btn.disabled = busy;
   };
   const saveTenantBase = async (next, okMsg) => {
     if (tenantBaseSaving) {
@@ -4850,7 +4568,6 @@ async function renderBaseinfo(main) {
       // 以服务端清洗后的结果为准：自动去重、去首尾空格
       const data = res.data || next;
       tenantBaseState.units = Array.isArray(data['承租单位']) ? data['承租单位'] : [];
-      tenantBaseState.problems = Array.isArray(data['检查问题项']) ? data['检查问题项'] : [];
       renderTenantBaseLists();
       if (okMsg) toast(okMsg);
       return true;
@@ -4865,7 +4582,6 @@ async function renderBaseinfo(main) {
     if (tenantBaseState.units.includes(name)) return toast('该承租单位已存在', true);
     const ok = await saveTenantBase({
       '承租单位': [...tenantBaseState.units, name],
-      '检查问题项': tenantBaseState.problems,
     }, `已添加「${name}」`);
     if (ok) {
       // 保存期间用户可能已经开始输入下一个单位，别把新输入清掉
@@ -4879,7 +4595,6 @@ async function renderBaseinfo(main) {
     if (!(await askConfirm(`确定删除承租单位「${name}」？已有的检查记录和照片会保留；如需彻底删除，请在承租单位月检查页“清理本月记录”。`, { okText: '删除', danger: true }))) return;
     await saveTenantBase({
       '承租单位': tenantBaseState.units.filter((_, k) => k !== i),
-      '检查问题项': tenantBaseState.problems,
     }, '已删除承租单位');
   };
   const renameUnit = async (i) => {
@@ -4899,25 +4614,6 @@ async function renderBaseinfo(main) {
     renderTenantBaseLists();
     toast('已重命名，历史记录和照片已迁移');
   };
-  const addProblem = async () => {
-    const name = ($('#tAddProblem').value || '').trim();
-    if (!name) return toast('请输入检查问题项', true);
-    if (tenantBaseState.problems.includes(name)) return toast('该问题项已存在', true);
-    const ok = await saveTenantBase({
-      '承租单位': tenantBaseState.units,
-      '检查问题项': [...tenantBaseState.problems, name],
-    }, '已添加检查问题项');
-    if (ok) {
-      if ($('#tAddProblem').value.trim() === name) $('#tAddProblem').value = '';
-      $('#tAddProblem').focus();
-    }
-  };
-  const deleteProblem = async (i) => {
-    await saveTenantBase({
-      '承租单位': tenantBaseState.units,
-      '检查问题项': tenantBaseState.problems.filter((_, k) => k !== i),
-    }, '已删除检查问题项');
-  };
   $('#tAddUnitBtn').onclick = addUnit;
   $('#tAddUnit').onkeydown = (e) => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); addUnit(); } };
   $('#tUnitList').onclick = (e) => {
@@ -4931,7 +4627,6 @@ async function renderBaseinfo(main) {
       [next[i], next[j]] = [next[j], next[i]];
       saveTenantBase({
         '承租单位': next,
-        '检查问题项': tenantBaseState.problems,
       }, dir < 0 ? '已上移' : '已下移');
       return;
     }
@@ -4939,43 +4634,6 @@ async function renderBaseinfo(main) {
     if (rn) { renameUnit(+rn.dataset.renameunit); return; }
     const btn = e.target.closest('[data-delunit]');
     if (btn) deleteUnit(+btn.dataset.delunit);
-  };
-  // 检查问题项：默认收起，只在需要维护时展开。
-  const problemHead = $('#tProblemHead');
-  const problemBody = $('#tProblemBody');
-  const toggleProblemBody = (open) => {
-    if (!problemHead || !problemBody) return;
-    problemBody.hidden = !open;
-    problemHead.setAttribute('aria-expanded', String(open));
-    const caret = problemHead.querySelector('[data-caret]');
-    if (caret) caret.textContent = open ? '▾' : '▸';
-    if (open) {
-      const box = $('#tProblemList');
-      if (box) box.scrollIntoView({ block: 'nearest' });
-    }
-  };
-  if (problemHead) {
-    problemHead.onclick = () => toggleProblemBody(problemBody.hidden);
-    problemHead.onkeydown = (e) => {
-      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleProblemBody(problemBody.hidden); }
-    };
-  }
-  $('#tAddProblemBtn').onclick = addProblem;
-  $('#tAddProblem').onkeydown = (e) => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); addProblem(); } };
-  $('#tProblemList').onclick = (e) => {
-    const btn = e.target.closest('[data-delproblem]');
-    if (btn) deleteProblem(+btn.dataset.delproblem);
-  };
-  $('#tLoadPreset').onclick = async () => {
-    // 增量同步：只把内置库里有、项目里还没有的补进来；自定义项和用户排序都保留。
-    const merged = [...tenantBaseState.problems];
-    const added = [];
-    for (const it of TENANT_PROBLEM_PRESET) {
-      if (!merged.includes(it)) { merged.push(it); added.push(it); }
-    }
-    if (!added.length) return toast('内置高频隐患库已全部同步');
-    const ok = await saveTenantBase({ '承租单位': tenantBaseState.units, '检查问题项': merged }, `已同步 ${added.length} 条内置隐患项`);
-    if (ok) renderTenantBaseLists();
   };
   renderTenantBaseLists();
 
@@ -5129,56 +4787,46 @@ async function renderBaseinfo(main) {
 // 改成 fetch 拿 blob 再触发下载，顺便能显示进度与失败原因。
 async function doBackup(btn) {
   if (!btn) return;
-  const original = btn.textContent;
-  btn.disabled = true;
-  btn.textContent = '正在打包备份…';
-  const op = beginOperation('正在生成备份文件');
-  op.set('正在打包数据', 10, '正在把项目、台账和照片打成 zip（跳过缓存）…');
-  let bp = 10;
-  const tick = setInterval(() => { bp = Math.min(85, bp + 5); op.set(undefined, bp); }, 400);
-  try {
-    const r = await fetch('/api/backup', { headers: { 'X-Session': sessionToken() } });
-    clearInterval(tick);
-    if (r.status === 401) { op.done(); showLogin('登录已过期，请重新登录'); return; }
-    if (!r.ok) {
-      const msg = await r.text().catch(() => '');
-      op.done();
-      toast('备份失败：' + (msg || ('HTTP ' + r.status)), true);
-      return;
-    }
-    op.set('正在下载备份文件', 88, '✓ 打包完成，正在保存…');
-    // 服务端通过 Content-Disposition 给文件名；取不到就用时间戳兜底
-    const cd = r.headers.get('Content-Disposition') || '';
-    let filename = '';
-    const m = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(cd);
-    if (m) {
-      try { filename = decodeURIComponent(m[1]); } catch (e) { filename = m[1]; }
-    }
-    if (!filename) {
-      const d = new Date();
-      const pad = (n) => String(n).padStart(2, '0');
-      filename = `备份_${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}.zip`;
-    }
-    const blob = await r.blob();
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 30000);
-    op.set('备份完成', 100, '✓ 已保存：' + filename + '（' + (blob.size / 1048576).toFixed(1) + ' MB）');
-    op.done();
-    toast('备份已下载（' + (blob.size / 1048576).toFixed(1) + ' MB）');
-  } catch (e) {
-    clearInterval(tick);
-    op.done();
-    toast('备份失败：' + (e && e.message ? e.message : e), true);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = original;
-  }
+  openExportDialog({
+    icon: '💾',
+    title: '生成数据备份',
+    summary: '把项目、记录、台账和照片打成 zip（跳过缩略图缓存），保存在系统「下载」文件夹。',
+    kind: 'download',
+    optionsHtml: `<div class="alert info">备份包含全部客户数据，请妥善保管；文件可随时在「备份与恢复」页恢复。</div>`,
+    prepare: () => ({}),
+    run: async (task) => {
+      const r = await fetch('/api/backup?task=' + encodeURIComponent(task), {
+        headers: { 'X-Session': sessionToken() },
+      });
+      if (r.status === 401) { showLogin('登录已过期，请重新登录'); return { ok: false, error: '登录已过期，请重新登录' }; }
+      if (!r.ok) {
+        const msg = await r.text().catch(() => '');
+        return { ok: false, error: '备份失败：' + (msg || ('HTTP ' + r.status)) };
+      }
+      // 服务端通过 Content-Disposition 给文件名；取不到就用时间戳兜底
+      const cd = r.headers.get('Content-Disposition') || '';
+      let filename = '';
+      const m = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(cd);
+      if (m) {
+        try { filename = decodeURIComponent(m[1]); } catch (e) { filename = m[1]; }
+      }
+      if (!filename) {
+        const d = new Date();
+        const pad = (n) => String(n).padStart(2, '0');
+        filename = `备份_${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}.zip`;
+      }
+      const blob = await r.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 30000);
+      return { ok: true, data: { filename, size: blob.size } };
+    },
+  });
 }
 
 async function doRestore(input, btn) {
@@ -5391,6 +5039,14 @@ async function renderDataPage(main) {
 // ---------- 局域网直连同步 ----------
 let _s2Timer = null;
 let _s2Direct = null;
+let _s2LastStatus = null;
+
+// 公网能力说明 + 当前实际连接状态：避免用户把「需要路由器开端口」误当成当前问题。
+function s2JudgeText(noteOverride) {
+  const note = noteOverride != null ? noteOverride : ((_s2Direct && _s2Direct.note) || '未知');
+  const online = (_s2LastStatus && _s2LastStatus.online_count) || 0;
+  return online > 0 ? `${note}（局域网已连接 ${online} 台，无需路由器开端口）` : note;
+}
 
 async function initAutoSync() {
   if (!$('#s2Code')) return;
@@ -5424,11 +5080,17 @@ function renderDirect(n) {
   _s2Direct = n;
   if (!$('#s2Code')) return;
   $('#s2Code').value = n.code || '';
+  renderDirectInfo();
+}
+
+function renderDirectInfo() {
+  const n = _s2Direct;
+  if (!n || !$('#s2DirectInfo')) return;
   const bits = [];
   bits.push(n.ipv6 ? `公网 IPv6：${n.ipv6}` : '公网 IPv6：没有');
   if (n.public_ip) bits.push(`公网 IPv4：${n.public_ip}（外部默认连不进来）`);
   if (n.lan_ip) bits.push(`局域网：${n.lan_ip}`);
-  bits.push(`判断：${n.note || '未知'}`);
+  bits.push(`判断：${s2JudgeText()}`);
   $('#s2DirectInfo').textContent = bits.join(' · ');
 }
 
@@ -5517,6 +5179,8 @@ function renderS2Devices(d) {
 }
 
 function renderS2Status(d) {
+  _s2LastStatus = d;
+  renderDirectInfo();
   if (!$('#s2State')) return;
   const onlineCount = d.online_count || 0;
   const peerCount = d.peer_count || 0;
@@ -6171,7 +5835,194 @@ function showModal(html) {
   $('#modalMask').classList.remove('hidden');
 }
 function closeModal() { $('#modalMask').classList.add('hidden'); }
-$('#modalMask').onclick = (e) => { if (e.target.id === 'modalMask') closeModal(); };
+$('#modalMask').onclick = (e) => {
+  // 导出进行中不允许点遮罩关闭，否则进度和结果都会丢失。
+  if (e.target.id === 'modalMask' && !(_exportDialog && _exportDialog.busy)) closeModal();
+};
+
+// ==================== 统一导出弹窗 ====================
+// 所有导出都走这里：选择范围 → 真实进度 → 结果（打开位置 / 下载副本 / 转 PDF）。
+let _exportDialog = null;
+
+function exportTaskId() {
+  return 'exp_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
+}
+
+function exportFmtSize(n) {
+  const kb = (Number(n) || 0) / 1024;
+  if (kb >= 1024) return (kb / 1024).toFixed(1) + ' MB';
+  return Math.max(1, Math.round(kb)) + ' KB';
+}
+
+function exportHeadHtml(cfg, icon) {
+  return `<div class="export-head">
+    <div class="export-icon">${icon || cfg.icon || '📄'}</div>
+    <div class="export-head-text">
+      <h3>${esc(cfg.title)}</h3>
+      ${cfg.summary ? `<div class="muted">${cfg.summary}</div>` : ''}
+    </div>
+  </div>`;
+}
+
+function openExportDialog(cfg) {
+  _exportDialog = { busy: false, cfg };
+  showModal(`${exportHeadHtml(cfg, cfg.icon)}
+    ${cfg.optionsHtml || ''}
+    <div class="toolbar export-actions"><div class="spacer"></div>
+      <button class="btn" id="expCancel">取消</button>
+      <button class="btn primary" id="expStart">开始生成</button>
+    </div>`);
+  $('#expCancel').onclick = () => { if (!_exportDialog.busy) closeModal(); };
+  $('#expStart').onclick = () => {
+    // 先读选项再切到进度态，避免弹窗内容被替换后读不到范围选择。
+    const prepared = cfg.prepare ? cfg.prepare() : null;
+    if (prepared === false) return;
+    runExportDialog(cfg, prepared);
+  };
+}
+
+function showExportProgress(cfg, pct, phase, details, sec) {
+  showModal(`${exportHeadHtml(cfg, cfg.icon)}
+    <div class="export-progress">
+      <div class="progress-phase" id="expPhase">${esc(phase || '准备中…')}</div>
+      <div class="progress-track"><i id="expBar" style="width:${pct || 1}%"></i></div>
+      <div class="progress-pct" id="expPct">${pct || 1}%</div>
+      <div class="progress-detail" id="expDetail">${(details || []).slice(-20).map((d) => `<div>${esc(d)}</div>`).join('')}</div>
+      <div class="muted" id="expElapsed">已用时 ${sec || 0} 秒</div>
+    </div>`);
+}
+
+function updateExportProgress(pct, phase, details, sec) {
+  const v = Math.max(1, Math.min(100, Number(pct) || 0));
+  const bar = $('#expBar');
+  if (bar) bar.style.width = v + '%';
+  const p = $('#expPct');
+  if (p) p.textContent = v + '%';
+  const ph = $('#expPhase');
+  if (ph && phase) ph.textContent = phase;
+  const box = $('#expDetail');
+  if (box && Array.isArray(details)) {
+    box.innerHTML = details.slice(-20).map((d) => `<div>${esc(d)}</div>`).join('');
+    box.scrollTop = box.scrollHeight;
+  }
+  const el = $('#expElapsed');
+  if (el) el.textContent = `已用时 ${sec || 0} 秒`;
+}
+
+async function runExportDialog(cfg, prepared) {
+  if (_exportDialog) _exportDialog.busy = true;
+  const task = exportTaskId();
+  const t0 = Date.now();
+  showExportProgress(cfg, 1, '准备中…', [], 0);
+  const poll = setInterval(async () => {
+    try {
+      const p = await api('/api/export/progress?task=' + encodeURIComponent(task));
+      // 任务刚提交时可能还没登记，或已结束被清理；这两种情况静默跳过，
+      // 导出本身的返回结果才是最终依据。
+      if (p.ok && p.data) {
+        updateExportProgress(p.data.percent, p.data.phase, p.data.detail, p.data.elapsed_secs);
+      }
+    } catch (_) { /* 轮询失败不影响导出本身 */ }
+  }, 400);
+  let r;
+  try {
+    r = await cfg.run(task, prepared);
+  } catch (e) {
+    r = { ok: false, error: String((e && e.message) || e) };
+  }
+  clearInterval(poll);
+  if (_exportDialog) _exportDialog.busy = false;
+  const sec = Math.max(1, Math.round((Date.now() - t0) / 1000));
+  if (r && r.ok) showExportResult(cfg, r.data || {}, sec);
+  else showExportError(cfg, (r && r.error) || '导出失败', sec);
+}
+
+function showExportResult(cfg, data, sec) {
+  const isDownload = cfg.kind === 'download';
+  const filename = data.filename || '';
+  const canPdf = !isDownload && cfg.pdf !== false && /\.docx$/i.test(filename);
+  showModal(`${exportHeadHtml(cfg, '✅')}
+    <div class="export-result">
+      <div class="er-icon">${isDownload ? '📦' : '📄'}</div>
+      <div class="er-info">
+        <div class="er-name">${esc(filename)}</div>
+        <div class="er-meta">${exportFmtSize(data.size)} · 用时 ${sec} 秒</div>
+        <div class="er-path">${isDownload ? '已保存到系统的「下载」文件夹' : '保存位置：程序目录下的 outputs 文件夹'}</div>
+      </div>
+    </div>
+    <div class="toolbar export-actions"><div class="spacer"></div>
+      ${isDownload
+        ? `<button class="btn primary" id="expOpenFolder">📂 打开下载文件夹</button>`
+        : `<button class="btn primary" id="expReveal">📂 打开文件位置</button>
+           <a class="btn" href="${esc(data.path || '')}" download="${esc(filename)}">⬇️ 下载副本</a>`}
+      ${canPdf ? `<button class="btn" id="expPdf">📄 转成 PDF</button>` : ''}
+      <button class="btn" id="expAgain">↻ 再生成</button>
+      <button class="btn" id="expClose">关闭</button>
+    </div>
+    <div class="export-recent">
+      <div class="muted" style="margin-bottom:4px">最近导出</div>
+      <div id="expRecent" class="muted">加载中…</div>
+    </div>`);
+  $('#expClose').onclick = closeModal;
+  $('#expAgain').onclick = () => openExportDialog(cfg);
+  if ($('#expReveal')) {
+    $('#expReveal').onclick = async () => {
+      const r = await api('/api/outputs/reveal', { file: filename });
+      if (!r.ok) toast(r.error || '打开文件位置失败', true);
+    };
+  }
+  if ($('#expOpenFolder')) {
+    $('#expOpenFolder').onclick = async () => {
+      const r = await api('/api/downloads/open', {});
+      if (!r.ok) toast(r.error || '打开下载文件夹失败', true);
+    };
+  }
+  if ($('#expPdf')) {
+    $('#expPdf').onclick = () => {
+      runExportDialog({
+        ...cfg,
+        title: '正在转换成 PDF',
+        summary: '文件：' + esc(filename),
+        pdf: false,
+        run: (task) => api('/api/convert/pdf', { file: filename, task }),
+      });
+    };
+  }
+  loadExportRecent();
+}
+
+function showExportError(cfg, message, sec) {
+  showModal(`${exportHeadHtml(cfg, '⚠️')}
+    <div class="alert err">${esc(message)}</div>
+    <div class="muted">已用时 ${sec} 秒。如需重试，点「重新生成」。</div>
+    <div class="toolbar export-actions"><div class="spacer"></div>
+      <button class="btn" id="expClose">关闭</button>
+      <button class="btn primary" id="expRetry">↻ 重新生成</button>
+    </div>`);
+  $('#expClose').onclick = closeModal;
+  $('#expRetry').onclick = () => openExportDialog(cfg);
+}
+
+async function loadExportRecent() {
+  const box = $('#expRecent');
+  if (!box) return;
+  const r = await api('/api/outputs/list');
+  if (!r.ok || !Array.isArray(r.data) || !r.data.length) {
+    box.textContent = '还没有导出记录。';
+    return;
+  }
+  box.innerHTML = r.data.slice(0, 5).map((f) => `<div class="export-recent-row">
+    <span class="name" title="${esc(f.filename)}">${esc(f.filename)}</span>
+    <span class="muted">${exportFmtSize(f.size)}</span>
+    <button class="btn sm" data-reveal="${esc(f.filename)}">打开位置</button>
+  </div>`).join('');
+  box.querySelectorAll('[data-reveal]').forEach((btn) => {
+    btn.onclick = async () => {
+      const rr = await api('/api/outputs/reveal', { file: btn.dataset.reveal });
+      if (!rr.ok) toast(rr.error || '打开文件位置失败', true);
+    };
+  });
+}
 
 // 顶部居中的醒目操作提示：已保存 / 已修改 / 已删除…
 function flash(msg, type) {
@@ -7045,6 +6896,7 @@ async function showSyncDetail() {
   ]);
   const d = s.ok ? (s.data || {}) : {};
   const n = dir.ok ? (dir.data || {}) : {};
+  _s2LastStatus = d;
   const items = hist.ok && Array.isArray(hist.data) ? hist.data.slice(0, 20) : [];
   const peers = Array.isArray(d.peers) ? d.peers : [];
   const devices = Array.isArray(n.devices) ? n.devices : [];
@@ -7087,7 +6939,7 @@ async function showSyncDetail() {
       <div class="muted">局域网 IP：${esc(n.lan_ip || '未获取')}</div>
       <div class="muted">公网 IPv6：${esc(n.ipv6 || '没有')}</div>
       <div class="muted">公网 IPv4：${esc(n.public_ip || '未获取')}</div>
-      <div class="muted">判断：${esc(n.note || '')}</div>
+      <div class="muted">判断：${esc(s2JudgeText(n.note || '未知'))}</div>
       <div style="margin-top:8px"><span class="muted">连接码：</span><code style="font-size:12px;word-break:break-all">${esc(n.code || '')}</code></div>
     </div>
 

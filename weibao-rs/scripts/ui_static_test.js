@@ -64,8 +64,8 @@ check('sidebar uses logo.png', (indexHtml.match(/logo\.png/g) || []).length >= 2
 // 5) 备份按钮必须带会话头（否则 401）
 // 逻辑已抽成共用函数 doBackup，供基础信息页与独立的「备份与恢复」页复用。
 const backupIdx = appJs.indexOf('async function doBackup(');
-const backupBody = appJs.slice(backupIdx, backupIdx + 1800);
-check('backup uses fetch with X-Session', /fetch\('\/api\/backup'/.test(backupBody) &&
+const backupBody = appJs.slice(backupIdx, backupIdx + 2600);
+check('backup uses fetch with X-Session', /fetch\('\/api\/backup\?task='/.test(backupBody) &&
   /X-Session/.test(backupBody));
 check('backup no longer uses a.href navigation', !/a\.href\s*=\s*'\/api\/backup'/.test(backupBody));
 
@@ -111,13 +111,15 @@ check('sync shows four diff kinds', /remote_only/.test(appJs) && /local_only/.te
 check('sync pulls only selected paths', /\.sync-pick:checked/.test(appJs) && /picks\.push/.test(appJs));
 check('sync polls progress with detail', /\/api\/sync\/progress/.test(appJs) && /d\.details/.test(appJs));
 
-// 11) 通用进度组件：非瞬时操作都锁界面 + 进度 + 明细
+// 11) 统一导出弹窗：所有导出走同一组件 + 真实后端进度 + 结果页打开位置/下载/PDF
 check('beginOperation progress helper exists', /function beginOperation\(/.test(appJs));
 check('progress mask uses lock style', /\.progress-mask/.test(styleCss) && /position:\s*fixed/.test(styleCss));
-check('export wrapped with progress', /beginOperation\('正在导出 Word/.test(appJs));
-check('tenant export wrapped with progress', /beginOperation\('正在导出承租单位/.test(appJs));
-check('pdf convert wrapped with progress', /beginOperation\('正在转换成 PDF/.test(appJs));
-check('backup wrapped with progress', /beginOperation\('正在生成备份/.test(appJs));
+check('unified export dialog exists', /function openExportDialog\(/.test(appJs) && /function runExportDialog\(/.test(appJs));
+check('export dialog polls real progress', /\/api\/export\/progress\?task=/.test(appJs));
+check('export result can reveal file', /\/api\/outputs\/reveal/.test(appJs) && /id="expReveal"/.test(appJs));
+check('export result has download copy', /download="\$\{esc\(filename\)\}"/.test(appJs));
+check('export result has recent exports', /\/api\/outputs\/list/.test(appJs) && /function loadExportRecent\(/.test(appJs));
+check('backup wrapped with export dialog', /doBackup[\s\S]{0,200}openExportDialog/.test(appJs));
 check('restore wrapped with progress', /beginOperation\('正在恢复备份/.test(appJs));
 
 // 12) 版本号不得硬编码在前端（曾写死 1.0.8，发版漏改会显示旧版本）
@@ -128,11 +130,13 @@ check('version fetched from backend', /\/api\/version[\s\S]{0,300}verNum/.test(a
 check('sync auto discover button', /id="syncDiscoverBtn"/.test(appJs) && /\/api\/sync\/discover/.test(appJs));
 check('discover fills ip/port but not pairing code', /syncIp'\)\.value\s*=\s*item\.ip/.test(appJs) && !/syncCode'\)\.value\s*=\s*item\.code/.test(appJs) && /配对码/.test(appJs));
 
-// 14) 隐患排查整改台账：按钮、接口、进度与再导一次
+// 14) 隐患排查整改台账：Word / Excel 两个版本都走统一导出弹窗
 check('tenant ledger export button exists', /id="tenantLedgerBtn"/.test(appJs));
 check('tenant ledger export endpoint wired', /\/api\/tenant\/export\/ledger/.test(appJs));
-check('tenant ledger export wrapped with progress', /beginOperation\('正在导出隐患排查整改台账'/.test(appJs));
-check('tenant ledger can export again', /tLedgerAgain[\s\S]{0,80}doTenantLedgerExport/.test(appJs));
+check('tenant xlsx ledger button exists', /id="tenantLedgerXlsxBtn"/.test(appJs));
+check('tenant xlsx ledger endpoint wired', /\/api\/tenant\/export\/ledger-xlsx/.test(appJs));
+check('tenant ledger dialogs share component', /function openTenantLedgerDialog\(/.test(appJs) &&
+  /openTenantLedgerDialog\('xlsx'/.test(appJs));
 
 // 15) 台账单向同步：不允许任何「台账回写检查记录」的入口，确认框必须居中
 check('no ledger push_source path', !/push_source|ledgerPushDefault|lePush/.test(appJs));
@@ -164,7 +168,8 @@ check('search updates only table body', /search\.oninput[\s\S]{0,260}renderLedge
 check('excel-like filter operators exist', /LEDGER_FILTER_OPS/.test(appJs) && /function ledgerMatchText\(/.test(appJs));
 check('filter value list searchable', /id="lfValueSearch"/.test(appJs));
 check('filter supports date presets', /data-lfpreset/.test(appJs));
-check('export scope is selectable', /name="expScope"/.test(appJs) && /function runLedgerExport\(/.test(appJs));
+check('export scope is selectable', /name="expScope"/.test(appJs) && /function doLedgerExport\(/.test(appJs));
+check('ledger filter icon uses svg', /ledger-filter-btn[\s\S]{0,200}<svg/.test(appJs));
 check('ledger ui redesigned', /\.ledger-stats\s*\{/.test(styleCss) && /\.ledger-panel\s*\{/.test(styleCss)
   && /\.ledger-searchbox\s*\{/.test(styleCss) && /\.export-scope\s*\{/.test(styleCss));
 

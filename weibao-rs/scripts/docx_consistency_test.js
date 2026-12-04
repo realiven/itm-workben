@@ -200,8 +200,11 @@ async function call(p, body) {
 }
 
 (async () => {
-  const l = await call('/api/auth/login', { username: 'admin', password: 'admin' });
-  SESSION = l.json.data?.token;
+  // 兼容默认密码、e2e 收尾恢复值和中断残留
+  for (const pwd of ['admin', 'admin123', 'newpass123']) {
+    const l = await call('/api/auth/login', { username: 'admin', password: pwd });
+    if (l.json && l.json.ok && l.json.data && l.json.data.token) { SESSION = l.json.data.token; break; }
+  }
   check('login', !!SESSION);
   if (!SESSION) process.exit(1);
 

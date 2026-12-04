@@ -19,6 +19,7 @@ mod docgen;
 mod instance;
 mod ledger;
 mod ledger_docgen;
+mod ledger_xlsx;
 mod netdirect;
 mod pdf;
 mod schema;
@@ -141,8 +142,8 @@ fn main() {
     }
 
     // 先绑定端口，避免“检查后又被占用”的竞态
-    let listener = match pick_listener(port) {
-        Some(l) => l,
+    let (listener, port_fallback) = match pick_listener(port) {
+        Some(x) => x,
         None => {
             #[cfg(windows)]
             instance::message_box("无法绑定端口：8501-8600 均被占用，请关闭占用程序后重试。");
@@ -153,7 +154,27 @@ fn main() {
         .local_addr()
         .unwrap_or_else(|_| "127.0.0.1:8501".parse().unwrap());
     let url = format!("http://127.0.0.1:{}", addr.port());
+    // 指定端口被占用时不能悄悄换端口：日志留下明确记录，有界面时再弹框说明。
+    // 程序自身重启（--restart-wait）时端口可能短暂处于释放中，只记日志不弹框，避免误报。
+    if let Some(want) = port_fallback {
+        api::log(
+            &state,
+            &format!(
+                "警告：指定端口 {want} 已被占用，本次改用 {}。如需固定端口，请先关闭占用 {want} 的程序。",
+                addr.port()
+            ),
+        );
+    }
 
+    #[cfg(windows)]
+    if let Some(want) = port_fallback {
+        if !no_browser && !restart_wait {
+            instance::message_box(&format!(
+                "指定的端口 {want} 已被占用。\n工作台已改用 {} 端口启动。\n如需固定使用 {want} 端口，请先关闭占用它的程序。",
+                addr.port()
+            ));
+        }
+    }
     #[cfg(windows)]
     {
         if let Err(e) = instance::write_info(&root, addr.port(), &state.token, &url) {
@@ -276,15 +297,19 @@ fn civil(z: i64) -> (i64, u32, u32) {
 }
 
 /// 绑定一个可用端口：优先用户指定端口，其次 8501-8600。
-fn pick_listener(prefer: u16) -> Option<TcpListener> {
-    let mut ports: Vec<u16> = Vec::new();
+/// 依次尝试端口：优先用户指定端口，其次 8501-8600。
+/// 返回 (监听器, 指定端口失败时的端口号)，供调用方给出明确提示而不是静默换端口。
+fn pick_listener(prefer: u16) -> Option<(TcpListener, Option<u16>)> {
+    let mut prefer_failed = None;
     if prefer > 0 {
-        ports.push(prefer);
+        match TcpListener::bind((Ipv4Addr::new(127, 0, 0, 1), prefer)) {
+            Ok(l) => return Some((l, None)),
+            Err(_) => prefer_failed = Some(prefer),
+        }
     }
-    ports.extend(8501..=8600);
-    for p in ports {
+    for p in 8501..=8600 {
         if let Ok(l) = TcpListener::bind((Ipv4Addr::new(127, 0, 0, 1), p)) {
-            return Some(l);
+            return Some((l, prefer_failed));
         }
     }
     None

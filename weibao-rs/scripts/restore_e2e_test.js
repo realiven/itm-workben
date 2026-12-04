@@ -18,9 +18,16 @@ async function call(path, body) {
   return { status: r.status, json };
 }
 (async () => {
-  let r = await call('/api/auth/login', { username: 'admin', password: 'admin' });
-  check('login', r.json && r.json.ok, r);
-  SESSION = r.json.data.token;
+  // 密码可能是 admin（默认）、admin123（e2e 收尾恢复值）或 newpass123（上一轮中断残留）
+  let r = null;
+  for (const pwd of ['admin', 'admin123', 'newpass123']) {
+    r = await call('/api/auth/login', { username: 'admin', password: pwd });
+    if (r.json && r.json.ok && r.json.data && r.json.data.token) break;
+    r = null;
+  }
+  check('login', !!(r && r.json && r.json.ok), r);
+  SESSION = r && r.json && r.json.data ? r.json.data.token : null;
+  if (!SESSION) { console.log('ABORT: 无法登录'); process.exit(1); }
 
   const A = 'RESTORE_A_' + Date.now();
   const B = 'RESTORE_B_' + Date.now();

@@ -24,9 +24,12 @@ async function api(port, endpoint, body, token) {
   return { status: r.status, json: await r.json().catch(() => ({})) };
 }
 async function login(port) {
-  const r = await api(port, '/api/auth/login', { username: 'admin', password: 'admin', remember: false });
-  if (!r.json.ok) throw new Error('登录失败 ' + JSON.stringify(r.json));
-  return r.json.data.token;
+  // 兼容默认密码、e2e 收尾恢复值和中断残留
+  for (const pwd of ['admin', 'admin123', 'newpass123']) {
+    const r = await api(port, '/api/auth/login', { username: 'admin', password: pwd, remember: false });
+    if (r.json && r.json.ok && r.json.data && r.json.data.token) return r.json.data.token;
+  }
+  throw new Error('登录失败：已尝试 admin / admin123 / newpass123');
 }
 // 测试自己拉起的进程必须收尾时关掉，否则下次跑测试端口被占用，
 // 会出现“拉取方初始为空”之类的假失败（上一次的实例还占着 8711/8712）。

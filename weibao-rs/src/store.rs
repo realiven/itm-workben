@@ -13,13 +13,26 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use image::ImageDecoder as _;
+
+/// 一次导出任务的进度快照。前端用 task id 轮询，实现真实阶段进度。
+#[derive(Clone)]
+pub struct ExportTask {
+    pub percent: u8,
+    pub phase: String,
+    pub detail: Vec<String>,
+    pub done: bool,
+    pub error: String,
+    pub started: u64,
+    pub updated: u64,
+}
 
 pub struct AppState {
     pub root: PathBuf,
@@ -27,6 +40,9 @@ pub struct AppState {
     pub token: String,
     write_lock: Mutex<()>,
     export_lock: Mutex<()>,
+    /// 导出任务进度：key 是前端生成的 task id。导出接口本身仍是同步的，
+    /// 前端在等待响应期间轮询 /api/export/progress 读取这里的阶段。
+    export_tasks: Mutex<HashMap<String, ExportTask>>,
     pub sessions: crate::auth::Sessions,
 }
 
@@ -47,6 +63,14 @@ fn make_instance_token(root: &Path) -> String {
     format!("{h:016x}{:016x}", nanos as u64)
 }
 
+/// 导出任务计时用的 Unix 秒。
+fn export_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 impl AppState {
     pub fn new(root: PathBuf) -> Self {
         let token = make_instance_token(&root);
@@ -56,6 +80,7 @@ impl AppState {
             token,
             write_lock: Mutex::new(()),
             export_lock: Mutex::new(()),
+            export_tasks: Mutex::new(HashMap::new()),
             sessions,
         };
         s.ensure_dirs();
@@ -70,6 +95,87 @@ impl AppState {
     /// 导出会写同一个 docx 并生成缩略图缓存，必须串行，避免两个导出互相覆盖。
     pub fn lock_exports(&self) -> std::sync::MutexGuard<'_, ()> {
         self.export_lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    // ---------- 导出任务进度 ----------
+
+    /// 登记一个新导出任务；顺手清掉 5 分钟没有更新过的旧任务。
+    pub fn export_task_begin(&self, task: Option<&str>) {
+        let Some(task) = task.filter(|t| !t.is_empty()) else { return };
+        let now = export_now_secs();
+        let mut m = self.export_tasks.lock().unwrap_or_else(|e| e.into_inner());
+        m.retain(|_, t| now.saturating_sub(t.updated) < 300);
+        m.insert(
+            task.to_string(),
+            ExportTask {
+                percent: 1,
+                phase: "准备中".into(),
+                detail: Vec::new(),
+                done: false,
+                error: String::new(),
+                started: now,
+                updated: now,
+            },
+        );
+    }
+
+    /// 上报阶段与百分比。百分比只增不减，避免照片循环里出现回退。
+    pub fn export_task_report(&self, task: Option<&str>, percent: u8, phase: &str) {
+        let Some(task) = task.filter(|t| !t.is_empty()) else { return };
+        let mut m = self.export_tasks.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = m.get_mut(task) {
+            t.percent = t.percent.max(percent.min(99));
+            t.phase = phase.to_string();
+            t.updated = export_now_secs();
+        }
+    }
+
+    /// 追加一行阶段明细（照片逐张推进等）。
+    pub fn export_task_detail(&self, task: Option<&str>, detail: &str) {
+        let Some(task) = task.filter(|t| !t.is_empty()) else { return };
+        let mut m = self.export_tasks.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = m.get_mut(task) {
+            t.detail.push(detail.to_string());
+            if t.detail.len() > 100 {
+                let drop_n = t.detail.len() - 100;
+                t.detail.drain(0..drop_n);
+            }
+            t.updated = export_now_secs();
+        }
+    }
+
+    /// 导出结束：成功补到 100%，失败保留真实停下的阶段并记录原因。
+    pub fn export_task_finish(&self, task: Option<&str>, ok: bool, err: &str) {
+        let Some(task) = task.filter(|t| !t.is_empty()) else { return };
+        let mut m = self.export_tasks.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = m.get_mut(task) {
+            if ok {
+                t.percent = 100;
+                t.phase = "完成".into();
+            } else {
+                t.error = err.to_string();
+                t.phase = "失败".into();
+            }
+            t.done = true;
+            t.updated = export_now_secs();
+        }
+    }
+
+    pub fn export_task_snapshot(&self, task: &str) -> Option<Value> {
+        let now = export_now_secs();
+        let mut m = self.export_tasks.lock().unwrap_or_else(|e| e.into_inner());
+        // 已结束的任务保留 2 分钟供前端收尾查询，之后清掉。
+        m.retain(|_, t| now.saturating_sub(t.updated) < 120);
+        m.get(task).map(|t| {
+            json!({
+                "percent": t.percent,
+                "phase": t.phase,
+                "detail": t.detail,
+                "done": t.done,
+                "error": t.error,
+                "elapsed_secs": now.saturating_sub(t.started),
+            })
+        })
     }
 
     fn ensure_dirs(&self) {

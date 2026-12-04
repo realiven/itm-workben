@@ -44,20 +44,24 @@ async function assertAuthGuard() {
   );
 }
 
+// 测试账号密码可能是默认 admin、测试恢复值 admin123，或上一轮中断留下的 newpass123。
+// 每次都按顺序尝试，避免测试顺序或残留状态互相影响。
+const TEST_PWDS = ['admin', 'admin123', 'newpass123'];
+let CURRENT_PWD = null;
+
 async function login() {
-  // 全新数据目录会自动建默认管理员 admin
-  const r = await call('/api/auth/login', {
-    username: 'admin',
-    password: 'admin',
-  });
-  if (!r.json || !r.json.ok || !r.json.data || !r.json.data.token) {
-    console.log('FAIL login :: ' + JSON.stringify(r));
-    failed++;
-    return false;
+  for (const pwd of TEST_PWDS) {
+    const r = await call('/api/auth/login', { username: 'admin', password: pwd });
+    if (r.json && r.json.ok && r.json.data && r.json.data.token) {
+      SESSION = r.json.data.token;
+      CURRENT_PWD = pwd;
+      console.log('PASS login' + (pwd === 'admin' ? '' : `（当前密码 ${pwd}）`));
+      return true;
+    }
   }
-  SESSION = r.json.data.token;
-  console.log('PASS login');
-  return true;
+  console.log('FAIL login :: 已尝试 admin / admin123 / newpass123');
+  failed++;
+  return false;
 }
 
 const TINY_JPEG = '/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AKp//2Q==';
@@ -212,14 +216,23 @@ const TINY_JPEG = '/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLD
   check('recreated project is clean', r.json.ok && r.json.data['承租单位'].length === 0, r);
 
   // ---- 改密码（必须放在最后：改完当前会话会失效）----
+  // 上一轮若在改密中途中断，密码可能停在 newpass123；先回到稳定的测试密码，
+  // 否则「新旧密码相同」会让后面的断言失真。
+  let origPwd = CURRENT_PWD;
+  if (origPwd === 'newpass123') {
+    await call('/api/auth/password', { old: 'newpass123', new: 'admin123' });
+    const relog = await call('/api/auth/login', { username: 'admin', password: 'admin123' });
+    SESSION = relog.json && relog.json.data ? relog.json.data.token : SESSION;
+    origPwd = 'admin123';
+  }
   const origToken = SESSION;
   r = await call('/api/auth/password', { old: 'wrong-old', new: 'newpass123' });
   check('wrong old password rejected', r.json.ok === false, r);
 
-  r = await call('/api/auth/password', { old: 'admin', new: '123' });
+  r = await call('/api/auth/password', { old: origPwd, new: '123' });
   check('short new password rejected', r.json.ok === false, r);
 
-  r = await call('/api/auth/password', { old: 'admin', new: 'newpass123' });
+  r = await call('/api/auth/password', { old: origPwd, new: 'newpass123' });
   check('change password ok', r.json.ok === true, r);
 
   // 改密后旧令牌必须立即失效
@@ -229,11 +242,16 @@ const TINY_JPEG = '/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLD
 
   // 新密码可登录，旧密码不能
   SESSION = null;
-  r = await call('/api/auth/login', { username: 'admin', password: 'admin' });
+  r = await call('/api/auth/login', { username: 'admin', password: origPwd });
   check('old password no longer works', r.json.ok === false, r);
   r = await call('/api/auth/login', { username: 'admin', password: 'newpass123' });
   check('new password works', r.json.ok === true && !!r.json.data.token, r);
   SESSION = r.json && r.json.data ? r.json.data.token : null;
+
+  // 收尾：统一恢复到 6 位测试密码 admin123，后续脚本会自动兼容。
+  // 默认密码 admin 只有 5 位，改密接口要求至少 6 位，无法改回。
+  r = await call('/api/auth/password', { old: 'newpass123', new: 'admin123' });
+  check('password restored to test default admin123', r.json.ok === true, r);
 
   console.log('\nTOTAL FAIL ' + failed);
   process.exit(failed ? 1 : 0);

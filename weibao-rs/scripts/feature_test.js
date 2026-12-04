@@ -40,16 +40,23 @@ async function call(p, body) {
 }
 
 (async () => {
-  // ---- 登录 ----
-  const l = await call('/api/auth/login', { username: 'admin', password: 'admin' });
-  check('login', l.json.ok === true, l);
-  SESSION = l.json.data?.token;
+  // ---- 登录（兼容默认密码、e2e 收尾恢复值和中断残留）----
+  let loginPwd = null;
+  for (const pwd of ['admin', 'admin123', 'newpass123']) {
+    const r = await call('/api/auth/login', { username: 'admin', password: pwd });
+    if (r.json && r.json.ok && r.json.data && r.json.data.token) {
+      SESSION = r.json.data.token;
+      loginPwd = pwd;
+      break;
+    }
+  }
+  check('login', !!SESSION, { tried: 'admin / admin123 / newpass123' });
   if (!SESSION) { console.log('ABORT: 无法登录'); process.exit(1); }
 
   // 记住密码：后端应接受 remember 并签发可持久化的令牌。
   // 测试完立刻注销，避免在用户数据目录里留下测试令牌。
   const remembered = await call('/api/auth/login', {
-    username: 'admin', password: 'admin', remember: true,
+    username: 'admin', password: loginPwd, remember: true,
   });
   check('login remember flag accepted',
     remembered.json.ok === true && remembered.json.data?.remember === true &&

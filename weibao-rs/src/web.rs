@@ -156,7 +156,7 @@ fn handle(mut req: Request, st: &Arc<AppState>) {
             return;
         }
         if path == "/api/backup" {
-            serve_backup(req, st);
+            serve_backup(req, st, &query);
         } else {
             serve_restore(req, st);
         }
@@ -430,7 +430,10 @@ fn serve_tenant_photo(req: Request, st: &AppState, path: &str) {
 
 /// 把 data 目录打成 zip，返回临时文件路径。备份下载和局域网同步都复用它，
 /// 保证两条路打出来的包结构一致（恢复逻辑也只有一套）。
-pub(crate) fn build_backup_zip(st: &AppState) -> Result<std::path::PathBuf, String> {
+pub(crate) fn build_backup_zip(
+    st: &AppState,
+    task: Option<&str>,
+) -> Result<std::path::PathBuf, String> {
     let data_dir = st.data_dir();
     if !data_dir.exists() {
         return Err("没有数据目录".into());
@@ -443,15 +446,17 @@ pub(crate) fn build_backup_zip(st: &AppState) -> Result<std::path::PathBuf, Stri
     let tmp = st
         .root
         .join(format!(".backup_{stamp}_{}_{unique}.zip", std::process::id()));
+    let total = count_backup_files(&data_dir);
     let write_result = (|| -> Result<(), String> {
         // 备份要拿到一致的快照：与保存记录/上传删除照片串行，
         // 避免把正在写的 JSON 或传了一半的照片打进包里。
         let _guard = st.lock_writes();
+        st.export_task_report(task, 8, "正在收集数据文件");
         let file = std::fs::File::create(&tmp)
             .map_err(|e| format!("创建备份临时文件失败：{e}"))?;
         let mut zip = zip::ZipWriter::new(file);
         let mut entries = 0usize;
-        zip_add_dir(&mut zip, &data_dir, &st.root, &mut entries)?;
+        zip_add_dir(&mut zip, &data_dir, &st.root, &mut entries, st, task, total)?;
         zip.finish()
             .map_err(|e| format!("生成备份失败：{e}"))?;
         if entries == 0 {
@@ -468,14 +473,26 @@ pub(crate) fn build_backup_zip(st: &AppState) -> Result<std::path::PathBuf, Stri
 
 /// 备份：把 data 目录打成 zip 下载（跳过 .thumbs 缓存）。
 /// 先写临时文件再流式返回，避免 300MB 数据全部进内存。
-fn serve_backup(req: Request, st: &AppState) {
-    let tmp = match build_backup_zip(st) {
+fn serve_backup(req: Request, st: &AppState, query: &str) {
+    let task = query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("task="))
+        .filter(|t| {
+            !t.is_empty()
+                && t.len() <= 64
+                && t.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        });
+    st.export_task_begin(task);
+    let tmp = match build_backup_zip(st, task) {
         Ok(p) => p,
         Err(e) => {
+            st.export_task_finish(task, false, &e);
             let _ = req.respond(Response::from_string(e).with_status_code(500));
             return;
         }
     };
+    st.export_task_report(task, 90, "正在发送备份文件");
     let stamp = super::api_now_stamp();
     let file = match std::fs::File::open(&tmp) {
         Ok(f) => f,
@@ -504,7 +521,30 @@ fn serve_backup(req: Request, st: &AppState) {
         .unwrap(),
     );
     let _ = req.respond(resp);
+    st.export_task_finish(task, true, "");
     let _ = std::fs::remove_file(&tmp);
+}
+
+/// 备份前统计要打包的文件数，用来计算真实进度。
+fn count_backup_files(dir: &Path) -> usize {
+    let mut n = 0usize;
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                if p.file_name()
+                    .map(|x| x == ".thumbs" || x == ".browser-profile")
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                n += count_backup_files(&p);
+            } else if p.is_file() {
+                n += 1;
+            }
+        }
+    }
+    n
 }
 
 const MAX_RESTORE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -678,7 +718,11 @@ fn zip_add_dir<W: std::io::Write + std::io::Seek>(
     dir: &std::path::Path,
     root: &std::path::Path,
     entries: &mut usize,
+    st: &AppState,
+    task: Option<&str>,
+    total: usize,
 ) -> Result<(), String> {
+    let total = total.max(1);
     let opts = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
     // 读不到目录必须报错：否则备份会静默缺一整块，用户还以为备份成功。
@@ -704,7 +748,7 @@ fn zip_add_dir<W: std::io::Write + std::io::Seek>(
                     Err(e) => return Err(format!("写入备份目录条目失败：{e}")),
                 }
             }
-            zip_add_dir(zip, &p, root, entries)?;
+            zip_add_dir(zip, &p, root, entries, st, task, total)?;
         } else if p.is_file() {
             let rel = p
                 .strip_prefix(root)
@@ -718,6 +762,14 @@ fn zip_add_dir<W: std::io::Write + std::io::Seek>(
             zip.write_all(&bytes)
                 .map_err(|e| format!("写入备份内容失败（{}）：{e}", p.display()))?;
             *entries += 1;
+            if *entries % 20 == 0 || *entries == total {
+                let pct = 10 + (*entries * 78 / total) as u8;
+                st.export_task_report(
+                    task,
+                    pct.min(88),
+                    &format!("正在打包数据 {}/{} 个文件", *entries, total),
+                );
+            }
         }
     }
     Ok(())

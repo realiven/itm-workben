@@ -818,8 +818,15 @@ fn compute_stats(
     s
 }
 
-pub fn export_word(st: &AppState, project: &str, month: &str, sort_key: &str) -> ApiResult {
+pub fn export_word(
+    st: &AppState,
+    project: &str,
+    month: &str,
+    sort_key: &str,
+    task: Option<&str>,
+) -> ApiResult {
     let _export_guard = st.lock_exports();
+    st.export_task_report(task, 5, "正在读取承租单位与检查记录");
     if !docgen::valid_month(month) {
         return ApiResult::err("月份格式不正确（应为 YYYY-MM）");
     }
@@ -873,7 +880,9 @@ pub fn export_word(st: &AppState, project: &str, month: &str, sort_key: &str) ->
     };
     // 先并行生成照片缩略图，再统计有效照片数；否则首次导出会逐张串行解码。
     if template.include_photos {
-        prepare_tenant_thumbnails(st, project, month, &tenants, &recs);
+        st.export_task_report(task, 25, "正在准备现场照片（首次较慢）");
+        prepare_tenant_thumbnails(st, project, month, &tenants, &recs, task);
+        st.export_task_report(task, 55, "照片准备完成，正在统计");
     }
     let mut stats = compute_stats(st, project, month, &tenants, &recs, template.include_photos);
     stats.removed = removed;
@@ -899,6 +908,7 @@ pub fn export_word(st: &AppState, project: &str, month: &str, sort_key: &str) ->
     let mut media: Vec<(String, PathBuf)> = Vec::new();
 
     build_cover(&mut doc, pname, &month_label, &unit, &staff, &template, &stats);
+    st.export_task_report(task, 60, "正在生成封面与汇总");
     build_summary(
         &mut doc,
         pname,
@@ -915,6 +925,7 @@ pub fn export_word(st: &AppState, project: &str, month: &str, sort_key: &str) ->
         .iter()
         .any(|n| status_of(recs.get(n)) != "未检查");
     if has_checked {
+        st.export_task_report(task, 68, "正在写入逐户检查明细");
         build_inspection_photos(
             &mut doc,
             st,
@@ -948,6 +959,7 @@ pub fn export_word(st: &AppState, project: &str, month: &str, sort_key: &str) ->
     let out_path = out_dir.join(format!("{file_base}承租单位月检查报告{mm}.docx"));
 
     let header = tenant_header_xml(&month_label);
+    st.export_task_report(task, 92, "正在打包 Word 文件");
     match docgen::write_package(&out_path, &doc, &media, &header, &docgen::footer_xml()) {
         Ok(_) => ApiResult::data(json!({
             "filename": out_path.file_name().map(|n| n.to_string_lossy().to_string()),
@@ -1119,6 +1131,7 @@ fn prepare_tenant_thumbnails(
     month: &str,
     tenants: &[String],
     recs: &std::collections::BTreeMap<String, Value>,
+    task: Option<&str>,
 ) {
     let mut jobs: Vec<(String, String)> = Vec::new();
     for name in tenants {
@@ -1143,15 +1156,25 @@ fn prepare_tenant_thumbnails(
     }
     const WORKERS: usize = 8;
     let chunk = jobs.len().div_ceil(WORKERS);
+    let total = jobs.len();
+    st.export_task_detail(task, &format!("需要生成 {total} 张照片缩略图"));
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    let done_ref = &done;
     std::thread::scope(|s| {
         for part in jobs.chunks(chunk.max(1)) {
             s.spawn(move || {
                 for (tenant, fname) in part {
                     let _ = st.tenant_fit_thumb(project, month, tenant, fname, 2400);
+                    let n = done_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if n % 5 == 0 || n == total {
+                        let pct = 25 + (n * 28 / total.max(1)) as u8;
+                        st.export_task_report(task, pct, &format!("正在生成照片缩略图 {n}/{total}"));
+                    }
                 }
             });
         }
     });
+    st.export_task_detail(task, "照片缩略图生成完成");
 }
 
 fn build_inspection_photos(

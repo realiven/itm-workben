@@ -1611,8 +1611,10 @@ pub fn export_xlsx(
     st: &AppState,
     project: &str,
     ids: &[String],
+    task: Option<&str>,
 ) -> Result<Value, String> {
     let _export_guard = st.lock_exports();
+    st.export_task_report(task, 10, "正在读取台账数据");
     let rows = export_rows(st, project, ids)?;
     if rows.is_empty() {
         return Err("当前筛选没有可导出的数据".into());
@@ -1628,7 +1630,9 @@ pub fn export_xlsx(
         AppState::safe(pname),
         crate::api_now_stamp()
     ));
+    st.export_task_report(task, 45, &format!("正在写入 Excel（{} 条）", rows.len()));
     crate::xlsx::write_ledger(&out_path, &rows)?;
+    st.export_task_report(task, 92, "正在完成文件");
     Ok(json!({
         "filename": out_path.file_name().map(|n| n.to_string_lossy().to_string()),
         "path": crate::docgen::download_url(&out_path, &st.root),
