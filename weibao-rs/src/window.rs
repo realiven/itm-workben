@@ -8,9 +8,8 @@
 //! 系统里有 Chromium 内核浏览器。维保人员不会做这一步。
 //!
 //! 关窗行为：
-//! - 关网页 = 退出整个程序（含托盘），不驻留后台
-//! - 只允许一个网页窗口：第二次启动/点托盘只把已有窗口叫回前台，
-//!   WebView2 的 window.open / target=_blank 一律拒绝
+//! - 有托盘时隐藏窗口，驻留托盘，再点托盘/再双击 exe 唤回
+//! - --no-tray 时清掉实例记录并退出
 //!
 //! 兜底：WebView2 运行时缺失或窗口创建失败时返回 false，由 main 退回
 //! 系统浏览器，用户至少还能用。
@@ -65,6 +64,15 @@ pub fn load_icon() -> Option<Icon> {
     let (w, h) = img.dimensions();
     Icon::from_rgba(img.into_raw(), w, h).ok()
 }
+
+// ---------- 窗口大小与位置 ----------
+//
+// 以前窗口写死 1320×860，在 1366×768 或 125% 缩放的笔记本上，
+// 标题栏会被顶出屏幕，关闭/最大化按钮点不到。现在按「屏幕工作区」
+// （扣掉任务栏后的可用区域）算尺寸并居中，再记住上次的位置和大小。
+//
+// 不默认最大化：最大化后窗口和桌面糊在一起，切换程序时更难找；
+// 小屏上按工作区的 92% 算，本身就已经接近满屏。
 
 const DEFAULT_W: f64 = 1320.0;
 const DEFAULT_H: f64 = 860.0;
@@ -202,10 +210,11 @@ fn geometry(event_loop: &EventLoop<()>, root: &Path) -> Geometry {
 ///
 /// 正常情况这个函数直到用户关窗都不会返回（tao 在退出时直接结束进程）；
 /// 返回 false 只有一种情况：窗口或 WebView2 创建失败，调用方应回退浏览器。
-pub fn run(url: &str, icon: Option<Icon>, _keep_in_tray: bool, root: PathBuf) -> bool {
+pub fn run(url: &str, icon: Option<Icon>, keep_in_tray: bool, root: PathBuf) -> bool {
     let event_loop = EventLoop::new();
 
     let geo = geometry(&event_loop, root.as_path());
+
     let mut builder = WindowBuilder::new()
         .with_title("联齐消防工作台")
         .with_inner_size(geo.size)
@@ -253,8 +262,6 @@ pub fn run(url: &str, icon: Option<Icon>, _keep_in_tray: bool, root: PathBuf) ->
         .with_devtools(cfg!(debug_assertions))
         .with_clipboard(true)
         .with_hotkeys_zoom(true)
-        // 只允许一个网页：页面里任何 window.open / target=_blank 都不新开窗口。
-        .with_new_window_req_handler(|_url| false)
         // 必须自己接管下载。WebView2 没有浏览器的下载栏，不注册这个回调时，
         // 带 Content-Disposition: attachment 的 PDF/Word 会被当成普通页面
         // 直接渲染在窗口里，工作台界面被顶掉、又没有后退按钮，用户出不来。
@@ -309,13 +316,17 @@ pub fn run(url: &str, icon: Option<Icon>, _keep_in_tray: bool, root: PathBuf) ->
                 ..
             } => {
                 save_window_state(&root, &last);
-                // 用户关网页就是退出程序：先删托盘图标，再清实例记录。
-                // tao 的 run 内部会直接 process::exit(0)，不会执行任何 Drop，
-                // 所以这两步必须在这里主动做。
-                crate::tray::shutdown();
-                // 主动清掉实例记录，否则下次启动会被导向已关闭的端口。
-                let _ = std::fs::remove_file(root.join(".instance.json"));
-                *control_flow = ControlFlow::Exit;
+                if keep_in_tray {
+                    unsafe {
+                        use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+                        ShowWindow(hwnd_ptr(), SW_HIDE);
+                    }
+                } else {
+                    // tao 的 run 内部直接 process::exit(0)，不会执行任何 Drop。
+                    // 主动清掉实例记录，否则下次启动会被导向已关闭的端口。
+                    let _ = std::fs::remove_file(root.join(".instance.json"));
+                    *control_flow = ControlFlow::Exit;
+                }
             }
             Event::WindowEvent {
                 event: WindowEvent::Resized(_),

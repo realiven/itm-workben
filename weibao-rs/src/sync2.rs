@@ -569,6 +569,11 @@ fn is_local_only_name(name: &str) -> bool {
         || name.starts_with(".backup_")
         || name.starts_with(".restore_upload_")
         || name.ends_with(".tmp")
+        // 升级包是本机下载、本机用的临时文件：同步过去毫无意义，反而会在
+        // 两台电脑同时下载时反复冲突（2026-12-04 对端日志实测）。升级成功后
+        // 脚本会删掉它，失败时留在原地也不该被同步。下载中间没有临时文件，
+        // curl 直接写最终 zip，所以按名字整体排除。
+        || (name.starts_with("update-") && name.ends_with(".zip"))
 }
 
 fn is_skip_dir(name: &str) -> bool {
@@ -3267,6 +3272,16 @@ mod tests {
         let remote = manifest(vec![entry("photos/p/2026-12/b/x.jpg", "a", 200, 0)]);
         let local = manifest(vec![]);
         assert!(plan(&remote, &local, false).is_empty());
+    }
+
+    #[test]
+    fn update_package_is_never_synced() {
+        // 升级包只属于本机：两边同时下载会在每次同步时互相覆盖、反复冲突。
+        assert!(is_local_only_name("update-1.3.0.zip"));
+        assert!(is_local_only_name("update-1.2.1.zip"));
+        // 正常业务文件不受影响。
+        assert!(!is_local_only_name("records.json"));
+        assert!(!is_local_only_name("update-notes.txt"));
     }
 
     #[test]

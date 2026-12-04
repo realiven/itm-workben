@@ -1040,13 +1040,12 @@ async function renderHome(main) {
     </div>
 
     ${latest ? `
-      <div class="metrics">
-        <div class="metric ok"><div class="k">🏢 已录楼栋</div><div class="v">${latest.n} / ${total}</div></div>
-        <div class="metric warn"><div class="k">⚠️ 异常条数</div><div class="v">${latest.abn}</div></div>
-        <div class="metric info"><div class="k">📷 照片张数</div><div class="v">${latest.photos}</div></div>
-        <div class="metric"><div class="k">📆 累计月份</div><div class="v">${months.length}</div></div>
-      </div>
-
+    ${statsBarHtml([
+      { k: '已录楼栋', v: `${latest.n} / ${total}`, cls: 'is-ok' },
+      { k: '异常条数', v: latest.abn, cls: 'is-warn' },
+      { k: '照片张数', v: latest.photos },
+      { k: '累计月份', v: months.length },
+    ])}
       <div class="home-grid">
         <div class="card">
           <div class="card-row">
@@ -1211,12 +1210,12 @@ async function renderFire(main) {
       </div>
     </div>
 
-    <div class="metrics">
-      <div class="metric"><div class="k">楼栋总数</div><div class="v">${buildings.length}</div></div>
-      <div class="metric info"><div class="k">已录入</div><div class="v" id="fMetricDone">${doneCount}</div></div>
-      <div class="metric warn"><div class="k">未录入</div><div class="v" id="fMetricLeft">${buildings.length - doneCount}</div></div>
-      <div class="metric metric-progress"><div class="k">录入进度</div><div class="v"><span id="fMetricPct">${buildings.length ? Math.round(doneCount / buildings.length * 100) : 0}%</span><div class="progress slim"><div id="fProgressBar" style="width:${buildings.length ? Math.round(doneCount / buildings.length * 100) : 0}%"></div></div></div></div>
-    </div>
+    ${statsBarHtml([
+      { k: '楼栋总数', v: buildings.length },
+      { k: '已录入', v: `<span id="fMetricDone">${doneCount}</span>`, cls: 'is-ok' },
+      { k: '未录入', v: `<span id="fMetricLeft">${buildings.length - doneCount}</span>`, cls: 'is-warn' },
+      { k: '录入进度', v: `<span id="fMetricPct">${buildings.length ? Math.round(doneCount / buildings.length * 100) : 0}%</span>` },
+    ])}
 
     ${(() => {
       const left = buildings.filter(b => !S.records[b['名称']]).map(b => b['名称']);
@@ -1224,20 +1223,76 @@ async function renderFire(main) {
     })()}
     ${recNames.length === 0 ? '<div class="alert info">本月还没有录入记录，点击右上角「新增楼栋实测」开始。</div>' : ''}
     ${orphanNames.length ? `<div class="alert info">ℹ️ ${orphanNames.map(esc).join('、')} 已从楼栋名单移除（只影响以后新录入，不会再选到它）；它在本月的记录和照片<b>原样保留</b>，导出报告照常包含（排在末尾）。确认不要这份记录就点下方「删除」。</div>` : ''}
-    ${recNames.length ? `<div class="table-wrap work-table-wrap" id="bldList">
+    ${(() => {
+      if (!recNames.length) return '';
+      // 通用筛选：与隐患台账同一套（搜索 + 漏斗 + 排序）。
+      const allRows = recNames.map((name) => {
+        const rec = S.records[name] || {};
+        const sys = rec['系统'] || [];
+        const abn = sys.filter(s => s['状态'] !== '正常').length;
+        return {
+          name,
+          '楼栋': name,
+          '检查日期': rec['日期'] || '',
+          '补测': (Array.isArray(rec['补测日期']) && rec['补测日期'].filter(Boolean).length) ? '有补测' : '',
+          '照片': (rec['_photos'] || []).length,
+          '系统情况': abn ? `${abn} 个系统异常` : (sys.length ? '全部系统正常' : '未登记系统'),
+          _wtText: [name, rec['日期'] || '', sys.map(s => s['名称'] || '').join(' ')].join(' '),
+        };
+      });
+      if (!S.fireTable) S.fireTable = { search: '', filters: {}, sort: { key: '楼栋', dir: 'asc' } };
+      const st = S.fireTable;
+      st.fields = [
+        { key: '楼栋', label: '楼栋' },
+        { key: '检查日期', label: '检查日期', date: true },
+        { key: '补测', label: '补测' },
+        { key: '照片', label: '照片' },
+        { key: '系统情况', label: '系统情况' },
+      ];
+      st.allRows = allRows;
+      st.defaultSortKey = '楼栋'; st.defaultSortDir = 'asc';
+      st.defaultSortHint = '默认按楼栋名称排序';
+      const filtered = wtFilterRows(allRows, st);
+      const shown = filtered.map(r => r.name);
+      const sortNames = (names) => {
+        // 与资源管理器一致的楼栋顺序（数字按数值），筛选/排序后再恢复该顺序。
+        return names.slice().sort((a, b) => {
+          const ia = parseInt(a, 10), ib = parseInt(b, 10);
+          if (!isNaN(ia) && !isNaN(ib) && ia !== ib) return ia - ib;
+          if (ia >= 0 !== ib >= 0) return ia >= 0 ? -1 : 1;
+          if (ia >= 0) return a.length - b.length || a.localeCompare(b, 'zh');
+          return nameCmp(a, b);
+        });
+      };
+      const shownNames = (st.search || Object.keys(st.filters).length || !(st.sort.key === '楼栋' && st.sort.dir === 'asc'))
+        ? shown : sortNames(shown);
+      const orphanSet = new Set(orphanNames);
+      S._fireShown = shownNames;
+      return wtToolbarHtml(st, shownNames.length, allRows.length, '搜索楼栋、日期、系统…（可用首字母）', 'fire') +
+        `<div class="table-wrap work-table-wrap" id="bldList">
       <table class="tbl work-tbl">
         <colgroup>
           <col style="width:180px"><col style="width:130px"><col style="width:80px">
           <col style="width:80px"><col style="width:170px"><col style="width:190px">
         </colgroup>
         <thead><tr>
-          <th>楼栋</th><th>检查日期</th><th>补测</th><th>照片</th><th>系统情况</th><th class="work-ops-col">操作</th>
+          ${wtHeadCells(st, [
+            { key: '楼栋', label: '楼栋' },
+            { key: '检查日期', label: '检查日期' },
+            { key: '补测', label: '补测' },
+            { key: '照片', label: '照片' },
+            { key: '系统情况', label: '系统情况' },
+            { label: '操作', cls: 'work-ops-col' },
+          ])}
         </tr></thead>
-        <tbody>${recNames.map(name => bldRow(name, S.records[name], orphanNames.includes(name))).join('')}</tbody>
+        <tbody>${shownNames.map(name => bldRow(name, S.records[name], orphanSet.has(name))).join('')}</tbody>
       </table>
-    </div>` : ''}
+    </div>`;
+    })()}
   `;
 
+  // 通用筛选交互（搜索框 + 漏斗 + 清除 chip）
+  wtBind(main, S.fireTable || { filters: {} }, 'fire', () => renderFire(main));
   $('#monthSel').onchange = (e) => { S.month = e.target.value; S.monthPicked = true; saveState(); render(); };
   $('#addBld').onclick = () => {
     const left = buildings.filter(b => !S.records[b['名称']]);
@@ -2380,14 +2435,6 @@ async function renderTenant(main) {
             ${TENANT_SORT_OPTIONS.map(([v, label]) => `<option value="${v}" ${S.tenantSort === v ? 'selected' : ''}>${label}</option>`).join('')}
           </select>
         </div>
-        <div class="field-inline">
-          <span class="muted">批量日期</span>
-          <input type="date" id="tDate" value="${esc(S.tenantDate)}" style="width:150px" title="选择后点“应用到已检查户”生效；可留空">
-          <button class="btn sm" id="applyDateAll">应用到已检查户</button>
-          <button class="btn sm" id="tenantAllNormal">全部正常</button>
-        </div>
-        <button class="btn" id="tplBtn">⚙️ 报告模板</button>
-        <button class="btn" id="tenantRuleBtn">📚 规则库</button>
         <div class="export-group">
           <button class="btn primary" id="tenantExportBtn">📄 导出报告</button>
           <button class="btn" id="tenantLedgerBtn" title="横版仿宋 12 列表格 + 隐患清单与现场照片">📋 导出 Word 版台账</button>
@@ -2396,28 +2443,67 @@ async function renderTenant(main) {
       </div>
     </div>
 
-    <div class="metrics">
-      <div class="metric"><div class="k">承租单位</div><div class="v" id="tMetricTotal">${rows.length}</div></div>
-      <div class="metric info"><div class="k">已检查</div><div class="v" id="tMetricChecked">${checked}</div></div>
-      <div class="metric ok"><div class="k">正常</div><div class="v" id="tMetricNormal">${normal}</div></div>
-      <div class="metric warn"><div class="k">有问题</div><div class="v" id="tMetricAbn">${abn}</div></div>
-      <div class="metric"><div class="k">未检查</div><div class="v" id="tMetricUnchecked">${unchecked}</div></div>
-      <div class="metric"><div class="k">现场照片</div><div class="v" id="tMetricPhotos">${photos}</div></div>
-      <div class="metric metric-progress"><div class="k">已保存</div><div class="v"><span id="tSavedText">${savedCount} / ${rows.length} 户</span><div class="progress slim"><div id="tProgressBar" style="width:${rows.length ? Math.round(checked / rows.length * 100) : 0}%"></div></div></div></div>
-    </div>
+    ${statsBarHtml([
+      { k: '承租单位', v: `<span id="tMetricTotal">${rows.length}</span>` },
+      { k: '已检查', v: `<span id="tMetricChecked">${checked}</span>`, cls: 'is-ok' },
+      { k: '正常', v: `<span id="tMetricNormal">${normal}</span>` },
+      { k: '有问题', v: `<span id="tMetricAbn">${abn}</span>`, cls: 'is-warn' },
+      { k: '未检查', v: `<span id="tMetricUnchecked">${unchecked}</span>` },
+      { k: '现场照片', v: `<span id="tMetricPhotos">${photos}</span>` },
+      { k: '已保存', v: `<span id="tSavedText">${savedCount} / ${rows.length} 户</span>` },
+    ])}
 
-    <div class="table-wrap work-table-wrap" id="tenantList">
+    ${(() => {
+      // 通用筛选：与隐患台账同一套（搜索 + 漏斗 + 排序）。行带原索引，编辑/查看仍指向 T.rows 原行。
+      const allRows = rows.map((r, i) => ({
+        idx: i,
+        name: r.name,
+        '承租单位': r.name,
+        '检查日期': r.rec.日期 || '',
+        '状态': r.rec.状态 === '异常' ? '有问题' : r.rec.状态 === '正常' ? '正常' : '未检查',
+        '照片': (r.rec._photos || []).length,
+        '问题项': (r.rec.问题项 || []).length ? `${r.rec.问题项.length} 项` : '',
+        '保存': r.saved ? '已保存' : '未保存',
+        _wtText: [r.name, r.rec.日期 || '', (r.rec.问题项 || []).join(' ')].join(' '),
+      }));
+      if (!S.tenantTable) S.tenantTable = { search: '', filters: {}, sort: { key: '承租单位', dir: 'asc' } };
+      const st = S.tenantTable;
+      st.fields = [
+        { key: '承租单位', label: '承租单位' },
+        { key: '检查日期', label: '检查日期', date: true },
+        { key: '状态', label: '状态' },
+        { key: '照片', label: '照片' },
+        { key: '问题项', label: '问题项' },
+        { key: '保存', label: '保存' },
+      ];
+      st.allRows = allRows;
+      st.defaultSortKey = '承租单位'; st.defaultSortDir = 'asc';
+      st.defaultSortHint = '默认按基础信息顺序';
+      const filtering = !!(st.search || Object.keys(st.filters).length || !(st.sort.key === '承租单位' && st.sort.dir === 'asc'));
+      const shownRows = filtering ? wtFilterRows(allRows, st) : allRows;
+      S._tenantShownIdx = shownRows.map(r => r.idx);
+      return wtToolbarHtml(st, shownRows.length, allRows.length, '搜索单位名、问题内容…（可用首字母）', 'tenant') +
+      `<div class="table-wrap work-table-wrap" id="tenantList">
       <table class="tbl work-tbl tenant-work-tbl">
         <colgroup>
           <col style="width:170px"><col style="width:132px"><col style="width:100px"><col style="width:64px">
           <col><col style="width:88px"><col style="width:150px">
         </colgroup>
         <thead><tr>
-          <th>承租单位</th><th>检查日期</th><th>状态</th><th>照片</th><th>问题项</th><th>保存</th><th class="work-ops-col">操作</th>
+          ${wtHeadCells(st, [
+            { key: '承租单位', label: '承租单位' },
+            { key: '检查日期', label: '检查日期' },
+            { key: '状态', label: '状态' },
+            { key: '照片', label: '照片' },
+            { key: '问题项', label: '问题项' },
+            { key: '保存', label: '保存' },
+            { label: '操作', cls: 'work-ops-col' },
+          ])}
         </tr></thead>
-        <tbody>${rows.map((r, i) => tenantRowHtml(r, i)).join('')}</tbody>
+        <tbody>${shownRows.map((r) => tenantRowHtml(rows[r.idx], r.idx)).join('')}</tbody>
       </table>
-    </div>
+    </div>`;
+    })()}
 
     <div class="toolbar editor-actions">
 
@@ -2451,53 +2537,6 @@ async function renderTenant(main) {
     saveState();
     render();
   };
-  document.querySelector('#tDate').onchange = (e) => {
-    S.tenantDate = e.target.value || '';
-    T.date = S.tenantDate;
-    saveState();
-  };
-  document.querySelector('#applyDateAll').onclick = () => {
-    const val = document.querySelector('#tDate').value || '';
-    T.date = val;
-    let n = 0;
-    T.rows.forEach((row, i) => {
-      if (row.rec.状态 === '未检查') return;
-      row.rec.日期 = val;
-      row.saved = false;
-      n += 1;
-      const pill = document.querySelector(`[data-row="${i}"] [data-saved-pill]`);
-      if (pill) pill.textContent = '未保存';
-    });
-    if (!n) {
-      toast('还没有已检查的户，请先选择正常或异常', true);
-      return;
-    }
-    T.dirty = true;
-    updateTenantStats();
-    toast(val ? `已统一设置 ${n} 户检查日期：${val}` : `已清空 ${n} 户检查日期`);
-  };
-  document.querySelector('#tenantAllNormal').onclick = async () => {
-    const hasProblems = T.rows.some((r) => T.configured.includes(r.name) && r.rec.状态 === '异常' && (r.rec.问题项 || []).length);
-    if (hasProblems && !(await askConfirm('将把所有承租单位标记为正常，已登记的问题项会被清空（照片保留但不进报告），确定继续？', { okText: '全部正常' }))) return;
-    const date = T.date || defaultDateForMonth(T.month);
-    T.rows.forEach((row) => {
-      if (!T.configured.includes(row.name)) return;
-      row.rec.状态 = '正常';
-      row.rec.问题项 = [];
-      row.rec.整改建议 = '';
-      row.rec.整改建议来源 = 'auto';
-      row.adviceEdited = false;
-      if (!row.rec.日期) row.rec.日期 = date;
-      row.saved = false;
-    });
-    T.dirty = true;
-    T.rows.forEach((_, i) => updateTenantRow(i));
-    updateTenantStats();
-    toast('已全部标记为正常，请点“保存本月检查”');
-  };
-  document.querySelector('#tplBtn').onclick = () => showTenantTemplate();
-  document.querySelector('#tenantRuleBtn').onclick = () => go('rules');
-
   document.querySelector('#tenantExportBtn').onclick = () => doTenantExport();
   document.querySelector('#tenantLedgerBtn').onclick = () => doTenantLedgerExport();
   document.querySelector('#tenantLedgerXlsxBtn').onclick = () => {
@@ -2510,6 +2549,7 @@ async function renderTenant(main) {
   };
 
   document.querySelector('#tenantSave').onclick = () => saveTenantRecords(true);
+  wtBind(main, S.tenantTable || { filters: {} }, 'tenant', () => renderTenant(main));
   bindTenantList();
   if (focusTenantRow) {
     const idx = T.rows.findIndex((r) => r.name === focusTenantRow);
@@ -2535,8 +2575,6 @@ function updateTenantStats() {
   set('tMetricUnchecked', unchecked);
   set('tMetricPhotos', photos);
   set('tSavedText', `${saved} / ${total} 户`);
-  const bar = document.getElementById('tProgressBar');
-  if (bar) bar.style.width = (total ? Math.round(checked / total * 100) : 0) + '%';
 }
 
 function updateTenantRow(idx) {
@@ -2688,7 +2726,7 @@ async function deleteTenantPhoto(rowIdx, filename) {
 }
 
 function setTenantPageBusy(busy) {
-  ['#tenantSave', '#tenantExportBtn', '#tenantLedgerBtn', '#tenantLedgerXlsxBtn', '#applyDateAll', '#tenantAllNormal', '#tDate', '#tMonthSel', '#tplBtn', '#tenantRuleBtn'].forEach((sel) => {
+  ['#tenantSave', '#tenantExportBtn', '#tenantLedgerBtn', '#tenantLedgerXlsxBtn', '#tMonthSel'].forEach((sel) => {
     const el = document.querySelector(sel);
     if (el) el.disabled = busy;
   });
@@ -2698,8 +2736,6 @@ function setTenantPageBusy(busy) {
 
 async function saveTenantRecords(showToast) {
   if (!T) return false;
-  const bulkDateEl = document.querySelector('#tDate');
-  if (bulkDateEl) T.date = bulkDateEl.value;
   const project = T.project;
   const month = T.month;
   const date = T.date;
@@ -2823,106 +2859,65 @@ function openTenantLedgerDialog(kind, project, month) {
   });
 }
 
-async function showTenantTemplate() {
-  if (!T) return;
-  const r = await api('/api/tenant/template?project=' + encodeURIComponent(T.project));
-  if (!r.ok) {
-    toast(r.error || '读取报告模板失败', true);
-    return;
-  }
-  const t = r.data || {};
-  const proj = T.proj || {};
-  showModal(`<h3>⚙️ 报告模板</h3>
-    <div class="alert info">模板按当前项目保存。导出时自动把本月检查数据填入模板，一步生成 Word 报告。说明里可用占位符：{项目名称}、{月份}、{检查单位}、{承租单位数}（基础信息总数）、{检查数}（已录户数）、{正常数}、{异常数}、{问题项数}、{照片数}。</div>
-    <div class="grid2">
-      <div><label class="field">报告标题</label><input id="tplTitle" value="${esc(t['报告标题'] || '')}" maxlength="100"></div>
-      <div><label class="field">检查单位</label><input id="tplUnit" value="${esc(t['检查单位'] || '')}" placeholder="${esc(proj['维保单位'] || '默认取项目维保单位')}" maxlength="100"></div>
-      <div><label class="field">检查人员</label><input id="tplStaff" value="${esc(t['检查人员'] || '')}" placeholder="${esc(proj['维保人员'] || '默认取项目维保人员')}" maxlength="100"></div>
-      <div><label class="field">结尾说明</label><textarea id="tplClosing" style="min-height:70px" maxlength="500">${esc(t['结尾说明'] || '')}</textarea></div>
-    </div>
-    <label class="field" style="margin-top:12px">默认整改建议</label>
-    <textarea id="tplAdvice" style="min-height:90px" maxlength="1000" placeholder="单户未单独填写整改建议时使用；单户自动生成的建议优先">${esc(t['默认整改建议'] || '')}</textarea>
-    <label class="field" style="margin-top:12px">报告说明</label>
-    <textarea id="tplIntro" style="min-height:110px" maxlength="2000" placeholder="留空则自动按本月检查数据生成统计说明">${esc(t['报告说明'] || '')}</textarea>
-    <label class="check-item" style="margin-top:10px"><input type="checkbox" id="tplPhotos" ${t['附现场照片'] !== false ? 'checked' : ''}><span>附带现场照片（正常/异常均显示）</span></label>
-    <div class="toolbar"><div class="spacer"></div>
-      <button class="btn" onclick="document.getElementById('modalMask').classList.add('hidden')">取消</button>
-      <button class="btn primary" id="tplSave">💾 保存模板</button>
-    </div>`);
-  document.querySelector('#tplSave').onclick = async () => {
-    const data = {
-      报告标题: document.querySelector('#tplTitle').value.trim(),
-      检查单位: document.querySelector('#tplUnit').value.trim(),
-      检查人员: document.querySelector('#tplStaff').value.trim(),
-      报告说明: document.querySelector('#tplIntro').value.trim(),
-      默认整改建议: document.querySelector('#tplAdvice').value.trim(),
-      结尾说明: document.querySelector('#tplClosing').value.trim(),
-      附现场照片: document.querySelector('#tplPhotos').checked,
-    };
-    const res = await api('/api/tenant/template/save', { project: T.project, ...data });
-    if (res.ok) { toast('报告模板已保存'); closeModal(); }
-    else toast(res.error || '保存失败', true);
-  };
-}
-
 // ==================== 基础信息页 ====================
-// ==================== 隐患台账 ====================
-// 与 Excel 表头一致的 7 列；来源、系统等放在隐藏字段里，不占导出列。
-const LEDGER_FIELDS = ['发现日期', '楼宇名称', '问题描述', '销号日期', '维修人员', '备注'];
-// 数据字段仍叫「维修人员」（旧数据/同步/报告兼容），界面统一显示为「整改人」。
-const LEDGER_FIELD_LABELS = { '维修人员': '整改人' };
-const ledgerFieldLabel = (field) => LEDGER_FIELD_LABELS[field] || field;
-const LEDGER_SOURCE_CLASS = {
-  '楼栋实测': 'src-fire',
-  '承租单位': 'src-tenant',
-  'Excel导入': 'src-excel',
-  '手工': 'src-manual',
-};
-let L = null;
+// 报告模板弹窗已随「报告模板」按钮移除（v1.3.x）：导出时后端直接使用
+// 已保存的模板数据，无需在界面上再提供编辑入口。
 
-function ledgerEmptyFilter() {
-  // op：文本条件（Excel 式）。空值/非空不需要输入文字。
-  // op2/text2/combine 是「自定义筛选」的第二个条件（WPS/Excel 的与/或）。
+// ==================== 通用表格（wt = workbench table） ====================
+// 全站列表页共用一套「搜索框 + 漏斗筛选 + 排序 + 统计条」实现。
+// 隐患台账、楼栋实测、承租单位、隐患规则库都从这里出界面，
+// 改一处，四个页面同时变。台账保留自己的批量勾选等附加能力。
+
+// 每个列表页持有一个 wtState：{ search, filters, sort, fields }
+// fields: [{ key, label, date?, textOnly?, ops? }]（key 用于筛选与排序）
+function wtEmptyFilter() {
+  // 与 Excel 一致的条件模型：第一条件 + 可选第二条件（与/或）+ 值列表 + 日期范围。
   return { op: 'contains', text: '', op2: '', text2: '', combine: 'and', values: null, from: '', to: '', status: '' };
 }
 
-// 文本列可比条件
-const LEDGER_TEXT_OPS = [
-  ['contains', '包含'],
-  ['notContains', '不包含'],
-  ['equals', '等于'],
-  ['notEquals', '不等于'],
-  ['startsWith', '开头是'],
-  ['endsWith', '结尾是'],
-  ['empty', '为空'],
-  ['notEmpty', '不为空'],
-];
-// 日期列额外支持比较（ISO 日期可直接按字典序比较）
-const LEDGER_DATE_OPS = [
-  ['contains', '包含'],
-  ['equals', '等于'],
-  ['notEquals', '不等于'],
-  ['gt', '大于'],
-  ['lt', '小于'],
-  ['gte', '大于等于'],
-  ['lte', '小于等于'],
-  ['empty', '为空'],
-  ['notEmpty', '不为空'],
-];
-
-function ledgerOpsFor(field) {
-  return (field === '发现日期' || field === '销号日期') ? LEDGER_DATE_OPS : LEDGER_TEXT_OPS;
+function wtFilterActive(f) {
+  if (!f) return false;
+  const op2active = f.op2 && (f.op2 === 'empty' || f.op2 === 'notEmpty' || String(f.text2 || '').trim());
+  return !!(f.text || f.op === 'empty' || f.op === 'notEmpty' || op2active
+    || (f.values && f.values.length) || f.from || f.to || f.status);
 }
-// 兼容旧引用
-const LEDGER_FILTER_OPS = LEDGER_TEXT_OPS;
 
-function ledgerOpLabel(op) {
-  const hit = LEDGER_FILTER_OPS.concat(LEDGER_DATE_OPS).find((x) => x[0] === op);
+function wtFilterChipLabel(f) {
+  const parts = [];
+  if (f.op === 'empty' || f.op === 'notEmpty') parts.push(wtOpLabel(f.op));
+  else if (f.text) parts.push(wtOpLabel(f.op) + '“' + f.text + '”');
+  if (f.op2 && (f.op2 === 'empty' || f.op2 === 'notEmpty' || String(f.text2 || '').trim())) {
+    const seg = (f.op2 === 'empty' || f.op2 === 'notEmpty')
+      ? wtOpLabel(f.op2) : wtOpLabel(f.op2) + '“' + f.text2 + '”';
+    parts.push((f.combine === 'or' ? '或 ' : '且 ') + seg);
+  }
+  if (f.values && f.values.length) {
+    parts.push(f.values.includes('__NONE__') ? '无匹配' : '已选 ' + f.values.length + ' 项');
+  }
+  if (f.from || f.to) parts.push((f.from || '…') + ' ~ ' + (f.to || '…'));
+  if (f.status) {
+    parts.push(f.status === 'open' ? '未销号' : f.status === 'closed' ? '已销号' : '超30天未销号');
+  }
+  return parts.join(' · ');
+}
+
+function wtFieldCfg(st, key) {
+  return (st.fields || []).find((x) => x.key === key) || {};
+}
+
+function wtOpsFor(st, key) {
+  const cfg = wtFieldCfg(st, key);
+  if (cfg.ops) return cfg.ops;
+  return cfg.date ? WT_DATE_OPS : WT_TEXT_OPS;
+}
+
+function wtOpLabel(op) {
+  const hit = WT_TEXT_OPS.concat(WT_DATE_OPS).find((x) => x[0] === op);
   return hit ? hit[1] : '包含';
 }
 
 /// 单个条件判断。文本匹配统一走 textSearchMatch，所以「dx」也能筛出「电信」。
-function ledgerMatchCondition(val, op, text) {
+function wtMatchCondition(val, op, text) {
   const v = String(val || '').trim();
   op = op || 'contains';
   if (op === 'empty') return !v;
@@ -2947,13 +2942,499 @@ function ledgerMatchCondition(val, op, text) {
   }
 }
 
-/// 单列文本条件判断：支持第一条件和自定义第二条件（与/或）。
-function ledgerMatchText(raw, f) {
-  const ok1 = ledgerMatchCondition(raw, f.op || 'contains', f.text);
+/// 单列条件判断：第一条件 + 自定义第二条件（与/或）。
+function wtMatchText(raw, f) {
+  const ok1 = wtMatchCondition(raw, f.op || 'contains', f.text);
   const has2 = f.op2 && (f.op2 === 'empty' || f.op2 === 'notEmpty' || String(f.text2 || '').trim());
   if (!has2) return ok1;
-  const ok2 = ledgerMatchCondition(raw, f.op2, f.text2);
+  const ok2 = wtMatchCondition(raw, f.op2, f.text2);
   return f.combine === 'or' ? (ok1 || ok2) : (ok1 && ok2);
+}
+
+/// 通用行过滤：search 全字段（含首字母）+ 每列条件 + 排序。
+/// rows 的每行须带 _wtText（参与全局搜索的拼接文本）。
+function wtFilterRows(rows, st) {
+  const q = String(st.search || '').trim().toLowerCase();
+  const fields = st.fields || [];
+  const out = rows.filter((row) => {
+    if (q && !textSearchMatch(String(row._wtText || ''), q)) return false;
+    for (const cfg of fields) {
+      const f = st.filters && st.filters[cfg.key];
+      if (!f) continue;
+      const val = String(row[cfg.key] || '').trim();
+      if (!wtMatchText(val, f)) return false;
+      if (f.values && f.values.length) {
+        const key = val || '__EMPTY__';
+        if (!f.values.includes(key)) return false;
+      }
+      if (cfg.date) {
+        if (f.from && (!val || val < f.from)) return false;
+        if (f.to && (!val || val > f.to)) return false;
+      }
+      if (cfg.statusFilter && f.status) {
+        const bad = cfg.statusFilter(row, f.status);
+        if (bad) return false;
+      }
+    }
+    return true;
+  });
+  return wtSortRows(out, st);
+}
+
+function wtSortRows(rows, st) {
+  const key = st.sort && st.sort.key;
+  if (!key) return rows;
+  const dir = st.sort.dir === 'asc' ? 1 : -1;
+  const dateKey = !!(wtFieldCfg(st, key) || {}).date;
+  return rows.slice().sort((a, b) => {
+    const av = String(a[key] || '').trim();
+    const bv = String(b[key] || '').trim();
+    if (!av && !bv) return 0;
+    if (!av) return 1;
+    if (!bv) return -1;
+    let c;
+    if (dateKey) c = av < bv ? -1 : av > bv ? 1 : 0;
+    else c = nameCmp(av, bv);
+    return c * dir;
+  });
+}
+
+function wtUniqueValues(rows, key) {
+  const map = new Map();
+  for (const row of rows) {
+    const v = String(row[key] || '').trim();
+    const k = v || '__EMPTY__';
+    map.set(k, (map.get(k) || 0) + 1);
+  }
+  const keys = [...map.keys()];
+  keys.sort((a, b) => {
+    if (a === '__EMPTY__') return 1;
+    if (b === '__EMPTY__') return -1;
+    return nameCmp(a, b);
+  });
+  return keys.map((k) => ({ key: k, count: map.get(k), label: k === '__EMPTY__' ? '（空白）' : k }));
+}
+
+/// 通用工具栏：搜索框 + 计数 + 清除筛选 + 提示。kind 用于事件命名空间。
+function wtToolbarHtml(st, shownCount, totalCount, placeholder, kind) {
+  const chips = [];
+  if (st.search) chips.push(`<button type="button" class="ledger-chip" data-wtclear="${kind}:__search">搜索：${esc(st.search)} ✕</button>`);
+  for (const cfg of (st.fields || [])) {
+    const f = st.filters && st.filters[cfg.key];
+    if (!wtFilterActive(f)) continue;
+    chips.push(`<button type="button" class="ledger-chip" data-wtclear="${kind}:${esc(cfg.key)}">${esc(cfg.label)}：${esc(wtFilterChipLabel(f))} ✕</button>`);
+  }
+  return `<div class="ledger-toolbar">
+    <div class="ledger-searchbox">
+      <span class="ledger-search-ico">🔍</span>
+      <input class="ledger-search" data-wtsearch="${kind}" placeholder="${esc(placeholder)}" value="${esc(st.search)}">
+      <button type="button" class="ledger-search-clear" data-wtsearchclear="${kind}" title="清空搜索" ${st.search ? '' : 'hidden'}>✕</button>
+    </div>
+    <span class="ledger-count" data-wtcount="${kind}">显示 ${shownCount} / ${totalCount} 条</span>
+    <button type="button" class="btn sm" data-wtclearall="${kind}">清除全部筛选</button>
+    <span class="spacer"></span>
+    <span class="ledger-hint">点列名旁的漏斗图标：可筛选，也可对该列升/降序排序</span>
+  </div>
+  ${chips.length ? `<div class="ledger-chips">${chips.join('')}<button type="button" class="btn sm" data-wtclearallchips="${kind}">清除全部</button></div>` : ''}`;
+}
+
+// 文本列可比条件
+const WT_TEXT_OPS = [
+  ['contains', '包含'],
+  ['notContains', '不包含'],
+  ['equals', '等于'],
+  ['notEquals', '不等于'],
+  ['startsWith', '开头是'],
+  ['endsWith', '结尾是'],
+  ['empty', '为空'],
+  ['notEmpty', '不为空'],
+];
+// 日期列额外支持比较（ISO 日期可直接按字典序比较）
+const WT_DATE_OPS = [
+  ['contains', '包含'],
+  ['equals', '等于'],
+  ['notEquals', '不等于'],
+  ['gt', '大于'],
+  ['lt', '小于'],
+  ['gte', '大于等于'],
+  ['lte', '小于等于'],
+  ['empty', '为空'],
+  ['notEmpty', '不为空'],
+];
+
+/// 通用筛选弹窗（漏斗）：结构/交互与隐患台账完全一致。
+/// st 当前列表状态；field 列 key；onDone(freshSt) 应用后回调（一般触发重绘）。
+function wtOpenFilterPop(st, field, btn, onDone) {
+  const close = () => {
+    const old = document.getElementById('wtFilterPop');
+    if (old) old.remove();
+    document.querySelectorAll('.ledger-filter-btn').forEach((b) => b.setAttribute('aria-expanded', 'false'));
+  };
+  close();
+  const cfg = wtFieldCfg(st, field);
+  const label = cfg.label || field;
+  const cur = (st.filters && st.filters[field]) || wtEmptyFilter();
+  const draft = {
+    op: cur.op || 'contains',
+    text: cur.text || '',
+    op2: cur.op2 || '',
+    text2: cur.text2 || '',
+    combine: cur.combine || 'and',
+    values: cur.values ? [...cur.values] : null,
+    from: cur.from || '',
+    to: cur.to || '',
+    status: cur.status || '',
+  };
+  const dateField = !!cfg.date;
+  const textOnly = !!cfg.textOnly;
+  const opsList = wtOpsFor(st, field);
+  const noText = draft.op === 'empty' || draft.op === 'notEmpty';
+  const noText2 = !draft.op2 || draft.op2 === 'empty' || draft.op2 === 'notEmpty';
+  const opsHtml = (c) => opsList
+    .map(([v, l]) => `<option value="${v}" ${c === v ? 'selected' : ''}>${l}</option>`)
+    .join('');
+  const sortBtn = (dir, lbl) => {
+    const on = st.sort.key === field && st.sort.dir === dir;
+    return `<button type="button" class="btn sm ${on ? 'primary' : ''}" data-lfsort="${dir}">${lbl}</button>`;
+  };
+  const sortDefault = st.sort.isDefault ? !!st.sort.isDefault() : (st.sort.key === (st.defaultSortKey || field) && st.sort.dir === (st.defaultSortDir || 'desc'));
+  let h = `<div class="lf-head"><b>筛选 · ${esc(label)}</b><button type="button" class="lf-x" id="lfClose" title="关闭">✕</button></div>`;
+  h += `<div class="lf-section"><div class="lf-label">排序</div>
+    <div class="lf-sort">${sortBtn('asc', '↑ 升序')}${sortBtn('desc', '↓ 降序')}<button type="button" class="btn sm ${sortDefault ? 'primary' : ''}" data-lfsort="default">↺ 恢复默认</button></div>
+    ${st.defaultSortHint ? `<div class="lf-sort-hint">${esc(st.defaultSortHint)}</div>` : ''}</div>`;
+  h += `<div class="lf-section"><div class="lf-label">条件</div>
+    <div class="lf-oprow"><select class="inp" id="lfOp">${opsHtml(draft.op)}</select></div>
+    <input class="inp lf-text" id="lfText" placeholder="输入关键词…（支持首字母）" value="${esc(draft.text)}" ${noText ? 'disabled' : ''}></div>`;
+  h += `<div class="lf-section"><div class="lf-label">自定义筛选（第二个条件，可选）</div>
+    <div class="lf-oprow lf-combine-row"><select class="inp" id="lfCombine">
+      <option value="and" ${draft.combine === 'or' ? '' : 'selected'}>同时满足（与）</option>
+      <option value="or" ${draft.combine === 'or' ? 'selected' : ''}>满足任一（或）</option>
+    </select></div>
+    <div class="lf-oprow" style="margin-top:8px"><select class="inp" id="lfOp2">
+      <option value="" ${!draft.op2 ? 'selected' : ''}>（不使用第二条件）</option>
+      ${opsHtml(draft.op2)}
+    </select></div>
+    <input class="inp lf-text" id="lfText2" placeholder="第二个关键词…（支持首字母）" value="${esc(draft.text2)}" ${noText2 ? 'disabled' : ''}></div>`;
+  if (dateField) {
+    h += `<div class="lf-section"><div class="lf-label">日期范围</div>
+      <div class="lf-presets">
+        <button type="button" class="btn sm" data-lfpreset="today">今天</button>
+        <button type="button" class="btn sm" data-lfpreset="month">本月</button>
+        <button type="button" class="btn sm" data-lfpreset="lastmonth">上月</button>
+        <button type="button" class="btn sm" data-lfpreset="year">今年</button>
+        <button type="button" class="btn sm" data-lfpreset="clear">清除</button>
+      </div>
+      <div class="lf-dates"><label>从 <input type="date" class="inp" id="lfFrom" value="${esc(draft.from)}"></label><label>至 <input type="date" class="inp" id="lfTo" value="${esc(draft.to)}"></label></div></div>`;
+  }
+  if (cfg.statusFilter) {
+    const opts = cfg.statusOptions || [['open', '未销号'], ['closed', '已销号'], ['long', '超30天未销号']];
+    h += `<div class="lf-section"><div class="lf-label">${esc(cfg.statusLabel || '状态')}</div><div class="lf-status">
+      <label><input type="radio" name="lfStatus" value="" ${!draft.status ? 'checked' : ''}> 全部</label>
+      ${opts.map(([v, l]) => `<label><input type="radio" name="lfStatus" value="${v}" ${draft.status === v ? 'checked' : ''}> ${esc(l)}</label>`).join('')}
+    </div></div>`;
+  }
+  if (!textOnly) {
+    const vals = wtUniqueValues(st.allRows || st.rows || [], field);
+    const selected = draft.values ? new Set(draft.values) : null;
+    h += `<div class="lf-section"><div class="lf-label">值列表 <span class="lf-label-hint">支持首字母搜索</span></div>
+      <input class="inp lf-vsearch" id="lfValueSearch" placeholder="输入文字或首字母筛选下面的列表…">
+      <div class="lf-tools">
+        <button type="button" class="btn sm" id="lfAll">全选</button>
+        <button type="button" class="btn sm" id="lfNone">清空</button>
+        <button type="button" class="btn sm" id="lfInv">反选</button>
+      </div><div class="lf-list">`;
+    if (!vals.length) h += `<div class="muted" style="padding:8px">没有可选值</div>`;
+    for (const v of vals) {
+      const checked = selected ? selected.has(v.key) : true;
+      const blank = v.key === '__EMPTY__';
+      h += `<div class="lf-item" data-label="${esc(String(v.label).toLowerCase())}">
+        <label class="lf-item-main"><input type="checkbox" class="lf-check" value="${esc(v.key)}" ${checked ? 'checked' : ''}><span class="lf-item-label">${esc(v.label)}</span><em>${v.count}</em></label>
+        <span class="lf-item-acts">
+          <button type="button" class="lf-act" data-lfonly="${esc(v.key)}">仅筛选此项</button>
+          ${blank ? '<button type="button" class="lf-act" data-lfnonempty="1">筛选非空白</button>' : ''}
+        </span>
+      </div>`;
+    }
+    h += `</div></div>`;
+  }
+  h += `<div class="lf-foot"><button type="button" class="btn sm" id="lfReset">清除此列</button><span class="spacer"></span><button type="button" class="btn primary sm" id="lfApply">应用</button></div>`;
+  const holder = document.createElement('div');
+  holder.innerHTML = `<div class="ledger-filter-pop" id="wtFilterPop">${h}</div>`;
+  const pop = holder.firstElementChild;
+  document.body.appendChild(pop);
+  btn.setAttribute('aria-expanded', 'true');
+  // 面板贴着触发按钮下方弹出，绝不盖住按钮本身：下方放不下就放上方。
+  const rect = btn.getBoundingClientRect();
+  const gap = 6;
+  const popW = pop.offsetWidth;
+  let left = rect.left;
+  if (left + popW > window.innerWidth - 8) left = window.innerWidth - popW - 8;
+  if (left < 8) left = 8;
+  let top;
+  const below = window.innerHeight - rect.bottom - gap - 8;
+  const above = rect.top - gap - 8;
+  const popH = pop.offsetHeight;
+  if (popH <= below) {
+    top = rect.bottom + gap;
+  } else if (popH <= above && above >= below) {
+    top = rect.top - gap - popH;
+  } else {
+    if (below >= above) {
+      top = rect.bottom + gap;
+      pop.style.maxHeight = Math.max(180, below) + 'px';
+    } else {
+      top = 8;
+      pop.style.maxHeight = Math.max(180, above) + 'px';
+    }
+  }
+  pop.style.left = left + 'px';
+  pop.style.top = top + 'px';
+
+  const text = pop.querySelector('#lfText');
+  const op = pop.querySelector('#lfOp');
+  op.onchange = () => {
+    draft.op = op.value;
+    const none = draft.op === 'empty' || draft.op === 'notEmpty';
+    text.disabled = none;
+    if (none) text.value = '';
+  };
+  text.oninput = () => { draft.text = text.value; };
+  const combineEl = pop.querySelector('#lfCombine');
+  if (combineEl) combineEl.onchange = () => { draft.combine = combineEl.value; };
+  const op2El = pop.querySelector('#lfOp2');
+  const text2El = pop.querySelector('#lfText2');
+  if (op2El) {
+    op2El.onchange = () => {
+      draft.op2 = op2El.value;
+      const none2 = !draft.op2 || draft.op2 === 'empty' || draft.op2 === 'notEmpty';
+      if (text2El) text2El.disabled = none2;
+      if (!draft.op2 && text2El) text2El.value = '';
+    };
+  }
+  if (text2El) text2El.oninput = () => { draft.text2 = text2El.value; };
+  const from = pop.querySelector('#lfFrom');
+  if (from) from.onchange = () => { draft.from = from.value; };
+  const to = pop.querySelector('#lfTo');
+  if (to) to.onchange = () => { draft.to = to.value; };
+  pop.querySelectorAll('[data-lfpreset]').forEach((el) => {
+    el.onclick = () => {
+      const p = el.dataset.lfpreset;
+      const now = new Date();
+      const fmt = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+      let f = '';
+      let t = '';
+      if (p === 'today') { f = t = fmt(now); }
+      else if (p === 'month') {
+        f = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-01`;
+        t = fmt(new Date(now.getFullYear(), now.getMonth() + 1, 0));
+      } else if (p === 'lastmonth') {
+        const s = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+        const e = new Date(now.getFullYear(), now.getMonth(), 0);
+        f = fmt(s); t = fmt(e);
+      } else if (p === 'year') {
+        f = `${now.getFullYear()}-01-01`;
+        t = `${now.getFullYear()}-12-31`;
+      }
+      draft.from = f; draft.to = t;
+      if (from) from.value = f;
+      if (to) to.value = t;
+    };
+  });
+  pop.querySelectorAll('[data-lfsort]').forEach((el) => {
+    el.onclick = () => {
+      st.sort = el.dataset.lfsort === 'default'
+        ? { key: st.defaultSortKey || field, dir: st.defaultSortDir || 'desc' }
+        : { key: field, dir: el.dataset.lfsort };
+      close();
+      onDone();
+    };
+  });
+  pop.querySelectorAll('input[name="lfStatus"]').forEach((el) => {
+    el.onchange = () => { if (el.checked) draft.status = el.value; };
+  });
+  const boxes = () => [...pop.querySelectorAll('.lf-check')];
+  const syncBoxes = () => {
+    const bs = boxes();
+    if (!bs.length) return;
+    const checked = bs.filter((b) => b.checked).map((b) => b.value);
+    draft.values = checked.length === bs.length ? null : (checked.length ? checked : ['__NONE__']);
+  };
+  boxes().forEach((b) => { b.onchange = syncBoxes; });
+  const allBtn = pop.querySelector('#lfAll');
+  if (allBtn) allBtn.onclick = () => { boxes().forEach((b) => { b.checked = true; }); draft.values = null; };
+  const noneBtn = pop.querySelector('#lfNone');
+  if (noneBtn) noneBtn.onclick = () => { boxes().forEach((b) => { b.checked = false; }); draft.values = ['__NONE__']; };
+  const invBtn = pop.querySelector('#lfInv');
+  if (invBtn) invBtn.onclick = () => { boxes().forEach((b) => { b.checked = !b.checked; }); syncBoxes(); };
+  const applyOnly = (values, opv) => {
+    const f = wtEmptyFilter();
+    f.op = opv || 'contains';
+    if (values && values.length) f.values = values;
+    st.filters[field] = f;
+    close();
+    onDone();
+  };
+  pop.querySelectorAll('[data-lfonly]').forEach((el) => {
+    el.onclick = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      applyOnly([el.dataset.lfonly], 'contains');
+    };
+  });
+  pop.querySelectorAll('[data-lfnonempty]').forEach((el) => {
+    el.onclick = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      applyOnly(null, 'notEmpty');
+    };
+  });
+  const vsearch = pop.querySelector('#lfValueSearch');
+  if (vsearch) {
+    vsearch.oninput = () => {
+      const q = vsearch.value.trim().toLowerCase();
+      pop.querySelectorAll('.lf-item').forEach((el) => {
+        el.hidden = !!q && !textSearchMatch(el.dataset.label || '', q);
+      });
+    };
+  }
+  pop.querySelector('#lfClose').onclick = close;
+  pop.querySelector('#lfReset').onclick = () => {
+    delete st.filters[field];
+    close();
+    onDone();
+  };
+  pop.querySelector('#lfApply').onclick = () => {
+    syncBoxes();
+    if (wtFilterActive(draft)) st.filters[field] = draft;
+    else delete st.filters[field];
+    close();
+    onDone();
+  };
+  setTimeout(() => {
+    const outside = (e) => {
+      if (!pop.contains(e.target) && e.target !== btn) {
+        document.removeEventListener('click', outside, true);
+        close();
+      }
+    };
+    document.addEventListener('click', outside, true);
+  }, 0);
+}
+
+/// 通用表格头部：带漏斗按钮的 <th>。cols: [{ key?, label, cls?, title? }]，key 为空表示不可筛选列。
+function wtHeadCells(st, cols) {
+  const filterBtn = (key, lbl) => {
+    const f = st.filters && st.filters[key];
+    const active = wtFilterActive(f);
+    return `<button type="button" class="ledger-filter-btn ${active ? 'active' : ''}" data-wtfilter="${esc(key)}" title="筛选${esc(lbl)}" aria-label="筛选${esc(lbl)}" aria-expanded="false"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.2 3.2h11.6L9.3 8.6v4.1l-2.6 1.2V8.6L2.2 3.2z"/></svg></button>`;
+  };
+  return cols.map((c) => {
+    if (!c.key) return `<th class="${c.cls || ''}"${c.title ? ` title="${esc(c.title)}"` : ''}>${esc(c.label)}</th>`;
+    return `<th class="${c.cls || ''}"${c.title ? ` title="${esc(c.title)}"` : ''}>${esc(c.label)} ${filterBtn(c.key, c.label)}</th>`;
+  }).join('');
+}
+
+/// 绑定通用交互：搜索输入、漏斗按钮、清除 chip。refresh() 在状态变化后重绘列表。
+function wtBind(root, st, kind, refresh) {
+  if (!root) return;
+  const search = root.querySelector(`[data-wtsearch="${kind}"]`);
+  if (search) {
+    search.addEventListener('input', () => {
+      st.search = search.value;
+      // 同步显示清空按钮
+      const clearBtn = root.querySelector(`[data-wtsearchclear="${kind}"]`);
+      if (clearBtn) clearBtn.hidden = !st.search;
+      refresh();
+      // 重绘会重建工具栏；把焦点和光标还回来，保证连续输入不打断。
+      const again = root.querySelector(`[data-wtsearch="${kind}"]`);
+      if (again && again !== search) {
+        again.focus();
+        const L2 = String(st.search || '').length;
+        try { again.setSelectionRange(L2, L2); } catch (e) { /* type=date 等无 selection */ }
+      }
+    });
+  }
+  const searchClear = root.querySelector(`[data-wtsearchclear="${kind}"]`);
+  if (searchClear) searchClear.onclick = () => { st.search = ''; refresh(); };
+  root.querySelectorAll('[data-wtfilter]').forEach((btn) => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      wtOpenFilterPop(st, btn.dataset.wtfilter, btn, refresh);
+    };
+  });
+  root.querySelectorAll('[data-wtclear]').forEach((chip) => {
+    chip.onclick = () => {
+      const [_, key] = String(chip.dataset.wtclear).split(':');
+      if (key === '__search') st.search = '';
+      else delete st.filters[key];
+      refresh();
+    };
+  });
+  const clearAll = root.querySelector(`[data-wtclearall="${kind}"]`);
+  if (clearAll) clearAll.onclick = () => { st.search = ''; st.filters = {}; refresh(); };
+  const clearChips = root.querySelector(`[data-wtclearallchips="${kind}"]`);
+  if (clearChips) clearChips.onclick = () => { st.search = ''; st.filters = {}; refresh(); };
+  // 更新计数文本（重绘后调用）
+  const count = root.querySelector(`[data-wtcount="${kind}"]`);
+  if (count && st._lastCount) count.textContent = st._lastCount;
+}
+
+// ==================== 基础信息页 ====================
+// ==================== 隐患台账 ====================
+// 与 Excel 表头一致的 7 列；来源、系统等放在隐藏字段里，不占导出列。
+const LEDGER_FIELDS = ['发现日期', '楼宇名称', '问题描述', '销号日期', '维修人员', '备注'];
+// 数据字段仍叫「维修人员」（旧数据/同步/报告兼容），界面统一显示为「整改人」。
+const LEDGER_FIELD_LABELS = { '维修人员': '整改人' };
+const ledgerFieldLabel = (field) => LEDGER_FIELD_LABELS[field] || field;
+const LEDGER_SOURCE_CLASS = {
+  '楼栋实测': 'src-fire',
+  '承租单位': 'src-tenant',
+  'Excel导入': 'src-excel',
+  '手工': 'src-manual',
+};
+let L = null;
+
+// 台账状态 → 通用表格组件的桥接：字段配置、全部行、状态对象。
+// 筛选/排序/搜索逻辑全部走 wt* 通用实现，台账只保留批量勾选等附加能力。
+const ledgerEmptyFilter = wtEmptyFilter;
+function ledgerWtState() {
+  return {
+    search: L.search,
+    filters: L.filters,
+    sort: L.sort,
+    fields: LEDGER_FIELDS.map((key) => ({
+      key,
+      label: ledgerFieldLabel(key),
+      date: key === '发现日期' || key === '销号日期',
+      textOnly: key === '问题描述' || key === '备注',
+    })),
+    allRows: L.rows,
+    rows: L.rows,
+    defaultSortKey: '发现日期',
+    defaultSortDir: 'desc',
+    defaultSortHint: '默认按发现日期从新到旧',
+  };
+}
+
+// 兼容旧引用
+const LEDGER_FILTER_OPS = WT_TEXT_OPS;
+const LEDGER_TEXT_OPS = WT_TEXT_OPS;
+const LEDGER_DATE_OPS = WT_DATE_OPS;
+
+function ledgerOpsFor(field) {
+  return wtOpsFor(ledgerWtState(), field);
+}
+
+function ledgerOpLabel(op) {
+  return wtOpLabel(op);
+}
+
+function ledgerMatchCondition(val, op, text) {
+  return wtMatchCondition(val, op, text);
+}
+
+function ledgerMatchText(raw, f) {
+  return wtMatchText(raw, f);
 }
 
 function ledgerState(project, data) {
@@ -2992,94 +3473,25 @@ function ledgerIsLong(row) {
 }
 
 function ledgerFilterActive(f) {
-  if (!f) return false;
-  const op2active = f.op2 && (f.op2 === 'empty' || f.op2 === 'notEmpty' || String(f.text2 || '').trim());
-  return !!(f.text || f.op === 'empty' || f.op === 'notEmpty' || op2active
-    || (f.values && f.values.length) || f.from || f.to || f.status);
+  return wtFilterActive(f);
 }
 
 function ledgerFilterChipLabel(f) {
-  const parts = [];
-  if (f.op === 'empty' || f.op === 'notEmpty') parts.push(ledgerOpLabel(f.op));
-  else if (f.text) parts.push(ledgerOpLabel(f.op) + '“' + f.text + '”');
-  if (f.op2 && (f.op2 === 'empty' || f.op2 === 'notEmpty' || String(f.text2 || '').trim())) {
-    const seg = (f.op2 === 'empty' || f.op2 === 'notEmpty')
-      ? ledgerOpLabel(f.op2) : ledgerOpLabel(f.op2) + '“' + f.text2 + '”';
-    parts.push((f.combine === 'or' ? '或 ' : '且 ') + seg);
-  }
-  if (f.values && f.values.length) {
-    parts.push(f.values.includes('__NONE__') ? '无匹配' : '已选 ' + f.values.length + ' 项');
-  }
-  if (f.from || f.to) parts.push((f.from || '…') + ' ~ ' + (f.to || '…'));
-  if (f.status) {
-    parts.push(f.status === 'open' ? '未销号' : f.status === 'closed' ? '已销号' : '超30天未销号');
-  }
-  return parts.join(' · ');
+  return wtFilterChipLabel(f);
 }
 
 function ledgerFilteredRows() {
   if (!L) return [];
-  const q = String(L.search || '').trim().toLowerCase();
-  const rows = L.rows.filter((row) => {
-    if (q) {
-      const hay = LEDGER_FIELDS.map((f) => String(row[f] || '')).join(' ');
-      if (!textSearchMatch(hay, q)) return false;
-    }
-    for (const field of LEDGER_FIELDS) {
-      const f = L.filters[field];
-      if (!f) continue;
-      const val = String(row[field] || '').trim();
-      if (!ledgerMatchText(val, f)) return false;
-      if (f.values && f.values.length) {
-        const key = val || '__EMPTY__';
-        if (!f.values.includes(key)) return false;
-      }
-      if (field === '发现日期' || field === '销号日期') {
-        if (f.from && (!val || val < f.from)) return false;
-        if (f.to && (!val || val > f.to)) return false;
-      }
-      if (field === '销号日期' && f.status) {
-        if (f.status === 'open' && val) return false;
-        if (f.status === 'closed' && !val) return false;
-        if (f.status === 'long' && !ledgerIsLong(row)) return false;
-      }
-    }
-    return true;
-  });
-  return ledgerSortRows(rows);
+  // 台账行参与全局搜索的字段 = 全部列字段。
+  return wtFilterRows(L.rows.map((r) => ({ ...r, _wtText: LEDGER_FIELDS.map((f) => String(r[f] || '')).join(' ') })), ledgerWtState());
 }
 
 function ledgerSortRows(rows) {
-  const key = L.sort.key;
-  const dir = L.sort.dir === 'asc' ? 1 : -1;
-  const dateKey = key === '发现日期' || key === '销号日期';
-  return rows.slice().sort((a, b) => {
-    const av = String(a[key] || '').trim();
-    const bv = String(b[key] || '').trim();
-    if (!av && !bv) return 0;
-    if (!av) return 1;
-    if (!bv) return -1;
-    let c;
-    if (dateKey) c = av < bv ? -1 : av > bv ? 1 : 0;
-    else c = nameCmp(av, bv);
-    return c * dir;
-  });
+  return wtSortRows(rows, ledgerWtState());
 }
 
 function ledgerUniqueValues(field) {
-  const map = new Map();
-  for (const row of L.rows) {
-    const v = String(row[field] || '').trim();
-    const k = v || '__EMPTY__';
-    map.set(k, (map.get(k) || 0) + 1);
-  }
-  const keys = [...map.keys()];
-  keys.sort((a, b) => {
-    if (a === '__EMPTY__') return 1;
-    if (b === '__EMPTY__') return -1;
-    return nameCmp(a, b);
-  });
-  return keys.map((k) => ({ key: k, count: map.get(k), label: k === '__EMPTY__' ? '（空白）' : k }));
+  return wtUniqueValues(L.rows, field);
 }
 
 function ledgerSourceBadge(row) {
@@ -3120,14 +3532,23 @@ function ledgerMetricsHtml() {
     if (String(row['发现日期'] || '').startsWith(month)) thisMonth++;
   }
   const item = (k, v, cls) => `<div class="ledger-stat ${cls || ''}"><span class="k">${k}</span><b>${v}</b></div>`;
-  return `<div class="ledger-stats">
-    ${item('台账总数', L.rows.length)}
-    ${item('未销号', open, 'is-warn')}
-    ${item('已销号', closed, 'is-ok')}
-    ${item('超30天未销号', long, 'is-warn')}
-    ${item('本月新增', thisMonth)}
-    ${item('来源已删除', L.stats['源记录已删除'] || 0)}
-  </div>`;
+  return statsBarHtml([
+    { k: '台账总数', v: L.rows.length },
+    { k: '未销号', v: open, cls: 'is-warn' },
+    { k: '已销号', v: closed, cls: 'is-ok' },
+    { k: '超30天未销号', v: long, cls: 'is-warn' },
+    { k: '本月新增', v: thisMonth },
+    { k: '来源已删除', v: L.stats['源记录已删除'] || 0 },
+  ]);
+}
+
+/// 全站统一的统计条：一整行、单元格之间用竖线分隔（隐患台账同款）。
+/// 各页面的统计卡都必须走这里，改样式只改 .ledger-stats 一处。
+function statsBarHtml(items) {
+  const item = (it) => `<div class="ledger-stat ${it.cls || ''}"><span class="k">${it.k}</span><b>${it.v}</b></div>`;
+  // 列数随条目数走，任何条数都压成一行不换行。
+  const cols = Math.max(items.length, 2);
+  return `<div class="ledger-stats" style="grid-template-columns:repeat(${cols},minmax(0,1fr))">${items.map(item).join('')}</div>`;
 }
 
 function ledgerStaffLibrary() {
@@ -3502,266 +3923,6 @@ async function reloadLedger(keepView) {
 function closeLedgerFilterPop() {
   document.querySelectorAll('.ledger-filter-pop').forEach((el) => el.remove());
   document.querySelectorAll('.ledger-filter-btn').forEach((b) => b.setAttribute('aria-expanded', 'false'));
-}
-
-function ledgerFilterPopHtml(field, draft) {
-  const dateField = field === '发现日期' || field === '销号日期';
-  const textOnly = field === '问题描述' || field === '备注';
-  const opsList = ledgerOpsFor(field);
-  const noText = draft.op === 'empty' || draft.op === 'notEmpty';
-  const noText2 = !draft.op2 || draft.op2 === 'empty' || draft.op2 === 'notEmpty';
-  const opsHtml = (cur) => opsList
-    .map(([v, l]) => `<option value="${v}" ${cur === v ? 'selected' : ''}>${l}</option>`)
-    .join('');
-  const sortBtn = (dir, label) => {
-    const on = L.sort.key === field && L.sort.dir === dir;
-    return `<button type="button" class="btn sm ${on ? 'primary' : ''}" data-lfsort="${dir}">${label}</button>`;
-  };
-  const sortDefault = L.sort.key === '发现日期' && L.sort.dir === 'desc';
-  let h = `<div class="lf-head"><b>筛选 · ${esc(ledgerFieldLabel(field))}</b><button type="button" class="lf-x" id="lfClose" title="关闭">✕</button></div>`;
-  h += `<div class="lf-section"><div class="lf-label">排序</div>
-    <div class="lf-sort">${sortBtn('asc', '↑ 升序')}${sortBtn('desc', '↓ 降序')}<button type="button" class="btn sm ${sortDefault ? 'primary' : ''}" data-lfsort="default">↺ 恢复默认</button></div>
-    <div class="lf-sort-hint">默认按发现日期从新到旧</div></div>`;
-  h += `<div class="lf-section"><div class="lf-label">条件</div>
-    <div class="lf-oprow"><select class="inp" id="lfOp">${opsHtml(draft.op)}</select></div>
-    <input class="inp lf-text" id="lfText" placeholder="输入关键词…（支持首字母）" value="${esc(draft.text)}" ${noText ? 'disabled' : ''}></div>`;
-  // WPS/Excel 的「自定义筛选」：第二个条件 + 与/或。
-  h += `<div class="lf-section"><div class="lf-label">自定义筛选（第二个条件，可选）</div>
-    <div class="lf-oprow lf-combine-row"><select class="inp" id="lfCombine">
-      <option value="and" ${draft.combine === 'or' ? '' : 'selected'}>同时满足（与）</option>
-      <option value="or" ${draft.combine === 'or' ? 'selected' : ''}>满足任一（或）</option>
-    </select></div>
-    <div class="lf-oprow" style="margin-top:8px"><select class="inp" id="lfOp2">
-      <option value="" ${!draft.op2 ? 'selected' : ''}>（不使用第二条件）</option>
-      ${opsHtml(draft.op2)}
-    </select></div>
-    <input class="inp lf-text" id="lfText2" placeholder="第二个关键词…（支持首字母）" value="${esc(draft.text2)}" ${noText2 ? 'disabled' : ''}></div>`;
-  if (dateField) {
-    h += `<div class="lf-section"><div class="lf-label">日期范围</div>
-      <div class="lf-presets">
-        <button type="button" class="btn sm" data-lfpreset="today">今天</button>
-        <button type="button" class="btn sm" data-lfpreset="month">本月</button>
-        <button type="button" class="btn sm" data-lfpreset="lastmonth">上月</button>
-        <button type="button" class="btn sm" data-lfpreset="year">今年</button>
-        <button type="button" class="btn sm" data-lfpreset="clear">清除</button>
-      </div>
-      <div class="lf-dates"><label>从 <input type="date" class="inp" id="lfFrom" value="${esc(draft.from)}"></label><label>至 <input type="date" class="inp" id="lfTo" value="${esc(draft.to)}"></label></div></div>`;
-  }
-  if (field === '销号日期') {
-    h += `<div class="lf-section"><div class="lf-label">销号状态</div><div class="lf-status">
-      <label><input type="radio" name="lfStatus" value="" ${!draft.status ? 'checked' : ''}> 全部</label>
-      <label><input type="radio" name="lfStatus" value="open" ${draft.status === 'open' ? 'checked' : ''}> 未销号</label>
-      <label><input type="radio" name="lfStatus" value="closed" ${draft.status === 'closed' ? 'checked' : ''}> 已销号</label>
-      <label><input type="radio" name="lfStatus" value="long" ${draft.status === 'long' ? 'checked' : ''}> 超30天未销号</label>
-    </div></div>`;
-  }
-  if (!textOnly) {
-    const vals = ledgerUniqueValues(field);
-    const selected = draft.values ? new Set(draft.values) : null;
-    h += `<div class="lf-section"><div class="lf-label">值列表 <span class="lf-label-hint">支持首字母搜索</span></div>
-      <input class="inp lf-vsearch" id="lfValueSearch" placeholder="输入文字或首字母筛选下面的列表…">
-      <div class="lf-tools">
-        <button type="button" class="btn sm" id="lfAll">全选</button>
-        <button type="button" class="btn sm" id="lfNone">清空</button>
-        <button type="button" class="btn sm" id="lfInv">反选</button>
-      </div><div class="lf-list">`;
-    if (!vals.length) h += `<div class="muted" style="padding:8px">没有可选值</div>`;
-    for (const v of vals) {
-      const checked = selected ? selected.has(v.key) : true;
-      const blank = v.key === '__EMPTY__';
-      h += `<div class="lf-item" data-label="${esc(String(v.label).toLowerCase())}">
-        <label class="lf-item-main"><input type="checkbox" class="lf-check" value="${esc(v.key)}" ${checked ? 'checked' : ''}><span class="lf-item-label">${esc(v.label)}</span><em>${v.count}</em></label>
-        <span class="lf-item-acts">
-          <button type="button" class="lf-act" data-lfonly="${esc(v.key)}">仅筛选此项</button>
-          ${blank ? '<button type="button" class="lf-act" data-lfnonempty="1">筛选非空白</button>' : ''}
-        </span>
-      </div>`;
-    }
-    h += `</div></div>`;
-  }
-  h += `<div class="lf-foot"><button type="button" class="btn sm" id="lfReset">清除此列</button><span class="spacer"></span><button type="button" class="btn primary sm" id="lfApply">应用</button></div>`;
-  return `<div class="ledger-filter-pop" id="ledgerFilterPop">${h}</div>`;
-}
-
-function openLedgerFilter(field, btn) {
-  closeLedgerFilterPop();
-  const cur = L.filters[field] || ledgerEmptyFilter();
-  const draft = {
-    op: cur.op || 'contains',
-    text: cur.text || '',
-    op2: cur.op2 || '',
-    text2: cur.text2 || '',
-    combine: cur.combine || 'and',
-    values: cur.values ? [...cur.values] : null,
-    from: cur.from || '',
-    to: cur.to || '',
-    status: cur.status || '',
-  };
-  const holder = document.createElement('div');
-  holder.innerHTML = ledgerFilterPopHtml(field, draft);
-  const pop = holder.firstElementChild;
-  document.body.appendChild(pop);
-  btn.setAttribute('aria-expanded', 'true');
-  // 面板贴着触发按钮下方弹出，绝不盖住按钮本身：下方放不下就放上方。
-  // 无论哪种摆位，都把面板最大高压缩到"当前位置到视口底的剩余空间"，
-  // 保证底部「应用 / 清除此列」始终在视口内可点（内部滚动）。
-  const rect = btn.getBoundingClientRect();
-  const gap = 6;
-  const popW = pop.offsetWidth;
-  let left = rect.left;
-  if (left + popW > window.innerWidth - 8) left = window.innerWidth - popW - 8;
-  if (left < 8) left = 8;
-  let top;
-  const below = window.innerHeight - rect.bottom - gap - 8;   // 按钮下方可用高
-  const above = rect.top - gap - 8;                            // 按钮上方可用高
-  const popH = pop.offsetHeight;
-  if (popH <= below) {
-    top = rect.bottom + gap;            // 下方放得下 → 在按钮下方
-  } else if (popH <= above && above >= below) {
-    top = rect.top - gap - popH;        // 上方放得下且更宽敞 → 放上方
-  } else {
-    // 两头都放不下整块：选剩余空间大的一侧，把面板压到该侧高度内
-    if (below >= above) {
-      top = rect.bottom + gap;
-      pop.style.maxHeight = Math.max(180, below) + 'px';
-    } else {
-      top = 8;
-      pop.style.maxHeight = Math.max(180, above) + 'px';
-    }
-  }
-  pop.style.left = left + 'px';
-  pop.style.top = top + 'px';
-
-  const text = pop.querySelector('#lfText');
-  const op = pop.querySelector('#lfOp');
-  op.onchange = () => {
-    draft.op = op.value;
-    const none = draft.op === 'empty' || draft.op === 'notEmpty';
-    text.disabled = none;
-    if (none) text.value = '';
-  };
-  text.oninput = () => { draft.text = text.value; };
-  const combineEl = pop.querySelector('#lfCombine');
-  if (combineEl) combineEl.onchange = () => { draft.combine = combineEl.value; };
-  const op2El = pop.querySelector('#lfOp2');
-  const text2El = pop.querySelector('#lfText2');
-  if (op2El) {
-    op2El.onchange = () => {
-      draft.op2 = op2El.value;
-      const none2 = !draft.op2 || draft.op2 === 'empty' || draft.op2 === 'notEmpty';
-      if (text2El) text2El.disabled = none2;
-      if (!draft.op2 && text2El) text2El.value = '';
-    };
-  }
-  if (text2El) text2El.oninput = () => { draft.text2 = text2El.value; };
-  const from = pop.querySelector('#lfFrom');
-  if (from) from.onchange = () => { draft.from = from.value; };
-  const to = pop.querySelector('#lfTo');
-  if (to) to.onchange = () => { draft.to = to.value; };
-  pop.querySelectorAll('[data-lfpreset]').forEach((el) => {
-    el.onclick = () => {
-      const p = el.dataset.lfpreset;
-      const now = new Date();
-      const fmt = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-      let f = '';
-      let t = '';
-      if (p === 'today') { f = t = fmt(now); }
-      else if (p === 'month') {
-        f = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-01`;
-        t = fmt(new Date(now.getFullYear(), now.getMonth() + 1, 0));
-      } else if (p === 'lastmonth') {
-        const s = new Date(now.getFullYear(), now.getMonth() - 1, 1);
-        const e = new Date(now.getFullYear(), now.getMonth(), 0);
-        f = fmt(s); t = fmt(e);
-      } else if (p === 'year') {
-        f = `${now.getFullYear()}-01-01`;
-        t = `${now.getFullYear()}-12-31`;
-      }
-      draft.from = f; draft.to = t;
-      if (from) from.value = f;
-      if (to) to.value = t;
-    };
-  });
-  pop.querySelectorAll('[data-lfsort]').forEach((el) => {
-    el.onclick = () => {
-      L.sort = el.dataset.lfsort === 'default'
-        ? { key: '发现日期', dir: 'desc' }
-        : { key: field, dir: el.dataset.lfsort };
-      closeLedgerFilterPop();
-      renderLedgerBody();
-    };
-  });
-  pop.querySelectorAll('input[name="lfStatus"]').forEach((el) => {
-    el.onchange = () => { if (el.checked) draft.status = el.value; };
-  });
-  const boxes = () => [...pop.querySelectorAll('.lf-check')];
-  const syncBoxes = () => {
-    const bs = boxes();
-    if (!bs.length) return;
-    const checked = bs.filter((b) => b.checked).map((b) => b.value);
-    draft.values = checked.length === bs.length ? null : (checked.length ? checked : ['__NONE__']);
-  };
-  boxes().forEach((b) => { b.onchange = syncBoxes; });
-  const allBtn = pop.querySelector('#lfAll');
-  if (allBtn) allBtn.onclick = () => { boxes().forEach((b) => { b.checked = true; }); draft.values = null; };
-  const noneBtn = pop.querySelector('#lfNone');
-  if (noneBtn) noneBtn.onclick = () => { boxes().forEach((b) => { b.checked = false; }); draft.values = ['__NONE__']; };
-  const invBtn = pop.querySelector('#lfInv');
-  if (invBtn) invBtn.onclick = () => { boxes().forEach((b) => { b.checked = !b.checked; }); syncBoxes(); };
-  // WPS 式「仅筛选此项」：鼠标移到值列表某一行才出现，点一下立即只筛这个值。
-  const applyOnly = (values, op) => {
-    const f = ledgerEmptyFilter();
-    f.op = op || 'contains';
-    if (values && values.length) f.values = values;
-    L.filters[field] = f;
-    closeLedgerFilterPop();
-    renderLedgerBody();
-  };
-  pop.querySelectorAll('[data-lfonly]').forEach((el) => {
-    el.onclick = (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      applyOnly([el.dataset.lfonly], 'contains');
-    };
-  });
-  pop.querySelectorAll('[data-lfnonempty]').forEach((el) => {
-    el.onclick = (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      applyOnly(null, 'notEmpty');
-    };
-  });
-  const vsearch = pop.querySelector('#lfValueSearch');
-  if (vsearch) {
-    vsearch.oninput = () => {
-      const q = vsearch.value.trim().toLowerCase();
-      pop.querySelectorAll('.lf-item').forEach((el) => {
-        el.hidden = !!q && !textSearchMatch(el.dataset.label || '', q);
-      });
-    };
-  }
-  pop.querySelector('#lfClose').onclick = closeLedgerFilterPop;
-  pop.querySelector('#lfReset').onclick = () => {
-    delete L.filters[field];
-    closeLedgerFilterPop();
-    renderLedgerBody();
-  };
-  pop.querySelector('#lfApply').onclick = () => {
-    syncBoxes();
-    if (ledgerFilterActive(draft)) L.filters[field] = draft;
-    else delete L.filters[field];
-    closeLedgerFilterPop();
-    renderLedgerBody();
-  };
-  setTimeout(() => {
-    const outside = (e) => {
-      if (!pop.contains(e.target) && e.target !== btn) {
-        document.removeEventListener('click', outside, true);
-        closeLedgerFilterPop();
-      }
-    };
-    document.addEventListener('click', outside, true);
-  }, 0);
 }
 
 function startLedgerInlineEdit(cell) {
@@ -4447,7 +4608,7 @@ function bindLedgerTableEvents(host) {
   host.querySelectorAll('[data-filter]').forEach((btn) => {
     btn.onclick = (e) => {
       e.stopPropagation();
-      openLedgerFilter(btn.dataset.filter, btn);
+      wtOpenFilterPop(ledgerWtState(), btn.dataset.filter, btn, renderLedgerBody);
     };
   });
   host.onclick = (e) => {
@@ -4518,17 +4679,60 @@ async function renderRules(main) {
   const generalCount = ruleCount - specificCount;
   const groupLabel = (g) => TENANT_GROUP_LABELS[g] || g;
 
-  const phraseRows = TENANT_PROBLEM_LIBRARY.map(([phrase, advice], i) => {
+  // 通用筛选：两个页签各一份状态，与隐患台账同一套（搜索 + 漏斗 + 排序）。
+  if (!S.rulesTable) S.rulesTable = { phrase: { search: '', filters: {}, sort: { key: '隐患短语', dir: 'asc' } }, rules: { search: '', filters: {}, sort: { key: '分组', dir: 'asc' } } };
+  const phraseSt = S.rulesTable.phrase;
+  const rulesSt = S.rulesTable.rules;
+  phraseSt.fields = [
+    { key: '序号', label: '序号' },
+    { key: '隐患短语', label: '隐患短语' },
+    { key: '默认整改建议', label: '默认整改建议', textOnly: true },
+    { key: '可命中规则分组', label: '可命中规则分组' },
+  ];
+  phraseSt.allRows = TENANT_PROBLEM_LIBRARY;
+  phraseSt.defaultSortKey = '隐患短语'; phraseSt.defaultSortDir = 'asc';
+  phraseSt.defaultSortHint = '默认按短语名称排序';
+  rulesSt.fields = [
+    { key: '优先级', label: '优先级' },
+    { key: '分组', label: '分组' },
+    { key: '匹配表达式', label: '匹配表达式' },
+    { key: '生成整改建议', label: '生成整改建议', textOnly: true },
+    { key: '短语库命中示例', label: '短语库命中示例' },
+  ];
+  rulesSt.allRows = TENANT_ADVICE_RULES;
+  rulesSt.defaultSortKey = '分组'; rulesSt.defaultSortDir = 'asc';
+  rulesSt.defaultSortHint = '默认按分组排序';
+
+  const phraseData = TENANT_PROBLEM_LIBRARY.map(([phrase, advice], i) => {
     const matched = tenantRuleMatches(cleanProblemText(phrase));
     const groups = matched.length
       ? matched.map((h) => `${groupLabel(h.group)}${h.priority >= 3 ? '' : '（通用）'}`).join('、')
       : '—';
-    const searchText = `${phrase} ${advice} ${groups}`.toLowerCase();
-    return `<tr data-rule-row data-text="${esc(searchText)}">
-      <td class="rule-idx">${i + 1}</td>
-      <td class="rule-phrase"><b>${esc(phrase)}</b><div class="muted">词库直配</div></td>
-      <td>${esc(advice)}</td>
-      <td class="rule-groups">${esc(groups)}</td>
+    return { 序号: i + 1, '隐患短语': phrase, '默认整改建议': advice, '可命中规则分组': groups };
+  });
+  const phraseFiltered = wtFilterRows(phraseData.map((r) => ({ ...r, _wtText: `${r['隐患短语']} ${r['默认整改建议']} ${r['可命中规则分组']}` })), phraseSt);
+
+  const ruleData = TENANT_ADVICE_RULES.map(([re, advice, group, priority], i) => {
+    const examples = TENANT_PROBLEM_PRESET.filter((p) => re.test(p)).slice(0, 2);
+    return {
+      序号: i + 1,
+      '优先级': priority >= 3 ? '具体' : '通用',
+      '分组': groupLabel(group),
+      '匹配表达式': re.source,
+      '生成整改建议': advice,
+      '短语库命中示例': examples.join('、') || '—',
+      _pri: priority, _re: re, _group: group,
+    };
+  });
+  const rulesFiltered = wtFilterRows(ruleData.map((r) => ({ ...r, _wtText: `${r['匹配表达式']} ${r['生成整改建议']} ${r['分组']} ${r['优先级']} ${r['短语库命中示例']}` })), rulesSt);
+
+  const phraseRows = phraseFiltered.map((r) => {
+    const i = TENANT_PROBLEM_LIBRARY.indexOf(TENANT_PROBLEM_LIBRARY.find(([p]) => p === r['隐患短语']));
+    return `<tr data-rule-row>
+      <td class="rule-idx">${r['序号']}</td>
+      <td class="rule-phrase"><b>${esc(r['隐患短语'])}</b><div class="muted">词库直配</div></td>
+      <td>${esc(r['默认整改建议'])}</td>
+      <td class="rule-groups">${esc(r['可命中规则分组'])}</td>
       <td class="rule-actions">
         <button type="button" class="btn sm" data-rule-edit="${i}">编辑</button>
         <button type="button" class="btn sm danger" data-rule-del="${i}">删除</button>
@@ -4536,18 +4740,16 @@ async function renderRules(main) {
     </tr>`;
   }).join('');
 
-  const ruleRows = TENANT_ADVICE_RULES.map(([re, advice, group, priority], i) => {
-    const examples = TENANT_PROBLEM_PRESET.filter((p) => re.test(p)).slice(0, 2);
-    const priLabel = priority >= 3 ? '具体' : '通用';
-    const priClass = priority >= 3 ? 'pill-warn' : 'pill-muted';
-    const searchText = `${re.source} ${advice} ${groupLabel(group)} ${group} ${priLabel} ${examples.join(' ')}`.toLowerCase();
-    return `<tr data-rule-row data-text="${esc(searchText)}">
-      <td class="rule-idx">${i + 1}</td>
+  const ruleRows = rulesFiltered.map((r) => {
+    const priLabel = r._pri >= 3 ? '具体' : '通用';
+    const priClass = r._pri >= 3 ? 'pill-warn' : 'pill-muted';
+    return `<tr data-rule-row>
+      <td class="rule-idx">${r['序号']}</td>
       <td><span class="pill ${priClass}">${priLabel}</span></td>
-      <td>${esc(groupLabel(group))}<div class="muted">${esc(group)}</div></td>
-      <td><code class="rule-pattern">${esc(re.source)}</code></td>
-      <td>${esc(advice)}</td>
-      <td class="rule-groups">${examples.length ? examples.map(esc).join('、') : '—'}</td>
+      <td>${esc(r['分组'])}<div class="muted">${esc(r._group)}</div></td>
+      <td><code class="rule-pattern">${esc(r['匹配表达式'])}</code></td>
+      <td>${esc(r['生成整改建议'])}</td>
+      <td class="rule-groups">${esc(r['短语库命中示例'])}</td>
     </tr>`;
   }).join('');
 
@@ -4557,18 +4759,17 @@ async function renderRules(main) {
         <div class="page-desc">高频短语和默认整改建议可在此编辑，工作台自动预填与 Word 导出会同步生效；匹配规则为内置算法，只读。</div>
       </div>
       <div class="page-actions">
-        <input class="inp" id="ruleSearch" placeholder="搜索短语、建议、规则或分组…" style="width:280px">
         <button type="button" class="btn" id="ruleReset">恢复内置词库</button>
         <button type="button" class="btn primary" id="ruleAdd">＋ 新增短语</button>
       </div>
     </div>
 
-    <div class="metrics metrics-4">
-      <div class="metric"><div class="k">高频隐患短语</div><div class="v">${phraseCount}</div></div>
-      <div class="metric info"><div class="k">匹配规则</div><div class="v">${ruleCount}</div></div>
-      <div class="metric warn"><div class="k">具体规则</div><div class="v">${specificCount}</div></div>
-      <div class="metric"><div class="k">通用规则</div><div class="v">${generalCount}</div></div>
-    </div>
+    ${statsBarHtml([
+      { k: '高频隐患短语', v: phraseCount },
+      { k: '匹配规则', v: ruleCount },
+      { k: '具体规则', v: specificCount, cls: 'is-warn' },
+      { k: '通用规则', v: generalCount },
+    ])}
 
     <div class="alert info" style="line-height:1.9">
       <b>匹配顺序：</b>① 整条问题先查“高频隐患短语库”，命中则直接使用词库默认建议；② 未命中时按“、，。；”逐句匹配规则；
@@ -4583,52 +4784,54 @@ async function renderRules(main) {
     </div>
 
     <div data-rule-panel="phrase">
-      <h2 class="section">高频隐患短语库 <span class="section-sub">${phraseCount} 条 · 短语默认建议</span></h2>
+      ${wtToolbarHtml(phraseSt, phraseFiltered.length, phraseCount, '搜索短语、建议、分组…（可用首字母）', 'rulephrase')}
       <div class="table-wrap">
         <table class="tbl rule-table rule-table-phrase">
           <colgroup><col style="width:46px"><col style="width:250px"><col><col style="width:190px"><col style="width:120px"></colgroup>
-          <tr><th>#</th><th>隐患短语</th><th>默认整改建议</th><th>可命中规则分组</th><th>操作</th></tr>
+          <thead><tr>
+            <th>#</th>
+            ${wtHeadCells(phraseSt, [
+              { key: '隐患短语', label: '隐患短语' },
+              { key: '默认整改建议', label: '默认整改建议' },
+              { key: '可命中规则分组', label: '可命中规则分组' },
+              { label: '操作' },
+            ])}
+          </tr></thead>
           ${phraseRows}
         </table>
       </div>
     </div>
 
     <div data-rule-panel="rules" hidden>
-      <h2 class="section">匹配规则 <span class="section-sub">${ruleCount} 条 · 具体 ${specificCount} / 通用 ${generalCount}</span></h2>
+      ${wtToolbarHtml(rulesSt, rulesFiltered.length, ruleCount, '搜索规则、建议、分组…（可用首字母）', 'rulerules')}
       <div class="table-wrap">
         <table class="tbl rule-table rule-table-rule">
           <colgroup><col style="width:44px"><col style="width:72px"><col style="width:160px"><col style="width:260px"><col><col style="width:210px"></colgroup>
-          <tr><th>#</th><th>优先级</th><th>分组</th><th>匹配表达式</th><th>生成整改建议</th><th>短语库命中示例</th></tr>
+          <thead><tr>
+            <th>#</th>
+            ${wtHeadCells(rulesSt, [
+              { key: '优先级', label: '优先级' },
+              { key: '分组', label: '分组' },
+              { key: '匹配表达式', label: '匹配表达式' },
+              { key: '生成整改建议', label: '生成整改建议' },
+              { key: '短语库命中示例', label: '短语库命中示例' },
+            ])}
+          </tr></thead>
           ${ruleRows}
         </table>
       </div>
-    </div>
-    <div class="muted" id="ruleSearchCount" style="margin-top:10px"></div>`;
+    </div>`;
 
-  const search = document.querySelector('#ruleSearch');
-  const countEl = document.querySelector('#ruleSearchCount');
+  // 通用筛选交互（两个页签各自绑定；页签隐藏时元素仍存在，事件不会冲突）
+  wtBind(main, phraseSt, 'rulephrase', () => renderRules(main));
+  wtBind(main, rulesSt, 'rulerules', () => renderRules(main));
   const tabs = Array.from(document.querySelectorAll('[data-rule-tab]'));
   const panels = Array.from(document.querySelectorAll('[data-rule-panel]'));
-  const activePanel = () => panels.find((panel) => !panel.hidden) || panels[0];
-  const applyFilter = () => {
-    const q = String(search && search.value || '').trim().toLowerCase();
-    const panel = activePanel();
-    const rows = panel ? Array.from(panel.querySelectorAll('[data-rule-row]')) : [];
-    let shown = 0;
-    rows.forEach((row) => {
-      const hit = !q || textSearchMatch(row.dataset.text, q);
-      row.hidden = !hit;
-      if (hit) shown += 1;
-    });
-    if (countEl) countEl.textContent = q ? `当前页签匹配 ${shown} 行` : `当前页签共 ${rows.length} 行`;
-  };
   const switchTab = (name) => {
     tabs.forEach((tab) => tab.classList.toggle('active', tab.dataset.ruleTab === name));
     panels.forEach((panel) => { panel.hidden = panel.dataset.rulePanel !== name; });
-    applyFilter();
   };
   tabs.forEach((tab) => { tab.onclick = () => switchTab(tab.dataset.ruleTab); });
-  if (search) search.addEventListener('input', applyFilter);
   const persistLibrary = async (next, okText) => {
     const r = await api('/api/tenant/library/save', { rules: next });
     if (!r.ok) {
@@ -7493,7 +7696,16 @@ async function refreshSyncDetail() {
   const n = dir.ok ? (dir.data || {}) : {};
   _s2LastStatus = d;
   const items = hist.ok && Array.isArray(hist.data) ? hist.data.slice(0, 30) : [];
-  body.innerHTML = syncDetailBodyHtml(d, n, items);
+  // 内容没变化就完全不重绘：定时刷新时用户多半正在翻同步记录，
+  // 整块 innerHTML 重建会让滚动位置跳回顶部、还会闪一下。
+  const nextHtml = syncDetailBodyHtml(d, n, items);
+  if (body.dataset.rendered === nextHtml) return;
+  // 确实有变化：记住用户当前看到的滚动位置，重绘后恢复，不打断阅读。
+  const scroller = body.closest('.modal') || document.scrollingElement;
+  const keep = scroller ? scroller.scrollTop : 0;
+  body.innerHTML = nextHtml;
+  body.dataset.rendered = nextHtml;
+  if (scroller) scroller.scrollTop = keep;
   const syncBtn = $('#sdSync');
   if (syncBtn) syncBtn.onclick = () => syncNow();
   const setBtn = $('#sdSettings');

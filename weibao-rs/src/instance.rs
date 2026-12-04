@@ -111,8 +111,8 @@ fn port_alive(port: u16) -> bool {
 /// 让已经运行的实例把内嵌窗口显示到前台。
 ///
 /// 用于“第二次双击 exe”：新进程意识到已有实例，就把旧窗口叫出来，
-/// 而不是再开一个网页。返回 false 表示对方没有窗口（旧版本/还在启动）
-/// 或请求失败。
+/// 而不是再开一个浏览器标签页。返回 false 表示对方没有窗口（旧版本）
+/// 或请求失败，调用方应回退到系统浏览器。
 pub fn request_show(root: &Path) -> bool {
     let Some(info) = read_info(root) else {
         return false;
@@ -140,6 +140,30 @@ pub fn request_show(root: &Path) -> bool {
     text.contains("200") && text.contains("\"ok\":true")
 }
 
+fn request_quit(info: &InstanceInfo) -> bool {
+    let addr: SocketAddr = match format!("127.0.0.1:{}", info.port).parse() {
+        Ok(a) => a,
+        Err(_) => return false,
+    };
+    let mut stream = match TcpStream::connect_timeout(&addr, Duration::from_millis(800)) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(180)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let req = format!(
+        "GET /api/admin/quit?token={} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        info.token
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = Vec::new();
+    let _ = stream.read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf);
+    text.contains("200") && text.contains("\"ok\":true")
+}
+
 pub fn acquire_or_takeover(root: &Path, restart_wait: bool) -> Startup {
     if let Some(guard) = try_acquire(root) {
         return Startup::Primary(guard);
@@ -154,16 +178,18 @@ pub fn acquire_or_takeover(root: &Path, restart_wait: bool) -> Startup {
     }
 
     if let Some(info) = read_info(root) {
-        // 已有实例还在监听：把它的窗口叫到前台，绝不再启动第二个网页。
-        // 不再请求旧实例退出——那样会出现短暂的两个进程/两个窗口。
-        if port_alive(info.port) {
-            return Startup::Existing(Some(info.url));
+        if request_quit(&info) {
+            if let Some(guard) = wait_acquire(root, Duration::from_secs(10)) {
+                return Startup::Primary(guard);
+            }
         }
-        // 端口也连不上：多半是强杀后留下的死记录。
+        // 请求退出失败、端口也连不上：多半是强杀后留下的死记录。
         // 清掉记录并自愈，避免下次启动被导向一个打不开的地址。
-        let _ = fs::remove_file(info_path(root));
-        if let Some(guard) = try_acquire(root) {
-            return Startup::Primary(guard);
+        if !port_alive(info.port) {
+            let _ = fs::remove_file(info_path(root));
+            if let Some(guard) = try_acquire(root) {
+                return Startup::Primary(guard);
+            }
         }
         return Startup::Existing(Some(info.url));
     }

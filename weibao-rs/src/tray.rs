@@ -1,7 +1,7 @@
 //! Windows 托盘图标与菜单。
 
 use crate::store::AppState;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use windows_sys::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
@@ -22,9 +22,6 @@ static TRAY_URL: OnceLock<String> = OnceLock::new();
 static TRAY_STATE: OnceLock<Arc<AppState>> = OnceLock::new();
 static TRAY_ICON_OK: AtomicBool = AtomicBool::new(false);
 static ICON_PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
-/// 托盘隐藏窗口句柄。关网页时直接在这里删图标并结束托盘消息循环，
-/// 不依赖进程退出后的系统清理（否则任务栏会残留一个“幽灵图标”）。
-static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 
 unsafe fn load_app_icon() -> windows_sys::Win32::UI::WindowsAndMessaging::HICON {
     if let Some(p) = ICON_PATH.get() {
@@ -85,29 +82,12 @@ fn remove_instance_info() {
     }
 }
 
-/// 关网页时调用：删托盘图标、结束托盘消息循环。
-/// 直接在主窗口线程里删图标，避免进程先退出、图标却留在任务栏。
-pub fn shutdown() {
-    let hwnd = TRAY_HWND.swap(0, Ordering::SeqCst);
-    if hwnd != 0 {
-        unsafe {
-            remove_icon(hwnd as windows_sys::Win32::Foundation::HWND);
-            PostMessageW(
-                hwnd as windows_sys::Win32::Foundation::HWND,
-                WM_DESTROY,
-                0,
-                0,
-            );
-        }
-    }
-}
-
 fn open_workbench() {
-    if let Some(_url) = TRAY_URL.get() {
+    if let Some(url) = TRAY_URL.get() {
         log("托盘：打开工作台");
-        // 只允许一个网页窗口：把已有内嵌窗口叫回前台，不再另开浏览器页面。
+        // 优先把内嵌窗口叫回到前台（关窗只是隐藏）。窗口还没建好时才开浏览器。
         if !crate::window::request_show() {
-            log("托盘：窗口尚未就绪，稍后再点一次");
+            let _ = open::that(url);
         }
     }
 }
@@ -269,7 +249,6 @@ unsafe fn run_message_loop() {
         log("托盘：创建隐藏窗口失败");
         return;
     }
-    TRAY_HWND.store(hwnd as isize, Ordering::SeqCst);
 
     let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
