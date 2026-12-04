@@ -23,12 +23,14 @@ import argparse
 import io
 import os
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFont
 
-# ---------- 品牌色 ----------
-BG_TOP_LEFT = (13, 148, 136)    # teal-600
-BG_BOTTOM_RIGHT = (4, 84, 92)   # 深青
-TEXT_COLOR = (255, 255, 255)
+# ---------- 品牌色（水墨） ----------
+# 深墨底 + 宣纸白字 + 朱砂印，和软件界面的水墨主题一致。
+BG_TOP_LEFT = (58, 52, 44)      # 淡墨
+BG_BOTTOM_RIGHT = (20, 17, 14)  # 浓墨
+TEXT_COLOR = (247, 240, 226)    # 宣纸白
+SEAL_COLOR = (151, 53, 43)      # 朱砂
 
 ICO_SIZES = [(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)]
 PNG_SIZES = [16, 20, 24, 32, 40, 48, 64, 96, 128, 192, 256, 512]
@@ -38,7 +40,7 @@ CORNER = 0.222     # 圆角半径占边长比例
 SMALL_MAX = 32     # 小于等于这个尺寸用简化排版
 
 FONT_CANDIDATES = [
-    r"C:\Windows\Fonts\segoeuib.ttf",  # Segoe UI Bold
+    r"C:\Windows\Fonts\segoeuib.ttf",  # Segoe UI Bold：Windows 上最清晰
     r"C:\Windows\Fonts\arialbd.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
 ]
@@ -146,6 +148,31 @@ def render(size_ss=SS, small=False):
     glow_layer.putalpha(glow_alpha)
     canvas = Image.alpha_composite(canvas, glow_layer)
 
+    # 2.5) 淡墨圆环：像宣纸上晕开的一圈水痕，给纯色底一点层次。
+    ring = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    rd = ImageDraw.Draw(ring)
+    cx, cy = s * 0.86, s * 0.90
+    radius = s * 0.62
+    for width, alpha in ((int(s * 0.012), 16), (int(s * 0.006), 12), (int(s * 0.004), 9)):
+        rd.ellipse(
+            [cx - radius, cy - radius, cx + radius, cy + radius],
+            outline=(247, 240, 226, alpha),
+            width=max(1, width),
+        )
+        radius -= s * 0.10
+    ring.putalpha(ImageChops.multiply(ring.getchannel("A"), bg_mask))
+    canvas = Image.alpha_composite(canvas, ring)
+
+    # 2.6) 宣纸细边：深色壁纸上也能看出图标轮廓。
+    border = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    ImageDraw.Draw(border).rounded_rectangle(
+        [int(s * 0.006), int(s * 0.006), s - 1 - int(s * 0.006), s - 1 - int(s * 0.006)],
+        radius=int(CORNER * s * 0.96),
+        outline=(247, 240, 226, 34 if not small else 56),
+        width=max(1, int(s * 0.005)),
+    )
+    canvas = Image.alpha_composite(canvas, border)
+
     # 3) ITM 字标
     if small:
         # 小尺寸：字撑满宽度，字距紧
@@ -172,6 +199,41 @@ def render(size_ss=SS, small=False):
         shift_y = s / 2.0 - ink_cy
         draw_tracked_text(
             draw, "ITM", font, s / 2.0 + shift_x, s / 2.0 + shift_y, tracking
+        )
+
+    # 4) 朱砂短横：字下的一道印章式落款，呼应界面里的朱砂点缀。
+    if bbox:
+        bottom = bbox[3] + (shift_y if bbox else 0)
+        line_w = s * (0.30 if not small else 0.36)
+        line_h = max(2, int(s * 0.016))
+        y = min(s * 0.80, bottom + s * 0.055)
+        draw.rounded_rectangle(
+            [s / 2.0 - line_w / 2.0, y, s / 2.0 + line_w / 2.0, y + line_h],
+            radius=line_h / 2.0,
+            fill=(SEAL_COLOR[0], SEAL_COLOR[1], SEAL_COLOR[2], 235),
+        )
+
+    # 5) 右下角小印章（只在大尺寸画，16~32px 下会糊成红点）。
+    if not small:
+        x0, y0 = s * 0.735, s * 0.735
+        w = s * 0.165
+        draw.rounded_rectangle(
+            [x0, y0, x0 + w, y0 + w],
+            radius=s * 0.018,
+            fill=(SEAL_COLOR[0], SEAL_COLOR[1], SEAL_COLOR[2], 240),
+        )
+        inset = s * 0.022
+        draw.rounded_rectangle(
+            [x0 + inset, y0 + inset, x0 + w - inset, y0 + w - inset],
+            radius=s * 0.010,
+            outline=(247, 240, 226, 190),
+            width=max(1, int(s * 0.005)),
+        )
+        # 印章里一道极简的横线，缩小后仍像一枚小印，而不是一个色块。
+        draw.line(
+            [x0 + w * 0.28, y0 + w * 0.52, x0 + w * 0.72, y0 + w * 0.52],
+            fill=(247, 240, 226, 210),
+            width=max(1, int(s * 0.007)),
         )
 
     return canvas

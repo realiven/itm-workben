@@ -254,6 +254,10 @@ struct Beacon {
     name: String,
     port: u16,
     fp: String,
+    /// 对方是否允许「同一局域网自动配对」。老版本没有这个字段，
+    /// 默认 false；新版本默认 true。
+    #[serde(default)]
+    auto: bool,
 }
 
 fn send_beacon(sock: &UdpSocket, st: &AppState) {
@@ -268,6 +272,7 @@ fn send_beacon(sock: &UdpSocket, st: &AppState) {
         name: m.1,
         port: cfg.port,
         fp: hash_fp(&cfg.pair_token),
+        auto: cfg.auto_discover,
     };
     let Ok(text) = serde_json::to_vec(&beacon) else {
         return;
@@ -289,8 +294,10 @@ fn handle_beacon(st: &AppState, data: &[u8], from: SocketAddr) {
     if b.machine == me.0 {
         return;
     }
-    if b.fp != hash_fp(&cfg.pair_token) {
-        // 连接码不同：不是同一组设备，不显示也不配对。
+    let same_group = b.fp == hash_fp(&cfg.pair_token);
+    if !same_group && !(b.auto && cfg.auto_discover) {
+        // 连接码不同，而且对方明确不允许自动配对：只显示不配对。
+        // 新版本默认允许同一局域网自动配对，首次使用不必再粘贴连接码。
         return;
     }
     let ip = from.ip().to_string();
@@ -322,7 +329,13 @@ fn handle_beacon(st: &AppState, data: &[u8], from: SocketAddr) {
         .iter()
         .any(|p| p == &addr);
     if !already {
-        if let Ok(()) = crate::sync2::pair_with(&st.root, &ip, b.port) {
+        let paired = if same_group {
+            crate::sync2::pair_with(&st.root, &ip, b.port)
+        } else {
+            // 连接码不同：仅限同一局域网、双方都开着自动发现时自动配对。
+            crate::sync2::pair_with_lan(&st.root, &ip, b.port)
+        };
+        if let Ok(()) = paired {
             crate::api::log_op(
                 st,
                 &format!("直连同步：局域网发现「{}」（{addr}），已自动配对", b.name),
@@ -401,11 +414,11 @@ pub fn status_json(root: &Path) -> Value {
         })
         .collect();
     let note = if !info.ipv6.is_empty() {
-        "有公网 IPv6，可以直连"
+        "已检测到公网 IPv6，异地也可以直连"
     } else if !info.public_ip.is_empty() {
-        "只有公网 IPv4，需要路由器开端口才能直连"
+        "当前网络没有分配公网 IPv6（局域网同步不受影响）；异地需要在路由器上做端口映射"
     } else {
-        "只能局域网直连"
+        "当前网络没有公网地址；同一局域网可自动直连，异地需要双方都有公网 IPv6"
     };
     json!({
         "pair_token": cfg.pair_token,

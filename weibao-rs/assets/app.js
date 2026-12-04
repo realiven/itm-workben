@@ -436,11 +436,14 @@ function splitTenantProblemInput(text, sharedFloorState) {
 function tenantProblemPreviewHtml(value) {
   const items = splitTenantProblemInput(value);
   if (!items.length) return '';
-  if (items.length === 1) {
-    return `<span class="muted">将添加 1 条隐患${items[0] !== cleanProblemText(value) ? '（已清理首尾符号）' : ''}</span>`;
-  }
-  return `<span class="muted">将自动拆分为 ${items.length} 条：</span>`
-    + items.map((p) => `<span class="tag tag-split">${esc(p)}</span>`).join(' ');
+  // 和台账新增保持同一种预览：每条隐患都显示具体内容，不只报数量。
+  return `<div class="ledger-preview" style="margin:4px 0 0">
+    <div class="ledger-preview-head">将添加 ${items.length} 条隐患${items[0] !== cleanProblemText(value) ? '（已清理首尾符号）' : ''}</div>
+    <div class="ledger-preview-list">${items.map((p, i) => `<div class="ledger-preview-item">
+      <span class="lpi-index">${i + 1}</span>
+      <div class="lpi-main"><div class="lpi-desc">${esc(p)}</div></div>
+    </div>`).join('')}</div>
+  </div>`;
 }
 
 function splitIssueClauses(text) {
@@ -1205,6 +1208,9 @@ async function renderFire(main) {
       render();
     };
   });
+  document.querySelectorAll('[data-view]').forEach(el => {
+    el.onclick = () => openFireRecordView(el.dataset.view);
+  });
   document.querySelectorAll('[data-del]').forEach(el => {
     el.onclick = async () => {
       const name = el.dataset.del;
@@ -1239,10 +1245,69 @@ function bldCard(name, rec, orphan = false) {
     <div class="bld-meta photos">📷 ${photos} 张</div>
     <div>${status}</div>
     <div class="btns">
+      <button class="btn sm" data-view="${esc(name)}">查看</button>
       <button class="btn sm" data-edit="${esc(name)}">编辑</button>
       <button class="btn sm danger" data-del="${esc(name)}">删除</button>
     </div>
   </div>`;
+}
+
+/// 楼栋实测记录的只读详情。样式与隐患台账的「查看」保持一致。
+function openFireRecordView(name) {
+  const rec = S.records[name] || {};
+  const sys = Array.isArray(rec['系统']) ? rec['系统'] : [];
+  const photos = Array.isArray(rec['_photos']) ? rec['_photos'] : [];
+  const extras = Array.isArray(rec['补测日期']) ? rec['补测日期'].filter(Boolean) : [];
+  const anomalies = [];
+  sys.forEach((s) => {
+    (s['异常'] || []).forEach((a) => {
+      const text = String(a['类型'] || a['描述'] || '').trim();
+      if (text) anomalies.push({ system: s['名称'] || '', text });
+    });
+  });
+  const sysHtml = sys.length
+    ? sys.map((s) => {
+      const list = (s['异常'] || []).map((a) => String(a['类型'] || a['描述'] || '').trim()).filter(Boolean);
+      const ok = list.length === 0;
+      return `<div class="detail-sys-row ${ok ? 'is-ok' : 'is-bad'}">
+        <div class="detail-sys-name">${esc(s['名称'] || '')}</div>
+        <span class="pill ${ok ? 'pill-ok' : 'pill-warn'}">${ok ? '正常' : `异常 ${list.length} 项`}</span>
+        ${list.length ? `<ul class="detail-anomalies">${list.map((x) => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}
+      </div>`;
+    }).join('')
+    : '<div class="muted">这条记录还没有登记系统。</div>';
+  showModal(`<div class="detail-view">
+    <div class="detail-head">
+      <div>
+        <h3>楼栋实测记录</h3>
+        <div class="muted">${esc(name)} · ${esc(S.month)}</div>
+      </div>
+      <div class="detail-head-state">
+        ${anomalies.length ? `<span class="pill pill-warn">${anomalies.length} 条异常</span>` : '<span class="pill pill-ok">全部正常</span>'}
+      </div>
+    </div>
+    <div class="detail-grid">
+      ${ledgerDetailRow('检查日期', esc(rec['日期'] || '未填'))}
+      ${ledgerDetailRow('补测日期', extras.length ? esc(extras.join('、')) : '')}
+      ${ledgerDetailRow('现场照片', `${photos.length} 张`)}
+      ${ledgerDetailRow('系统数', `${sys.length} 个`)}
+    </div>
+    <div class="detail-section-title">系统与异常</div>
+    <div class="detail-sys-list">${sysHtml}</div>
+    ${photos.length ? `<div class="detail-section-title">现场照片</div>
+      <div class="photo-grid detail-photos">${photos.map((f) => `<div class="photo-item"><img loading="lazy" src="/thumb/${encodeURIComponent(S.project)}/${encodeURIComponent(S.month)}/${encodeURIComponent(name)}/${encodeURIComponent(f)}"></div>`).join('')}</div>` : ''}
+    <div class="toolbar" style="margin-top:14px">
+      <div class="spacer"></div>
+      <button type="button" class="btn" id="fvClose">关闭</button>
+      <button type="button" class="btn primary" id="fvEdit">✏️ 编辑</button>
+    </div>
+  </div>`);
+  $('#fvClose').onclick = closeModal;
+  $('#fvEdit').onclick = () => {
+    closeModal();
+    S.editing = { building: name, draft: rec, isNew: false };
+    render();
+  };
 }
 
 async function doExport() {
@@ -1929,6 +1994,7 @@ function tenantRowHtml(row, idx) {
       <div class="tenant-name"><span class="tenant-idx">${String(idx + 1).padStart(2, '0')}</span>${esc(row.name)}</div>
       ${statusPill}
       ${savedPill}
+      <button type="button" class="btn sm" data-viewtenant="${idx}" title="只读查看本月检查内容">查看</button>
       ${removed ? '<span class="pill pill-muted" title="该承租单位已从基础信息中删除，历史记录仍保留">已移除</span>' : ''}
       ${removed && row.saved ? `<button class="btn sm danger" data-delrecord="${idx}" title="删除该单位本月记录和照片">清理本月记录</button>` : ''}
       <label class="tenant-date"><span>检查日期</span><input type="date" data-row-date="${idx}" value="${esc(row.rec.日期 || '')}" title="可留空，留空时报告显示 —"></label>
@@ -1944,6 +2010,53 @@ function tenantRowHtml(row, idx) {
       ${photoSection}
     </div>` : ''}
   </div>`;
+}
+
+/// 承租单位检查的只读详情：和台账「查看」同一套版式。
+function openTenantRecordView(idx) {
+  const row = T && T.rows[idx];
+  if (!row) return;
+  const status = row.rec.状态 === '异常' ? '异常' : row.rec.状态 === '正常' ? '正常' : '未检查';
+  const problems = Array.isArray(row.rec.问题项) ? row.rec.问题项 : [];
+  const photos = Array.isArray(row.rec._photos) ? row.rec._photos : [];
+  const advice = String(row.rec.整改建议 || '');
+  showModal(`<div class="detail-view">
+    <div class="detail-head">
+      <div>
+        <h3>承租单位检查</h3>
+        <div class="muted">${esc(row.name)} · ${esc(T.month)}</div>
+      </div>
+      <div class="detail-head-state">
+        <span class="pill ${status === '异常' ? 'pill-warn' : status === '正常' ? 'pill-ok' : 'pill-muted'}">${status === '异常' ? '有问题' : status}</span>
+      </div>
+    </div>
+    <div class="detail-grid">
+      ${ledgerDetailRow('检查日期', esc(row.rec.日期 || '未填'))}
+      ${ledgerDetailRow('问题项', `${problems.length} 条`)}
+      ${ledgerDetailRow('现场照片', `${photos.length} 张`)}
+      ${ledgerDetailRow('保存状态', row.saved ? '已保存' : '未保存')}
+    </div>
+    <div class="detail-section-title">问题项</div>
+    ${problems.length
+      ? `<div class="detail-problem-list">${problems.map((p, i) => `<div class="detail-problem-item"><span class="lpi-index">${i + 1}</span><div>${esc(p)}</div></div>`).join('')}</div>`
+      : '<div class="muted">没有登记问题项。</div>'}
+    <div class="detail-section-title">整改建议</div>
+    <div class="detail-problem-text">${advice ? esc(advice) : '<span class="muted">—</span>'}</div>
+    ${photos.length ? `<div class="detail-section-title">现场照片</div>
+      <div class="photo-grid detail-photos">${photos.map((f) => `<div class="photo-item"><img loading="lazy" src="/tthumb/${encodeURIComponent(T.project)}/${encodeURIComponent(T.month)}/${encodeURIComponent(row.name)}/${encodeURIComponent(f)}"></div>`).join('')}</div>` : ''}
+    <div class="toolbar" style="margin-top:14px">
+      <div class="spacer"></div>
+      <button type="button" class="btn" id="tvClose">关闭</button>
+      <button type="button" class="btn primary" id="tvEdit">✏️ 编辑</button>
+    </div>
+  </div>`);
+  $('#tvClose').onclick = closeModal;
+  $('#tvEdit').onclick = () => {
+    closeModal();
+    // 复用「从台账跳转」的展开定位逻辑：编辑态就是承租列表里的展开行。
+    S.pendingTenant = { month: T.month, name: row.name };
+    render();
+  };
 }
 
 async function renderTenant(main) {
@@ -2322,6 +2435,11 @@ function bindTenantList() {
   });
 
   list.addEventListener('click', async (e) => {
+    const viewTenant = e.target.closest('[data-viewtenant]');
+    if (viewTenant) {
+      openTenantRecordView(+viewTenant.dataset.viewtenant);
+      return;
+    }
     const ex = e.target.closest('[data-expand]');
     if (ex) {
       const idx = +ex.dataset.expand;
@@ -3035,7 +3153,7 @@ function ledgerRowHtml(row) {
     ${cell('销号日期', closeHtml)}
     ${cell('维修人员', `<span class="cell-text">${staff}</span>`)}
     ${cell('备注', `<span class="cell-text ledger-note">${note}</span>`)}
-    <td class="ledger-ops"><button class="btn sm" data-editrow="${id}">编辑</button><button class="btn sm" data-delrow="${id}">删除</button></td>
+    <td class="ledger-ops"><button class="btn sm" data-viewrow="${id}">查看</button><button class="btn sm" data-editrow="${id}">编辑</button><button class="btn sm danger" data-delrow="${id}">删除</button></td>
   </tr>`;
 }
 
@@ -3065,7 +3183,7 @@ function ledgerTableHtml(rows) {
     <table class="tbl ledger-tbl">
       <colgroup>
         <col style="width:34px"><col style="width:96px"><col style="width:116px"><col style="width:62px">
-        <col><col style="width:96px"><col style="width:100px"><col style="width:96px"><col style="width:120px">
+        <col><col style="width:96px"><col style="width:100px"><col style="width:96px"><col style="width:152px">
       </colgroup>
       <thead><tr>
         <th class="ledger-check-cell"><input type="checkbox" id="ledgerCheckAll" title="全选当前筛选结果"></th>
@@ -3606,13 +3724,96 @@ function ledgerSplitForInput(text, building, floor) {
   return splitTenantProblemInput(raw, state);
 }
 
-function ledgerSplitPreviewHtml(items, editing) {
+function ledgerPreviewFloor(text) {
+  const t = normalizeFloorText(cleanProblemText(text));
+  const m = t.match(/^(B\d+|\d+\s*F|\d+\s*[-~—–至]\s*\d+\s*层|第?\d+层|第?[一二三四五六七八九十两]+层|楼顶|顶楼|各层|全楼|设备层|地下室)/);
+  if (!m) return '';
+  return m[1].replace(/层$/, '').replace(/\s+/g, '');
+}
+
+function ledgerSplitPreviewHtml(items, editing, ctx) {
   if (!items || !items.length) return '';
-  if (items.length === 1) {
-    return `<span class="muted">${editing ? '保存时按原文一条记录。' : '将添加 1 条隐患。'}</span>`;
-  }
-  return `<span class="muted">${editing ? '编辑时按原文保存；如要拆分，请新增。' : '将自动拆分为 ' + items.length + ' 条：'}</span>`
-    + items.map((p) => `<span class="tag tag-split">${esc(p)}</span>`).join(' ');
+  const c = ctx || {};
+  const building = String(c.building || '').trim() || '（未填楼宇）';
+  const date = String(c.date || '').trim() || '（未选日期）';
+  const head = editing
+    ? (items.length > 1 ? `编辑保存后为 ${items.length} 条` : '保存后为 1 条')
+    : `将新增 ${items.length} 条隐患`;
+  const rows = items.map((p, i) => {
+    const floor = ledgerPreviewFloor(p);
+    return `<div class="ledger-preview-item">
+      <span class="lpi-index">${i + 1}</span>
+      <div class="lpi-main">
+        <div class="lpi-desc">${esc(p)}</div>
+        <div class="lpi-meta">${esc(date)} · ${esc(building)} · ${floor ? esc(floor) : '楼层自动识别'}</div>
+      </div>
+    </div>`;
+  }).join('');
+  const note = editing && items.length > 1
+    ? '<div class="lpi-warn">编辑时按原文保存为一条；要拆成多条请用「新增隐患」。</div>'
+    : '';
+  return `<div class="ledger-preview">
+    <div class="ledger-preview-head">${head}</div>
+    <div class="ledger-preview-list">${rows}</div>
+    ${note}
+  </div>`;
+}
+
+function ledgerDetailRow(label, value, cls) {
+  return `<div class="detail-row ${cls || ''}"><div class="detail-k">${esc(label)}</div><div class="detail-v">${value == null || value === '' ? '<span class="muted">—</span>' : value}</div></div>`;
+}
+
+/// 只读详情：字段全部按台账口径展示，底部给「编辑」入口。
+/// 编辑和台账行里的「编辑」走同一个 openLedgerEditor。
+function openLedgerViewer(id) {
+  const row = L.rows.find((r) => r.id === id);
+  if (!row) return;
+  const closed = !!row['销号日期'];
+  const locked = ledgerHasSource(row);
+  const sourceName = row['来源'] === '承租单位' ? '承租单位检查' : '实测记录';
+  const openDays = closed ? 0 : ledgerDaysOpen(row);
+  const state = closed
+    ? `<span class="pill pill-ok">已销号</span>`
+    : `<span class="pill pill-warn">未销号</span> <span class="ledger-days ${ledgerIsLong(row) ? 'is-long' : ''}">已 ${openDays} 天</span>`;
+  const sourceInfo = locked
+    ? `${ledgerSourceBadge(row)}
+       ${row['来源系统'] ? `<div class="muted" style="margin-top:4px">系统：${esc(row['来源系统'])}</div>` : ''}
+       ${row['来源记录'] ? `<div class="muted">记录：${esc(row['来源记录'])}</div>` : ''}`
+    : ledgerSourceBadge(row);
+  showModal(`<div class="detail-view">
+    <div class="detail-head">
+      <div>
+        <h3>隐患详情</h3>
+        <div class="muted">台账编号：<code>${esc(row.id || '')}</code></div>
+      </div>
+      <div class="detail-head-state">${state}</div>
+    </div>
+    <div class="detail-problem">
+      <div class="detail-k">问题描述</div>
+      <div class="detail-problem-text">${esc(row['问题描述'] || '—')}</div>
+    </div>
+    <div class="detail-grid">
+      ${ledgerDetailRow('发现日期', esc(row['发现日期'] || ''))}
+      ${ledgerDetailRow('楼宇名称', esc(row['楼宇名称'] || ''))}
+      ${ledgerDetailRow('楼层', esc(ledgerFloorLabel(row)))}
+      ${ledgerDetailRow('销号日期', esc(row['销号日期'] || ''))}
+      ${ledgerDetailRow('维修人员', esc(row['维修人员'] || ''))}
+      ${ledgerDetailRow('来源', sourceInfo)}
+    </div>
+    ${ledgerDetailRow('备注', esc(row['备注'] || ''), 'detail-full')}
+    ${locked && !row['源已删除'] ? `<div class="alert info" style="margin-top:12px">这条隐患来自「${esc(row['来源'] || '检查记录')}」，问题内容只读；在这里可以补充销号日期、人员和备注。</div>` : ''}
+    <div class="toolbar" style="margin-top:14px">
+      <div class="spacer"></div>
+      <button type="button" class="btn" id="dvClose">关闭</button>
+      ${locked && !row['源已删除'] ? `<button type="button" class="btn" id="dvSource">去${esc(sourceName)}修改</button>` : ''}
+      <button type="button" class="btn primary" id="dvEdit">✏️ 编辑</button>
+    </div>
+  </div>`);
+  $('#dvClose').onclick = closeModal;
+  const editBtn = $('#dvEdit');
+  if (editBtn) editBtn.onclick = () => { closeModal(); openLedgerEditor(id); };
+  const srcBtn = $('#dvSource');
+  if (srcBtn) srcBtn.onclick = () => { closeModal(); jumpToLedgerSource(row); };
 }
 
 function openLedgerEditor(id) {
@@ -3694,10 +3895,14 @@ function openLedgerEditor(id) {
   const updatePreview = () => {
     if (locked) { preview.innerHTML = '<span class="muted">来自检查记录，编辑时按原文一条记录。</span>'; return; }
     const items = ledgerSplitForInput(problem.value, $('#leBuilding').value, '');
-    preview.innerHTML = ledgerSplitPreviewHtml(items, editing);
+    preview.innerHTML = ledgerSplitPreviewHtml(items, editing, {
+      building: $('#leBuilding').value,
+      date: $('#leDate').value,
+    });
   };
   problem.oninput = updatePreview;
   $('#leBuilding').oninput = updatePreview;
+  $('#leDate').oninput = updatePreview;
   updatePreview();
 
   $('#leCancel').onclick = closeModal;
@@ -4113,14 +4318,19 @@ function bindLedgerTableEvents(host) {
     };
   });
   host.onclick = (e) => {
+    const viewRow = e.target.closest('[data-viewrow]');
+    if (viewRow) { openLedgerViewer(viewRow.dataset.viewrow); return; }
     const editRow = e.target.closest('[data-editrow]');
     if (editRow) { openLedgerEditor(editRow.dataset.editrow); return; }
     const delRow = e.target.closest('[data-delrow]');
     if (delRow) { openLedgerDelete([delRow.dataset.delrow]); return; }
   };
   host.ondblclick = (e) => {
+    // 双击空白行也能打开只读详情；双击可编辑单元格仍然进入原地编辑。
     const cell = e.target.closest('[data-edit]');
-    if (cell) startLedgerInlineEdit(cell);
+    if (cell) { startLedgerInlineEdit(cell); return; }
+    const row = e.target.closest('tr.ledger-row');
+    if (row) openLedgerViewer(row.dataset.id);
   };
 }
 
@@ -4889,7 +5099,7 @@ async function renderDataPage(main) {
       <div class="card-row">
         <div>
           <div class="card-title" style="margin:0">🔄 局域网直连同步</div>
-          <div class="muted" style="margin:4px 0 0">同一 WiFi / 办公室内，两台电脑会自动找到对方并同步；照片直接在两台之间传，不经过任何服务器。异地时把一台的连接码复制给另一台，粘贴一次即可。</div>
+          <div class="muted" style="margin:4px 0 0">同一 WiFi / 办公室内，两台电脑打开软件后会自动发现并配对，不用粘贴连接码；照片直接在两台之间传，不经过任何服务器。异地时把一台的连接码复制给另一台，粘贴一次即可。</div>
         </div>
         <span class="pill" id="s2NetBadge">等待连接</span>
       </div>
@@ -4910,7 +5120,7 @@ async function renderDataPage(main) {
             <input id="s2CodeInput" class="inp grow" placeholder="ITM1-...">
             <button class="btn primary" id="s2ConnectCode">连接</button>
           </div>
-          <div class="muted" style="margin-top:6px">同一局域网通常不用填，程序会自动发现；异地时才需要粘贴一次。</div>
+          <div class="muted" style="margin-top:6px">同一局域网一般不用填：打开软件后会自动发现并配对。只有异地、或自动发现被防火墙/路由器隔离拦住时，才需要粘贴一次。</div>
         </div>
       </div>
 
@@ -5087,7 +5297,7 @@ function renderDirectInfo() {
   const n = _s2Direct;
   if (!n || !$('#s2DirectInfo')) return;
   const bits = [];
-  bits.push(n.ipv6 ? `公网 IPv6：${n.ipv6}` : '公网 IPv6：没有');
+  bits.push(n.ipv6 ? `公网 IPv6：${n.ipv6}` : '公网 IPv6：未检测到（不影响局域网同步）');
   if (n.public_ip) bits.push(`公网 IPv4：${n.public_ip}（外部默认连不进来）`);
   if (n.lan_ip) bits.push(`局域网：${n.lan_ip}`);
   bits.push(`判断：${s2JudgeText()}`);
@@ -5165,7 +5375,7 @@ function renderS2Devices(d) {
   }
   const peers = Array.isArray(d.peers) ? d.peers : [];
   if (!peers.length) {
-    box.innerHTML = '<div class="muted">还没有连接另一台电脑。同一 WiFi 下会自动发现；异地请把本机连接码发给另一台，或粘贴对方的连接码。</div>';
+    box.innerHTML = '<div class="muted">还没有连接另一台电脑。同一 WiFi 下打开软件会自动发现并配对；异地请把本机连接码发给另一台，或粘贴对方的连接码。</div>';
     return;
   }
   box.innerHTML = peers.map((p) => `
@@ -5324,14 +5534,7 @@ async function loadSync2History() {
     box.innerHTML = '<div class="muted">还没有同步记录。同步发生的更新、删除、冲突都会记在这里。</div>';
     return;
   }
-  box.innerHTML = items.map((it) => {
-    const cls = it.kind === '删除' || it.kind === '失败' || it.kind === '冲突' ? 'pill-warn' : 'pill-muted';
-    return `<div style="display:flex;gap:10px;padding:6px 0;border-bottom:1px solid var(--border);align-items:flex-start">
-      <span class="pill ${cls}">${esc(it.kind || '')}</span>
-      <span class="muted" style="white-space:nowrap">${esc(it.time || '')}</span>
-      <span>${esc(it.note || it.path || '')}</span>
-    </div>`;
-  }).join('');
+  box.innerHTML = syncHistHtml(items);
 }
 
 function switchSyncTab(which) {
@@ -5834,7 +6037,7 @@ function showModal(html) {
   $('#modalBox').innerHTML = html;
   $('#modalMask').classList.remove('hidden');
 }
-function closeModal() { $('#modalMask').classList.add('hidden'); }
+function closeModal() { $('#modalMask').classList.add('hidden'); stopSyncDetailTimer(); }
 $('#modalMask').onclick = (e) => {
   // 导出进行中不允许点遮罩关闭，否则进度和结果都会丢失。
   if (e.target.id === 'modalMask' && !(_exportDialog && _exportDialog.busy)) closeModal();
@@ -6476,6 +6679,68 @@ function bindLogin() {
   };
 }
 
+// ---------- 界面缩放（Ctrl + 滚轮 / Ctrl + 加减） ----------
+// WebView2 自带的缩放没有百分比提示，用户不知道当前是几成。
+// 这里自己接管，统一缩放根元素，并在右下角短暂显示当前百分比。
+const ZOOM_KEY = 'wb_ui_zoom';
+const ZOOM_MIN = 0.6;
+const ZOOM_MAX = 2.0;
+let _zoomTimer = null;
+let _zoomLevel = 1;
+
+function zoomBadge(text) {
+  let el = document.getElementById('zoomBadge');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'zoomBadge';
+    el.className = 'zoom-badge';
+    document.body.appendChild(el);
+  }
+  el.textContent = text;
+  el.classList.add('show');
+  if (_zoomTimer) clearTimeout(_zoomTimer);
+  _zoomTimer = setTimeout(() => el.classList.remove('show'), 1300);
+}
+
+function applyZoom(level, show) {
+  const clamped = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, Math.round(level * 100) / 100));
+  _zoomLevel = clamped;
+  document.documentElement.style.zoom = clamped === 1 ? '' : String(clamped);
+  try { localStorage.setItem(ZOOM_KEY, String(clamped)); } catch (e) { /* 本地存储被禁用时忽略 */ }
+  if (show) zoomBadge(`界面缩放 ${Math.round(clamped * 100)}%`);
+}
+
+function initZoom() {
+  let saved = 1;
+  try {
+    const v = parseFloat(localStorage.getItem(ZOOM_KEY) || '1');
+    if (Number.isFinite(v)) saved = v;
+  } catch (e) { /* 忽略 */ }
+  applyZoom(saved, false);
+
+  window.addEventListener('wheel', (e) => {
+    if (!e.ctrlKey) return;
+    e.preventDefault();
+    // 向上滚放大、向下滚缩小；每格 10%，按住不放也足够平滑。
+    const step = e.deltaY < 0 ? 0.1 : -0.1;
+    applyZoom(_zoomLevel + step, true);
+  }, { passive: false });
+
+  window.addEventListener('keydown', (e) => {
+    if (!e.ctrlKey) return;
+    if (e.key === '0') {
+      e.preventDefault();
+      applyZoom(1, true);
+    } else if (e.key === '+' || e.key === '=') {
+      e.preventDefault();
+      applyZoom(_zoomLevel + 0.1, true);
+    } else if (e.key === '-' || e.key === '_') {
+      e.preventDefault();
+      applyZoom(_zoomLevel - 0.1, true);
+    }
+  });
+}
+
 async function boot() {
   // 登录表单的事件绑定必须在最前面：
   // 未登录时 boot 会提前 return，如果把它放在后面，
@@ -6541,6 +6806,7 @@ async function boot() {
   checkUpdate();
   initVersionBox();
   initSyncBar();
+  initZoom();
   // 定时自动检测新版本：只提醒，绝不自动升级。
   // 升级必须用户点「立即更新」确认，避免正在录入数据时被擅自重启、没来得及保存。
   setInterval(() => {
@@ -6888,56 +7154,80 @@ async function syncNow() {
   toast('已开始同步');
 }
 
-async function showSyncDetail() {
-  const [s, dir, hist] = await Promise.all([
-    api('/api/sync2/status'),
-    api('/api/sync2/direct/status'),
-    api('/api/sync2/history'),
-  ]);
-  const d = s.ok ? (s.data || {}) : {};
-  const n = dir.ok ? (dir.data || {}) : {};
-  _s2LastStatus = d;
-  const items = hist.ok && Array.isArray(hist.data) ? hist.data.slice(0, 20) : [];
+let _syncDetailTimer = null;
+let _syncDetailSeq = 0;
+
+function stopSyncDetailTimer() {
+  if (_syncDetailTimer) {
+    clearInterval(_syncDetailTimer);
+    _syncDetailTimer = null;
+  }
+  _syncDetailSeq += 1;
+}
+
+function syncHistHtml(items) {
+  if (!items.length) return '<div class="muted">还没有同步记录。</div>';
+  // 一轮同步会写「合并」「更新」「删除」多条记录；按同一时间戳合成一组，
+  // 用户看到的是一轮同步发生了什么，而不是一堆零散条目。
+  const groups = [];
+  for (const it of items) {
+    const key = String(it.ts || it.time || '');
+    let g = groups.find((x) => x.key === key);
+    if (!g) {
+      g = { key, time: it.time || '', kinds: [], notes: [], items: [] };
+      groups.push(g);
+    }
+    if (it.kind && !g.kinds.includes(it.kind)) g.kinds.push(it.kind);
+    const note = it.note || it.path || '';
+    if (note && !g.notes.includes(note)) g.notes.push(note);
+    for (const d of (Array.isArray(it.items) ? it.items : [])) {
+      if (d && !g.items.includes(d)) g.items.push(d);
+    }
+  }
+  return groups.map((g) => {
+    const bad = g.kinds.some((k) => k === '删除' || k === '失败' || k === '冲突');
+    const pills = g.kinds.map((k) => `<span class="pill ${bad && (k === '删除' || k === '失败' || k === '冲突') ? 'pill-warn' : 'pill-muted'}">${esc(k)}</span>`).join('');
+    const detail = g.items.length
+      ? `<ul class="sync-hist-detail">${g.items.slice(0, 40).map((x) => `<li>${esc(x)}</li>`).join('')}${g.items.length > 40 ? `<li class="muted">还有 ${g.items.length - 40} 条…</li>` : ''}</ul>`
+      : '';
+    return `<div class="sync-hist-row">
+      <div class="sync-hist-pills">${pills}</div>
+      <span class="muted sync-hist-time">${esc(g.time)}</span>
+      <div class="sync-hist-main">
+        ${g.notes.map((n) => `<div>${esc(n)}</div>`).join('')}
+        ${detail}
+      </div>
+    </div>`;
+  }).join('');
+}
+
+function syncDetailBodyHtml(d, n, items) {
   const peers = Array.isArray(d.peers) ? d.peers : [];
   const devices = Array.isArray(n.devices) ? n.devices : [];
-
   const peerHtml = peers.length
-    ? peers.map((p) => `<div style="display:flex;justify-content:space-between;gap:10px;padding:6px 0;border-bottom:1px solid var(--border)">
+    ? peers.map((p) => `<div class="sync-peer-row">
         <div><b>${esc(p.name || p.addr)}</b><div class="muted">${esc(p.addr)} · ${p.last_sync_text ? '上次同步 ' + esc(p.last_sync_text) : '尚未同步'}</div></div>
         <span class="pill ${p.online ? 'pill-ok' : 'pill-muted'}">${p.online ? '在线' : '离线'}</span>
       </div>`).join('')
     : '<div class="muted">还没有配对成功的电脑。</div>';
   const devHtml = devices.length
-    ? devices.map((x) => `<div class="muted" style="padding:3px 0">${esc(x.name)} · ${esc(x.addr)} · ${x.online ? '在线' : '离线'}</div>`).join('')
-    : '<div class="muted">局域网内暂未发现同连接码的设备。</div>';
-  const histHtml = items.length
-    ? items.map((it) => `<div style="display:flex;gap:8px;padding:4px 0;border-bottom:1px solid var(--border)">
-        <span class="pill ${it.kind === '删除' || it.kind === '失败' || it.kind === '冲突' ? 'pill-warn' : 'pill-muted'}">${esc(it.kind || '')}</span>
-        <span class="muted" style="white-space:nowrap">${esc(it.time || '')}</span>
-        <span>${esc(it.note || it.path || '')}</span>
-      </div>`).join('')
-    : '<div class="muted">还没有同步记录。</div>';
-
+    ? devices.map((x) => `<div class="sync-dev-row"><b>${esc(x.name)}</b><span class="muted">${esc(x.addr)}</span><span class="pill ${x.online ? 'pill-ok' : 'pill-muted'}">${x.online ? '在线' : '离线'}</span></div>`).join('')
+    : '<div class="muted">局域网内暂未发现其他工作台。请确认另一台已打开软件、连接同一 WiFi。</div>';
+  const pct = d.total ? Math.round((d.done * 100) / d.total) : 0;
   const progress = d.running
     ? `<div class="muted">${esc(d.phase || '正在同步')}${d.total ? ` · ${d.done}/${d.total}` : ''}</div>
-       <div class="progress-track" style="margin-top:6px"><i style="width:${d.total ? Math.round((d.done * 100) / d.total) : 0}%"></i></div>`
+       <div class="progress-track" style="margin-top:6px"><i style="width:${pct}%"></i></div>`
     : `<div class="muted">${d.last_sync ? '上次同步：' + esc(d.last_sync_text || '') + ' · ' + esc(d.last_result || '') : '还没有同步过。'}</div>
        ${d.last_error ? `<div class="alert warn" style="margin:8px 0 0">${esc(d.last_error)}</div>` : ''}`;
-
-  showModal(`
-    <div class="card-row" style="align-items:flex-start">
-      <div>
-        <h3 style="margin:0">🔄 同步详情</h3>
-        <div class="muted" style="margin-top:4px">同步方式：局域网直连（照片不经过任何服务器）</div>
-      </div>
-      <button class="btn sm" onclick="closeModal()">关闭</button>
-    </div>
-
+  const ipv6 = n.ipv6
+    ? `<span class="ok-text">${esc(n.ipv6)}</span>`
+    : '<span class="muted">未检测到（当前网络没有分配公网 IPv6，不影响局域网同步）</span>';
+  return `
     <div class="card" style="margin-top:12px">
       <div class="card-title">本机</div>
       <div class="muted">${esc(d.name || '本机')} · 端口 ${d.port || 17878}</div>
       <div class="muted">局域网 IP：${esc(n.lan_ip || '未获取')}</div>
-      <div class="muted">公网 IPv6：${esc(n.ipv6 || '没有')}</div>
+      <div class="muted">公网 IPv6：${ipv6}</div>
       <div class="muted">公网 IPv4：${esc(n.public_ip || '未获取')}</div>
       <div class="muted">判断：${esc(s2JudgeText(n.note || '未知'))}</div>
       <div style="margin-top:8px"><span class="muted">连接码：</span><code style="font-size:12px;word-break:break-all">${esc(n.code || '')}</code></div>
@@ -6960,14 +7250,54 @@ async function showSyncDetail() {
 
     <div class="card" style="margin-top:12px">
       <div class="card-title">最近同步记录</div>
-      <div style="max-height:260px;overflow:auto">${histHtml}</div>
+      <div class="sync-hist-list">${syncHistHtml(items)}</div>
     </div>
 
     <div class="toolbar" style="margin-top:12px">
-      <button class="btn" onclick="syncNow()">立即同步</button>
-      <button class="btn" onclick="closeModal(); go('data')">打开同步设置</button>
+      <button class="btn" id="sdSync">立即同步</button>
+      <button class="btn" id="sdSettings">打开同步设置</button>
+    </div>`;
+}
+
+async function refreshSyncDetail() {
+  const seq = ++_syncDetailSeq;
+  const [s, dir, hist] = await Promise.all([
+    api('/api/sync2/status'),
+    api('/api/sync2/direct/status'),
+    api('/api/sync2/history'),
+  ]);
+  // 弹窗关了 / 又发起了新一次刷新：丢弃这次结果，避免旧数据覆盖新数据。
+  if (seq !== _syncDetailSeq) return;
+  const body = $('#syncDetailBody');
+  if (!body) { stopSyncDetailTimer(); return; }
+  const d = s.ok ? (s.data || {}) : {};
+  const n = dir.ok ? (dir.data || {}) : {};
+  _s2LastStatus = d;
+  const items = hist.ok && Array.isArray(hist.data) ? hist.data.slice(0, 30) : [];
+  body.innerHTML = syncDetailBodyHtml(d, n, items);
+  const syncBtn = $('#sdSync');
+  if (syncBtn) syncBtn.onclick = () => syncNow();
+  const setBtn = $('#sdSettings');
+  if (setBtn) setBtn.onclick = () => { closeModal(); go('data'); };
+}
+
+async function showSyncDetail() {
+  stopSyncDetailTimer();
+  showModal(`
+    <div class="card-row" style="align-items:flex-start">
+      <div>
+        <h3 style="margin:0">🔄 同步详情</h3>
+        <div class="muted" style="margin-top:4px">同步方式：局域网直连（照片不经过任何服务器）· 页面会自动刷新</div>
+      </div>
+      <button class="btn sm" id="sdClose">关闭</button>
     </div>
+    <div id="syncDetailBody"><div class="muted" style="margin-top:16px">正在读取同步状态…</div></div>
   `);
+  const closeBtn = $('#sdClose');
+  if (closeBtn) closeBtn.onclick = closeModal;
+  await refreshSyncDetail();
+  // 对方连上、同步开始/结束时，详情页自己更新，不用关掉再点左下角。
+  _syncDetailTimer = setInterval(refreshSyncDetail, 1500);
 }
 
 

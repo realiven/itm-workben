@@ -69,19 +69,82 @@ pub fn load(st: &AppState, project: &str) -> Result<Value, String> {
         v["版本"] = json!(LEDGER_VERSION);
     }
     // 老版本/早期回填可能没有 id：读取时补一个并落盘，保证编辑、删除、批量操作可用。
+    // 同时修复 v1.1.0 同步合并留下的「4F…；5F…」：手工录入的两条不同楼层隐患
+    // 被拼进同一条时，按分号拆回两条，并给旧 id 写墓碑让另一台也删掉合并行。
     let mut repaired = false;
+    let mut removed_ids: Vec<String> = Vec::new();
     if let Some(arr) = v.get_mut("记录").and_then(|x| x.as_array_mut()) {
-        for e in arr.iter_mut() {
+        let mut out: Vec<Value> = Vec::new();
+        for mut e in std::mem::take(arr) {
             if e.get("id").and_then(|x| x.as_str()).unwrap_or("").is_empty() {
                 e["id"] = json!(new_id());
                 repaired = true;
             }
+            if let Some(parts) = split_manual_merged(&e) {
+                let old_id = e.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                if !old_id.is_empty() {
+                    removed_ids.push(old_id);
+                }
+                let now = crate::sync2::now_secs();
+                for part in parts {
+                    let mut n = e.clone();
+                    n["id"] = json!(new_id());
+                    n["问题描述"] = json!(part);
+                    n["楼层"] = json!(extract_floor(&part));
+                    n["更新时间"] = json!(now_stamp());
+                    n[crate::sync2::ITEM_TS] = json!(now);
+                    out.push(n);
+                }
+                repaired = true;
+            } else {
+                out.push(e);
+            }
         }
+        *arr = out;
     }
     if repaired {
         let _ = AppState::write_json_atomic(&p, &v);
     }
+    if !removed_ids.is_empty() {
+        let file = format!("ledger/{}.json", AppState::safe(project));
+        crate::sync2::mark_item_deleted(&st.root, &file, &removed_ids, "拆分误合并的隐患");
+    }
     Ok(v)
+}
+
+/// 只修「手工录入、被同步拼成一条」的记录：来源必须是手工，
+/// 且分号分隔的每一段都带楼层，且楼层不止一个。
+/// 这样不会误伤正常的「A；B」补充说明，也不会动实测/承租来源记录。
+fn split_manual_merged(e: &Value) -> Option<Vec<String>> {
+    let src = e.get("来源").and_then(|v| v.as_str()).unwrap_or("");
+    if src != "手工" {
+        return None;
+    }
+    if e.get("来源ID")
+        .and_then(|v| v.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let desc = e.get("问题描述").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if !desc.contains('；') && !desc.contains(';') && !desc.contains('\n') {
+        return None;
+    }
+    let parts: Vec<String> = desc
+        .split(['；', ';', '\n'])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let floors: Vec<String> = parts.iter().map(|s| extract_floor(s)).filter(|s| !s.is_empty()).collect();
+    let unique: HashSet<&str> = floors.iter().map(|s| s.as_str()).collect();
+    if floors.len() < 2 || unique.len() < 2 {
+        return None;
+    }
+    Some(parts)
 }
 
 pub fn save(st: &AppState, project: &str, value: &Value) -> Result<(), String> {
@@ -259,12 +322,14 @@ fn date_diff(a: &str, b: &str) -> i64 {
 }
 
 pub fn new_id() -> String {
-    let ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let ms = now.as_millis();
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    format!("lg_{ms:x}_{n:x}")
+    // 两台电脑在同一毫秒各自新增时，只用「毫秒 + 序号」会生成相同 id，
+    // 同步时被当成同一条记录合并。补上进程号和时间纳秒，保证跨机器唯一。
+    let pid = std::process::id();
+    let nanos = now.subsec_nanos();
+    format!("lg_{ms:x}_{pid:x}{nanos:x}_{n:x}")
 }
 
 /// 源条目（实测异常项 / 承租单位问题项）的稳定 id，台账用「来源ID」引用它。
@@ -2101,5 +2166,31 @@ mod tests {
         assert_eq!(m["维修人员"], "谢赛赛、刘通");
         assert_eq!(m["来源"], "楼栋实测");
         assert_eq!(m["来源键"], "fire|x");
+    }
+
+    #[test]
+    fn manual_merged_entry_splits_by_floor() {
+        let e = json!({
+            "来源": "手工",
+            "问题描述": "4F东南角应急灯脱落；5F东南角应急灯脱落"
+        });
+        let parts = split_manual_merged(&e).unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0], "4F东南角应急灯脱落");
+        assert_eq!(parts[1], "5F东南角应急灯脱落");
+    }
+
+    #[test]
+    fn normal_semicolon_sentence_is_not_split() {
+        let e = json!({
+            "来源": "手工",
+            "问题描述": "消火栓箱玻璃损坏；已通知物业"
+        });
+        assert!(split_manual_merged(&e).is_none());
+        let src = json!({
+            "来源": "楼栋实测",
+            "问题描述": "4F应急灯脱落；5F应急灯脱落"
+        });
+        assert!(split_manual_merged(&src).is_none());
     }
 }

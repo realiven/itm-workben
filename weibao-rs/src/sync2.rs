@@ -401,6 +401,10 @@ struct HistItem {
     kind: String,
     path: String,
     note: String,
+    /// 具体同步了哪些条目（楼栋 / 单位 / 隐患内容等）。
+    /// 旧记录没有这个字段，读取时按空数组兼容。
+    #[serde(default)]
+    items: Vec<String>,
 }
 
 fn history_path(root: &Path) -> PathBuf {
@@ -413,6 +417,10 @@ fn history_lock() -> &'static Mutex<()> {
 }
 
 fn add_history(root: &Path, kind: &str, path: &str, note: &str) {
+    add_history_items(root, kind, path, note, Vec::new());
+}
+
+fn add_history_items(root: &Path, kind: &str, path: &str, note: &str, items: Vec<String>) {
     let _g = history_lock().lock().unwrap_or_else(|e| e.into_inner());
     let _ = fs::create_dir_all(sync_dir(root));
     let p = history_path(root);
@@ -431,6 +439,7 @@ fn add_history(root: &Path, kind: &str, path: &str, note: &str) {
         kind: kind.to_string(),
         path: path.to_string(),
         note: note.to_string(),
+        items,
     })
     .unwrap_or_default();
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&p) {
@@ -456,6 +465,7 @@ pub fn read_history(root: &Path, limit: usize) -> Vec<Value> {
                 "kind": v.get("kind").and_then(|x| x.as_str()).unwrap_or(""),
                 "path": v.get("path").and_then(|x| x.as_str()).unwrap_or(""),
                 "note": v.get("note").and_then(|x| x.as_str()).unwrap_or(""),
+                "items": v.get("items").and_then(|x| x.as_array()).cloned().unwrap_or_default(),
             })
         })
         .collect()
@@ -871,6 +881,32 @@ fn merge_value(l: &Value, r: &Value, key: &str, remote_newer: bool) -> (Value, u
     if l == r {
         return (l.clone(), 0);
     }
+    // 条目修改时间只是同步用的内部标记，不是业务字段。
+    // 以前把它当成普通数字比较，两边时间不同就记一次“冲突”，
+    // 结果每次都报“N 处同一项两边不同”，把真正的修改淹没了。
+    if key == ITEM_TS {
+        let lt = l.as_u64().unwrap_or(0);
+        let rt = r.as_u64().unwrap_or(0);
+        return (json!(lt.max(rt)), 0);
+    }
+    if key == "更新时间" || key == "创建时间" {
+        // 同一类时间戳两边不同很常见（各自保存过一次），不代表内容冲突：
+        // 更新时间取较晚、创建时间取较早，不计数。
+        let ls = l.as_str().unwrap_or("");
+        let rs = r.as_str().unwrap_or("");
+        let v = if key == "更新时间" {
+            if rs > ls { rs } else { ls }
+        } else if ls.is_empty() {
+            rs
+        } else if rs.is_empty() {
+            ls
+        } else if ls < rs {
+            ls
+        } else {
+            rs
+        };
+        return (json!(v), 0);
+    }
     if key == "源已删除" {
         // 一边认为来源已删、一边还没删：保留“已删”更安全，避免把
         // 已经清理掉的隐患又当成在办项。
@@ -1221,7 +1257,192 @@ fn merge_doc_file(
     remote_mtime: u64,
 ) -> (Value, usize, Vec<Value>) {
     let (mut merged, c) = merge_value(l, r, "", remote_newer);
-    // 楼栋/承租单位/问题项是集合：并集之后再过滤“确实已经删掉”的条目。
+    filter_tombstoned(file, &mut merged, l, r, tombs, local_mtime, remote_mtime);
+    (merged, c, vec![])
+}
+
+/// 台账文件专用合并。
+///
+/// 台账条目是「一条隐患 = 一行」，不能像普通文本那样把两边内容拼起来：
+/// 以前同一 id 的两条隐患描述不同时，会用「；」拼成一条，导致
+/// 「4F 东南角应急灯脱落」和「5F 东南角应急灯脱落」变成一条。这里改成：
+/// - 描述相同：正常按字段合并（销号日期、人员、备注）；
+/// - 描述不同且创建时间不同：两台各自新建时 id 撞车，两条都保留；
+/// - 描述不同但创建时间相同：同一条被两边改过，取修改时间较新的一方，
+///   绝不拼接。
+fn merge_ledger_file(
+    file: &str,
+    l: &Value,
+    r: &Value,
+    remote_newer: bool,
+    tombs: &ItemTombs,
+    local_mtime: u64,
+    remote_mtime: u64,
+) -> (Value, usize, Vec<String>) {
+    let mut lo = l.clone();
+    let mut ro = r.clone();
+    if let Some(o) = lo.as_object_mut() {
+        o.remove("记录");
+    }
+    if let Some(o) = ro.as_object_mut() {
+        o.remove("记录");
+    }
+    let (mut merged, mut conflicts) = merge_value(&lo, &ro, "", remote_newer);
+    let (records, c, items) = merge_ledger_records(
+        l.get("记录").unwrap_or(&Value::Null),
+        r.get("记录").unwrap_or(&Value::Null),
+        remote_newer,
+    );
+    conflicts += c;
+    if let Some(o) = merged.as_object_mut() {
+        o.insert("记录".into(), Value::Array(records));
+    } else {
+        merged = json!({"版本": 1, "记录": records});
+    }
+    filter_tombstoned(file, &mut merged, l, r, tombs, local_mtime, remote_mtime);
+    (merged, conflicts, items)
+}
+
+fn ledger_brief(e: &Value) -> String {
+    let b = e.get("楼宇名称").and_then(|v| v.as_str()).unwrap_or("");
+    let f = e.get("楼层").and_then(|v| v.as_str()).unwrap_or("");
+    let d = e.get("问题描述").and_then(|v| v.as_str()).unwrap_or("");
+    let mut out = String::new();
+    if !b.is_empty() {
+        out.push_str(b);
+    }
+    if !f.is_empty() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(f);
+    }
+    if !d.is_empty() {
+        if !out.is_empty() {
+            out.push_str(" · ");
+        }
+        let brief: String = d.chars().take(40).collect();
+        out.push_str(&brief);
+        if d.chars().count() > 40 {
+            out.push('…');
+        }
+    }
+    if out.is_empty() {
+        "（空条目）".to_string()
+    } else {
+        out
+    }
+}
+
+/// 两边不同、但需要人知道改了哪些字段时，给出一句人话。
+fn ledger_changed_fields(l: &Value, r: &Value) -> String {
+    let names = [
+        "发现日期",
+        "楼宇名称",
+        "楼层",
+        "问题描述",
+        "销号日期",
+        "维修人员",
+        "备注",
+        "源已删除",
+    ];
+    let mut out: Vec<&str> = Vec::new();
+    for k in names {
+        if l.get(k) != r.get(k) {
+            out.push(k);
+        }
+    }
+    if out.is_empty() {
+        "其他字段".to_string()
+    } else {
+        out.join("、")
+    }
+}
+
+fn short_hash(s: &str) -> String {
+    let h = hash_bytes(s.as_bytes());
+    h.chars().take(8).collect()
+}
+
+fn merge_ledger_records(
+    l: &Value,
+    r: &Value,
+    remote_newer: bool,
+) -> (Vec<Value>, usize, Vec<String>) {
+    let mut out: Vec<Value> = l.as_array().cloned().unwrap_or_default();
+    let mut conflicts = 0usize;
+    let mut items: Vec<String> = Vec::new();
+    for re in r.as_array().cloned().unwrap_or_default() {
+        let rid = re.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let Some(pos) = out.iter().position(|x| {
+            x.get("id").and_then(|v| v.as_str()) == Some(rid.as_str()) && !rid.is_empty()
+        }) else {
+            if !rid.is_empty() {
+                items.push(format!("新增：{}", ledger_brief(&re)));
+            }
+            out.push(re);
+            continue;
+        };
+        let le = out[pos].clone();
+        let ld = le.get("问题描述").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let rd = re.get("问题描述").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if !ld.is_empty() && !rd.is_empty() && ld != rd {
+            let lc = le.get("创建时间").and_then(|v| v.as_str()).unwrap_or("");
+            let rc = re.get("创建时间").and_then(|v| v.as_str()).unwrap_or("");
+            if !lc.is_empty() && !rc.is_empty() && lc != rc {
+                // 两台电脑各自新建了不同隐患，偏偏 id 撞车：两条都要留下。
+                let mut extra = re.clone();
+                let nid = format!("{rid}-x{}", short_hash(&format!("{rc}|{rd}")));
+                extra["id"] = json!(nid);
+                items.push(format!("保留两条：{} / {}", ledger_brief(&le), ledger_brief(&extra)));
+                out.push(extra);
+                conflicts += 1;
+                continue;
+            }
+            // 同一条被两边改成不同描述：取修改时间较新的一方，不拼接。
+            let lt = le.get(ITEM_TS).and_then(|v| v.as_u64()).unwrap_or(0);
+            let rt = re.get(ITEM_TS).and_then(|v| v.as_u64()).unwrap_or(0);
+            let take_remote = if rt != lt { rt > lt } else { remote_newer };
+            let mut chosen = if take_remote { re.clone() } else { le.clone() };
+            let other = if take_remote { &le } else { &re };
+            // 销号闭环字段仍取另一边的有效值，避免丢掉对方填的销号信息。
+            for k in ["销号日期", "维修人员", "备注"] {
+                let cur = chosen.get(k).and_then(|v| v.as_str()).unwrap_or("");
+                let alt = other.get(k).and_then(|v| v.as_str()).unwrap_or("");
+                if cur.is_empty() && !alt.is_empty() {
+                    chosen[k] = json!(alt);
+                }
+            }
+            items.push(format!("问题描述两边不同，已取较新版本：{}", ledger_brief(&chosen)));
+            conflicts += 1;
+            out[pos] = chosen;
+            continue;
+        }
+        let (v, c) = merge_value(&le, &re, "", remote_newer);
+        if v != le {
+            let changed = ledger_changed_fields(&le, &v);
+            // 只有内部同步时间变了、业务字段没变时不报「更新」，避免刷噪声。
+            if changed != "其他字段" {
+                items.push(format!("更新：{}（{}）", ledger_brief(&v), changed));
+            }
+        }
+        conflicts += c;
+        out[pos] = v;
+    }
+    (out, conflicts, items)
+}
+
+/// 按条目墓碑过滤集合字段。抽出来给台账和普通文档共用，
+/// 避免两份删除判断慢慢走偏。
+fn filter_tombstoned(
+    file: &str,
+    merged: &mut Value,
+    l: &Value,
+    r: &Value,
+    tombs: &ItemTombs,
+    local_mtime: u64,
+    remote_mtime: u64,
+) {
     if let Some(obj) = merged.as_object_mut() {
         for field in ["楼栋", "承租单位", "检查问题项", "记录"] {
             if let Some(arr) = obj.get_mut(field).and_then(|v| v.as_array_mut()) {
@@ -1277,7 +1498,6 @@ fn merge_doc_file(
             }
         }
     }
-    (merged, c, vec![])
 }
 
 fn save_merge_conflicts(root: &Path, file: &str, details: &[Value]) {
@@ -2019,6 +2239,10 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
         let mut pulled = 0usize;
         let mut deleted = 0usize;
         let mut conflicts = 0usize;
+        // 这一轮具体同步了哪些文件，汇总记录里直接列出来，
+        // 不再只显示「更新 N 项」让人猜。
+        let mut changed_files: Vec<String> = Vec::new();
+        let mut deleted_files: Vec<String> = Vec::new();
         // 墓碑/索引都先在内存里改，循环结束各写一次盘：
         // 首次全量同步可能有 2000 多个文件，逐个重写大 JSON 会把同步拖到不可用。
         let mut pending_tombs: Vec<(String, Tomb)> = Vec::new();
@@ -2046,6 +2270,7 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
                         },
                     ));
                     deleted += 1;
+                    deleted_files.push(describe_path(&r.path));
                     add_history(
                         root,
                         "删除",
@@ -2093,8 +2318,10 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
                     let _g = st.lock_writes();
                     if let (Some(lv), Some(rv)) = (lv, rv) {
                         let remote_newer = entry.mtime >= local_mtime;
-                        let (merged, c, details) = if is_map_file(&entry.path) {
-                            merge_map_file(
+                        let mut details: Vec<Value> = Vec::new();
+                        let mut notes: Vec<String> = Vec::new();
+                        let (merged, c) = if is_map_file(&entry.path) {
+                            let (m, c, d) = merge_map_file(
                                 &entry.path,
                                 &lv,
                                 &rv,
@@ -2102,9 +2329,23 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
                                 &tombs,
                                 local_mtime,
                                 entry.mtime,
-                            )
+                            );
+                            details = d;
+                            (m, c)
+                        } else if entry.path.starts_with("ledger/") {
+                            let (m, c, n) = merge_ledger_file(
+                                &entry.path,
+                                &lv,
+                                &rv,
+                                remote_newer,
+                                &tombs,
+                                local_mtime,
+                                entry.mtime,
+                            );
+                            notes = n;
+                            (m, c)
                         } else {
-                            merge_doc_file(
+                            let (m, c, d) = merge_doc_file(
                                 &entry.path,
                                 &lv,
                                 &rv,
@@ -2112,7 +2353,9 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
                                 &tombs,
                                 local_mtime,
                                 entry.mtime,
-                            )
+                            );
+                            details = d;
+                            (m, c)
                         };
                         if !details.is_empty() {
                             save_merge_conflicts(root, &entry.path, &details);
@@ -2141,23 +2384,51 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
                                 CacheEntry { size, mtime, hash },
                             );
                             pulled += 1;
+                            changed_files.push(describe_path(&entry.path));
                         }
                         if c > 0 {
                             conflicts += c;
-                            add_history(
-                                root,
-                                "合并",
-                                &entry.path,
-                                &format!(
+                            let mut note = if entry.path.starts_with("ledger/") {
+                                // 台账的描述字段不能拼接：冲突时取较新版本，
+                                // 销号日期/人员/备注仍取双方有效值。
+                                format!(
+                                    "两边都改过，已按条目自动合并；{c} 处同一项两边不同（问题描述取较新版本，销号信息取双方有效值）"
+                                )
+                            } else {
+                                format!(
                                     "两边都改过，已按条目自动合并；{c} 处同一项两边不同，已保留双方内容"
-                                ),
-                            );
+                                )
+                            };
+                            if notes.is_empty() {
+                                notes = details
+                                    .iter()
+                                    .map(|d| {
+                                        if let Some(s) =
+                                            d.get("说明").and_then(|v| v.as_str())
+                                        {
+                                            return s.to_string();
+                                        }
+                                        d.get("key")
+                                            .and_then(|v| v.as_str())
+                                            .map(|k| format!("更新：{k}"))
+                                            .unwrap_or_default()
+                                    })
+                                    .filter(|s| !s.is_empty())
+                                    .collect();
+                            }
+                            if !notes.is_empty() {
+                                note.push_str(&format!("。具体：{}", notes.join("；")));
+                            }
+                            let mut hist_items = notes.clone();
+                            hist_items.truncate(60);
+                            add_history_items(root, "合并", &entry.path, &note, hist_items);
                         } else {
-                            add_history(
+                            add_history_items(
                                 root,
                                 "合并",
                                 &entry.path,
                                 "两边都改过，已按条目自动合并（不同楼栋/单位互不覆盖）",
+                                notes,
                             );
                         }
                     } else if entry.mtime > local_mtime {
@@ -2223,6 +2494,7 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
                         },
                     );
                     pulled += 1;
+                    changed_files.push(describe_path(&entry.path));
                 }
             }
             with_status(|s| s.done = i + 1);
@@ -2247,11 +2519,25 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
             }
         );
         if pulled > 0 {
-            add_history(
+            // 汇总里直接列文件，用户不用再点进去猜“1 项”是什么。
+            let mut items = changed_files.clone();
+            for d in &deleted_files {
+                items.push(format!("删除：{d}"));
+            }
+            items.truncate(40);
+            add_history_items(
                 root,
                 "更新",
                 "",
-                &format!("同步更新 {pulled} 项{}", if deleted > 0 { format!("，删除 {deleted} 项") } else { String::new() }),
+                &format!(
+                    "同步更新 {pulled} 项{}",
+                    if deleted > 0 {
+                        format!("，删除 {deleted} 项")
+                    } else {
+                        String::new()
+                    }
+                ),
+                items,
             );
         }
         if pulled + deleted + conflicts > 0 {
@@ -2368,7 +2654,14 @@ pub fn run_once(st: &AppState) -> Result<Value, String> {
 
 /// 与一台新设备交换密钥。双方各自记下对方密钥，之后互相信任，不用手填。
 pub(crate) fn pair_with(root: &Path, host: &str, port: u16) -> Result<(), String> {
-    pair_with_token(root, host, port, None)
+    let token = load_config(root).pair_token;
+    pair_request(root, host, port, Some(&token), false)
+}
+
+/// 同一局域网内、双方连接码不同也能自动配对。
+/// 只在私网地址上生效，且不交换/不修改连接码，只交换同步密钥。
+pub(crate) fn pair_with_lan(root: &Path, host: &str, port: u16) -> Result<(), String> {
+    pair_request(root, host, port, None, true)
 }
 
 /// 同 `pair_with`，但可以指定本次使用的配对令牌（用于粘贴连接码）。
@@ -2379,17 +2672,31 @@ pub(crate) fn pair_with_token(
     port: u16,
     token: Option<&str>,
 ) -> Result<(), String> {
+    pair_request(root, host, port, token, false)
+}
+
+fn pair_request(
+    root: &Path,
+    host: &str,
+    port: u16,
+    token: Option<&str>,
+    lan_auto: bool,
+) -> Result<(), String> {
     let cfg = load_config(root);
     let m = machine(root);
-    let token_used = token.unwrap_or(&cfg.pair_token);
-    let query = format!(
-        "/sync2/pair?key={}&name={}&machine={}&port={}&token={}",
+    let mut query = format!(
+        "/sync2/pair?key={}&name={}&machine={}&port={}",
         url_encode(&cfg.key),
         url_encode(&m.name),
         url_encode(&m.id),
-        cfg.port,
-        url_encode(token_used)
+        cfg.port
     );
+    if let Some(t) = token {
+        query.push_str(&format!("&token={}", url_encode(t)));
+    }
+    if lan_auto {
+        query.push_str("&lan_auto=1");
+    }
     let (status, resp) = http_get(host, port, &query, "", Duration::from_secs(8))?;
     if status != 200 {
         return Err(format!("对方拒绝配对（{status}）"));
@@ -2419,6 +2726,7 @@ pub(crate) fn pair_with_token(
         cfg.trusted.push(their_key);
     }
     // 连接码里的令牌在配对成功这一刻才正式采用。
+    // 局域网自动配对不采用对方令牌，只信任对方密钥。
     if let Some(t) = token {
         cfg.pair_token = t.to_string();
     }
@@ -2444,6 +2752,20 @@ fn constant_eq(a: &str, b: &str) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+/// 是否私网/局域网地址。只对这类地址开放「同网自动配对」。
+fn is_private_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_private() || v4.is_link_local() || v4.is_loopback()
+        }
+        std::net::IpAddr::V6(v6) => {
+            // fc00::/7 唯一本地地址、fe80::/10 链路本地、回环。
+            let seg = v6.segments();
+            (seg[0] & 0xfe00) == 0xfc00 || (seg[0] & 0xffc0) == 0xfe80 || v6.is_loopback()
+        }
+    }
 }
 
 fn sync_key_header(req: &tiny_http::Request) -> Option<String> {
@@ -2552,7 +2874,15 @@ fn serve_on(st: Arc<AppState>, server: tiny_http::Server) {
                 .map(|s| s.to_string())
                 .or_else(|| query_param(query, "token"))
                 .unwrap_or_default();
-            if !constant_eq(&pair_token, &cfg.pair_token) {
+            // 同一局域网自动配对：双方连接码不同，但都开着自动发现，
+            // 且请求来自私网地址时允许配对。只交换同步密钥，不改连接码。
+            let lan_auto = body
+                .get("lan_auto")
+                .map(|v| v.as_bool().unwrap_or(false) || v.as_u64() == Some(1))
+                .unwrap_or(false)
+                || query_param(query, "lan_auto").as_deref() == Some("1");
+            let lan_ok = lan_auto && cfg.auto_discover && is_private_ip(remote.ip());
+            if !constant_eq(&pair_token, &cfg.pair_token) && !lan_ok {
                 respond_json(req, 403, json!({"ok": false, "error": "连接码不正确"}));
                 continue;
             }
@@ -2992,5 +3322,65 @@ mod tests {
         );
         let (m, _, _) = merge_doc_file(file, &l, &r, true, &t, 250, 200);
         assert!(m["记录"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn ledger_id_collision_keeps_two_hazards() {
+        // 两台电脑各自新建了不同楼层的隐患，id 恰好相同：
+        // 必须保留两条，绝不能拼成「4F…；5F…」一条。
+        let file = "ledger/p.json";
+        let l = json!({"记录": [{
+            "id": "lg_same", "创建时间": "20261204_084202",
+            "楼宇名称": "活动中心", "楼层": "4F", "问题描述": "4F东南角应急灯脱落"
+        }]});
+        let r = json!({"记录": [{
+            "id": "lg_same", "创建时间": "20261204_084203",
+            "楼宇名称": "活动中心", "楼层": "5F", "问题描述": "5F东南角应急灯脱落"
+        }]});
+        let (m, c, items) = merge_ledger_file(
+            file, &l, &r, true, &ItemTombs::new(), 100, 200,
+        );
+        let rows = m["记录"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|x| !x["问题描述"].as_str().unwrap().contains('；')));
+        assert_eq!(c, 1);
+        assert!(items.iter().any(|s| s.contains("保留两条")));
+    }
+
+    #[test]
+    fn ledger_description_change_takes_newer_not_concat() {
+        let file = "ledger/p.json";
+        let l = json!({"记录": [{
+            "id": "a", "创建时间": "20261201_100000", "_同步时间": 100,
+            "问题描述": "4F东南角应急灯脱落", "销号日期": ""
+        }]});
+        let r = json!({"记录": [{
+            "id": "a", "创建时间": "20261201_100000", "_同步时间": 200,
+            "问题描述": "5F东南角应急灯脱落", "销号日期": "2026-12-02"
+        }]});
+        let (m, c, _) = merge_ledger_file(
+            file, &l, &r, true, &ItemTombs::new(), 100, 200,
+        );
+        let rows = m["记录"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["问题描述"], "5F东南角应急灯脱落");
+        assert_eq!(rows[0]["销号日期"], "2026-12-02");
+        assert_eq!(c, 1);
+    }
+
+    #[test]
+    fn ledger_item_ts_does_not_count_as_conflict() {
+        let file = "ledger/p.json";
+        let l = json!({"记录": [{
+            "id": "a", "问题描述": "灭火器过期", "_同步时间": 100
+        }]});
+        let r = json!({"记录": [{
+            "id": "a", "问题描述": "灭火器过期", "_同步时间": 200
+        }]});
+        let (m, c, _) = merge_ledger_file(
+            file, &l, &r, false, &ItemTombs::new(), 100, 200,
+        );
+        assert_eq!(c, 0);
+        assert_eq!(m["记录"][0]["_同步时间"], 200);
     }
 }
