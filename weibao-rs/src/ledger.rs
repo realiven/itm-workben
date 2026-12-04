@@ -9,8 +9,8 @@
 //!   来源条目只允许改「销号日期 / 维修人员 / 备注」三个整改闭环字段。
 //! - 源 → 台账用「来源ID」（源异常项/问题项的稳定 id）定位；早期数据没有 id
 //!   时退回「来源键」或原始描述匹配。
-//! - 楼层不作为独立事实：一律从「问题描述」开头派生（extract_floor），
-//!   台账列只用于显示、筛选和导出。
+//! - 楼层已移除：位置信息只写在「问题描述」文本里（如“4F 东过道…”），
+//!   不再有独立列。extract_floor 仍保留，用于读取旧数据时把残留楼层字段并入描述。
 //! - 删除台账条目只做软删除（已删除=true），永远不碰源记录。
 
 use crate::store::AppState;
@@ -21,10 +21,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 pub const LEDGER_VERSION: u64 = 1;
-pub const FIELDS: [&str; 7] = [
+pub const FIELDS: [&str; 6] = [
     "发现日期",
     "楼宇名称",
-    "楼层",
     "问题描述",
     "销号日期",
     "维修人员",
@@ -80,6 +79,26 @@ pub fn load(st: &AppState, project: &str) -> Result<Value, String> {
                 e["id"] = json!(new_id());
                 repaired = true;
             }
+            // 楼层列已删除：同步可能从旧版本电脑带回楼层键，读取时兜底清掉
+            // （描述里没写楼层时先并入描述开头，保证信息不丢）。
+            if e.get("楼层").is_some() {
+                let floor = e["楼层"].as_str().unwrap_or("").trim().to_string();
+                let desc = e["问题描述"].as_str().unwrap_or("").trim().to_string();
+                if !floor.is_empty()
+                    && !floor.eq_ignore_ascii_case("f0")
+                    && floor != "0F"
+                    && extract_floor(&desc).is_empty()
+                {
+                    if let Some(prefix) = {
+                        let p = display_floor(&floor);
+                        if p.is_empty() { None } else { Some(p) }
+                    } {
+                        e["问题描述"] = json!(format!("{prefix}{desc}"));
+                    }
+                }
+                e.as_object_mut().unwrap().remove("楼层");
+                repaired = true;
+            }
             if let Some(parts) = split_manual_merged(&e) {
                 let old_id = e.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
                 if !old_id.is_empty() {
@@ -90,7 +109,6 @@ pub fn load(st: &AppState, project: &str) -> Result<Value, String> {
                     let mut n = e.clone();
                     n["id"] = json!(new_id());
                     n["问题描述"] = json!(part);
-                    n["楼层"] = json!(extract_floor(&part));
                     n["更新时间"] = json!(now_stamp());
                     n[crate::sync2::ITEM_TS] = json!(now);
                     out.push(n);
@@ -251,12 +269,6 @@ fn is_deleted(e: &Value) -> bool {
     e.get("已删除").and_then(|v| v.as_bool()).unwrap_or(false)
 }
 
-pub fn active_count(v: &Value) -> usize {
-    v.get("记录")
-        .and_then(|x| x.as_array())
-        .map(|a| a.iter().filter(|e| !is_deleted(e)).count())
-        .unwrap_or(0)
-}
 
 // ==================== 文本与日期工具 ====================
 
@@ -585,6 +597,12 @@ fn position_tokens(s: &str) -> HashSet<String> {
 /// 不同位置/不同数量的描述不能因为“看起来像”就合并。
 /// 例：1F 南门 vs 1F 西门、2 具灭火器 vs 1 具灭火器。
 fn location_conflict(a: &str, b: &str) -> bool {
+    // 楼层列已删除：从描述文本开头提取楼层记号比较，3F 与 2F 不合并。
+    let fa = extract_floor(a);
+    let fb = extract_floor(b);
+    if !fa.is_empty() && !fb.is_empty() && fa != fb && !fa.contains("全楼") && !fb.contains("全楼") {
+        return true;
+    }
     let da = direction_tokens(a);
     let db = direction_tokens(b);
     if da.is_empty() != db.is_empty() {
@@ -640,47 +658,6 @@ fn location_conflict(a: &str, b: &str) -> bool {
     false
 }
 
-fn floor_set(s: &str) -> HashSet<String> {
-    let mut out = HashSet::new();
-    let raw = s
-        .replace('、', ",")
-        .replace('，', ",")
-        .replace('；', ",")
-        .replace(';', ",")
-        .replace('/', ",");
-    for part in raw.split(|c: char| c == ',' || c == '.' || c == '-' || c == '~' || c == '至' || c.is_whitespace()) {
-        let p = part.trim();
-        if p.is_empty() {
-            continue;
-        }
-        let n = normalize_floor_words(p).to_uppercase();
-        if n.is_empty() {
-            continue;
-        }
-        if n == "楼顶" || n == "顶楼" {
-            out.insert("楼顶".to_string());
-        } else if n.contains("各层") || n.contains("全楼") {
-            out.insert("全楼".to_string());
-        } else if n.chars().all(|c| c.is_ascii_digit()) {
-            out.insert(format!("{n}F"));
-        } else {
-            out.insert(n);
-        }
-    }
-    out
-}
-
-fn floor_compatible(a: &str, b: &str) -> bool {
-    let fa = floor_set(a);
-    let fb = floor_set(b);
-    if fa.is_empty() || fb.is_empty() {
-        return true;
-    }
-    if fa.contains("全楼") || fb.contains("全楼") {
-        return true;
-    }
-    !fa.is_disjoint(&fb)
-}
 
 pub(crate) fn extract_floor(text: &str) -> String {
     let re = regex::Regex::new(r"^\s*(B\d+|\d+\s*F|\d+\s*[-~—–至]\s*\d+\s*层|第?\d+层|第?[一二三四五六七八九十两]+层|楼顶|顶楼|各层|全楼|设备层|地下室)")
@@ -733,9 +710,6 @@ pub fn normalize_entry(input: &Value, is_import: bool) -> Result<Value, String> 
     let mut e = json!({
         "发现日期": get("发现日期"),
         "楼宇名称": get("楼宇名称"),
-        // 楼层只有一个事实来源 = 问题描述文本。客户端传来的楼层一律忽略，
-        // 避免台账楼层和描述里的楼层各写各的。
-        "楼层": extract_floor(get("问题描述").as_str()),
         "问题描述": get("问题描述"),
         "销号日期": get("销号日期"),
         "维修人员": get("维修人员"),
@@ -797,14 +771,6 @@ fn merge_entry(mut existing: Value, incoming: &Value) -> Value {
     if !new_date.is_empty() && (old_date.is_empty() || new_date < old_date) {
         existing["发现日期"] = json!(new_date);
     }
-    if existing["楼层"].as_str().unwrap_or("").is_empty() {
-        if let Some(v) = incoming.get("楼层").filter(|v| !v.as_str().unwrap_or("").is_empty()) {
-            existing["楼层"] = v.clone();
-        }
-    } else if let Some(v) = incoming.get("楼层").filter(|v| !v.as_str().unwrap_or("").is_empty()) {
-        // 楼层是描述派生值，描述变了就跟着变，不再保留旧值。
-        existing["楼层"] = v.clone();
-    }
     if existing["销号日期"].as_str().unwrap_or("").is_empty() {
         if let Some(v) = incoming.get("销号日期").filter(|v| !v.as_str().unwrap_or("").is_empty()) {
             existing["销号日期"] = v.clone();
@@ -847,15 +813,6 @@ fn merge_entry(mut existing: Value, incoming: &Value) -> Value {
     existing
 }
 
-fn roof_equivalent(a_floor: &str, b_floor: &str, a_desc: &str, b_desc: &str) -> bool {
-    let roof = |f: &str| f.contains("楼顶") || f.contains("顶楼");
-    if !roof(a_floor) && !roof(b_floor) {
-        return false;
-    }
-    let text = format!("{a_desc}{b_desc}");
-    text.contains("试验消火栓") || text.contains("高位消防水箱") || text.contains("屋顶")
-}
-
 fn find_duplicate(entries: &[Value], incoming: &Value) -> Option<usize> {
     let inc_b = norm_building(incoming["楼宇名称"].as_str().unwrap_or(""));
     let inc_date = incoming["发现日期"].as_str().unwrap_or("");
@@ -864,7 +821,6 @@ fn find_duplicate(entries: &[Value], incoming: &Value) -> Option<usize> {
         incoming["问题描述"].as_str().unwrap_or(""),
     );
     let inc_desc = norm_text(&inc_desc_raw);
-    let inc_floor = incoming["楼层"].as_str().unwrap_or("");
     let inc_close = incoming["销号日期"].as_str().unwrap_or("");
     let inc_staff = incoming["维修人员"].as_str().unwrap_or("");
     let inc_note = incoming["备注"].as_str().unwrap_or("");
@@ -903,18 +859,9 @@ fn find_duplicate(entries: &[Value], incoming: &Value) -> Option<usize> {
         if !same_event && !exact_repeat {
             continue;
         }
-        if !floor_compatible(e["楼层"].as_str().unwrap_or(""), inc_floor)
-            && !roof_equivalent(
-                e["楼层"].as_str().unwrap_or(""),
-                inc_floor,
-                e["问题描述"].as_str().unwrap_or(""),
-                incoming["问题描述"].as_str().unwrap_or(""),
-            )
-        {
-            continue;
-        }
-        // 西门/南门、2 具/1 具这类不同位置或数量，即使文字很像也不能合并。
-        if !exact && !contain && location_conflict(&e_desc_raw, &inc_desc_raw) {
+        // 西门/南门、2 具/1 具、3F/2F 这类不同位置或数量，即使文字很像也不能合并。
+        // contain 时 norm_text 已剔除楼层前缀，所以一律用原文再查一次位置冲突。
+        if location_conflict(&e_desc_raw, &inc_desc_raw) {
             continue;
         }
         let ok = exact
@@ -980,7 +927,6 @@ struct SourceItem {
     source_id: String,
     date: String,
     building: String,
-    floor: String,
     desc: String,
     system: String,
     original: String,
@@ -991,7 +937,6 @@ impl SourceItem {
         let mut e = json!({
             "发现日期": self.date,
             "楼宇名称": self.building,
-            "楼层": self.floor,
             "问题描述": self.desc,
             "销号日期": "",
             "维修人员": "",
@@ -1087,7 +1032,7 @@ fn upsert_source_items(
             Some(i) => {
                 let mut e = entries[i].clone();
                 // 源掌握的事实字段：每次同步都以源为准。
-                for k in ["发现日期", "楼宇名称", "楼层", "问题描述"] {
+                for k in ["发现日期", "楼宇名称", "问题描述"] {
                     e[k] = incoming[k].clone();
                 }
                 for k in [
@@ -1238,18 +1183,11 @@ fn fire_source_items(record: &Value, building: &str) -> Vec<SourceItem> {
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| legacy_source_id("fire", &sys_name, &date, &desc));
-            let anomaly_floor = a.get("楼层").and_then(|v| v.as_str()).unwrap_or("");
             for (i, part) in split_source_issue(&desc).into_iter().enumerate() {
-                // 楼层从这一句自己的开头取；没有就退回源异常上的楼层字段。
-                let mut floor = extract_floor(&part);
-                if floor.is_empty() {
-                    floor = display_floor(anomaly_floor);
-                }
                 items.push(SourceItem {
                     source_id: source_ref(&id, i),
                     date: date.clone(),
                     building: building.to_string(),
-                    floor,
                     desc: part,
                     system: sys_name.clone(),
                     original: desc.clone(),
@@ -1329,17 +1267,11 @@ fn tenant_source_items(record: &Value, tenant: &str) -> Vec<SourceItem> {
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string())
             .unwrap_or_else(|| legacy_source_id("tenant", "", &date, text));
-        let whole_floor = extract_floor(text);
         for (i, part) in split_source_issue(text).into_iter().enumerate() {
-            let mut floor = extract_floor(&part);
-            if floor.is_empty() {
-                floor = whole_floor.clone();
-            }
             items.push(SourceItem {
                 source_id: source_ref(&id, i),
                 date: date.clone(),
                 building: tenant.to_string(),
-                floor,
                 desc: part,
                 system: String::new(),
                 original: text.to_string(),
@@ -1431,7 +1363,6 @@ pub fn save_entry(st: &AppState, project: &str, input: &Value) -> Result<Value, 
             for k in [
                 "发现日期",
                 "楼宇名称",
-                "楼层",
                 "问题描述",
                 "来源",
                 "来源ID",
@@ -1538,10 +1469,10 @@ pub fn import_rows(st: &AppState, project: &str, rows: &[Value]) -> Result<Value
             input["来源"] = json!("Excel导入");
         }
         if input.get("原始数据").is_none() {
-            input["原始数据"] = json!({"Excel行号": row_no, "原始楼层": raw.get("楼层").cloned().unwrap_or(json!("")), "原始描述": raw.get("问题描述").cloned().unwrap_or(json!(""))});
+            input["原始数据"] = json!({"Excel行号": row_no, "原始描述": raw.get("问题描述").cloned().unwrap_or(json!(""))});
         }
-        // 楼层只从问题描述派生。导入表的楼层列如果描述里没写，就先并进描述开头，
-        // 保证「描述 = 唯一事实」，导出时再由描述派生出楼层列。
+        // 楼层列已废弃：旧导入表若还带「楼层」列且描述里没写楼层，
+        // 先并进描述开头，保证位置信息不丢。
         let raw_floor = input
             .get("楼层")
             .and_then(|v| v.as_str())
@@ -1560,6 +1491,7 @@ pub fn import_rows(st: &AppState, project: &str, rows: &[Value]) -> Result<Value
                 input["问题描述"] = json!(format!("{prefix}{desc}"));
             }
         }
+        input.as_object_mut().map(|o| o.remove("楼层"));
         let entry = match normalize_entry(&input, true) {
             Ok(e) => e,
             Err(e) => {
@@ -1590,39 +1522,6 @@ pub fn import_rows(st: &AppState, project: &str, rows: &[Value]) -> Result<Value
     }))
 }
 
-pub fn backfill(st: &AppState, project: &str) -> Result<Value, String> {
-    let mut ledger = load(st, project)?;
-    let mut months = st.record_months(project);
-    months.sort();
-    let mut fire_records = 0;
-    for m in &months {
-        let recs = st.load_record(project, m)?;
-        for (building, rec) in recs {
-            sync_fire_into(&mut ledger, m, &building, &rec, false);
-            fire_records += 1;
-        }
-    }
-    let mut tenant_months = st.tenant_record_months(project);
-    tenant_months.sort();
-    let mut tenant_records = 0;
-    for m in &tenant_months {
-        let recs = st.load_tenant_record(project, m)?;
-        for (tenant, rec) in recs {
-            if rec.get("状态").and_then(|v| v.as_str()) == Some("异常")
-                || rec.get("问题项").and_then(|v| v.as_array()).map(|a| !a.is_empty()).unwrap_or(false)
-            {
-                sync_tenant_into(&mut ledger, m, &tenant, &rec, false);
-                tenant_records += 1;
-            }
-        }
-    }
-    save(st, project, &ledger)?;
-    Ok(json!({
-        "楼栋记录": fire_records,
-        "承租记录": tenant_records,
-        "台账总数": active_count(&ledger),
-    }))
-}
 
 pub fn mark_fire_source_deleted(
     st: &AppState,
@@ -1760,28 +1659,20 @@ pub fn meta(st: &AppState, project: &str, ledger: &Value) -> Value {
     let buildings = project_buildings(st, project);
     let tenants = project_tenant_units(st, project);
     let staff = staff_library(st, project);
-    let mut floors: Vec<String> = Vec::new();
     let mut systems: Vec<String> = Vec::new();
     for e in entries(ledger) {
-        if let Some(f) = e["楼层"].as_str().filter(|s| !s.is_empty()) {
-            if !floors.iter().any(|x| x == f) {
-                floors.push(f.to_string());
-            }
-        }
         if let Some(s) = e["来源系统"].as_str().filter(|s| !s.is_empty()) {
             if !systems.iter().any(|x| x == s) {
                 systems.push(s.to_string());
             }
         }
     }
-    floors.sort_by(|a, b| crate::store::name_cmp(a, b));
     json!({
         "楼栋": buildings,
         "承租单位": tenants,
         // 人员库 = 可多选的销号人员名单；维修人员 保留给旧前端兼容。
         "人员库": staff,
         "维修人员": staff,
-        "楼层": floors,
         "系统": systems,
     })
 }
@@ -1823,21 +1714,20 @@ mod tests {
         assert_eq!(norm_text("一层西门安全出口灯具故障"), "西门安全出口灯具故障");
         assert_eq!(norm_text("地下一层阀组间"), "b1阀组间");
         assert!(similarity("试验消火栓静水压力不足", "试验消火栓静水压力不足") > 0.99);
-        assert!(floor_compatible("各层", "2"));
-        assert!(floor_compatible("2F", "2"));
-        assert!(!floor_compatible("1", "2"));
+        assert_eq!(extract_floor("1F西门安全出口灯具脱落"), "1F");
+        assert_eq!(extract_floor("一层西门安全出口灯具脱落"), "1F");
     }
 
     #[test]
     fn exact_duplicate_is_merged() {
         let mut entries = vec![json!({
-            "id":"a","发现日期":"2026-08-08","楼宇名称":"创新楼","楼层":"全楼",
-            "问题描述":"灭火器过期","销号日期":"2026-09-19","维修人员":"采购中标方","备注":"已更换",
+            "id":"a","发现日期":"2026-08-08","楼宇名称":"创新楼",
+            "问题描述":"全楼灭火器过期","销号日期":"2026-09-19","维修人员":"采购中标方","备注":"已更换",
             "来源":"Excel导入"
         })];
         let incoming = json!({
-            "发现日期":"2026-08-10","楼宇名称":"创新楼","楼层":"全楼",
-            "问题描述":"灭火器过期","销号日期":"2026-09-19","维修人员":"采购中标方","备注":"已更换",
+            "发现日期":"2026-08-10","楼宇名称":"创新楼",
+            "问题描述":"全楼灭火器过期","销号日期":"2026-09-19","维修人员":"采购中标方","备注":"已更换",
             "来源":"Excel导入"
         });
         assert!(find_duplicate(&entries, &incoming).is_some());
@@ -1848,26 +1738,27 @@ mod tests {
     }
 
     #[test]
-    fn different_floor_is_not_merged() {
+    fn different_floor_in_desc_is_not_merged() {
         let entries = vec![json!({
-            "id":"a","发现日期":"2026-08-03","楼宇名称":"博学楼","楼层":"3",
-            "问题描述":"应急照明灯具工作异常","来源":"Excel导入"
+            "id":"a","发现日期":"2026-08-03","楼宇名称":"博学楼",
+            "问题描述":"3F应急照明灯具工作异常","来源":"Excel导入"
         })];
         let incoming = json!({
-            "发现日期":"2026-08-03","楼宇名称":"博学楼","楼层":"2",
-            "问题描述":"应急照明灯具工作异常","来源":"Excel导入"
+            "发现日期":"2026-08-03","楼宇名称":"博学楼",
+            "问题描述":"2F西连廊应急照明灯具工作异常","来源":"Excel导入"
         });
+        // 描述位置不同（3F vs 2F西连廊）→ 不合并
         assert!(find_duplicate(&entries, &incoming).is_none());
     }
 
     #[test]
     fn same_inspection_cross_source_merges() {
         let entries = vec![json!({
-            "id":"a","发现日期":"2026-10-19","楼宇名称":"4#公寓","楼层":"",
+            "id":"a","发现日期":"2026-10-19","楼宇名称":"4#公寓",
             "问题描述":"风机测试有反馈但风机未启动","来源":"楼栋实测","来源键":"fire|x"
         })];
         let incoming = json!({
-            "发现日期":"2026-10-19","楼宇名称":"4#公寓","楼层":"顶楼",
+            "发现日期":"2026-10-19","楼宇名称":"4#公寓",
             "问题描述":"排烟风机测试有反馈但风机未启动","来源":"Excel导入"
         });
         assert!(find_duplicate(&entries, &incoming).is_some());
@@ -1876,11 +1767,11 @@ mod tests {
     #[test]
     fn recurring_different_date_is_not_merged() {
         let entries = vec![json!({
-            "id":"a","发现日期":"2026-09-21","楼宇名称":"西看台","楼层":"1",
+            "id":"a","发现日期":"2026-09-21","楼宇名称":"西看台",
             "问题描述":"大厅疏散指示灯脱落","来源":"Excel导入"
         })];
         let incoming = json!({
-            "发现日期":"2026-10-24","楼宇名称":"西看台","楼层":"1",
+            "发现日期":"2026-10-24","楼宇名称":"西看台",
             "问题描述":"大厅疏散指示灯具脱落","来源":"Excel导入"
         });
         assert!(find_duplicate(&entries, &incoming).is_none());
@@ -1888,39 +1779,37 @@ mod tests {
 
     #[test]
     fn tenant_floor_prefix_and_meta() {
-        assert_eq!(extract_floor("1F西门安全出口灯具脱落"), "1F");
-        assert_eq!(extract_floor("一层西门安全出口灯具脱落"), "1F");
         assert!(strip_meta_prefix("上月检查的异常项未整改").is_some());
     }
 
     #[test]
     fn location_and_quantity_conflicts_are_not_merged() {
         let base = json!({
-            "id":"a","发现日期":"2026-11-27","楼宇名称":"新食堂","楼层":"1F",
+            "id":"a","发现日期":"2026-11-27","楼宇名称":"新食堂",
             "问题描述":"1F南门缺少安全出口灯具","来源":"承租单位","来源键":"tenant|x"
         });
         let incoming = json!({
-            "发现日期":"2026-11-27","楼宇名称":"新食堂","楼层":"1F",
+            "发现日期":"2026-11-27","楼宇名称":"新食堂",
             "问题描述":"1F西门安全出口灯具脱落","来源":"承租单位"
         });
         assert!(find_duplicate(&[base.clone()], &incoming).is_none());
 
         let base2 = json!({
-            "id":"b","发现日期":"2026-11-27","楼宇名称":"新食堂","楼层":"1F",
+            "id":"b","发现日期":"2026-11-27","楼宇名称":"新食堂",
             "问题描述":"1F冷藏室门口消火栓内2具灭火器","来源":"承租单位"
         });
         let incoming2 = json!({
-            "发现日期":"2026-11-27","楼宇名称":"新食堂","楼层":"1F",
+            "发现日期":"2026-11-27","楼宇名称":"新食堂",
             "问题描述":"1F东北角消火栓内2具灭火器","来源":"承租单位"
         });
         assert!(find_duplicate(&[base2], &incoming2).is_none());
 
         let base3 = json!({
-            "id":"c","发现日期":"2026-11-27","楼宇名称":"老食堂","楼层":"2F",
+            "id":"c","发现日期":"2026-11-27","楼宇名称":"老食堂",
             "问题描述":"2F北走道消火栓内2具灭火器","来源":"承租单位"
         });
         let incoming3 = json!({
-            "发现日期":"2026-11-27","楼宇名称":"老食堂","楼层":"2F",
+            "发现日期":"2026-11-27","楼宇名称":"老食堂",
             "问题描述":"2F北走道中间消火栓内1具灭火器","来源":"承租单位"
         });
         assert!(find_duplicate(&[base3], &incoming3).is_none());
@@ -1929,47 +1818,45 @@ mod tests {
     #[test]
     fn roof_test_hydrant_merges_with_top_floor() {
         let base = json!({
-            "id":"a","发现日期":"2026-11-14","楼宇名称":"3#公寓","楼层":"楼顶",
+            "id":"a","发现日期":"2026-11-14","楼宇名称":"3#公寓",
             "问题描述":"楼顶试验消火栓无接头已修复","来源":"楼栋实测","来源键":"fire|x"
         });
         let incoming = json!({
-            "发现日期":"2026-11-14","楼宇名称":"3#公寓","楼层":"7",
-            "问题描述":"试验消火栓接口缺失","来源":"Excel导入"
+            "发现日期":"2026-11-14","楼宇名称":"3#公寓",
+            "问题描述":"楼顶试验消火栓接口缺失","来源":"Excel导入"
         });
+        // 楼层列已删除，位置语义写在描述里；描述足够接近仍合并
         assert!(find_duplicate(&[base], &incoming).is_some());
     }
 
     #[test]
     fn stricter_location_guards_keep_distinct_items() {
-        assert!(!floor_compatible("1", "4.9.10.11"));
-        assert!(!floor_compatible("楼顶", "4"));
-
         let a = json!({
-            "id":"a","发现日期":"2026-08-03","楼宇名称":"博学楼","楼层":"2",
+            "id":"a","发现日期":"2026-08-03","楼宇名称":"博学楼",
             "问题描述":"博学楼A栋2F西连廊一具应急照明灯具工作异常","来源":"Excel导入"
         });
         let b = json!({
-            "发现日期":"2026-08-03","楼宇名称":"博学楼","楼层":"2",
+            "发现日期":"2026-08-03","楼宇名称":"博学楼",
             "问题描述":"博学楼B栋2F西连廊一具应急照明灯具工作异常","来源":"Excel导入"
         });
         assert!(find_duplicate(&[a], &b).is_none());
 
         let c = json!({
-            "id":"c","发现日期":"2026-11-29","楼宇名称":"求是楼","楼层":"2",
+            "id":"c","发现日期":"2026-11-29","楼宇名称":"求是楼",
             "问题描述":"北楼2F报告厅内疏散指示灯脱落","来源":"Excel导入"
         });
         let d = json!({
-            "发现日期":"2026-11-29","楼宇名称":"求是楼","楼层":"2",
+            "发现日期":"2026-11-29","楼宇名称":"求是楼",
             "问题描述":"北楼2F报告厅南墙疏散指示灯脱落导致线路断开","来源":"Excel导入"
         });
         assert!(find_duplicate(&[c], &d).is_none());
 
         let e = json!({
-            "id":"e","发现日期":"2026-08-26","楼宇名称":"创新楼","楼层":"1",
+            "id":"e","发现日期":"2026-08-26","楼宇名称":"创新楼",
             "问题描述":"工会驿站 楼梯口处消火栓箱内消防水带、消防水枪头缺失","来源":"Excel导入"
         });
         let f = json!({
-            "发现日期":"2026-08-26","楼宇名称":"创新楼","楼层":"1",
+            "发现日期":"2026-08-26","楼宇名称":"创新楼",
             "问题描述":"工会驿站 东楼梯口处消火栓箱内消防水带、消防水枪头缺失","来源":"Excel导入"
         });
         assert!(find_duplicate(&[e], &f).is_none());
@@ -1978,11 +1865,11 @@ mod tests {
     #[test]
     fn fan_synonym_merges_same_event() {
         let base = json!({
-            "id":"a","发现日期":"2026-10-20","楼宇名称":"博学楼","楼层":"",
+            "id":"a","发现日期":"2026-10-20","楼宇名称":"博学楼",
             "问题描述":"博学楼C西侧风机手动测试未启动","来源":"楼栋实测","来源键":"fire|x"
         });
         let incoming = json!({
-            "发现日期":"2026-10-20","楼宇名称":"博学楼","楼层":"顶楼",
+            "发现日期":"2026-10-20","楼宇名称":"博学楼",
             "问题描述":"C西侧排烟风机手动测试未启动","来源":"Excel导入"
         });
         assert!(find_duplicate(&[base], &incoming).is_some());
@@ -1991,11 +1878,11 @@ mod tests {
     #[test]
     fn floor_two_and_two_f_merge_same_event() {
         let base = json!({
-            "id":"a","发现日期":"2026-11-15","楼宇名称":"新风雨操场","楼层":"2F",
+            "id":"a","发现日期":"2026-11-15","楼宇名称":"新风雨操场",
             "问题描述":"2F2027室排烟口连接处损坏","来源":"楼栋实测","来源键":"fire|x"
         });
         let incoming = json!({
-            "发现日期":"2026-11-15","楼宇名称":"新风雨操场","楼层":"2",
+            "发现日期":"2026-11-15","楼宇名称":"新风雨操场",
             "问题描述":"2027房间排烟机排烟口软连接破损","来源":"Excel导入"
         });
         assert!(find_duplicate(&[base], &incoming).is_some());
@@ -2004,11 +1891,11 @@ mod tests {
     #[test]
     fn damage_synonyms_merge_same_event() {
         let base = json!({
-            "id":"a","发现日期":"2026-10-21","楼宇名称":"11#公寓","楼层":"",
+            "id":"a","发现日期":"2026-10-21","楼宇名称":"11#公寓",
             "问题描述":"部分消火栓箱玻璃损坏","来源":"楼栋实测","来源键":"fire|x"
         });
         let incoming = json!({
-            "发现日期":"2026-10-21","楼宇名称":"11#公寓","楼层":"5",
+            "发现日期":"2026-10-21","楼宇名称":"11#公寓",
             "问题描述":"消火栓箱小玻璃破碎","来源":"Excel导入"
         });
         assert!(find_duplicate(&[base], &incoming).is_some());
@@ -2036,7 +1923,7 @@ mod tests {
         st.save_tenant_base("测试项目", &json!({"承租单位":["老食堂"], "检查问题项":[]}))
             .unwrap();
 
-        // 1) 实测记录保存 → 台账自动出现，带来源ID，楼层从描述派生
+        // 1) 实测记录保存 → 台账自动出现，带来源ID
         let mut recs: BTreeMap<String, Value> = BTreeMap::new();
         recs.insert(
             "1#楼".to_string(),
@@ -2055,23 +1942,21 @@ mod tests {
             .expect("实测记录应同步出台账行");
         assert_eq!(row["来源"], "楼栋实测");
         assert_eq!(row["来源ID"], "an_a");
-        assert_eq!(row["楼层"], "2F");
         let row_id = row["id"].as_str().unwrap().to_string();
 
-        // 2) 台账只改销号三字段，同时试图篡改描述/楼层 → 事实字段一律不生效
+        // 2) 台账只改销号三字段，同时试图篡改描述 → 事实字段一律不生效
         let saved = save_entry(
             &st,
             "测试项目",
             &json!({
                 "id": row_id,
                 "发现日期":"2026-12-01","楼宇名称":"1#楼",
-                "楼层":"9F","问题描述":"被篡改的描述",
+                "问题描述":"被篡改的描述",
                 "销号日期":"2026-12-02","维修人员":"谢赛赛、刘通","备注":"已更换"
             }),
         )
         .unwrap();
         assert_eq!(saved["问题描述"], "2F灭火器过期");
-        assert_eq!(saved["楼层"], "2F");
         assert_eq!(saved["销号日期"], "2026-12-02");
         assert_eq!(saved["维修人员"], "谢赛赛、刘通");
 
@@ -2129,7 +2014,6 @@ mod tests {
             .find(|e| e["来源"] == "承租单位")
             .unwrap();
         assert_eq!(trow["来源ID"], "q1");
-        assert_eq!(trow["楼层"], "1F");
 
         let mut trs2 = trs.clone();
         {
@@ -2152,12 +2036,12 @@ mod tests {
     #[test]
     fn merge_fills_repair_fields_without_losing_source() {
         let existing = json!({
-            "id":"a","发现日期":"2026-10-23","楼宇名称":"1#公寓","楼层":"各层",
+            "id":"a","发现日期":"2026-10-23","楼宇名称":"1#公寓",
             "问题描述":"部分应急灯具脱落","销号日期":"","维修人员":"","备注":"",
             "来源":"楼栋实测","来源键":"fire|x"
         });
         let incoming = json!({
-            "发现日期":"2026-10-23","楼宇名称":"1#公寓","楼层":"各层",
+            "发现日期":"2026-10-23","楼宇名称":"1#公寓",
             "问题描述":"部分应急灯具脱落","销号日期":"2026-10-23","维修人员":"谢赛赛、刘通","备注":"已现场紧固恢复",
             "来源":"Excel导入"
         });

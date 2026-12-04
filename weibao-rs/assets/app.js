@@ -1188,8 +1188,8 @@ async function renderFire(main) {
   main.innerHTML = `
     <div class="page-head">
       <div>
-        <h1 class="page-title">消防维保实测记录</h1>
-        <div class="page-desc">选择月份 → 逐楼栋录入日期、照片和系统状态 → 导出 Word。</div>
+        <h1 class="page-title">🧯 消防维保实测记录 <span class="page-title-month">${esc(S.month)}</span></h1>
+        <div class="page-desc">逐楼栋录入日期、照片和系统状态；修改请点每行「编辑」。</div>
       </div>
       <div class="page-actions">
         <div class="field-inline">
@@ -1207,24 +1207,15 @@ async function renderFire(main) {
           </select>
         </div>
         <button class="btn primary" id="exportBtn" ${recNames.length ? '' : 'disabled'}>📄 导出 Word</button>
+        <button class="btn" id="addBld">➕ 新增楼栋实测</button>
       </div>
     </div>
 
-    <div class="steps">
-      <div class="step active"><span>1</span> 选择月份</div>
-      <div class="step ${recNames.length ? 'active' : ''}"><span>2</span> 逐栋录入</div>
-      <div class="step ${buildings.length && doneCount === buildings.length ? 'active' : ''}"><span>3</span> 导出 Word</div>
-    </div>
-
-    <div class="card">
-      <div class="card-head">
-        <div>
-          <div class="card-title">${esc(S.month)} 楼栋录入</div>
-          <div class="muted">已录 ${doneCount} / ${buildings.length} 栋 · 按楼栋名称顺序生成文档</div>
-        </div>
-        <button class="btn primary" id="addBld">➕ 新增楼栋实测</button>
-      </div>
-      <div class="progress"><div style="width:${buildings.length ? Math.round(doneCount / buildings.length * 100) : 0}%"></div></div>
+    <div class="metrics">
+      <div class="metric"><div class="k">楼栋总数</div><div class="v">${buildings.length}</div></div>
+      <div class="metric info"><div class="k">已录入</div><div class="v" id="fMetricDone">${doneCount}</div></div>
+      <div class="metric warn"><div class="k">未录入</div><div class="v" id="fMetricLeft">${buildings.length - doneCount}</div></div>
+      <div class="metric metric-progress"><div class="k">录入进度</div><div class="v"><span id="fMetricPct">${buildings.length ? Math.round(doneCount / buildings.length * 100) : 0}%</span><div class="progress slim"><div id="fProgressBar" style="width:${buildings.length ? Math.round(doneCount / buildings.length * 100) : 0}%"></div></div></div></div>
     </div>
 
     ${(() => {
@@ -1237,7 +1228,7 @@ async function renderFire(main) {
       <table class="tbl work-tbl">
         <colgroup>
           <col style="width:180px"><col style="width:130px"><col style="width:80px">
-          <col style="width:80px"><col><col style="width:190px">
+          <col style="width:80px"><col style="width:170px"><col style="width:190px">
         </colgroup>
         <thead><tr>
           <th>楼栋</th><th>检查日期</th><th>补测</th><th>照片</th><th>系统情况</th><th class="work-ops-col">操作</th>
@@ -1282,19 +1273,16 @@ async function renderFire(main) {
 
 function bldRow(name, rec, orphan = false) {
   const sys = rec['系统'] || [];
-  const abnSys = sys.filter(s => s['状态'] !== '正常').map(s => s['名称']);
-  const abnCount = sys.reduce((n, s) => n + (s['异常'] || []).length, 0);
+  const abnCount = sys.filter(s => s['状态'] !== '正常').length;
   const photos = (rec['_photos'] || []).length;
-  const status = abnSys.length
-    ? `<span class="pill pill-warn">▲ ${abnSys.length} 个系统异常 · ${abnCount} 条</span>`
-    : '<span class="pill pill-ok">✓ 全部正常</span>';
   const extras = Array.isArray(rec['补测日期']) ? rec['补测日期'].filter(Boolean) : [];
   const dateMain = rec['日期'] ? esc(rec['日期']) : '<span class="muted">未填</span>';
   const extraCell = extras.length
     ? `<span class="pill pill-muted" title="${esc(extras.join('、'))}">+${extras.length}</span>`
     : '<span class="muted">—</span>';
+  // 只显数量与状态，异常系统名明细点「查看」看。
   const sysText = sys.length
-    ? (abnSys.length ? `<span class="work-sys-bad">${esc(abnSys.join('、'))}</span>` : '<span class="work-sys-ok">全部系统正常</span>')
+    ? (abnCount ? `<span class="work-sys-bad">${abnCount} 个系统异常</span>` : '<span class="work-sys-ok">全部系统正常</span>')
     : '<span class="muted">未登记系统</span>';
   const orphanTag = orphan
     ? ' <span class="pill pill-muted" title="已从楼栋名单移除，只影响以后新录入；本月记录和照片原样保留，导出照常包含">已从名单移除</span>'
@@ -1304,7 +1292,7 @@ function bldRow(name, rec, orphan = false) {
     <td>${dateMain}</td>
     <td>${extraCell}</td>
     <td><span class="work-photos">📷 ${photos}</span></td>
-    <td>${status}</td>
+    <td>${sysText}</td>
     <td class="work-ops">
       <button class="btn sm" data-view="${esc(name)}">查看</button>
       <button class="btn sm" data-edit="${esc(name)}">编辑</button>
@@ -1996,7 +1984,7 @@ function sortTenantRows(rows, sort, configured) {
 }
 
 /// 承租单位表格行：和隐患台账同一套表格外观。
-/// 状态在行内直接可改（下拉），其余内容点「查看 / 编辑」在弹窗里处理。
+/// 行内只读展示，修改一律点「查看 / 编辑」在弹窗里处理。
 function tenantRowHtml(row, idx) {
   const status = row.rec.状态 === '异常' ? '异常' : row.rec.状态 === '正常' ? '正常' : '未检查';
   const abn = status === '异常';
@@ -2010,20 +1998,21 @@ function tenantRowHtml(row, idx) {
       : '<span class="pill pill-muted">未检查</span>';
   const rowClass = abn ? 'is-bad' : status === '正常' ? 'is-ok' : 'is-unchecked';
   const savedPill = `<span class="pill ${row.saved ? 'pill-ok' : 'pill-muted'}" data-saved-pill="${idx}">${row.saved ? '已保存' : '未保存'}</span>`;
+  // 只显示数量；具体内容点「查看」看详情，列表保持清爽。
   const problemCell = selected.length
-    ? `<span class="work-problem-count" title="${esc(selected.join('；'))}">${selected.length} 项</span> <span class="work-problem-brief">${esc(selected.slice(0, 2).join('；'))}${selected.length > 2 ? '…' : ''}</span>`
+    ? `<span class="work-problem-count" title="${esc(selected.join('；'))}">${selected.length} 项</span>`
     : '<span class="muted">—</span>';
   const removedTag = removed
     ? ' <span class="pill pill-muted" title="该承租单位已从基础信息中删除，历史记录仍保留">已移除</span>'
     : '';
+  // 列表行只读展示（与隐患台账统一）；修改一律进「编辑」弹窗。
+  const dateText = row.rec.日期
+    ? esc(row.rec.日期)
+    : '<span class="muted">—</span>';
   return `<tr class="work-row tenant-work-row ${rowClass}" data-row="${idx}">
     <td class="work-name"><span class="work-idx">${String(idx + 1).padStart(2, '0')}</span>${esc(row.name)}${removedTag}</td>
-    <td><input type="date" class="work-inline-date" data-row-date="${idx}" value="${esc(row.rec.日期 || '')}" title="可留空，留空时报告显示 —"></td>
-    <td><select class="work-inline-status" data-status="${idx}">
-      <option value="未检查" ${status === '未检查' ? 'selected' : ''}>未检查</option>
-      <option value="正常" ${status === '正常' ? 'selected' : ''}>正常</option>
-      <option value="异常" ${status === '异常' ? 'selected' : ''}>异常</option>
-    </select></td>
+    <td>${dateText}</td>
+    <td>${statusPill}</td>
     <td><span class="work-photos">📷 ${photos.length}</span></td>
     <td>${problemCell}</td>
     <td>${savedPill}</td>
@@ -2276,7 +2265,7 @@ async function renderTenant(main) {
   const fireMonths = fireMonthsResp.ok ? (fireMonthsResp.data || []) : [];
   const configured = Array.isArray(base['承租单位']) ? base['承租单位'] : [];
 
-  // 月份下拉同时包含消防实测月份，方便补录没有承租单位记录的历史月份。
+  // 月份下拉同时包含消防实测月份，方便查看没有承租单位记录的历史月份。
   const allMonths = [...new Set([...months, ...fireMonths])];
   const opts = monthOptions(allMonths);
   const latestWithData = months.length ? months[months.length - 1] : '';
@@ -2302,10 +2291,10 @@ async function renderTenant(main) {
     main.innerHTML = `<div class="page-head">
         <div>
           <h1 class="page-title">承租单位月检查</h1>
-          <div class="page-desc">先维护承租单位和检查问题项，再按月逐户检查。</div>
+          <div class="page-desc">先维护承租单位名单，再按月逐户检查。</div>
         </div>
       </div>
-      <div class="alert info">还没有承租单位。请先到「基础信息管理」添加承租单位名称和检查问题项。</div>
+      <div class="alert info">还没有承租单位。请先到「基础信息管理」添加承租单位名称。</div>
       <button class="btn primary" id="toBase">🗂️ 去基础信息添加</button>`;
     document.querySelector('#toBase').onclick = () => go('baseinfo');
     return;
@@ -2375,8 +2364,8 @@ async function renderTenant(main) {
 
   main.innerHTML = `<div class="page-head">
       <div>
-        <h1 class="page-title">承租单位月检查</h1>
-        <div class="page-desc">逐户选择「未检查 / 正常 / 异常」；异常时手动录入问题项、自动生成整改建议；正常/异常均可上传现场照片。</div>
+        <h1 class="page-title">🏬 承租单位月检查 <span class="page-title-month" id="tMonthText">${esc(S.tenantMonth)}</span></h1>
+        <div class="page-desc">逐户检查并登记问题项；修改请点每行「编辑」，列表仅作展示。</div>
       </div>
       <div class="page-actions">
         <div class="field-inline">
@@ -2393,7 +2382,7 @@ async function renderTenant(main) {
         </div>
         <div class="field-inline">
           <span class="muted">批量日期</span>
-          <input type="date" id="tDate" value="${esc(S.tenantDate)}" style="width:150px" title="选择后点“应用到全部”生效；可留空">
+          <input type="date" id="tDate" value="${esc(S.tenantDate)}" style="width:150px" title="选择后点“应用到已检查户”生效；可留空">
           <button class="btn sm" id="applyDateAll">应用到已检查户</button>
           <button class="btn sm" id="tenantAllNormal">全部正常</button>
         </div>
@@ -2401,35 +2390,20 @@ async function renderTenant(main) {
         <button class="btn" id="tenantRuleBtn">📚 规则库</button>
         <div class="export-group">
           <button class="btn primary" id="tenantExportBtn">📄 导出报告</button>
-          <button class="btn" id="tenantLedgerBtn" title="横版仿宋 12 列表格 + 隐患清单与现场照片">📋 导出 word 版台账</button>
+          <button class="btn" id="tenantLedgerBtn" title="横版仿宋 12 列表格 + 隐患清单与现场照片">📋 导出 Word 版台账</button>
           <button class="btn" id="tenantLedgerXlsxBtn" title="与 Word 版台账内容一致，可直接在 Excel 中编辑">📊 导出 Excel 版台账</button>
         </div>
       </div>
     </div>
 
-    <div class="steps">
-      <div class="step active"><span>1</span> 维护承租单位</div>
-      <div class="step ${checked ? 'active' : ''}"><span>2</span> 逐户检查</div>
-      <div class="step ${checked === rows.length ? 'active' : ''}"><span>3</span> 导出报告</div>
-    </div>
-
-    <div class="metrics metrics-6">
-      <div class="metric"><div class="k">🏬 承租单位</div><div class="v" id="tMetricTotal">${rows.length}</div></div>
-      <div class="metric info"><div class="k">✅ 已检查</div><div class="v" id="tMetricChecked">${checked}</div></div>
-      <div class="metric ok"><div class="k">✓ 正常</div><div class="v" id="tMetricNormal">${normal}</div></div>
-      <div class="metric warn"><div class="k">⚠️ 有问题</div><div class="v" id="tMetricAbn">${abn}</div></div>
-      <div class="metric"><div class="k">○ 未检查</div><div class="v" id="tMetricUnchecked">${unchecked}</div></div>
-      <div class="metric"><div class="k">📷 现场照片</div><div class="v" id="tMetricPhotos">${photos}</div></div>
-    </div>
-
-    <div class="card">
-      <div class="card-row">
-        <div class="card-title">${esc(S.tenantMonth)} 检查台账</div>
-        <div class="spacer"></div>
-        <div class="muted" id="tSavedText">已检查 ${checked} / ${rows.length} 户 · 已保存 ${savedCount} / ${rows.length} 户</div>
-      </div>
-      <div class="progress" style="margin-top:10px"><div id="tProgressBar" style="width:${rows.length ? Math.round(checked / rows.length * 100) : 0}%"></div></div>
-      <div class="muted" style="margin-top:8px">检查日期可逐户选择；顶部选好批量日期后点“应用到已检查户”，可一次设置所有已检查户；留空则报告显示“—”。</div>
+    <div class="metrics">
+      <div class="metric"><div class="k">承租单位</div><div class="v" id="tMetricTotal">${rows.length}</div></div>
+      <div class="metric info"><div class="k">已检查</div><div class="v" id="tMetricChecked">${checked}</div></div>
+      <div class="metric ok"><div class="k">正常</div><div class="v" id="tMetricNormal">${normal}</div></div>
+      <div class="metric warn"><div class="k">有问题</div><div class="v" id="tMetricAbn">${abn}</div></div>
+      <div class="metric"><div class="k">未检查</div><div class="v" id="tMetricUnchecked">${unchecked}</div></div>
+      <div class="metric"><div class="k">现场照片</div><div class="v" id="tMetricPhotos">${photos}</div></div>
+      <div class="metric metric-progress"><div class="k">已保存</div><div class="v"><span id="tSavedText">${savedCount} / ${rows.length} 户</span><div class="progress slim"><div id="tProgressBar" style="width:${rows.length ? Math.round(checked / rows.length * 100) : 0}%"></div></div></div></div>
     </div>
 
     <div class="table-wrap work-table-wrap" id="tenantList">
@@ -2491,8 +2465,6 @@ async function renderTenant(main) {
       row.rec.日期 = val;
       row.saved = false;
       n += 1;
-      const el = document.querySelector(`[data-row-date="${i}"]`);
-      if (el) el.value = val;
       const pill = document.querySelector(`[data-row="${i}"] [data-saved-pill]`);
       if (pill) pill.textContent = '未保存';
     });
@@ -2562,7 +2534,7 @@ function updateTenantStats() {
   set('tMetricAbn', abn);
   set('tMetricUnchecked', unchecked);
   set('tMetricPhotos', photos);
-  set('tSavedText', `已检查 ${checked} / ${total} 户 · 已保存 ${saved} / ${total} 户`);
+  set('tSavedText', `${saved} / ${total} 户`);
   const bar = document.getElementById('tProgressBar');
   if (bar) bar.style.width = (total ? Math.round(checked / total * 100) : 0) + '%';
 }
@@ -2581,47 +2553,7 @@ function bindTenantList() {
   const list = document.querySelector('#tenantList');
   if (!list) return;
 
-  // 状态直接在表格行下拉改；日期直接改；其余内容走「查看 / 编辑」弹窗。
-  list.addEventListener('change', (e) => {
-    const statusEl = e.target.closest('[data-status]');
-    if (statusEl) {
-      const idx = +statusEl.dataset.status;
-      const row = T.rows[idx];
-      if (!row) return;
-      const v = statusEl.value;
-      if (!['正常', '异常', '未检查'].includes(v)) return;
-      row.rec.状态 = v;
-      if (v !== '异常') {
-        row.rec.问题项 = [];
-        row.rec.整改建议 = '';
-        row.rec.整改建议来源 = 'auto';
-        row.adviceEdited = false;
-      } else if (!row.rec.整改建议) {
-        refreshTenantAdvice(row);
-      }
-      if (v === '未检查') row.rec.日期 = '';
-      else if (!row.rec.日期) row.rec.日期 = T.date || defaultDateForMonth(T.month);
-      row.saved = false;
-      T.dirty = true;
-      updateTenantRow(idx);
-      if (v === '异常') toast('已标记为有问题，点「编辑」录入问题项和照片');
-      return;
-    }
-    const dateEl = e.target.closest('[data-row-date]');
-    if (dateEl) {
-      const idx = +dateEl.dataset.rowDate;
-      const row = T.rows[idx];
-      if (row) {
-        row.rec.日期 = dateEl.value;
-        row.saved = false;
-        T.dirty = true;
-        const pill = document.querySelector(`[data-row="${idx}"] [data-saved-pill]`);
-        if (pill) pill.textContent = '未保存';
-        updateTenantStats();
-      }
-    }
-  });
-
+  // 行内只读展示；全部修改走「查看 / 编辑」弹窗。
   list.addEventListener('click', async (e) => {
     const viewTenant = e.target.closest('[data-viewtenant]');
     if (viewTenant) { openTenantRecordView(+viewTenant.dataset.viewtenant); return; }
@@ -2766,13 +2698,8 @@ function setTenantPageBusy(busy) {
 
 async function saveTenantRecords(showToast) {
   if (!T) return false;
-  // 日期框尚未失焦就点保存时，change 可能还没触发，这里以每户输入框当前值为准。
   const bulkDateEl = document.querySelector('#tDate');
   if (bulkDateEl) T.date = bulkDateEl.value;
-  T.rows.forEach((row, i) => {
-    const el = document.querySelector(`[data-row-date="${i}"]`);
-    if (el) row.rec.日期 = el.value;
-  });
   const project = T.project;
   const month = T.month;
   const date = T.date;
@@ -2941,7 +2868,7 @@ async function showTenantTemplate() {
 // ==================== 基础信息页 ====================
 // ==================== 隐患台账 ====================
 // 与 Excel 表头一致的 7 列；来源、系统等放在隐藏字段里，不占导出列。
-const LEDGER_FIELDS = ['发现日期', '楼宇名称', '楼层', '问题描述', '销号日期', '维修人员', '备注'];
+const LEDGER_FIELDS = ['发现日期', '楼宇名称', '问题描述', '销号日期', '维修人员', '备注'];
 // 数据字段仍叫「维修人员」（旧数据/同步/报告兼容），界面统一显示为「整改人」。
 const LEDGER_FIELD_LABELS = { '维修人员': '整改人' };
 const ledgerFieldLabel = (field) => LEDGER_FIELD_LABELS[field] || field;
@@ -3243,22 +3170,15 @@ function parseStaffText(text) {
 
 function ledgerDatalistsHtml() {
   const buildings = (L.meta['楼栋'] || []).concat(L.meta['承租单位'] || []);
-  const floors = (L.meta['楼层'] || []).concat(['1F', '2F', '3F', '4F', '5F', '6F', '7F', 'B1', '楼顶', '全楼', '各层']);
   const uniq = (arr) => [...new Set(arr.map((x) => String(x || '').trim()).filter(Boolean))];
-  return `<datalist id="ledgerBuildingOptions">${uniq(buildings).map((x) => `<option value="${esc(x)}"></option>`).join('')}</datalist>
-    <datalist id="ledgerFloorOptions">${uniq(floors).map((x) => `<option value="${esc(x)}"></option>`).join('')}</datalist>`;
+  return `<datalist id="ledgerBuildingOptions">${uniq(buildings).map((x) => `<option value="${esc(x)}"></option>`).join('')}</datalist>`;
 }
 
 // 来源条目的问题事实由检查记录决定，台账里只读；只有销号日期/维修人员/备注可改。
-const LEDGER_FACT_FIELDS = ['发现日期', '楼宇名称', '楼层', '问题描述'];
+const LEDGER_FACT_FIELDS = ['发现日期', '楼宇名称', '问题描述'];
 
 function ledgerHasSource(row) {
   return !!(row && (row['来源键'] || row['来源ID'] || row['来源'] === '楼栋实测' || row['来源'] === '承租单位'));
-}
-
-function ledgerFloorLabel(row) {
-  const f = String(row['楼层'] || '').trim();
-  return f || '—';
 }
 
 function ledgerRowHtml(row) {
@@ -3269,7 +3189,6 @@ function ledgerRowHtml(row) {
   const cls = ['ledger-row', open ? 'is-open' : 'is-closed', long ? 'is-long' : '', row['源已删除'] ? 'is-source-deleted' : '', selected ? 'is-selected' : ''].filter(Boolean).join(' ');
   const date = esc(row['发现日期'] || '');
   const building = esc(row['楼宇名称'] || '');
-  const floor = row['楼层'] ? esc(row['楼层']) : '<span class="muted">—</span>';
   const desc = esc(row['问题描述'] || '');
   const close = row['销号日期'] || '';
   const staff = row['维修人员'] ? esc(row['维修人员']) : '<span class="muted">未指派</span>';
@@ -3279,7 +3198,7 @@ function ledgerRowHtml(row) {
     if (locked && LEDGER_FACT_FIELDS.includes(field)) {
       return `<td class="ledger-cell is-locked ${extraClass || ''}" title="来自检查记录，录入内容只读；台账里只能销号">${html}</td>`;
     }
-    return `<td class="ledger-cell ${extraClass || ''}" data-edit data-id="${id}" data-field="${field}" title="双击编辑">${html}</td>`;
+    return `<td class="ledger-cell ${extraClass || ''}" data-edit data-id="${id}" data-field="${field}" title="双击可快速编辑；完整编辑请点右侧「编辑」">${html}</td>`;
   };
   const closeHtml = close
     ? `<span class="ledger-date">${esc(close)}</span><span class="pill pill-ok ledger-pill">已销号</span>`
@@ -3288,7 +3207,6 @@ function ledgerRowHtml(row) {
     <td class="ledger-check-cell"><input type="checkbox" class="ledger-row-check" data-id="${id}" ${selected ? 'checked' : ''}></td>
     ${cell('发现日期', `<span class="cell-text">${date}</span>`)}
     ${cell('楼宇名称', `<span class="cell-text">${building}</span>${ledgerSourceBadge(row)}`)}
-    ${cell('楼层', `<span class="cell-text">${floor}</span>`)}
     ${cell('问题描述', `<div class="ledger-problem">${desc}</div>`, 'ledger-desc-cell')}
     ${cell('销号日期', closeHtml)}
     ${cell('维修人员', `<span class="cell-text">${staff}</span>`)}
@@ -3298,7 +3216,6 @@ function ledgerRowHtml(row) {
 }
 
 function ledgerTableHtml(rows) {
-  const sortMark = (key) => (L.sort.key === key ? (L.sort.dir === 'asc' ? ' ▲' : ' ▼') : '');
   const filterBtn = (field) => {
     const label = ledgerFieldLabel(field);
     const active = ledgerFilterActive(L.filters[field]);
@@ -3307,28 +3224,26 @@ function ledgerTableHtml(rows) {
   const heads = [
     ['发现日期', 'ledger-col-date'],
     ['楼宇名称', 'ledger-col-building'],
-    ['楼层', 'ledger-col-floor'],
     ['问题描述', 'ledger-col-desc'],
     ['销号日期', 'ledger-col-close'],
     ['维修人员', 'ledger-col-staff'],
     ['备注', 'ledger-col-note'],
   ];
   const headTitle = {
-    '楼层': '由问题描述自动识别，不单独编辑',
     '维修人员': '实际整改人，可多选；新增名字会自动写入基础库',
   };
   const body = rows.length
     ? rows.map(ledgerRowHtml).join('')
-    : `<tr><td colspan="9" class="ledger-empty">${L.rows.length ? '没有符合当前筛选条件的记录。' : '台账还是空的：可以新增、导入 Excel，或从历史记录补录。'}</td></tr>`;
+    : `<tr><td colspan="9" class="ledger-empty">${L.rows.length ? '没有符合当前筛选条件的记录。' : '台账还是空的：可以新增或导入 Excel。'}</td></tr>`;
   return `<div class="table-wrap ledger-table-wrap">
     <table class="tbl ledger-tbl">
       <colgroup>
-        <col style="width:34px"><col style="width:96px"><col style="width:116px"><col style="width:62px">
+        <col style="width:34px"><col style="width:96px"><col style="width:116px">
         <col><col style="width:96px"><col style="width:100px"><col style="width:96px"><col style="width:152px">
       </colgroup>
       <thead><tr>
         <th class="ledger-check-cell"><input type="checkbox" id="ledgerCheckAll" title="全选当前筛选结果"></th>
-        ${heads.map(([f, c]) => `<th class="${c}" data-sort="${f}"${headTitle[f] ? ` title="${headTitle[f]}"` : ''}>${ledgerFieldLabel(f)}${sortMark(f)} ${filterBtn(f)}</th>`).join('')}
+        ${heads.map(([f, c]) => `<th class="${c}"${headTitle[f] ? ` title="${headTitle[f]}"` : ''}>${ledgerFieldLabel(f)} ${filterBtn(f)}</th>`).join('')}
         <th class="ledger-ops">操作</th>
       </tr></thead>
       <tbody>${body}</tbody>
@@ -3361,13 +3276,12 @@ function ledgerHtml() {
   return `<div class="page-head ledger-head">
     <div>
       <h1 class="page-title">📒 隐患台账</h1>
-      <div class="page-desc">楼栋实测和承租单位检查的隐患会自动汇总到这里。来源条目的问题只读，只能登记销号日期 / 整改人 / 备注；要更正检查内容，请到来源记录里改。</div>
+      <div class="page-desc">实测与承租检查的隐患自动汇总到这里；来源条目只读，只能登记销号信息，要改内容请到来源记录。</div>
     </div>
     <div class="page-actions">
       <button type="button" class="btn primary" id="ledgerAdd">＋ 新增隐患</button>
       <button type="button" class="btn" id="ledgerExport">⬇️ 导出 Excel</button>
       <button type="button" class="btn" id="ledgerImport">📥 导入 Excel</button>
-      <button type="button" class="btn" id="ledgerBackfill" title="把现有楼栋实测和承租单位检查里的隐患补进台账">↻ 从历史记录补录</button>
     </div>
   </div>
   ${ledgerMetricsHtml()}
@@ -3375,24 +3289,32 @@ function ledgerHtml() {
     <div class="ledger-toolbar">
       <div class="ledger-searchbox">
         <span class="ledger-search-ico">🔍</span>
-        <input id="ledgerSearch" class="ledger-search" placeholder="搜索楼宇、楼层、问题、整改人、备注…（可用首字母）" value="${esc(L.search)}">
+        <input id="ledgerSearch" class="ledger-search" placeholder="搜索楼宇、问题、整改人、备注…（可用首字母）" value="${esc(L.search)}">
         <button type="button" class="ledger-search-clear" id="ledgerSearchClear" title="清空搜索" ${L.search ? '' : 'hidden'}>✕</button>
       </div>
       <span class="ledger-count" id="ledgerCount">显示 ${rows.length} / ${L.rows.length} 条</span>
       <button type="button" class="btn sm" id="ledgerClear">清除全部筛选</button>
       <span class="spacer"></span>
-        <span class="ledger-hint">点列头排序，点列名旁的漏斗图标按该列筛选</span>
+        <span class="ledger-hint">点列名旁的漏斗图标：可筛选，也可对该列升/降序排序</span>
     </div>
     <div id="ledgerChipsHost">${ledgerChipsHtml()}</div>
     <div id="ledgerBulkHost">${ledgerBulkBarHtml()}</div>
     <div id="ledgerTableHost">${ledgerTableHtml(rows)}</div>
   </div>
-  <div class="ledger-foot">共 ${L.rows.length} 条；当前显示 ${rows.length} 条。排序：${esc(L.sort.key)} ${L.sort.dir === 'asc' ? '升序' : '降序'}。</div>
+  <div class="ledger-foot">${ledgerFootText(rows.length)}</div>
   ${ledgerDatalistsHtml()}`;
 }
 
 /// 只重绘表格、筛选 chip、计数和批量条，不动搜索框。
 /// 这样输入中文时（拼音还没上屏）不会被整页重绘打断。
+function ledgerFootText(shown) {
+  const isDefault = L.sort.key === '发现日期' && L.sort.dir === 'desc';
+  const sortText = isDefault
+    ? '按发现日期从新到旧（默认）'
+    : `按${esc(L.sort.key)}${L.sort.dir === 'asc' ? '升序' : '降序'}排序`;
+  return `共 ${L.rows.length} 条；当前显示 ${shown} 条，${sortText}。`;
+}
+
 function renderLedgerBody() {
   const host = $('#ledgerTableHost');
   if (!host || !L) return;
@@ -3405,6 +3327,8 @@ function renderLedgerBody() {
   if (w2) { w2.scrollTop = st; w2.scrollLeft = sl; }
   const count = $('#ledgerCount');
   if (count) count.textContent = `显示 ${rows.length} / ${L.rows.length} 条`;
+  const foot = document.querySelector('.ledger-foot');
+  if (foot) foot.textContent = ledgerFootText(rows.length);
   const chips = $('#ledgerChipsHost');
   if (chips) chips.innerHTML = ledgerChipsHtml();
   const bulk = $('#ledgerBulkHost');
@@ -3593,9 +3517,11 @@ function ledgerFilterPopHtml(field, draft) {
     const on = L.sort.key === field && L.sort.dir === dir;
     return `<button type="button" class="btn sm ${on ? 'primary' : ''}" data-lfsort="${dir}">${label}</button>`;
   };
+  const sortDefault = L.sort.key === '发现日期' && L.sort.dir === 'desc';
   let h = `<div class="lf-head"><b>筛选 · ${esc(ledgerFieldLabel(field))}</b><button type="button" class="lf-x" id="lfClose" title="关闭">✕</button></div>`;
   h += `<div class="lf-section"><div class="lf-label">排序</div>
-    <div class="lf-sort">${sortBtn('asc', '↑ 升序')}${sortBtn('desc', '↓ 降序')}</div></div>`;
+    <div class="lf-sort">${sortBtn('asc', '↑ 升序')}${sortBtn('desc', '↓ 降序')}<button type="button" class="btn sm ${sortDefault ? 'primary' : ''}" data-lfsort="default">↺ 恢复默认</button></div>
+    <div class="lf-sort-hint">默认按发现日期从新到旧</div></div>`;
   h += `<div class="lf-section"><div class="lf-label">条件</div>
     <div class="lf-oprow"><select class="inp" id="lfOp">${opsHtml(draft.op)}</select></div>
     <input class="inp lf-text" id="lfText" placeholder="输入关键词…（支持首字母）" value="${esc(draft.text)}" ${noText ? 'disabled' : ''}></div>`;
@@ -3676,9 +3602,35 @@ function openLedgerFilter(field, btn) {
   const pop = holder.firstElementChild;
   document.body.appendChild(pop);
   btn.setAttribute('aria-expanded', 'true');
+  // 面板贴着触发按钮下方弹出，绝不盖住按钮本身：下方放不下就放上方。
+  // 无论哪种摆位，都把面板最大高压缩到"当前位置到视口底的剩余空间"，
+  // 保证底部「应用 / 清除此列」始终在视口内可点（内部滚动）。
   const rect = btn.getBoundingClientRect();
-  pop.style.left = Math.max(8, Math.min(rect.left - 20, window.innerWidth - pop.offsetWidth - 12)) + 'px';
-  pop.style.top = Math.min(rect.bottom + 6, window.innerHeight - pop.offsetHeight - 12) + 'px';
+  const gap = 6;
+  const popW = pop.offsetWidth;
+  let left = rect.left;
+  if (left + popW > window.innerWidth - 8) left = window.innerWidth - popW - 8;
+  if (left < 8) left = 8;
+  let top;
+  const below = window.innerHeight - rect.bottom - gap - 8;   // 按钮下方可用高
+  const above = rect.top - gap - 8;                            // 按钮上方可用高
+  const popH = pop.offsetHeight;
+  if (popH <= below) {
+    top = rect.bottom + gap;            // 下方放得下 → 在按钮下方
+  } else if (popH <= above && above >= below) {
+    top = rect.top - gap - popH;        // 上方放得下且更宽敞 → 放上方
+  } else {
+    // 两头都放不下整块：选剩余空间大的一侧，把面板压到该侧高度内
+    if (below >= above) {
+      top = rect.bottom + gap;
+      pop.style.maxHeight = Math.max(180, below) + 'px';
+    } else {
+      top = 8;
+      pop.style.maxHeight = Math.max(180, above) + 'px';
+    }
+  }
+  pop.style.left = left + 'px';
+  pop.style.top = top + 'px';
 
   const text = pop.querySelector('#lfText');
   const op = pop.querySelector('#lfOp');
@@ -3732,7 +3684,9 @@ function openLedgerFilter(field, btn) {
   });
   pop.querySelectorAll('[data-lfsort]').forEach((el) => {
     el.onclick = () => {
-      L.sort = { key: field, dir: el.dataset.lfsort };
+      L.sort = el.dataset.lfsort === 'default'
+        ? { key: '发现日期', dir: 'desc' }
+        : { key: field, dir: el.dataset.lfsort };
       closeLedgerFilterPop();
       renderLedgerBody();
     };
@@ -3824,10 +3778,6 @@ function startLedgerInlineEdit(cell) {
       if (value === (row['维修人员'] || '')) return;
       await saveLedgerPatch(row, { 维修人员: value }, '已修改整改人');
     });
-    return;
-  }
-  if (field === '楼层') {
-    toast('楼层由问题描述自动识别，不能单独修改', true);
     return;
   }
   const isDate = field === '发现日期' || field === '销号日期';
@@ -3957,12 +3907,11 @@ function ledgerSplitPreviewHtml(items, editing, ctx) {
     ? (items.length > 1 ? `编辑保存后为 ${items.length} 条` : '保存后为 1 条')
     : `将新增 ${items.length} 条隐患`;
   const rows = items.map((p, i) => {
-    const floor = ledgerPreviewFloor(p);
     return `<div class="ledger-preview-item">
       <span class="lpi-index">${i + 1}</span>
       <div class="lpi-main">
         <div class="lpi-desc">${esc(p)}</div>
-        <div class="lpi-meta">${esc(date)} · ${esc(building)} · ${floor ? esc(floor) : '楼层自动识别'}</div>
+        <div class="lpi-meta">${esc(date)} · ${esc(building)}</div>
       </div>
     </div>`;
   }).join('');
@@ -4012,7 +3961,6 @@ function openLedgerViewer(id) {
     <div class="detail-grid">
       ${ledgerDetailRow('发现日期', esc(row['发现日期'] || ''))}
       ${ledgerDetailRow('楼宇名称', esc(row['楼宇名称'] || ''))}
-      ${ledgerDetailRow('楼层', esc(ledgerFloorLabel(row)))}
       ${ledgerDetailRow('销号日期', esc(row['销号日期'] || ''))}
       ${ledgerDetailRow('整改人', esc(row['维修人员'] || ''))}
       ${ledgerDetailRow('来源', sourceInfo)}
@@ -4037,7 +3985,6 @@ function openLedgerEditor(id) {
   const row = id ? L.rows.find((r) => r.id === id) : {
     '发现日期': todayStr(),
     '楼宇名称': '',
-    '楼层': '',
     '问题描述': '',
     '销号日期': '',
     '维修人员': '',
@@ -4058,9 +4005,6 @@ function openLedgerEditor(id) {
     ? `<div style="margin:8px 0 12px"><button type="button" class="btn sm" id="leGoSource">去${esc(sourceName)}里查看 →</button></div>`
     : '';
   const ro = locked ? 'readonly' : '';
-  const floorHint = locked
-    ? `<div class="muted" style="margin-top:4px">楼层由问题描述自动识别：${esc(ledgerFloorLabel(row))}</div>`
-    : '<div class="muted" style="margin-top:4px">楼层不需要单独填：写在问题描述开头即可（如 3F、B1、楼顶），台账会自动识别。</div>';
   showModal(`<h3>${editing ? (locked ? '✏️ 销号登记' : '✏️ 编辑隐患') : '＋ 新增隐患'}</h3>
     ${info}${jumpBtn}
     <div class="grid2">
@@ -4069,7 +4013,6 @@ function openLedgerEditor(id) {
       <label class="field">销号日期<input type="date" id="leClose" class="inp" value="${esc(row['销号日期'] || '')}"></label>
       <label class="field">备注<input id="leNote" class="inp" value="${esc(row['备注'] || '')}" placeholder="整改情况、现场处理说明"></label>
     </div>
-    ${floorHint}
     <label class="field" style="margin-top:12px">问题描述 *<textarea id="leProblem" class="inp ${locked ? 'inp-readonly' : ''}" ${ro} style="height:120px" placeholder="可一次输入多条，如：一层灭火器过期、安全出口堵塞">${esc(row['问题描述'] || '')}</textarea></label>
     <div id="leSplitPreview" class="ledger-split-preview"></div>
     <label class="field" style="margin-top:12px">整改人（可多选）</label>
@@ -4286,32 +4229,23 @@ function fileToBase64(file) {
 function buildLedgerImportRows(raw, autoSplit) {
   const out = [];
   for (const r of raw || []) {
-    const desc = String(r['问题描述'] || '').trim();
+    let desc = String(r['问题描述'] || '').trim();
     if (!desc) { out.push({ ...r }); continue; }
-    // 楼层列里误填了 Excel 日期序列号时，从描述开头的“5-9层”恢复真实楼层。
+    // 旧模板的「楼层」列：描述里没写楼层时并入描述开头；楼层概念已删除。
     let floor = String(r['楼层'] || '').trim();
-    if (/^\d{5,}$/.test(floor)) {
-      const m = desc.match(/^(\d+-\d+)\s*层/);
-      if (m) floor = m[1];
+    if (floor && !ledgerPreviewFloor(desc)) {
+      desc = floor + desc;
     }
     let items = [desc];
     if (autoSplit) {
-      let state = { floor: '' };
-      if (ledgerIsTenant(r['楼宇名称'])) {
-        const nf = normalizeFloorText(floor);
-        if (/^(B\d+|\d+F)$/i.test(nf)) state = { floor: nf };
-      }
-      items = splitTenantProblemInput(desc, state);
+      items = splitTenantProblemInput(desc, { floor: '' });
       if (!items.length) items = [desc];
     }
     for (const item of items) {
-      const fm = String(item).match(/^(B\d+|\d+F)/i);
-      const itemFloor = fm ? fm[1].toUpperCase() : floor;
       out.push({
         ...r,
-        '楼层': itemFloor,
         '问题描述': item,
-        '原始数据': { Excel行号: r['_行号'], 原始楼层: r['楼层'] || '', 原始描述: desc },
+        '原始数据': { Excel行号: r['_行号'], 原始描述: desc },
       });
     }
   }
@@ -4323,7 +4257,7 @@ function openLedgerImport() {
     <div class="alert info">读取名为「隐患台账」的工作表（找不到就用第一张表）；按表头名识别列。导入前会先在下方预览，不会直接写入。</div>
     <label class="field">选择 Excel 文件（.xlsx）<input type="file" id="liFile" class="inp" accept=".xlsx"></label>
     <label class="check-item"><input type="checkbox" id="liSplit" checked><span>一个单元格里写了多条时，按语义自动拆分成多条</span></label>
-    <div class="muted" style="margin:4px 0 10px">导入只写入台账，不会改动楼栋实测 / 承租单位记录。楼层会并入问题描述一起保存。</div>
+    <div class="muted" style="margin:4px 0 10px">导入只写入台账，不会改动楼栋实测 / 承租单位记录。</div>
     <div id="liPreview" class="ledger-import-preview"><div class="muted">还没有选择文件。</div></div>
     <div class="toolbar"><div class="spacer"></div><button type="button" class="btn" id="liCancel">取消</button><button type="button" class="btn primary" id="liStart" disabled>开始导入</button></div>`);
   let raw = [];
@@ -4340,7 +4274,7 @@ function openLedgerImport() {
     }
     const head = raw.slice(0, 10).map((r) => `<tr>
       <td>${esc(r['_行号'] || '')}</td><td>${esc(r['发现日期'] || '')}</td><td>${esc(r['楼宇名称'] || '')}</td>
-      <td>${esc(r['楼层'] || '')}</td><td class="ledger-preview-desc">${esc(r['问题描述'] || '')}</td></tr>`).join('');
+      <td class="ledger-preview-desc">${esc(r['问题描述'] || '')}</td></tr>`).join('');
     const examples = [];
     const seen = new Set();
     for (const r of rows) {
@@ -4351,7 +4285,7 @@ function openLedgerImport() {
       examples.push(r);
     }
     preview.innerHTML = `<div class="alert info">文件：${esc(filename)}　原始 ${raw.length} 行；${autoSplit ? '自动拆分后' : '不拆分'}共 <b>${rows.length}</b> 条。</div>
-      <div class="table-wrap ledger-import-table"><table class="tbl"><thead><tr><th>行号</th><th>发现日期</th><th>楼宇</th><th>楼层</th><th>问题描述</th></tr></thead><tbody>${head}</tbody></table></div>
+      <div class="table-wrap ledger-import-table"><table class="tbl"><thead><tr><th>行号</th><th>发现日期</th><th>楼宇</th><th>问题描述</th></tr></thead><tbody>${head}</tbody></table></div>
       <div class="ledger-import-examples"><div class="muted" style="margin:8px 0 4px">拆分示例：</div>${examples.map((r) => `<span class="tag tag-split">${esc(r['楼宇名称'])} · ${esc(r['问题描述'])}</span>`).join(' ')}</div>`;
   };
   $('#liSplit').onchange = renderPreview;
@@ -4406,21 +4340,6 @@ function openLedgerImport() {
   renderPreview();
 }
 
-async function doLedgerBackfill() {
-  const btn = $('#ledgerBackfill');
-  if (btn) { btn.disabled = true; btn.textContent = '补录中…'; }
-  const op = beginOperation('正在从历史记录补录隐患台账');
-  op.set('正在扫描楼栋实测和承租单位记录', 20, '只补台账，不改源记录');
-  const r = await api('/api/ledger/backfill', { project: S.project });
-  op.set(r.ok ? '补录完成' : '补录失败', 100, (r.ok ? '✓ ' : '✗ ') + (r.ok ? '已更新台账' : (r.error || '未知错误')));
-  op.done();
-  if (btn) { btn.disabled = false; btn.textContent = '↻ 从历史记录补录'; }
-  if (!r.ok) { toast(r.error || '补录失败', true); return; }
-  const d = r.data || {};
-  await reloadLedger(true);
-  toast(`补录完成：楼栋记录 ${d['楼栋记录'] || 0} 条、承租记录 ${d['承租记录'] || 0} 条；台账现有 ${d['台账总数'] || 0} 条`);
-}
-
 function ledgerHasActiveFilter() {
   if (L.search) return true;
   return Object.keys(L.filters).some((k) => ledgerFilterActive(L.filters[k]));
@@ -4439,7 +4358,7 @@ async function doLedgerExport() {
   openExportDialog({
     icon: '📊',
     title: '导出隐患台账 Excel',
-    summary: '7 列与导入模板一致：发现日期、楼宇名称、楼层、问题描述、销号日期、整改人、备注。',
+    summary: '6 列与导入模板一致：发现日期、楼宇名称、问题描述、销号日期、整改人、备注。',
     kind: 'xlsx',
     pdf: false,
     optionsHtml: `<div class="export-scope">
@@ -4500,8 +4419,6 @@ function bindLedgerShellEvents(main) {
   if (add) add.onclick = () => openLedgerEditor(null);
   const imp = main.querySelector('#ledgerImport');
   if (imp) imp.onclick = openLedgerImport;
-  const backfill = main.querySelector('#ledgerBackfill');
-  if (backfill) backfill.onclick = doLedgerBackfill;
   const exp = main.querySelector('#ledgerExport');
   if (exp) exp.onclick = doLedgerExport;
 }
@@ -4524,15 +4441,6 @@ function bindLedgerTableEvents(host) {
     box.onchange = () => {
       if (box.checked) L.selected.add(box.dataset.id);
       else L.selected.delete(box.dataset.id);
-      renderLedgerBody();
-    };
-  });
-  host.querySelectorAll('th[data-sort]').forEach((th) => {
-    th.onclick = (e) => {
-      if (e.target.closest('[data-filter]')) return;
-      const key = th.dataset.sort;
-      if (L.sort.key === key) L.sort.dir = L.sort.dir === 'asc' ? 'desc' : 'asc';
-      else L.sort = { key, dir: key === '发现日期' ? 'desc' : 'asc' };
       renderLedgerBody();
     };
   });
@@ -4898,7 +4806,7 @@ async function renderBaseinfo(main) {
         <input type="text" id="tAddUnit" placeholder="例如：1号商铺、食堂" class="grow" maxlength="80">
         <button class="btn primary" id="tAddUnitBtn">➕ 添加</button>
       </div>
-      <div class="tag-list" style="margin-top:10px" id="tUnitList"></div>
+      <div class="unit-list-wrap" style="margin-top:10px" id="tUnitList"></div>
     </div>
 
     <h2 class="section">楼栋与系统配置 <span class="section-sub">${buildings.length} 栋</span></h2>
@@ -4979,7 +4887,7 @@ async function renderBaseinfo(main) {
     const unitBox = $('#tUnitList');
     if (unitBox) {
       unitBox.innerHTML = tenantBaseState.units.length
-        ? tenantBaseState.units.map((u, i) => `<span class="tag tag-unit"><b class="unit-name">${esc(u)}</b><button type="button" class="tag-btn" data-moveunit="${i}" data-dir="-1" title="上移" ${i === 0 ? 'disabled' : ''}>↑ 上移</button><button type="button" class="tag-btn" data-moveunit="${i}" data-dir="1" title="下移" ${i === tenantBaseState.units.length - 1 ? 'disabled' : ''}>↓ 下移</button><button type="button" class="tag-btn" data-renameunit="${i}" title="编辑名称">编辑</button><button type="button" class="tag-btn danger" data-delunit="${i}" title="删除">删除</button></span>`).join('')
+        ? `<div class="unit-grid">${tenantBaseState.units.map((u, i) => `<span class="tag tag-unit"><span class="unit-idx">${String(i + 1).padStart(2, '0')}</span><b class="unit-name">${esc(u)}</b><span class="unit-ops"><button type="button" class="tag-btn" data-moveunit="${i}" data-dir="-1" title="上移" ${i === 0 ? 'disabled' : ''}>↑ 上移</button><button type="button" class="tag-btn" data-moveunit="${i}" data-dir="1" title="下移" ${i === tenantBaseState.units.length - 1 ? 'disabled' : ''}>↓ 下移</button><button type="button" class="tag-btn" data-renameunit="${i}" title="编辑名称">编辑</button><button type="button" class="tag-btn danger" data-delunit="${i}" title="删除">删除</button></span></span>`).join('')}</div>`
         : '<span class="muted">还没有承租单位，先在上面添加。</span>';
     }
     const count = $('#tenantBaseCount');
@@ -5318,8 +5226,9 @@ async function doRestore(input, btn) {
 async function renderDataPage(main) {
   main.innerHTML = `
     <h1 class="page-title">💾 备份与恢复</h1>
-    <div class="alert info">数据只保存在本机。换电脑、或两台电脑同步数据，都在这一页完成，不需要先新建项目。</div>
+    <div class="page-desc">数据只保存在本机。这一页管三件事：<b>自动同步</b>（两台电脑互传）、<b>备份文件</b>（打包保存）、<b>恢复</b>（用备份文件找回数据）。</div>
 
+    <div class="data-page-section"><div class="data-page-section-title">① 两台电脑自动同步</div></div>
     <div class="card">
       <div class="card-row">
         <div>
@@ -5390,8 +5299,34 @@ async function renderDataPage(main) {
       </details>
     </div>
 
-    <details style="margin-top:16px">
-      <summary style="cursor:pointer;color:var(--text-2)">旧版：局域网手动拉取（不推荐，保留作兜底）</summary>
+    <div class="data-page-section"><div class="data-page-section-title">② 打包备份文件</div></div>
+    <div class="grid2">
+      <div class="card tool-card">
+        <div class="card-title">📦 生成备份文件</div>
+        <div class="muted" style="margin:6px 0 12px">把全部项目数据（含照片）打包成一个 zip 下载到系统下载文件夹。<br>建议每次检查完随手备份一份，防止误删。</div>
+        <button class="btn block" id="dataBackupBtn">📦 生成备份文件</button>
+      </div>
+      <div class="card tool-card">
+        <div class="card-title">♻️ 从备份文件恢复</div>
+        <div class="muted" style="margin:6px 0 10px">三步：选择 zip → 确认 → 自动恢复。恢复会<b>覆盖当前全部数据</b>；当前数据会先自动留底到 backups 目录，恢复错了还能再找回。</div>
+        <input type="file" id="dataRestoreFile" accept=".zip" style="font-size:12px;margin:0 0 10px;width:100%">
+        <button class="btn block danger" id="dataRestoreBtn">♻️ 开始恢复</button>
+      </div>
+      <div class="card tool-card">
+        <div class="card-title">📜 运行日志</div>
+        <div class="muted" style="margin:6px 0 12px">查看最近的操作记录和错误，便于排查问题。</div>
+        <button class="btn block" id="dataLogBtn">📜 查看日志</button>
+      </div>
+      <div class="card tool-card">
+        <div class="card-title">🗑️ 回收站</div>
+        <div class="muted" style="margin:6px 0 12px">删除项目时数据先移到这里，可查看占用空间并彻底清空。</div>
+        <button class="btn block" id="dataTrashBtn">🗑️ 管理回收站</button>
+      </div>
+    </div>
+
+    <div class="data-page-section"><div class="data-page-section-title">③ 旧版手动拉取（一般不用）</div></div>
+    <details style="margin-top:4px">
+      <summary style="cursor:pointer;color:var(--text-2)">展开旧版局域网手动拉取（自动同步不可用时的兜底）</summary>
       <div class="card" style="margin-top:10px">
         <div class="card-row">
           <div>
@@ -5430,30 +5365,6 @@ async function renderDataPage(main) {
       </div>
     </details>
 
-    <h2 class="section">备份与恢复</h2>
-    <div class="grid2">
-      <div class="card tool-card">
-        <div class="card-title">📦 生成备份文件</div>
-        <div class="muted" style="margin:6px 0 12px">把所有项目数据打包下载，防止误删，也用于换电脑迁移。</div>
-        <button class="btn block" id="dataBackupBtn">📦 生成备份文件</button>
-      </div>
-      <div class="card tool-card">
-        <div class="card-title">♻️ 恢复备份</div>
-        <div class="muted" style="margin:6px 0 12px">用之前下载的备份 zip 覆盖当前数据；旧数据会保留在 backups 目录。恢复后项目和照片全部回来。</div>
-        <input type="file" id="dataRestoreFile" accept=".zip" style="font-size:12px;margin:0 0 10px;width:100%">
-        <button class="btn block danger" id="dataRestoreBtn">♻️ 恢复备份</button>
-      </div>
-      <div class="card tool-card">
-        <div class="card-title">📜 运行日志</div>
-        <div class="muted" style="margin:6px 0 12px">查看最近的操作记录和错误。</div>
-        <button class="btn block" id="dataLogBtn">📜 查看日志</button>
-      </div>
-      <div class="card tool-card">
-        <div class="card-title">🗑️ 回收站</div>
-        <div class="muted" style="margin:6px 0 12px">删除项目时数据会移到这里，可查看占用空间并永久清空。</div>
-        <button class="btn block" id="dataTrashBtn">🗑️ 管理回收站</button>
-      </div>
-    </div>
   `;
   $('#dataBackupBtn').onclick = () => doBackup($('#dataBackupBtn'));
   $('#dataRestoreBtn').onclick = () => doRestore($('#dataRestoreFile'), $('#dataRestoreBtn'));
@@ -5521,12 +5432,14 @@ function renderDirect(n) {
 function renderDirectInfo() {
   const n = _s2Direct;
   if (!n || !$('#s2DirectInfo')) return;
-  const bits = [];
-  bits.push(n.ipv6 ? `公网 IPv6：${n.ipv6}` : '公网 IPv6：未检测到（不影响局域网同步）');
-  if (n.public_ip) bits.push(`公网 IPv4：${n.public_ip}（外部默认连不进来）`);
-  if (n.lan_ip) bits.push(`局域网：${n.lan_ip}`);
-  bits.push(`判断：${s2JudgeText()}`);
-  $('#s2DirectInfo').textContent = bits.join(' · ');
+  // 首屏只给一句人话；IPv4/IPv6/端口映射等技术细节折叠在下方「网络详情」里。
+  const online = (_s2LastStatus && _s2LastStatus.online_count) || 0;
+  const simple = online > 0
+    ? `已连接 ${online} 台电脑，数据会自动同步，无需任何设置。`
+    : '同一办公室内打开软件会自动发现并配对；异地才需要粘贴一次连接码。';
+  const bits = [`<b>${simple}</b>`];
+  bits.push(`<details class="net-detail"><summary>网络详情（一般不用看）</summary><div class="muted">公网 IPv6：${n.ipv6 || '未检测到（不影响局域网同步）'}${n.public_ip ? `<br>公网 IPv4：${n.public_ip}（外部默认连不进来）` : ''}<br>局域网：${n.lan_ip || '—'}<br>判断：${s2JudgeText()}</div></details>`);
+  $('#s2DirectInfo').innerHTML = bits.join('');
 }
 
 async function copySyncCode() {
@@ -5621,7 +5534,7 @@ function renderS2Status(d) {
   const peerCount = d.peer_count || 0;
   let label;
   if (d.running) label = '同步中…';
-  else if (!d.enabled) label = '未启用';
+  else if (!d.enabled) label = '自动同步已关闭';
   else if (onlineCount > 0) label = `已连接 ${onlineCount} 台`;
   else if (peerCount > 0) label = '等待另一台开机';
   else label = '等待连接';

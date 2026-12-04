@@ -1445,23 +1445,6 @@ pub fn dispatch(
             }
         }
 
-        "/api/ledger/backfill" => {
-            let p = body_json
-                .as_ref()
-                .and_then(|b| b.get("project"))
-                .and_then(|v| v.as_str());
-            match p {
-                Some(p) => {
-                    let _guard = st.lock_writes();
-                    match crate::ledger::backfill(st, p) {
-                        Ok(v) => ApiResult::data(v),
-                        Err(e) => ApiResult::err(e),
-                    }
-                }
-                None => ApiResult::err("缺少 project"),
-            }
-        }
-
         "/api/ledger/import_rows" => {
             let p = body_json
                 .as_ref()

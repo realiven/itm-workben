@@ -1375,7 +1375,6 @@ fn ledger_changed_fields(l: &Value, r: &Value) -> String {
     let names = [
         "发现日期",
         "楼宇名称",
-        "楼层",
         "问题描述",
         "销号日期",
         "维修人员",
@@ -1473,6 +1472,25 @@ fn merge_ledger_records(
         conflicts += c;
         out[pos] = v;
     }
+    // 楼层列已删除：对方电脑可能还是旧版本，合并结果统一清掉楼层键
+    //（描述里没写楼层时先并入描述开头，保证信息不丢）。
+    for e in out.iter_mut() {
+        if e.get("楼层").is_some() {
+            let floor = e["楼层"].as_str().unwrap_or("").trim().to_string();
+            let desc = e["问题描述"].as_str().unwrap_or("").trim().to_string();
+            if !floor.is_empty()
+                && !floor.eq_ignore_ascii_case("f0")
+                && floor != "0F"
+                && crate::ledger::extract_floor(&desc).is_empty()
+            {
+                let prefix = crate::ledger::display_floor(&floor);
+                if !prefix.is_empty() {
+                    e["问题描述"] = json!(format!("{prefix}{desc}"));
+                }
+            }
+            e.as_object_mut().unwrap().remove("楼层");
+        }
+    }
     (out, conflicts, items)
 }
 
@@ -1560,6 +1578,31 @@ fn save_merge_conflicts(root: &Path, file: &str, details: &[Value]) {
         serde_json::to_string_pretty(&json!({"file": file, "details": details}))
             .unwrap_or_default(),
     );
+}
+
+/// 立即补齐"上次索引里有、现在磁盘上没有"的墓碑。
+/// 与 build_manifest 的兜底逻辑一致，但独立提前执行，
+/// 让"刚删除就同步"的轮次能正确把删除传播给对方，而不是把文件拉回来。
+fn flush_missing_tombs(root: &Path, sync_photos: bool) {
+    let old_index = load_index(root);
+    let data = data_dir(root);
+    let mut missing: Vec<String> = Vec::new();
+    for rel in old_index.keys() {
+        if !sync_photos && is_photo_path(rel) {
+            continue;
+        }
+        if !data.join(rel).exists() {
+            missing.push(rel.clone());
+        }
+    }
+    if missing.is_empty() {
+        return;
+    }
+    let items: Vec<(String, String)> = missing
+        .into_iter()
+        .map(|p| (p, "文件已不在本机".to_string()))
+        .collect();
+    mark_deleted(root, &items);
 }
 
 fn plan(remote: &Manifest, local: &Manifest, sync_photos: bool) -> Vec<Action> {
@@ -2269,6 +2312,10 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
 
         // 不在整个同步过程持写锁：首次同步几百兆照片可能要几十分钟，
         // 一直锁着会让用户点保存一直转圈。只在真正写/删单个文件时短暂加锁。
+        // 先补齐"文件已不在本机"的兜底墓碑再算差异：否则"刚删除 + 立即同步"
+        // 时本地清单里没有该文件、墓碑又还没落盘，会被当成缺失而从对方拉回，
+        // 删除就被回滚了（build_manifest 内部的兜底写盘不覆盖这个时序）。
+        flush_missing_tombs(root, cfg.sync_photos);
         let local = build_manifest(root, cfg.sync_photos);
         let mut idx = load_index(root);
         let actions = plan(&remote, &local, cfg.sync_photos);

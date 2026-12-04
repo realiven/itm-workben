@@ -14,10 +14,9 @@ use std::path::Path;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
-const HEADERS: [&str; 7] = [
+const HEADERS: [&str; 6] = [
     "发现日期",
     "楼宇名称",
-    "楼层",
     "问题描述",
     "销号日期",
     "整改人",
@@ -391,14 +390,29 @@ fn parse_rows(sheet: &str, shared: &[String], date_styles: &[bool]) -> Result<Ve
                         } else if clean == "维修人员" {
                             // 旧模板：表头仍写「维修人员」，同样映射到内部字段。
                             map.insert("维修人员".to_string(), *col);
+                        } else if clean == "楼层" {
+                            // 旧模板兼容：楼层列只用于导入时并入描述，不进导出列。
+                            map.insert("楼层".to_string(), *col);
                         }
                     }
                 }
-                // 兜底：如果表头文字有细微差异，用列顺序 A-G
+                // 兜底：如果表头文字有细微差异，用列顺序猜测。
+                // 新模板 6 列；旧模板 7 列（第 3 列是楼层）。按列数区分。
                 if map.len() < 3 {
-                    for (i, h) in HEADERS.iter().enumerate() {
-                        map.insert((*h).to_string(), i);
-                        map.insert(field_key(h).to_string(), i);
+                    let max_col = cells.keys().cloned().max().unwrap_or(0);
+                    let legacy = max_col >= 6; // 0 起算的第 7 列存在 → 旧模板
+                    let mut idx = 0usize;
+                    for h in HEADERS.iter() {
+                        if legacy && *h == "问题描述" {
+                            // 旧模板第 3 列是楼层，描述顺延到第 4 列
+                            map.insert("楼层".to_string(), 2);
+                            map.insert((*h).to_string(), 3);
+                            idx = 4;
+                            continue;
+                        }
+                        map.insert((*h).to_string(), idx);
+                        map.insert(field_key(h).to_string(), idx);
+                        idx += 1;
                     }
                 }
                 header = Some(map);
@@ -414,16 +428,26 @@ fn parse_rows(sheet: &str, shared: &[String], date_styles: &[bool]) -> Result<Ve
                 .trim()
                 .to_string()
         };
-        let record = json!({
+        let mut record = json!({
             "发现日期": normalize_date_text(&get("发现日期")),
             "楼宇名称": get("楼宇名称"),
-            "楼层": get("楼层"),
             "问题描述": get("问题描述"),
             "销号日期": normalize_date_text(&get("销号日期")),
             "维修人员": get("维修人员"),
             "备注": get("备注"),
             "_行号": row_no,
         });
+        // 兼容旧模板的「楼层」列：描述里没写楼层时并入描述开头
+        let raw_floor = get("楼层");
+        if !raw_floor.is_empty() {
+            let desc = record["问题描述"].as_str().unwrap_or("");
+            if crate::ledger::extract_floor(desc).is_empty() {
+                let prefix = crate::ledger::display_floor(&raw_floor);
+                if !prefix.is_empty() {
+                    record["问题描述"] = json!(format!("{prefix}{desc}"));
+                }
+            }
+        }
         if record.get("问题描述").and_then(|v| v.as_str()).unwrap_or("").is_empty()
             && record.get("楼宇名称").and_then(|v| v.as_str()).unwrap_or("").is_empty()
         {
@@ -628,8 +652,8 @@ mod tests {
     #[test]
     fn parses_own_export() {
         let rows = vec![
-            json!({"发现日期":"2026-08-01","楼宇名称":"图书馆","楼层":"1","问题描述":"测试","销号日期":"2026-08-02","维修人员":"张三","备注":"已修复"}),
-            json!({"发现日期":"2026-08-03","楼宇名称":"博学楼","楼层":"","问题描述":"另一个问题","销号日期":"","维修人员":"","备注":""}),
+            json!({"发现日期":"2026-08-01","楼宇名称":"图书馆","问题描述":"1F测试","销号日期":"2026-08-02","维修人员":"张三","备注":"已修复"}),
+            json!({"发现日期":"2026-08-03","楼宇名称":"博学楼","问题描述":"另一个问题","销号日期":"","维修人员":"","备注":""}),
         ];
         let path = std::env::temp_dir().join(format!("itm_ledger_test_{}.xlsx", std::process::id()));
         write_ledger(&path, &rows).unwrap();

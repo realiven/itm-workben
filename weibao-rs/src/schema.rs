@@ -12,7 +12,7 @@ use std::fs;
 use std::path::Path;
 
 /// 当前数据版本。每次改数据结构都要 +1，并在 `MIGRATIONS` 里补上一步。
-pub const CURRENT_DATA_VERSION: u32 = 3;
+pub const CURRENT_DATA_VERSION: u32 = 4;
 
 const SCHEMA_FILE: &str = "schema.json";
 
@@ -143,7 +143,45 @@ fn migrate_to(root: &Path, target: u32) -> Result<String, String> {
         1 => migrate_v0_to_v1(root),
         2 => migrate_v1_to_v2(root),
         3 => migrate_v2_to_v3(root),
+        4 => migrate_v3_to_v4(root),
         other => Err(format!("没有版本 {other} 的迁移实现")),
+    }
+}
+
+/// v3 → v4：隐患台账删除独立「楼层」列。
+///
+/// - 描述里没写楼层而楼层字段有值的，先把楼层并入描述开头（F0/0F 视为无楼层，直接删键）
+/// - 然后删除所有条目的「楼层」键。可重复执行。
+fn migrate_v3_to_v4(root: &Path) -> Result<String, String> {
+    let data = root.join("data");
+    let mut changed = 0usize;
+    let mut skipped: Vec<String> = Vec::new();
+    let mut ledger_files = Vec::new();
+    collect_json_files(&data.join("ledger"), &mut ledger_files);
+    for path in ledger_files {
+        match read_json(&path) {
+            Some(mut v) => {
+                if ensure_ledger_floor(&mut v) {
+                    write_migrated(&path, &v, &mut changed, &mut skipped);
+                }
+            }
+            None => skipped.push(path.display().to_string()),
+        }
+    }
+    Ok(note_text(changed, skipped, "隐患台账楼层列已并入问题描述并移除"))
+}
+
+fn note_text(changed: usize, skipped: Vec<String>, what: &str) -> String {
+    if changed == 0 && skipped.is_empty() {
+        format!("{what}：无需变更")
+    } else if skipped.is_empty() {
+        format!("{what}：{changed} 个文件已更新")
+    } else {
+        format!(
+            "{what}：{} 个文件未处理（下次启动重试）：{}",
+            skipped.len(),
+            skipped.join("、")
+        )
     }
 }
 
@@ -524,6 +562,8 @@ fn ensure_tenant_problem_ids(v: &mut Value) -> bool {
     dirty
 }
 
+/// 楼层列已整体移除：启动迁移把旧数据里的独立「楼层」并入问题描述
+/// （仅当描述里没写楼层时），然后删除该键。可重复执行。
 fn ensure_ledger_floor(v: &mut Value) -> bool {
     let mut dirty = false;
     if let Some(recs) = v.get_mut("记录").and_then(|x| x.as_array_mut()) {
@@ -540,22 +580,22 @@ fn ensure_ledger_floor(v: &mut Value) -> bool {
                 .unwrap_or("")
                 .trim()
                 .to_string();
-            let derived = crate::ledger::extract_floor(&desc);
-            if derived.is_empty() && !floor.is_empty() {
+            if floor.is_empty() || floor.eq_ignore_ascii_case("f0") || floor == "0F" {
+                // F0 本来就是「不需要楼层」：直接删键
+                if e.get("楼层").is_some() {
+                    e.as_object_mut().unwrap().remove("楼层");
+                    dirty = true;
+                }
+                continue;
+            }
+            if crate::ledger::extract_floor(&desc).is_empty() {
                 let prefix = crate::ledger::display_floor(&floor);
                 if !prefix.is_empty() {
-                    let new_desc = format!("{prefix}{desc}");
-                    let new_floor = crate::ledger::extract_floor(&new_desc);
-                    e["问题描述"] = json!(new_desc);
-                    e["楼层"] = json!(new_floor);
-                    dirty = true;
-                    continue;
+                    e["问题描述"] = json!(format!("{prefix}{desc}"));
                 }
             }
-            if derived != floor {
-                e["楼层"] = json!(derived);
-                dirty = true;
-            }
+            e.as_object_mut().unwrap().remove("楼层");
+            dirty = true;
         }
     }
     dirty
