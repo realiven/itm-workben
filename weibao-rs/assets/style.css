@@ -501,6 +501,23 @@ hr.sep { border: none; border-top: 1px solid var(--border); margin: 16px 0; }
   margin: auto; /* 内容超高时也保持上下留白，不贴窗口边缘 */
 }
 .modal h3 { font-size: 17px; color: var(--text); margin-bottom: 14px; font-weight: 700; }
+/* 弹窗底部操作区固定：1366×768 / 1280×720 等小屏下内容再长，
+   「取消 / 保存」也始终贴在弹窗可视区底部，不会被滚出屏幕。
+   负的 bottom/margin 把按钮区一直铺到弹窗底边，避免滚动时缝里露出半截控件；
+   按钮区背景为实色，不再加分隔阴影线（小弹窗里那条线很突兀）。 */
+.modal .toolbar:last-child {
+  position: sticky;
+  bottom: -22px;
+  z-index: 3;
+  margin: 14px -24px -22px;
+  padding: 10px 24px 14px;
+  background: var(--surface);
+}
+
+/* 快速编辑楼宇的小窗：加高并用纵向 flex 把按钮推到底部，
+   中间的空白留给候选列表，列表向下展开时不会遮标题、输入框和按钮。 */
+.modal.modal-quick-edit { min-height: 360px; display: flex; flex-direction: column; }
+.modal.modal-quick-edit #qeNoteChips { flex: 1 1 auto; }
 
 /* ---------------- 回收站 ---------------- */
 .trash-list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px; }
@@ -1392,6 +1409,40 @@ body { color: var(--text); }
   background: rgba(255, 253, 248, .75);
 }
 
+/* ---------- 侧边栏场所码（仅亳州学院项目显示） ---------- */
+/* 默认 720 高的窗口里，加了场所码后整栏会超长、把「同步状态」挤出可视区。
+   这里整体收紧侧栏间距并控制图片尺寸，保证场所码、当前项目、同步状态同屏可见。 */
+.sidebar { gap: 10px; padding: 12px 12px 10px; }
+.nav-item { padding: 6px 11px; }
+.nav-label { padding: 2px 10px 4px; }
+.sidebar-foot { padding: 8px 10px 0; }
+.sidebar-qr {
+  display: flex;
+  justify-content: center;
+  padding: 4px 8px;
+}
+/* hidden 属性必须能压过 display:flex，否则非亳州项目仍会显示场所码。 */
+.sidebar-qr[hidden] { display: none !important; }
+.sidebar-qr-btn {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #fffdf8;
+  padding: 4px;
+  cursor: pointer;
+  transition: border-color .12s, box-shadow .12s;
+  line-height: 0;
+}
+.sidebar-qr-btn:hover {
+  border-color: var(--primary);
+  box-shadow: 0 2px 10px rgba(31, 95, 86, .15);
+}
+.sidebar-qr img {
+  display: block;
+  width: 104px;
+  height: auto;
+  border-radius: 5px;
+}
+
 /* ---------- 标题与分隔 ---------- */
 .page-title {
   font-family: var(--font-serif);
@@ -1486,6 +1537,54 @@ label.field::before {
   background: var(--primary);
   vertical-align: -1px;
 }
+/* 必填标识：红色「必填」小标签，比原来的 * 更醒目。 */
+.req-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 5px;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 16px;
+  letter-spacing: .5px;
+  color: #fff;
+  background: var(--danger);
+  border-radius: 3px;
+  vertical-align: 1px;
+}
+/* 校验未通过：给对应输入框加红框，保存时聚焦并高亮。 */
+.field-missing,
+.field-missing:focus {
+  border-color: var(--danger) !important;
+  box-shadow: 0 0 0 3px rgba(165, 43, 33, .15) !important;
+}
+.combo-wrap { position: relative; }
+.combo-list {
+  position: absolute;
+  left: 0; right: 0; top: calc(100% + 2px);
+  z-index: 30;
+  max-height: 220px;
+  overflow-y: auto;
+  background: #fffdf8;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow);
+  padding: 3px;
+}
+.combo-list[hidden] { display: none; }
+/* 下方空间不够时向上展开（由 attachCombo 动态判断），避免盖住弹窗底部按钮。 */
+.combo-list.combo-up { top: auto; bottom: calc(100% + 2px); }
+.combo-item {
+  padding: 7px 10px;
+  font-size: 13px;
+  border-radius: 4px;
+  cursor: pointer;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.combo-item:hover, .combo-item.active { background: var(--primary-soft); color: var(--primary); }
+.combo-empty { padding: 8px 10px; font-size: 12.5px; color: var(--muted); }
 .field-inline > .muted,
 .tenant-date > span,
 .tenant-status > span,
@@ -2030,3 +2129,17 @@ table.tbl tbody tr { transition: background .12s; }
 
 /* 空状态与提示更柔和 */
 .alert { border-radius: 10px; }
+
+/* 指标带：数值不折行；小屏略缩字号与内边距，避免「11 / 11 户」被挤成两行。
+   承租页有 7 格，1280 / 1366 / 1536 都容易出现最后一格贴边，所以 1600 宽以下
+   统一收紧一档，更窄的 1300 以下再收紧一档。 */
+.ledger-stat b { white-space: nowrap; }
+@media (max-width: 1600px) {
+  .ledger-stat { padding: 8px 9px; gap: 5px; }
+  .ledger-stat b { font-size: 18px; }
+}
+@media (max-width: 1300px) {
+  .ledger-stat { padding: 7px 6px; gap: 4px; }
+  .ledger-stat .k { font-size: 11.5px; }
+  .ledger-stat b { font-size: 17px; }
+}

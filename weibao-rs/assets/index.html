@@ -71,7 +71,7 @@
         <span class="nav-ico"><svg viewBox="0 0 24 24"><path d="M3 7h7l2 2h9v10H3z"/><path d="M3 7V5h7l2 2"/></svg></span>基础信息管理
       </a>
       <a class="nav-item" data-page="rules">
-        <span class="nav-ico"><svg viewBox="0 0 24 24"><path d="M4 4h7v16H4z"/><path d="M13 4h7v16h-7z"/><path d="M6.5 8h2M6.5 12h2M15.5 8h2M15.5 12h2"/></svg></span>隐患规则库
+        <span class="nav-ico"><svg viewBox="0 0 24 24"><path d="M4 4h7v16H4z"/><path d="M13 4h7v16h-7z"/><path d="M6.5 8h2M6.5 12h2M15.5 8h2M15.5 12h2"/></svg></span>规则库管理
       </a>
       <a class="nav-item" data-page="data">
         <span class="nav-ico"><svg viewBox="0 0 24 24"><path d="M4 4h16v6H4zM4 14h16v6H4z"/><path d="M7 7h.01M7 17h.01"/></svg></span>备份与恢复
@@ -80,6 +80,12 @@
     <div class="nav project-nav">
       <div class="nav-label">当前项目</div>
       <select id="projectSelect" class="select"></select>
+    </div>
+    <!-- 场所码：仅在「亳州学院」项目显示（由 updateSidebarQr 控制显隐） -->
+    <div class="sidebar-qr" id="sidebarQr" hidden>
+      <button type="button" class="sidebar-qr-btn" id="sidebarQrBtn" title="点击放大查看场所码">
+        <img id="sidebarQrImg" src="/project-qr.png" alt="消防安全场所码">
+      </button>
     </div>
     <div class="sidebar-foot">
       <button class="sync-bar" id="syncBar" type="button" title="点击查看同步详情">

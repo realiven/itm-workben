@@ -70,6 +70,156 @@ function todayStr() {
   return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
 }
 
+/// 生成带红色「必填」标识的字段标签 HTML（替代原来的 `*` 角标）。
+/// 用法：`<label class="field">${reqLabel('发现日期')}<input ...></label>`
+function reqLabel(text) {
+  return `${esc(text)}<span class="req-badge">必填</span>`;
+}
+
+/// 统一必填校验：传入 [{ el, label }]，把为空/未匹配的字段加红框，
+/// 聚焦第一条并 toast 提示「请填写：A、B」。全部通过返回 true。
+/// 以后新增表单校验都走这里，不要各写各的 toast。
+function validateRequired(fields) {
+  const missing = [];
+  let firstEl = null;
+  for (const f of fields || []) {
+    const el = typeof f.el === 'string' ? $(f.el) : f.el;
+    if (!el) continue;
+    const val = String(el.value == null ? '' : el.value).trim();
+    const ok = f.test ? f.test(val) : !!val;
+    if (!ok) {
+      el.classList.add('field-missing');
+      if (!firstEl) firstEl = el;
+      missing.push(f.label || '');
+    } else {
+      el.classList.remove('field-missing');
+    }
+  }
+  if (missing.length) {
+    if (firstEl) {
+      // 校验聚焦不能顺手把可搜索下拉展开：列表会盖住下面的红框/提示。
+      // 给输入框打一个一次性标记，onfocus 里跳过展开；用户主动再点/输入才展开。
+      firstEl._suppressComboOpen = true;
+      firstEl.focus();
+      setTimeout(() => { firstEl._suppressComboOpen = false; }, 300);
+      try { firstEl.scrollIntoView({ block: 'center', behavior: 'smooth' }); } catch (e) { /* 老内核忽略 */ }
+    }
+    toast('请填写：' + missing.filter(Boolean).join('、'), true);
+    return false;
+  }
+  return true;
+}
+
+/// 把普通输入框升级为「可搜索、必须匹配」的下拉（实体类字段专用：楼栋 / 承租单位 / 整改人…）。
+/// - source: 候选名称数组（每次展开时会重新取，支持数据变化）。
+/// - strict: 默认 true，值不在候选内即视为未填；保存时按必填拦截。
+/// - allowAdd: 允许输入库里没有的新值（如整改人可临时新增）。
+/// - onChange(value): 选值或失焦后回调。
+/// 搜索走全局 textSearchMatch（含拼音首字母），和搜索框一致。
+function attachCombo(input, opts) {
+  if (!input) return null;
+  const o = Object.assign({ strict: true, allowAdd: false, source: [], onChange: null }, opts || {});
+  const wrap = document.createElement('div');
+  wrap.className = 'combo-wrap';
+  input.parentNode.insertBefore(wrap, input);
+  wrap.appendChild(input);
+  const list = document.createElement('div');
+  list.className = 'combo-list';
+  list.hidden = true;
+  wrap.appendChild(list);
+  let items = [];
+  let active = -1;
+
+  const src = () => (typeof o.source === 'function' ? o.source() : o.source) || [];
+  /// 下拉展开方向/高度：始终给弹窗底部的「取消 / 保存」留出空间。
+  /// 以前固定向下 220px，快速编辑小窗会被候选列表整个盖住，
+  /// 点在「取消」位置反而选中了列表里的楼栋。
+  const fitList = () => {
+    const r = input.getBoundingClientRect();
+    let below = window.innerHeight - r.bottom - 10;
+    let above = r.top - 10;
+    const modal = input.closest('.modal');
+    if (modal) {
+      const mr = modal.getBoundingClientRect();
+      below = Math.min(below, mr.bottom - r.bottom - 8);
+      above = Math.min(above, r.top - mr.top - 8);
+      // 向上展开也不能盖住弹窗标题。
+      const h3 = modal.querySelector('h3');
+      if (h3) {
+        const hr = h3.getBoundingClientRect();
+        if (hr.bottom <= r.top) above = Math.min(above, r.top - hr.bottom - 6);
+      }
+      const toolbar = modal.querySelector('.toolbar:last-child');
+      if (toolbar) {
+        const tr = toolbar.getBoundingClientRect();
+        if (tr.top >= r.bottom) below = Math.min(below, tr.top - r.bottom - 6);
+        else if (tr.bottom <= r.top) above = Math.min(above, r.top - tr.bottom - 6);
+      }
+    }
+    const want = Math.min(220, Math.max(72, items.length * 31 + 10));
+    const openUp = below < Math.min(want, 150) && above > below;
+    const avail = Math.max(64, openUp ? above : below);
+    list.classList.toggle('combo-up', openUp);
+    list.style.maxHeight = Math.min(220, avail) + 'px';
+  };
+  const renderList = () => {
+    const q = String(input.value || '').trim();
+    const pool = src();
+    items = (q ? pool.filter((x) => textSearchMatch(x, q)) : pool).slice(0, 50);
+    if (!items.length) {
+      list.innerHTML = `<div class="combo-empty">${o.allowAdd && q ? '没有匹配项，可直接按回车新增「' + esc(q) + '」' : '没有匹配项（必须从列表中选择）'}</div>`;
+    } else {
+      list.innerHTML = items.map((x, i) => `<div class="combo-item${i === active ? ' active' : ''}" data-ci="${i}">${esc(x)}</div>`).join('');
+      list.querySelectorAll('[data-ci]').forEach((el) => {
+        el.onmousedown = (e) => { e.preventDefault(); pick(Number(el.dataset.ci)); };
+      });
+    }
+    list.hidden = false;
+    fitList();
+  };
+  const hide = () => { list.hidden = true; active = -1; };
+  const pick = (i) => {
+    if (i < 0 || i >= items.length) return;
+    input.value = items[i];
+    input.classList.remove('field-missing');
+    hide();
+    if (o.onChange) o.onChange(input.value);
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+  const commit = () => {
+    const v = String(input.value || '').trim();
+    if (o.strict && v && !src().includes(v) && !(o.allowAdd && v)) {
+      // 不匹配：按未填处理，交由 validateRequired 在保存时拦截。
+      input.classList.add('field-missing');
+    } else {
+      input.classList.remove('field-missing');
+    }
+    if (o.onChange) o.onChange(v);
+  };
+  input.setAttribute('autocomplete', 'off');
+  input.oninput = () => { active = -1; input.classList.remove('field-missing'); renderList(); };
+  input.onfocus = () => { if (!input._suppressComboOpen) renderList(); };
+  // 校验失败时焦点已经被程序放进输入框，用户再点不会触发 focus；
+  // 这里补一次点击展开，避免“必填报错后点下拉没反应”。
+  input.onclick = () => { if (list.hidden) renderList(); };
+  input.onblur = () => setTimeout(() => { hide(); commit(); }, 120);
+  input.onkeydown = (e) => {
+    if (list.hidden && (e.key === 'ArrowDown')) { renderList(); return; }
+    if (e.key === 'ArrowDown') { e.preventDefault(); active = Math.min(items.length - 1, active + 1); renderList(); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); active = Math.max(0, active - 1); renderList(); }
+    else if (e.key === 'Enter') {
+      if (!list.hidden && active >= 0) { e.preventDefault(); pick(active); }
+      else { hide(); commit(); }
+    } else if (e.key === 'Escape') { hide(); }
+  };
+  return {
+    el: input,
+    isValid: () => { const v = String(input.value || '').trim(); return !o.strict || (!!v && src().includes(v)); },
+    value: () => String(input.value || '').trim(),
+    destroy: () => { if (wrap.parentNode) wrap.parentNode.replaceChild(input, wrap); },
+  };
+}
+
 // 选中历史月份时，默认检查日期落在该月，而不是永远落在今天。
 function defaultDateForMonth(month) {
   const now = new Date();
@@ -294,7 +444,7 @@ const TENANT_HAZARD_NOUNS = [
 // 楼层写法统一：一层→1F、二层→2F、地下一层→B1、地下室二层→B2。
 function cnNumberToArabic(s) {
   if (/^\d+$/.test(s)) return parseInt(s, 10);
-  const d = { 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
+  const d = { 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
   if (s === '十') return 10;
   if (s.startsWith('十')) return 10 + (d[s[1]] || 0);
   if (s.includes('十')) {
@@ -319,6 +469,16 @@ function normalizeFloorText(text) {
   t = t.replace(/(?:地上)?\s*第?([一二三四五六七八九十\d]+)\s*层/g, (m, n) => {
     const v = cnNumberToArabic(n);
     return v ? `${v}F` : m;
+  });
+  // 一楼 / 二楼 / 三楼 … / 负一楼 → 1F / 2F / 3F / B1。
+  // 注意：「X号楼」是楼栋编号不是楼层（排除「号楼」）；「两楼之间」是两栋楼的
+  // 间距描述（数量词），也不是楼层。但「二楼与三楼之间」里的楼层仍要转，
+  // 只有「两楼之间」这种整词才保留原样。
+  t = t.replace(/(地下室|地下|负)?\s*第?([一二两三四五六七八九十\d]+)\s*楼(?!号)/g, (m, prefix, n, offset, whole) => {
+    if (!prefix && n === '两' && /^\s*之间/.test(whole.slice(offset + m.length))) return m;
+    const v = cnNumberToArabic(n);
+    if (!v) return m;
+    return prefix ? `B${v}` : `${v}F`;
   });
   t = t.replace(/首层/g, '1F');
   return t;
@@ -3595,6 +3755,34 @@ function ledgerDatalistsHtml() {
   return `<datalist id="ledgerBuildingOptions">${uniq(buildings).map((x) => `<option value="${esc(x)}"></option>`).join('')}</datalist>`;
 }
 
+/// 楼宇名称候选（楼栋 + 承租单位），台账里「楼宇名称」下拉用，必须匹配其中之一。
+function ledgerBuildingNames() {
+  const arr = (L.meta['楼栋'] || []).concat(L.meta['承租单位'] || []);
+  return [...new Set(arr.map((x) => String(x || '').trim()).filter(Boolean))].sort(nameCmp);
+}
+
+// 备注快捷常用语库（全局共用，存 data/note_library.json）。进入台账时懒加载一次。
+let NOTE_LIBRARY = null;
+async function ensureNoteLibrary() {
+  if (NOTE_LIBRARY) return NOTE_LIBRARY;
+  const r = await api('/api/note/library');
+  NOTE_LIBRARY = (r.ok && Array.isArray(r.data)) ? r.data : [];
+  return NOTE_LIBRARY;
+}
+/// 备注里填了库外的新词：保存时并入全局库，下次即可点选（同整改人名册的处理）。
+async function ensureNoteInLibrary(text) {
+  const t = String(text || '').trim();
+  if (!t || !NOTE_LIBRARY) return;
+  if (NOTE_LIBRARY.includes(t)) return;
+  NOTE_LIBRARY.push(t);
+  const r = await api('/api/note/library/save', { notes: NOTE_LIBRARY });
+  if (!r.ok) {
+    NOTE_LIBRARY = NOTE_LIBRARY.filter((x) => x !== t);
+    return;
+  }
+  if (Array.isArray(r.data)) NOTE_LIBRARY = r.data;
+}
+
 // 来源条目的问题事实由检查记录决定，台账里只读；只有销号日期/维修人员/备注可改。
 const LEDGER_FACT_FIELDS = ['发现日期', '楼宇名称', '问题描述'];
 
@@ -3619,7 +3807,7 @@ function ledgerRowHtml(row) {
     if (locked && LEDGER_FACT_FIELDS.includes(field)) {
       return `<td class="ledger-cell is-locked ${extraClass || ''}" title="来自检查记录，录入内容只读；台账里只能销号">${html}</td>`;
     }
-    return `<td class="ledger-cell ${extraClass || ''}" data-edit data-id="${id}" data-field="${field}" title="双击可快速编辑；完整编辑请点右侧「编辑」">${html}</td>`;
+    return `<td class="ledger-cell ${extraClass || ''}" data-edit data-id="${id}" data-field="${field}" title="双击可快速编辑">${html}</td>`;
   };
   const closeHtml = close
     ? `<span class="ledger-date">${esc(close)}</span><span class="pill pill-ok ledger-pill">已销号</span>`
@@ -3925,6 +4113,8 @@ function closeLedgerFilterPop() {
   document.querySelectorAll('.ledger-filter-btn').forEach((b) => b.setAttribute('aria-expanded', 'false'));
 }
 
+/// 双击单元格：弹出只含该字段的小窗做单项快速编辑（保存后回到台账）。
+/// 校验与完整编辑一致：楼宇必须匹配、销号日期≥发现日期、整改人需先有销号日期。
 function startLedgerInlineEdit(cell) {
   const id = cell.dataset.id;
   const field = cell.dataset.field;
@@ -3934,45 +4124,75 @@ function startLedgerInlineEdit(cell) {
     toast('该条来自检查记录，录入内容只读；台账里只能销号。要更正内容，请点「查看」后去来源记录里改', true);
     return;
   }
-  if (field === '维修人员') {
-    openLedgerStaffPicker(row['维修人员'], async (value) => {
-      if (value === (row['维修人员'] || '')) return;
-      await saveLedgerPatch(row, { 维修人员: value }, '已修改整改人');
-    });
+  const label = ledgerFieldLabel(field);
+  // 整改人：必须有销号日期才能编辑（逻辑与完整编辑一致）。
+  if (field === '维修人员' && !String(row['销号日期'] || '').trim()) {
+    toast('请先录入销号日期，再选择整改人', true);
     return;
   }
   const isDate = field === '发现日期' || field === '销号日期';
   const isLong = field === '问题描述' || field === '备注';
-  const el = document.createElement(isLong ? 'textarea' : 'input');
-  if (isDate) el.type = 'date';
-  else el.type = 'text';
-  if (field === '楼宇名称') el.setAttribute('list', 'ledgerBuildingOptions');
-  el.className = 'ledger-inline-input';
-  el.value = row[field] || '';
-  cell.innerHTML = '';
-  cell.appendChild(el);
-  el.focus();
-  if (el.select) el.select();
-
-  let finished = false;
-  const finish = async (save) => {
-    if (finished) return;
-    finished = true;
-    const value = el.value;
-    if (!save || value === (row[field] || '')) {
-      paintLedger();
+  const inputTag = isLong ? 'textarea' : 'input';
+  const attr = isDate ? 'type="date"' : 'type="text"';
+  const style = isLong ? ' style="height:120px;width:100%"' : ' style="width:100%"';
+  showModal(`<h3>快速编辑 · ${esc(label)}</h3>
+    <label class="field">${esc(label)}</label>
+    ${inputTag === 'textarea'
+      ? `<textarea id="qeInput" class="inp"${style} placeholder="请输入${esc(label)}">${esc(row[field] || '')}</textarea>`
+      : `<input id="qeInput" class="inp" ${attr}${field === '楼宇名称' ? ' autocomplete="off" placeholder="点选或输入楼栋/承租单位" ' : ''}value="${esc(row[field] || '')}">`}
+    <div id="qeNoteChips" class="staff-chips" style="margin-top:8px"></div>
+    <div class="toolbar" style="margin-top:14px"><div class="spacer"></div>
+      <button type="button" class="btn" id="qeCancel">取消</button>
+      <button type="button" class="btn primary" id="qeSave">保存</button>
+    </div>`, field === '楼宇名称' ? { cls: 'modal-quick-edit' } : {});
+  const input = $('#qeInput');
+  // 楼宇名称：可搜索、必须匹配。
+  const combo = field === '楼宇名称' ? attachCombo(input, { source: ledgerBuildingNames, strict: true }) : null;
+  // 打开小窗时聚焦但不要顺手展开候选列表：列表会挡住下方的「取消 / 保存」。
+  if (combo) {
+    input._suppressComboOpen = true;
+    setTimeout(() => { input._suppressComboOpen = false; }, 300);
+  }
+  // 备注快捷常用语。
+  if (field === '备注') {
+    ensureNoteLibrary().then(() => {
+      const box = $('#qeNoteChips');
+      const render = () => {
+        const cur = input.value.trim();
+        box.innerHTML = (NOTE_LIBRARY || []).map((n) => `<button type="button" class="staff-chip ${cur === n ? 'is-on' : ''}" data-note="${esc(n)}">${esc(n)}</button>`).join('');
+        box.querySelectorAll('[data-note]').forEach((el) => { el.onclick = () => { input.value = el.dataset.note; render(); }; });
+      };
+      render();
+      input.addEventListener('input', render);
+    });
+  }
+  input.focus();
+  if (input.select && !isLong) input.select();
+  $('#qeCancel').onclick = closeModal;
+  $('#qeSave').onclick = async () => {
+    const value = input.value.trim();
+    // 必填：发现日期、楼宇名称、问题描述不能清空。
+    if (field === '发现日期' || field === '楼宇名称' || field === '问题描述') {
+      const okBuilding = field === '楼宇名称' ? (combo && combo.isValid()) : true;
+      const pass = validateRequired([{ el: input, label, test: () => (field === '楼宇名称' ? okBuilding : !!value) }]);
+      if (!pass) return;
+    }
+    if (field === '销号日期' && value && row['发现日期'] && value < row['发现日期']) {
+      toast('销号日期不能早于发现日期', true);
       return;
     }
-    await saveLedgerPatch(row, { [field]: value }, '已修改');
-  };
-  el.onblur = () => finish(true);
-  el.onkeydown = (e) => {
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      finish(false);
-    } else if (e.key === 'Enter' && (!isLong || e.ctrlKey || e.metaKey)) {
-      e.preventDefault();
-      el.blur();
+    if (field === '发现日期' && value && row['销号日期'] && row['销号日期'] < value) {
+      toast('发现日期不能晚于销号日期', true);
+      return;
+    }
+    if (value === (row[field] || '')) { closeModal(); return; }
+    const btn = $('#qeSave');
+    btn.disabled = true;
+    btn.textContent = '保存中…';
+    const ok = await saveLedgerPatch(row, { [field]: value }, '已修改');
+    if (ok) {
+      if (field === '备注' && value) await ensureNoteInLibrary(value);
+      closeModal();
     }
   };
 }
@@ -4166,29 +4386,55 @@ function openLedgerEditor(id) {
     ? `<div style="margin:8px 0 12px"><button type="button" class="btn sm" id="leGoSource">去${esc(sourceName)}里查看 →</button></div>`
     : '';
   const ro = locked ? 'readonly' : '';
+  // 整改人是否可用：必须先有销号日期。未填销号日期时整块隐藏（需求：不填销号日期不显示整改人）。
+  const hasClose = !!String(row['销号日期'] || '').trim();
   showModal(`<h3>${editing ? (locked ? '✏️ 销号登记' : '✏️ 编辑隐患') : '＋ 新增隐患'}</h3>
     ${info}${jumpBtn}
     <div class="grid2">
-      <label class="field">发现日期 *<input type="date" id="leDate" class="inp ${locked ? 'inp-readonly' : ''}" ${ro} value="${esc(row['发现日期'] || '')}"></label>
-      <label class="field">楼宇名称 *<input id="leBuilding" class="inp ${locked ? 'inp-readonly' : ''}" ${ro} list="ledgerBuildingOptions" value="${esc(row['楼宇名称'] || '')}" placeholder="楼栋名或承租单位名"></label>
+      <label class="field">${reqLabel('发现日期')}<input type="date" id="leDate" class="inp ${locked ? 'inp-readonly' : ''}" ${ro} value="${esc(row['发现日期'] || '')}"></label>
+      <label class="field">${reqLabel('楼宇名称')}<input id="leBuilding" class="inp ${locked ? 'inp-readonly' : ''}" ${ro} value="${esc(row['楼宇名称'] || '')}" placeholder="点选或输入楼栋/承租单位（可用拼音首字母）" autocomplete="off"></label>
       <label class="field">销号日期<input type="date" id="leClose" class="inp" value="${esc(row['销号日期'] || '')}"></label>
       <label class="field">备注<input id="leNote" class="inp" value="${esc(row['备注'] || '')}" placeholder="整改情况、现场处理说明"></label>
     </div>
-    <label class="field" style="margin-top:12px">问题描述 *<textarea id="leProblem" class="inp ${locked ? 'inp-readonly' : ''}" ${ro} style="height:120px" placeholder="可一次输入多条，如：一层灭火器过期、安全出口堵塞">${esc(row['问题描述'] || '')}</textarea></label>
+    <div id="leNoteChips" class="staff-chips" style="margin-top:8px"></div>
+    <label class="field" style="margin-top:12px">${reqLabel('问题描述')}<textarea id="leProblem" class="inp ${locked ? 'inp-readonly' : ''}" ${ro} style="height:120px" placeholder="可一次输入多条，如：一层灭火器过期、安全出口堵塞">${esc(row['问题描述'] || '')}</textarea></label>
     <div id="leSplitPreview" class="ledger-split-preview"></div>
-    <label class="field" style="margin-top:12px">整改人（可多选）</label>
-    <div id="leStaffChips" class="staff-chips"></div>
-    <div class="entry-line" style="margin-top:8px">
-      <div class="entry-grow"><input id="leStaffAdd" class="inp" placeholder="名单里没有？输入姓名后点添加，会自动加入基础库"></div>
-      <button type="button" class="btn" id="leStaffAddBtn">添加</button>
+    <div id="leStaffBlock" style="margin-top:12px" ${hasClose ? '' : 'hidden'}>
+      <label class="field">整改人（可多选）</label>
+      <div id="leStaffChips" class="staff-chips"></div>
+      <div class="entry-line" style="margin-top:8px">
+        <div class="entry-grow"><input id="leStaffAdd" class="inp" placeholder="名单里没有？输入姓名后点添加，会自动加入基础库"></div>
+        <button type="button" class="btn" id="leStaffAddBtn">添加</button>
+      </div>
     </div>
+    <div id="leStaffHint" class="muted" style="margin-top:12px;${hasClose ? 'display:none' : ''}">先填写「销号日期」，才会显示整改人选择。</div>
     <div class="toolbar"><div class="spacer"></div><button type="button" class="btn" id="leCancel">取消</button><button type="button" class="btn primary" id="leSave">保存</button></div>`);
 
   const problem = $('#leProblem');
   const preview = $('#leSplitPreview');
+  // 楼宇名称：可搜索、必须匹配（楼栋 + 承租单位）。只读时不改造。
+  const buildingCombo = locked ? null : attachCombo($('#leBuilding'), {
+    source: ledgerBuildingNames,
+    strict: true,
+    onChange: () => updatePreview(),
+  });
+  // 整改人：仅当有销号日期时可用；清空销号日期则隐藏并清空已选。
+  // 注意：名单渲染不能因“当前没销号日期”就提前 return——首次填上销号日期时
+  // 必须把名单渲染出来，否则会出现“区块出现了但一个人都没有”。
+  const syncStaffVisibility = () => {
+    const has = !!$('#leClose').value.trim();
+    const block = $('#leStaffBlock');
+    const hint = $('#leStaffHint');
+    if (block) block.hidden = !has;
+    if (hint) hint.style.display = has ? 'none' : '';
+    if (!has) chosenStaff.clear();
+    renderStaff();
+  };
   const renderStaff = () => {
-    $('#leStaffChips').innerHTML = ledgerStaffChips(chosenStaff);
-    $('#leStaffChips').querySelectorAll('[data-staff]').forEach((el) => {
+    const chips = $('#leStaffChips');
+    if (!chips) return;
+    chips.innerHTML = ledgerStaffChips(chosenStaff);
+    chips.querySelectorAll('[data-staff]').forEach((el) => {
       el.onclick = () => {
         const name = el.dataset.staff;
         if (chosenStaff.has(name)) chosenStaff.delete(name);
@@ -4202,6 +4448,7 @@ function openLedgerEditor(id) {
   };
   renderStaff();
   $('#leStaffAddBtn').onclick = async () => {
+    if (!$('#leClose').value.trim()) { toast('请先录入销号日期，再选择整改人', true); return; }
     const v = ($('#leStaffAdd').value || '').trim();
     if (!v) return;
     chosenStaff.add(v);
@@ -4212,6 +4459,25 @@ function openLedgerEditor(id) {
   $('#leStaffAdd').onkeydown = (e) => {
     if (e.key === 'Enter') { e.preventDefault(); $('#leStaffAddBtn').click(); }
   };
+  $('#leClose').oninput = syncStaffVisibility;
+  $('#leClose').onchange = syncStaffVisibility;
+
+  // 备注快捷常用语：点选填入；手动新词在保存时并入全局库。
+  const renderNoteChips = () => {
+    const box = $('#leNoteChips');
+    if (!box) return;
+    const cur = $('#leNote').value.trim();
+    const chips = (NOTE_LIBRARY || []).map((n) => `<button type="button" class="staff-chip ${cur === n ? 'is-on' : ''}" data-note="${esc(n)}">${esc(n)}</button>`).join('');
+    box.innerHTML = chips;
+    box.querySelectorAll('[data-note]').forEach((el) => {
+      el.onclick = () => {
+        $('#leNote').value = el.dataset.note;
+        renderNoteChips();
+      };
+    });
+  };
+  ensureNoteLibrary().then(renderNoteChips);
+
   if (locked) {
     const goBtn = $('#leGoSource');
     if (goBtn) goBtn.onclick = () => jumpToLedgerSource(row);
@@ -4226,12 +4492,21 @@ function openLedgerEditor(id) {
     });
   };
   problem.oninput = updatePreview;
-  $('#leBuilding').oninput = updatePreview;
   $('#leDate').oninput = updatePreview;
   updatePreview();
 
   $('#leCancel').onclick = closeModal;
   $('#leSave').onclick = async () => {
+    // 必填统一校验：发现日期、楼宇名称（必须匹配库内楼栋/承租单位）、问题描述。
+    if (!locked) {
+      const okBuilding = !!buildingCombo && buildingCombo.isValid();
+      const pass = validateRequired([
+        { el: $('#leDate'), label: '发现日期' },
+        { el: $('#leBuilding'), label: '楼宇名称', test: () => okBuilding },
+        { el: problem, label: '问题描述' },
+      ]);
+      if (!pass) return;
+    }
     const staff = [...chosenStaff].join('、');
     // 来源条目只提交销号三字段，事实字段原样沿用行里的值。
     const rec = locked ? {
@@ -4248,9 +4523,6 @@ function openLedgerEditor(id) {
       '维修人员': staff,
       '备注': $('#leNote').value.trim(),
     };
-    if (!rec['发现日期']) { toast('请选择发现日期', true); return; }
-    if (!rec['楼宇名称']) { toast('请填写楼宇名称', true); return; }
-    if (!rec['问题描述']) { toast('请填写问题描述', true); return; }
     if (rec['销号日期'] && rec['销号日期'] < rec['发现日期']) {
       toast('销号日期不能早于发现日期', true);
       return;
@@ -4279,6 +4551,7 @@ function openLedgerEditor(id) {
       toast(firstErr, true);
       return;
     }
+    if (rec['备注']) await ensureNoteInLibrary(rec['备注']);
     closeModal();
     await reloadLedger(true);
     flash(saved > 1 ? `已添加 ${saved} 条隐患` : (editing ? (locked ? '已登记销号' : '已修改') : '已保存'));
@@ -4673,6 +4946,11 @@ async function renderRules(main) {
   // 每次进入页面都从服务端取一次，保证多窗口/多账号改完能立即看到。
   const libResp = await api('/api/tenant/library');
   if (libResp.ok) applyTenantLibrary(libResp.data);
+  // 备注快捷常用语库（全局共用）
+  const noteResp = await api('/api/note/library');
+  const noteLib = (noteResp.ok && Array.isArray(noteResp.data)) ? noteResp.data : [];
+  NOTE_LIBRARY = noteLib;
+  const noteCount = noteLib.length;
   const phraseCount = TENANT_PROBLEM_LIBRARY.length;
   const ruleCount = TENANT_ADVICE_RULES.length;
   const specificCount = TENANT_ADVICE_RULES.filter((r) => r[3] >= 3).length;
@@ -4755,19 +5033,20 @@ async function renderRules(main) {
 
   main.innerHTML = `<div class="page-head">
       <div>
-        <h1 class="page-title">📚 隐患规则库</h1>
-        <div class="page-desc">高频短语和默认整改建议可在此编辑，工作台自动预填与 Word 导出会同步生效；匹配规则为内置算法，只读。</div>
+        <h1 class="page-title">📚 规则库管理</h1>
+        <div class="page-desc">高频短语、匹配规则、备注常用语都在这里维护；改动保存后，工作台自动预填与 Word 导出会立即同步生效。</div>
       </div>
       <div class="page-actions">
         <button type="button" class="btn" id="ruleReset">恢复内置词库</button>
         <button type="button" class="btn primary" id="ruleAdd">＋ 新增短语</button>
+        <button type="button" class="btn primary" id="noteAdd" style="display:none">＋ 新增备注常用语</button>
       </div>
     </div>
 
     ${statsBarHtml([
       { k: '高频隐患短语', v: phraseCount },
       { k: '匹配规则', v: ruleCount },
-      { k: '具体规则', v: specificCount, cls: 'is-warn' },
+      { k: '备注常用语', v: noteCount, cls: 'is-ok' },
       { k: '通用规则', v: generalCount },
     ])}
 
@@ -4775,12 +5054,14 @@ async function renderRules(main) {
       <b>匹配顺序：</b>① 整条问题先查“高频隐患短语库”，命中则直接使用词库默认建议；② 未命中时按“、，。；”逐句匹配规则；
       ③ 同一句有具体规则时不再补同类通用规则；④ 整户建议按文本去重；⑤ 全部未命中才使用通用兜底。
       “上月检查”之所以能匹配“未整改”，是因为具体规则里包含“未整改”，不要求出现“上月”两个字。
-      <br><b>编辑说明：</b>「高频短语」页签支持新增、修改、删除短语及其默认建议；保存后立即用于工作台预填和 Word 导出。
+      <br><b>编辑说明：</b>「高频短语」页签支持新增、修改、删除短语及其默认建议，保存后立即用于工作台预填和 Word 导出。
+      「备注常用语」页签维护隐患台账「备注」字段的快捷候选（全局共用，新增隐患或双击备注时可直接点选）。
     </div>
 
     <div class="rule-tabs">
       <button type="button" class="rule-tab active" data-rule-tab="phrase">高频短语 <b>${phraseCount}</b></button>
       <button type="button" class="rule-tab" data-rule-tab="rules">匹配规则 <b>${ruleCount}</b></button>
+      <button type="button" class="rule-tab" data-rule-tab="notes">备注常用语 <b>${noteCount}</b></button>
     </div>
 
     <div data-rule-panel="phrase">
@@ -4820,6 +5101,25 @@ async function renderRules(main) {
           ${ruleRows}
         </table>
       </div>
+    </div>
+
+    <div data-rule-panel="notes" hidden>
+      <div class="table-wrap">
+        <table class="tbl rule-table">
+          <colgroup><col style="width:56px"><col><col style="width:120px"></colgroup>
+          <thead><tr><th>#</th><th>备注常用语</th><th>操作</th></tr></thead>
+          <tbody>${noteLib.length
+            ? noteLib.map((n, i) => `<tr>
+                <td class="rule-idx">${i + 1}</td>
+                <td><b>${esc(n)}</b></td>
+                <td class="rule-actions">
+                  <button type="button" class="btn sm" data-note-edit="${i}">编辑</button>
+                  <button type="button" class="btn sm danger" data-note-del="${i}">删除</button>
+                </td></tr>`).join('')
+            : `<tr><td colspan="3" class="muted" style="padding:16px">还没有备注常用语，点右上角「＋ 新增备注常用语」添加。</td></tr>`}
+          </tbody>
+        </table>
+      </div>
     </div>`;
 
   // 通用筛选交互（两个页签各自绑定；页签隐藏时元素仍存在，事件不会冲突）
@@ -4827,9 +5127,21 @@ async function renderRules(main) {
   wtBind(main, rulesSt, 'rulerules', () => renderRules(main));
   const tabs = Array.from(document.querySelectorAll('[data-rule-tab]'));
   const panels = Array.from(document.querySelectorAll('[data-rule-panel]'));
+  const tabActionBtns = () => {
+    const tabName = (document.querySelector('[data-rule-tab].active') || {}).dataset?.ruleTab;
+    const isNotes = tabName === 'notes';
+    const addBtn = $('#ruleAdd');
+    const noteAddBtn = $('#noteAdd');
+    const resetBtn = $('#ruleReset');
+    if (addBtn) addBtn.style.display = isNotes ? 'none' : '';
+    if (resetBtn) resetBtn.style.display = isNotes ? 'none' : '';
+    if (noteAddBtn) noteAddBtn.style.display = isNotes ? '' : 'none';
+  };
   const switchTab = (name) => {
+    S.rulesTab = name;
     tabs.forEach((tab) => tab.classList.toggle('active', tab.dataset.ruleTab === name));
     panels.forEach((panel) => { panel.hidden = panel.dataset.rulePanel !== name; });
+    tabActionBtns();
   };
   tabs.forEach((tab) => { tab.onclick = () => switchTab(tab.dataset.ruleTab); });
   const persistLibrary = async (next, okText) => {
@@ -4899,8 +5211,57 @@ async function renderRules(main) {
     await persistLibrary(TENANT_BUILTIN_LIBRARY.map((x) => x.slice()), '已恢复内置词库');
   };
 
+  // ===== 备注常用语库：新增/编辑/删除（全局共用） =====
+  const persistNotes = async (next, okText) => {
+    const r = await api('/api/note/library/save', { notes: next });
+    if (!r.ok) { toast('保存失败：' + (r.error || '未知错误'), true); return false; }
+    NOTE_LIBRARY = Array.isArray(r.data) ? r.data : next;
+    closeModal();
+    toast(okText || '已保存');
+    await renderRules(main);
+    return true;
+  };
+  const openNoteEditor = (index) => {
+    const isNew = index < 0;
+    const cur = isNew ? '' : (noteLib[index] || '');
+    showModal(`<h3>${isNew ? '＋ 新增备注常用语' : '✏️ 编辑备注常用语'}</h3>
+      <label class="field">${reqLabel('常用语')}<input class="inp" id="noteText" maxlength="120" value="${esc(cur)}" placeholder="例如：施工方质保"></label>
+      <div class="muted" style="margin-top:8px">保存后，新增隐患或双击备注时都能直接点选这条。</div>
+      <div class="toolbar"><div class="spacer"></div>
+        <button type="button" class="btn" id="noteCancel">取消</button>
+        <button type="button" class="btn primary" id="noteSave">保存</button>
+      </div>`);
+    $('#noteCancel').onclick = closeModal;
+    $('#noteSave').onclick = async () => {
+      if (!validateRequired([{ el: $('#noteText'), label: '常用语' }])) return;
+      const text = $('#noteText').value.trim();
+      const next = noteLib.slice();
+      const dup = next.findIndex((x, i) => x === text && i !== index);
+      if (dup >= 0) { toast('该常用语已存在，请直接编辑原条目', true); return; }
+      if (isNew) next.push(text); else next[index] = text;
+      const btn = $('#noteSave'); btn.disabled = true; btn.textContent = '保存中…';
+      await persistNotes(next, isNew ? '备注常用语已新增' : '备注常用语已更新');
+    };
+  };
+  document.querySelectorAll('[data-note-edit]').forEach((btn) => {
+    btn.onclick = () => openNoteEditor(Number(btn.dataset.noteEdit));
+  });
+  document.querySelectorAll('[data-note-del]').forEach((btn) => {
+    btn.onclick = async () => {
+      const idx = Number(btn.dataset.noteDel);
+      const item = noteLib[idx];
+      if (!(await askConfirm(`删除备注常用语「${item}」？`, { okText: '删除', danger: true }))) return;
+      await persistNotes(noteLib.filter((_, i) => i !== idx), '备注常用语已删除');
+    };
+  });
+  $('#noteAdd').onclick = () => openNoteEditor(-1);
+
   const initialTab = new URLSearchParams(location.search).get('tab');
-  switchTab(['project', 'phrase', 'rules'].includes(initialTab) ? initialTab : 'phrase');
+  // 保存/删除后 renderRules 会整页重绘；记住当前页签，别把用户踢回「高频短语」。
+  const prefer = ['project', 'phrase', 'rules', 'notes'].includes(initialTab)
+    ? initialTab
+    : (S.rulesTab || 'phrase');
+  switchTab(prefer);
 }
 
 async function renderBaseinfo(main) {
@@ -4997,7 +5358,7 @@ async function renderBaseinfo(main) {
       <div class="toolbar">
         <button class="btn primary" id="saveCover">💾 保存封面信息</button>
         <button class="btn danger" id="deleteProj">🗑️ 删除当前项目</button>
-        <span class="muted">删除后数据会移入 backups/deleted_projects 回收站，不会立即永久删除</span>
+        <span class="muted">删除后数据会移入回收站（backups/deleted_projects），可随时恢复；只有「永久删除」才真正清掉</span>
       </div>
     </div>
 
@@ -5222,7 +5583,7 @@ async function renderBaseinfo(main) {
   // 删除项目（移入回收站）
   $('#deleteProj').onclick = async () => {
     const name = S.project;
-    if (!(await askConfirm(`确定删除项目「${name}」？项目、记录、照片和承租单位数据会移入回收站，不会立即永久删除。`, { okText: '继续', danger: true }))) return;
+    if (!(await askConfirm(`确定删除项目「${name}」？项目、记录、照片和承租单位数据会移入回收站，之后可以在回收站里恢复。`, { okText: '继续', danger: true }))) return;
     const typed = await askPrompt(`请输入项目名称「${name}」以确认删除`, '', { title: '确认删除项目' });
     if (typed !== name) return toast('名称不匹配，已取消', true);
     const r = await api('/api/project/delete', { name });
@@ -6374,14 +6735,25 @@ async function renderBldConfig(bname, buildings, proj, target) {
 }
 
 // ==================== 弹窗 ====================
-function showModal(html) {
-  $('#modalBox').innerHTML = html;
+// 全局规则：弹窗只能靠用户点「取消 / 关闭 / 保存」关闭，点遮罩不关闭。
+// 原因：编辑类弹窗（尤其新增隐患）里敲了半天的文字，一旦误点遮罩或误操作就
+// 整窗消失、白填一场。需要「点外面就关」的场景（如放大看图）显式传 dismissable。
+function showModal(html, opts) {
+  const o = opts || {};
+  const box = $('#modalBox');
+  box.className = 'modal' + (o.cls ? ' ' + o.cls : '');
+  box.innerHTML = html;
+  _modalDismissable = !!o.dismissable;
   $('#modalMask').classList.remove('hidden');
 }
-function closeModal() { $('#modalMask').classList.add('hidden'); stopSyncDetailTimer(); }
+function closeModal() { $('#modalMask').classList.add('hidden'); _modalDismissable = false; stopSyncDetailTimer(); }
+let _modalDismissable = false;
 $('#modalMask').onclick = (e) => {
-  // 导出进行中不允许点遮罩关闭，否则进度和结果都会丢失。
-  if (e.target.id === 'modalMask' && !(_exportDialog && _exportDialog.busy)) closeModal();
+  // 默认点遮罩不关闭；仅 dismissable 的弹窗允许点遮罩关闭。
+  // 导出进行中无论如何都不关闭（进度和结果会丢）。
+  if (e.target.id !== 'modalMask') return;
+  if (_exportDialog && _exportDialog.busy) return;
+  if (_modalDismissable) closeModal();
 };
 
 // ==================== 统一导出弹窗 ====================
@@ -6702,7 +7074,8 @@ function askPrompt(message, defaultValue, opts) {
     const done = (ok) => { mask.remove(); resolve(ok ? input.value : null); };
     mask.querySelector('[data-no]').onclick = () => done(false);
     mask.querySelector('[data-yes]').onclick = () => done(true);
-    mask.onclick = (e) => { if (e.target === mask) done(false); };
+    // 输入类确认框不响应点遮罩：已经敲进去的内容不能因为误点旁边就整窗消失，
+    // 只能明确点「取消 / 确定」。纯确认框（askConfirm）保留点遮罩=取消，便于快速放弃。
     input.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); done(true); } };
     document.body.appendChild(mask);
     input.focus();
@@ -6767,7 +7140,7 @@ async function showLog(date) {
   };
 }
 
-// 回收站：列出被删除的项目，可永久删除
+// 回收站：列出被删除的项目，可恢复或永久删除
 async function showTrash() {
   const r = await api('/api/trash/list');
   const items = (r.ok && Array.isArray(r.data)) ? r.data : [];
@@ -6785,18 +7158,40 @@ async function showTrash() {
             <b>${esc(it.name || it.entry)}</b>
             <span class="muted">删除于 ${esc(it.deleted_at || '未知')} · ${it.files || 0} 个文件 · ${fmtSize(it.bytes || 0)}</span>
           </div>
+          <button class="btn sm" data-restore="${esc(it.entry)}">恢复</button>
           <button class="btn sm danger" data-purge="${esc(it.entry)}">永久删除</button>
         </div>`).join('')
     : '<div class="muted" style="padding:14px 0">回收站是空的。</div>';
 
   showModal(`
     <h3>🗑️ 回收站</h3>
-    <div class="alert info">删除项目时数据会移到这里（不会立即永久删除）。确认不再需要后可以永久删除以释放空间。</div>
+    <div class="alert info">删除的项目会先放在这里，点「恢复」可以原样放回（记录、照片、导出报告都在）。确认不再需要时再「永久删除」释放空间。</div>
     ${items.length ? `<div class="muted" style="margin-bottom:10px">共 ${items.length} 项，占用 ${fmtSize(total)}</div>` : ''}
     <div class="trash-list">${rows}</div>
     <div class="toolbar"><div class="spacer"></div>
       <button class="btn" onclick="document.getElementById('modalMask').classList.add('hidden')">关闭</button></div>
   `);
+
+  document.querySelectorAll('[data-restore]').forEach((btn) => {
+    btn.onclick = async () => {
+      const entry = btn.dataset.restore;
+      const row = btn.closest('.trash-row');
+      const label = row ? row.querySelector('b').textContent : entry;
+      if (!(await askConfirm(`恢复项目「${label}」？记录、照片和导出报告会放回原位置。`, { okText: '恢复' }))) return;
+      btn.disabled = true;
+      btn.textContent = '恢复中…';
+      const res = await api('/api/trash/restore', { entry });
+      if (!res.ok) {
+        btn.disabled = false;
+        btn.textContent = '恢复';
+        toast(res.error || '恢复失败', true);
+        return;
+      }
+      toast('已恢复');
+      await reloadProjects();
+      showTrash();
+    };
+  });
 
   document.querySelectorAll('[data-purge]').forEach((btn) => {
     btn.onclick = async () => {
@@ -6829,10 +7224,10 @@ function showMerge(buildings, proj) {
     <h3>🔗 合并楼栋</h3>
     <div class="alert info">把「源楼栋」的记录和照片并入「目标楼栋」。<b>默认只合并选中的那一个月</b>，源楼栋保留；选「所有月份」才会把源楼栋整个并掉并删除。</div>
     <div class="grid2">
-      <div><label class="field">要并入（被合并）的楼栋</label>
-        <select class="inp" id="mrgSrc">${names.map(n => `<option>${esc(n)}</option>`).join('')}</select></div>
-      <div><label class="field">保留的目标楼栋</label>
-        <select class="inp" id="mrgDst">${names.map(n => `<option>${esc(n)}</option>`).join('')}</select></div>
+      <div><label class="field">${reqLabel('要并入（被合并）的楼栋')}
+        <input class="inp" id="mrgSrc" autocomplete="off" value="${esc(names[0] || '')}" placeholder="输入楼栋名称，可搜索"></div>
+      <div><label class="field">${reqLabel('保留的目标楼栋')}
+        <input class="inp" id="mrgDst" autocomplete="off" value="${esc(names[1] || names[0] || '')}" placeholder="输入楼栋名称，可搜索"></div>
     </div>
     <div style="margin-top:12px">
       <label class="field">合并范围</label>
@@ -6840,9 +7235,12 @@ function showMerge(buildings, proj) {
       <label class="check-item"><input type="radio" name="mrgScope" value="all"><span>所有月份：记录、照片、系统配置全部并入，然后删除源楼栋</span></label>
     </div>
     <div class="toolbar"><div class="spacer"></div>
-      <button class="btn" onclick="document.getElementById('modalMask').classList.add('hidden')">取消</button>
+      <button type="button" class="btn" id="mrgCancel">取消</button>
       <button class="btn primary" id="mrgGo">🔗 合并</button></div>
   `);
+  $('#mrgCancel').onclick = closeModal;
+  const mrgSrcCombo = attachCombo($('#mrgSrc'), { source: () => names, strict: true });
+  const mrgDstCombo = attachCombo($('#mrgDst'), { source: () => names, strict: true });
   (async () => {
     const r = await api(monthApi);
     const months = (r.ok && Array.isArray(r.data)) ? r.data.slice().sort().reverse() : [];
@@ -6852,7 +7250,11 @@ function showMerge(buildings, proj) {
     if (months.includes(S.month)) sel.value = S.month;
   })();
   $('#mrgGo').onclick = async () => {
-    const src = $('#mrgSrc').value, dst = $('#mrgDst').value;
+    if (!validateRequired([
+      { el: $('#mrgSrc'), label: '要并入的楼栋', test: () => mrgSrcCombo.isValid() },
+      { el: $('#mrgDst'), label: '保留的目标楼栋', test: () => mrgDstCombo.isValid() },
+    ])) return;
+    const src = $('#mrgSrc').value.trim(), dst = $('#mrgDst').value.trim();
     if (src === dst) return toast('源和目标不能相同', true);
     const all = (document.querySelector('input[name="mrgScope"]:checked') || {}).value === 'all';
     const month = $('#mrgMonth').value;
@@ -6968,6 +7370,28 @@ async function reloadProjects() {
     T = null;
   }
   sel.value = S.project;
+  updateSidebarQr();
+}
+
+/// 侧边栏场所码：仅当当前项目名含「亳州学院」时显示（亳州学院南湖校区的数据）。
+/// 其他项目一律隐藏。点图片弹窗放大查看（此弹窗允许点遮罩关闭，看图更顺手）。
+function updateSidebarQr() {
+  const box = document.getElementById('sidebarQr');
+  if (!box) return;
+  const show = /亳州学院/.test(String(S.project || ''));
+  box.hidden = !show;
+  if (!show) return;
+  const btn = document.getElementById('sidebarQrBtn');
+  if (btn && !btn._bound) {
+    btn._bound = true;
+    btn.onclick = () => {
+      showModal(`<h3>消防安全场所码</h3>
+        <div style="text-align:center"><img src="/project-qr.png" alt="亳州学院消防安全场所码" style="max-width:100%;height:auto;border-radius:8px"></div>
+        <div class="toolbar" style="margin-top:14px"><div class="spacer"></div>
+          <button type="button" class="btn" id="qrClose">关闭</button></div>`, { dismissable: true });
+      $('#qrClose').onclick = closeModal;
+    };
+  }
 }
 
 // ==================== 登录 ====================
@@ -7203,6 +7627,7 @@ async function boot() {
     T = null;
     L = null;
     saveState();
+    updateSidebarQr();
     render();
   };
   // 标准库 & 短语

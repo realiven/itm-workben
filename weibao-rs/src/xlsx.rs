@@ -29,7 +29,9 @@ fn field_key(header: &str) -> &str {
     if header == "整改人" { "维修人员" } else { header }
 }
 
-const COL_WIDTHS: [u32; 7] = [12, 16, 9, 52, 12, 16, 26];
+// 列宽必须与 HEADERS 一一对应（v1.3.0 删掉「楼层」列后这里没同步收缩，
+// 曾导致问题描述只有 9 字宽、销号日期反而 52）。
+const COL_WIDTHS: [u32; 6] = [12, 16, 52, 12, 16, 26];
 
 /// 写出隐患台账 .xlsx。表头用展示名，数据按内部字段取值。
 pub fn write_ledger(path: &Path, rows: &[Value]) -> Result<(), String> {
@@ -75,7 +77,7 @@ fn sheet_xml(rows: &[Value]) -> String {
     out.push_str(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#);
     out.push_str(&format!(
-        r#"<dimension ref="A1:G{last_row}"/><sheetViews><sheetView tabSelected="1" workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/><selection pane="bottomLeft" activeCell="A2" sqref="A2"/></sheetView></sheetViews><sheetFormatPr defaultRowHeight="18"/>"#
+        r#"<dimension ref="A1:F{last_row}"/><sheetViews><sheetView tabSelected="1" workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/><selection pane="bottomLeft" activeCell="A2" sqref="A2"/></sheetView></sheetViews><sheetFormatPr defaultRowHeight="18"/>"#
     ));
     out.push_str("<cols>");
     for (i, w) in COL_WIDTHS.iter().enumerate() {
@@ -127,7 +129,7 @@ fn sheet_xml(rows: &[Value]) -> String {
         out.push_str("</row>");
     }
     out.push_str("</sheetData>");
-    out.push_str(&format!(r#"<autoFilter ref="A1:G{last_row}"/>"#));
+    out.push_str(&format!(r#"<autoFilter ref="A1:F{last_row}"/>"#));
     out.push_str(r#"<pageMargins left="0.4" right="0.4" top="0.6" bottom="0.6" header="0.3" footer="0.3"/></worksheet>"#);
     out
 }

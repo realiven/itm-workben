@@ -625,6 +625,24 @@ pub fn dispatch(
             }
         }
 
+        // ---------- 备注快捷常用语库（隐患台账备注用，全局共用） ----------
+        "/api/note/library" => {
+            ApiResult::data(json!(crate::tenant_docgen::load_note_library(st)))
+        }
+
+        "/api/note/library/save" => {
+            let value = match body_json.as_ref() {
+                Some(v) if v.is_array() => v,
+                Some(v) => v.get("notes").or_else(|| v.get("library")).unwrap_or(v),
+                None => return fail("缺少备注库数据"),
+            };
+            let _guard = st.lock_writes();
+            match crate::tenant_docgen::save_note_library(st, value) {
+                Ok(items) => ApiResult::data(json!(items)),
+                Err(e) => ApiResult::err(e),
+            }
+        }
+
         "/api/tenant/rename" => {
             let p = body_json
                 .as_ref()
@@ -1360,8 +1378,10 @@ pub fn dispatch(
                     let _guard = st.lock_writes();
                     match crate::ledger::save_entry(st, p, rec) {
                         Ok(v) => {
+                            // 字段现名「问题描述」；保留旧名兜底，兼容历史调用方。
                             let desc = rec
-                                .get("隐患内容")
+                                .get("问题描述")
+                                .or_else(|| rec.get("隐患内容"))
                                 .or_else(|| rec.get("隐患描述"))
                                 .and_then(|x| x.as_str())
                                 .unwrap_or("");
@@ -1898,8 +1918,29 @@ pub fn dispatch(
             ApiResult::ok()
         }
 
-        // 回收站：列出 / 永久删除
+        // 回收站：列出 / 恢复 / 永久删除
         "/api/trash/list" => ApiResult::data(json!(st.list_trash())),
+
+        "/api/trash/restore" => {
+            let entry = body_json
+                .as_ref()
+                .and_then(|b| b.get("entry"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if entry.is_empty() {
+                ApiResult::err("缺少参数")
+            } else {
+                let _guard = st.lock_writes();
+                let _export_guard = st.lock_exports();
+                match st.restore_trash_entry(entry) {
+                    Ok(msg) => {
+                        log_op(st, &format!("从回收站恢复项目：{entry}"));
+                        ApiResult::data(json!(msg))
+                    }
+                    Err(e) => ApiResult::err(e),
+                }
+            }
+        }
 
         "/api/trash/purge" => {
             let entry = body_json

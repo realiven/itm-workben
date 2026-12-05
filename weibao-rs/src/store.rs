@@ -792,6 +792,126 @@ impl AppState {
         Ok(format!("已永久删除：{entry}"))
     }
 
+    /// 从回收站恢复一个项目：把删除时移走的文件原样放回。
+    /// 同名项目已存在时拒绝（不覆盖现有数据）；恢复成功后摘掉删除墓碑，
+    /// 否则下一轮同步会把刚恢复的文件又删掉。
+    pub fn restore_trash_entry(&self, entry: &str) -> Result<String, String> {
+        let name = Self::safe(entry);
+        if name != entry || entry.trim().is_empty() || entry == "." || entry == ".." {
+            return Err("非法的回收站条目".into());
+        }
+        let src = self.trash_dir().join(&name);
+        if !src.is_dir() {
+            return Err("条目不存在".into());
+        }
+        // 必须是回收站目录的直接子项，不能通过符号链接逃出去
+        let canon_src = fs::canonicalize(&src).map_err(|e| format!("解析路径失败：{e}"))?;
+        let canon_trash = fs::canonicalize(self.trash_dir())
+            .map_err(|e| format!("解析回收站目录失败：{e}"))?;
+        if canon_src.parent() != Some(canon_trash.as_path()) {
+            return Err("拒绝恢复回收站之外的数据".into());
+        }
+        let (proj_name, _deleted_at) = split_trash_entry(entry);
+        if proj_name.trim().is_empty() {
+            return Err("无法识别项目名称".into());
+        }
+        if self.project_path(&proj_name).exists() {
+            return Err(format!(
+                "同名项目「{proj_name}」已存在，请先改名或删除后再恢复"
+            ));
+        }
+
+        let data = self.data_dir();
+        let safe = Self::safe(&proj_name);
+        let mut pairs: Vec<(PathBuf, PathBuf)> = vec![
+            (src.join("project.json"), self.project_path(&proj_name)),
+            (src.join("records"), data.join("records").join(&safe)),
+            (src.join("photos"), data.join("photos").join(&safe)),
+            (src.join("tenant_base.json"), self.tenant_base_path(&proj_name)),
+            (src.join("tenant_records"), data.join("tenant_records").join(&safe)),
+            (src.join("tenant_photos"), data.join("tenant_photos").join(&safe)),
+            (
+                src.join("tenant_report_template.json"),
+                self.tenant_template_path(&proj_name),
+            ),
+            (
+                src.join("ledger.json"),
+                data.join("ledger").join(format!("{safe}.json")),
+            ),
+        ];
+        // 导出报告放在 outputs/，删除时归到「输出件/」下
+        if let Ok(rd) = fs::read_dir(src.join("输出件")) {
+            for e in rd.flatten() {
+                if e.path().is_file() {
+                    pairs.push((e.path(), self.outputs_dir().join(e.file_name())));
+                }
+            }
+        }
+
+        let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let rollback = |moved: &[(PathBuf, PathBuf)]| {
+            for (from, to) in moved.iter().rev() {
+                let _ = fs::rename(to, from);
+            }
+        };
+        for (from, to) in &pairs {
+            if !from.exists() {
+                continue;
+            }
+            if to.exists() {
+                rollback(&moved);
+                return Err(format!("目标位置已有同名内容：{}", to.display()));
+            }
+            if let Some(parent) = to.parent() {
+                if let Err(e) = fs::create_dir_all(parent) {
+                    rollback(&moved);
+                    return Err(format!("创建目录失败（{}）：{e}", parent.display()));
+                }
+            }
+            if let Err(e) = fs::rename(from, to) {
+                rollback(&moved);
+                return Err(format!("恢复失败（{}）：{e}", from.display()));
+            }
+            moved.push((from.clone(), to.clone()));
+        }
+
+        // 恢复出来的文件要把修改时间刷新为现在：对端可能还留着这次删除的
+        // 墓碑，同步端用「文件比删除标记新」判断这是恢复而不是旧文件；
+        // 不刷新的话，下一轮同步会按旧时间把刚恢复的文件又删掉。
+        fn touch_tree(path: &Path) {
+            let Ok(meta) = fs::metadata(path) else { return };
+            if meta.is_dir() {
+                if let Ok(rd) = fs::read_dir(path) {
+                    for e in rd.flatten() {
+                        touch_tree(&e.path());
+                    }
+                }
+            } else if let Ok(f) = fs::OpenOptions::new().write(true).open(path) {
+                let _ = f.set_modified(std::time::SystemTime::now());
+            }
+        }
+        for (_, to) in &moved {
+            touch_tree(to);
+        }
+
+        // 恢复出来的文件在 data/ 下的相对路径：这些墓碑要摘掉
+        let mut rels: Vec<String> = Vec::new();
+        for (_, to) in &moved {
+            if to.is_dir() {
+                rels.extend(
+                    self.collect_rel_under(to, "")
+                        .into_iter()
+                        .map(|(rel, _)| rel),
+                );
+            } else if let Ok(rel) = to.strip_prefix(&data) {
+                rels.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+        crate::sync2::clear_deleted(&self.root, &rels);
+        let _ = fs::remove_dir_all(&src);
+        Ok(format!("已恢复项目「{proj_name}」"))
+    }
+
     // ---------- 承租单位基础数据 ----------
 
     pub fn tenant_template_path(&self, project: &str) -> PathBuf {
@@ -2151,6 +2271,62 @@ mod tests {
         assert!(st.list_trash().is_empty(), "删除后回收站应为空");
         assert!(!dir.join("backups").join("deleted_projects").join(&entry).exists());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trash_restores_project_back_to_original_paths() {
+        let (st, dir) = temp_state("restore");
+        let project = "恢复项目";
+        st.save_project(project, &json!({"项目名称": project, "楼栋": []}))
+            .unwrap();
+        st.save_tenant_base(
+            project,
+            &json!({"承租单位": ["甲"], "检查问题项": []}),
+        )
+        .unwrap();
+        let mut recs = BTreeMap::new();
+        recs.insert("甲".to_string(), json!({"状态": "正常"}));
+        st.save_tenant_record(project, "2026-11", &recs).unwrap();
+        let ledger = json!({"版本": 1, "记录": [{
+            "id": "a", "发现日期": "2026-11-01", "楼宇名称": "1号楼",
+            "问题描述": "灭火器过期", "销号日期": "", "维修人员": "", "备注": ""
+        }]});
+        crate::ledger::save(&st, project, &ledger).unwrap();
+
+        st.delete_project(project).unwrap();
+        assert!(!st.project_path(project).exists());
+
+        let entry = st.list_trash()[0]["entry"].as_str().unwrap().to_string();
+        // 路径穿越必须拒绝
+        assert!(st.restore_trash_entry("../data").is_err());
+        let before_restore = std::time::SystemTime::now();
+        let msg = st.restore_trash_entry(&entry).unwrap();
+        assert!(msg.contains("恢复"));
+        assert!(st.project_path(project).exists());
+        // 恢复出来的文件时间必须刷新到“现在”，否则同步会按旧时间再次删除。
+        let mtime = fs::metadata(st.project_path(project))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert!(
+            mtime >= before_restore - std::time::Duration::from_secs(5),
+            "恢复后的文件修改时间没有刷新：{mtime:?} < {before_restore:?}"
+        );
+        assert_eq!(st.load_tenant_base(project).unwrap()["承租单位"][0], "甲");
+        assert!(st.tenant_record_path(project, "2026-11").exists());
+        assert_eq!(
+            crate::ledger::load(&st, project).unwrap()["记录"][0]["问题描述"],
+            "灭火器过期"
+        );
+        assert!(st.list_trash().is_empty(), "恢复后回收站应为空");
+
+        // 同名项目已存在时拒绝恢复，不能覆盖现有数据
+        st.delete_project(project).unwrap();
+        st.save_project(project, &json!({"项目名称": project, "楼栋": []}))
+            .unwrap();
+        let entry2 = st.list_trash()[0]["entry"].as_str().unwrap().to_string();
+        assert!(st.restore_trash_entry(&entry2).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 

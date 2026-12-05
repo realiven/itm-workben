@@ -34,6 +34,14 @@ const MAX_ENTRIES: usize = 30_000;
 const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
 
 pub(crate) const ITEM_TS: &str = "_同步时间";
+/// 台账条目里每个业务字段「最后一次被修改」的时间（秒）。
+/// 保存时只给真正变了的字段记时间，同步合并按字段比较：
+/// 只有一边改过就取那一边（清空也算改），两边都改才取较晚的一次。
+pub(crate) const FIELD_TS: &str = "_字段时间";
+pub(crate) const LEDGER_FIELDS: [&str; 6] =
+    ["发现日期", "楼宇名称", "问题描述", "销号日期", "维修人员", "备注"];
+/// 旧版本（1.4.0 测试构建）用过的同步标记，合并时顺手清掉。
+pub(crate) const LEGACY_SYNCED: &str = "_同步版本";
 
 pub(crate) fn now_secs() -> u64 {
     SystemTime::now()
@@ -393,6 +401,25 @@ pub fn mark_deleted(root: &Path, items: &[(String, String)]) {
     save_tombs(root, &tombs);
 }
 
+/// 从回收站恢复项目时调用：摘掉这些路径的删除墓碑。
+/// 不摘的话，下一次同步会把刚恢复的文件又当成“已删除”删掉。
+pub fn clear_deleted(root: &Path, paths: &[String]) {
+    if paths.is_empty() {
+        return;
+    }
+    let _g = tomb_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut tombs = load_tombs(root);
+    let mut changed = false;
+    for p in paths {
+        if tombs.remove(p).is_some() {
+            changed = true;
+        }
+    }
+    if changed {
+        save_tombs(root, &tombs);
+    }
+}
+
 // ---------- 同步历史（给用户看“删了哪一个”） ----------
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -628,6 +655,11 @@ fn walk(
             }
             walk(&p, data, out, sync_photos);
         } else if p.is_file() {
+            // 关闭「同步现场照片」时，photos/ 与 tenant_photos/ 根目录下直接
+            // 放的文件也要跳过；以前只过滤子目录，根目录文件会漏网。
+            if !sync_photos && is_photo_path(&rel) {
+                continue;
+            }
             let Ok(meta) = fs::metadata(&p) else { continue };
             let mtime = meta
                 .modified()
@@ -1466,7 +1498,10 @@ fn merge_ledger_records(
             out[pos] = chosen;
             continue;
         }
-        let (v, c) = merge_value(&le, &re, "", remote_newer);
+        // 按字段的「最后修改时间」合并：只有一边改过的字段直接取那一边
+        // （包括清空），不把对端的旧值拼回来；两边都改过同一字段时取较晚的
+        // 那次保存。存量数据没有改过时间，就退回原来的保守合并。
+        let (v, c) = merge_ledger_record_fields(&le, &re, remote_newer);
         if v != le {
             let changed = ledger_changed_fields(&le, &v);
             // 只有内部同步时间变了、业务字段没变时不报「更新」，避免刷噪声。
@@ -1496,7 +1531,150 @@ fn merge_ledger_records(
             e.as_object_mut().unwrap().remove("楼层");
         }
     }
+    // 合并结果统一整理「字段修改时间」：同名条目两端按字段取较晚的一次，
+    // 保证下一轮两端看到的时间一致；顺带清掉旧版本留下的同步标记。
+    let l_fts = collect_field_times(l);
+    let r_fts = collect_field_times(r);
+    for e in out.iter_mut() {
+        let Some(id) = e.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()) else {
+            continue;
+        };
+        let mut merged_ts: BTreeMap<String, u64> = BTreeMap::new();
+        for src in [l_fts.get(&id), r_fts.get(&id)] {
+            if let Some(m) = src {
+                for (k, ts) in m {
+                    let cur = merged_ts.entry(k.clone()).or_insert(0);
+                    if *ts > *cur {
+                        *cur = *ts;
+                    }
+                }
+            }
+        }
+        if let Some(m) = e.get(FIELD_TS).and_then(|x| x.as_object()) {
+            for (k, v) in m {
+                if let Some(ts) = v.as_u64() {
+                    let cur = merged_ts.entry(k.clone()).or_insert(0);
+                    if ts > *cur {
+                        *cur = ts;
+                    }
+                }
+            }
+        }
+        if let Some(o) = e.as_object_mut() {
+            o.remove(LEGACY_SYNCED);
+            if merged_ts.is_empty() {
+                o.remove(FIELD_TS);
+            } else {
+                o.insert(FIELD_TS.into(), json!(merged_ts));
+            }
+        }
+    }
     (out, conflicts, items)
+}
+
+/// 按业务字段的修改时间合并同一条台账。
+/// - 只有一边有该字段的修改时间（或时间更晚）：直接取那一边，空值也取
+///   （所以用户清空备注 / 销号日期能生效），不把旧值拼回来；
+/// - 两边时间相同（同一秒保存过）：退回保守合并，保留双方内容；
+/// - 都没有修改时间（升级前的存量数据，且两边都没动过）：保持原逻辑。
+fn merge_ledger_record_fields(le: &Value, re: &Value, remote_newer: bool) -> (Value, usize) {
+    let lts = le.get(FIELD_TS).and_then(|x| x.as_object());
+    let rts = re.get(FIELD_TS).and_then(|x| x.as_object());
+    // 先把“由字段时间裁决”的字段在两边临时对齐，这样 merge_value 不会
+    // 把它们拼起来、也不会记成冲突；最后再写回胜方的原始值。
+    let mut l2 = le.clone();
+    let mut r2 = re.clone();
+    let mut decided: Vec<(String, Value, bool)> = Vec::new();
+    for k in LEDGER_FIELDS {
+        let lt = lts
+            .and_then(|m| m.get(k))
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0);
+        let rt = rts
+            .and_then(|m| m.get(k))
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0);
+        if lt == 0 && rt == 0 {
+            continue;
+        }
+        if lt == rt {
+            // 同一秒两边都保存过：保留保守合并（拼接双方内容）。
+            continue;
+        }
+        let winner = if lt > rt {
+            le.get(k).cloned().unwrap_or_else(|| json!(""))
+        } else {
+            re.get(k).cloned().unwrap_or_else(|| json!(""))
+        };
+        if let Some(o) = l2.as_object_mut() {
+            o.insert(k.to_string(), winner.clone());
+        }
+        if let Some(o) = r2.as_object_mut() {
+            o.insert(k.to_string(), winner.clone());
+        }
+        let conflict = lt > 0 && rt > 0 && le.get(k) != re.get(k);
+        decided.push((k.to_string(), winner, conflict));
+    }
+
+    // 内部时间字段由本函数统一整理，不参与 merge_value 的冲突计数。
+    for o in [l2.as_object_mut(), r2.as_object_mut()].into_iter().flatten() {
+        o.remove(FIELD_TS);
+        o.remove(LEGACY_SYNCED);
+    }
+
+    let (mut v, mut c) = merge_value(&l2, &r2, "", remote_newer);
+    let Some(vo) = v.as_object_mut() else {
+        return (v, c);
+    };
+    let mut merged_ts: BTreeMap<String, u64> = BTreeMap::new();
+    for k in LEDGER_FIELDS {
+        let lt = lts
+            .and_then(|m| m.get(k))
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0);
+        let rt = rts
+            .and_then(|m| m.get(k))
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0);
+        if lt > 0 || rt > 0 {
+            merged_ts.insert(k.to_string(), lt.max(rt));
+        }
+    }
+    for (k, val, conflict) in decided {
+        vo.insert(k, val);
+        // 两边都改过同一字段、值又不同：才算一次真正的冲突。
+        if conflict {
+            c += 1;
+        }
+    }
+    if merged_ts.is_empty() {
+        vo.remove(FIELD_TS);
+    } else {
+        vo.insert(FIELD_TS.into(), json!(merged_ts));
+    }
+    vo.remove(LEGACY_SYNCED);
+    (v, c)
+}
+
+fn collect_field_times(v: &Value) -> BTreeMap<String, BTreeMap<String, u64>> {
+    let mut out = BTreeMap::new();
+    for e in v.as_array().cloned().unwrap_or_default() {
+        let Some(id) = e.get("id").and_then(|x| x.as_str()) else {
+            continue;
+        };
+        let mut m = BTreeMap::new();
+        if let Some(o) = e.get(FIELD_TS).and_then(|x| x.as_object()) {
+            for (k, t) in o {
+                if let Some(ts) = t.as_u64() {
+                    if ts > 0 {
+                        m.insert(k.clone(), ts);
+                    }
+                }
+            }
+        }
+        out.insert(id.to_string(), m);
+    }
+    out
 }
 
 /// 按条目墓碑过滤集合字段。抽出来给台账和普通文档共用，
@@ -1603,11 +1781,18 @@ fn flush_missing_tombs(root: &Path, sync_photos: bool) {
     if missing.is_empty() {
         return;
     }
+    // 已经有墓碑的路径不要重写时间：真实删除时 delete_project 已经记了
+    // 正确的删除时刻，索引兜底只是补漏。以前每次同步都把删除时间刷成“现在”，
+    // 会把“从回收站恢复（文件时间比删除时间新）”误判成更旧的副本，再次删掉。
+    let existing = load_tombs(root);
     let items: Vec<(String, String)> = missing
         .into_iter()
+        .filter(|p| !existing.contains_key(p))
         .map(|p| (p, "文件已不在本机".to_string()))
         .collect();
-    mark_deleted(root, &items);
+    if !items.is_empty() {
+        mark_deleted(root, &items);
+    }
 }
 
 fn plan(remote: &Manifest, local: &Manifest, sync_photos: bool) -> Vec<Action> {
@@ -1712,6 +1897,28 @@ fn backup_conflict(root: &Path, rel: &str) -> Option<String> {
     );
     fs::copy(&src, dir.join(&name)).ok()?;
     Some(name)
+}
+
+/// 同步删除不永久抹掉：先把文件移到 `backups\sync_deleted\<时间>\` 下，
+/// 用户误删或同步判断失误时还能找回。移动失败就返回 false，调用方
+/// 选择“不删”——宁可留下文件，也不能无声丢数据。
+fn backup_sync_deleted(root: &Path, rel: &Path) -> bool {
+    let src = data_dir(root).join(rel);
+    if !src.is_file() {
+        return true;
+    }
+    let stamp = fmt_time(now_secs()).replace([':', ' '], "-");
+    let dst = root.join("backups").join("sync_deleted").join(stamp).join(rel);
+    if let Some(parent) = dst.parent() {
+        if fs::create_dir_all(parent).is_err() {
+            return false;
+        }
+    }
+    if fs::rename(&src, &dst).is_ok() {
+        return true;
+    }
+    // 跨卷或文件被占用：退回复制后删除
+    fs::copy(&src, &dst).is_ok() && fs::remove_file(&src).is_ok()
 }
 
 fn remove_thumbs_for(root: &Path, rel: &str) {
@@ -2340,6 +2547,9 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
         // 不再只显示「更新 N 项」让人猜。
         let mut changed_files: Vec<String> = Vec::new();
         let mut deleted_files: Vec<String> = Vec::new();
+        // 本轮从对方拉回来的路径：如果本机还留着“已删除”墓碑，要撤销掉，
+        // 否则下一轮同步又会按墓碑把刚拉回来的文件删掉（回收站恢复后的场景）。
+        let mut pulled_paths: Vec<String> = Vec::new();
         // 墓碑/索引都先在内存里改，循环结束各写一次盘：
         // 首次全量同步可能有 2000 多个文件，逐个重写大 JSON 会把同步拖到不可用。
         let mut pending_tombs: Vec<(String, Tomb)> = Vec::new();
@@ -2354,7 +2564,17 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
                     {
                         let _g = st.lock_writes();
                         if target.is_file() {
-                            let _ = fs::remove_file(&target);
+                            // 先备份再删：同步误判（例如恢复项目被当成旧文件）
+                            // 也不会把数据彻底抹掉。
+                            if !backup_sync_deleted(root, &rel) {
+                                add_history(
+                                    root,
+                                    "失败",
+                                    &r.path,
+                                    "删除前备份失败，已保留本机文件，下一轮再试",
+                                );
+                                continue;
+                            }
                             remove_thumbs_for(root, &r.path);
                         }
                     }
@@ -2531,10 +2751,10 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
                         if c > 0 {
                             conflicts += c;
                             let mut note = if entry.path.starts_with("ledger/") {
-                                // 台账的描述字段不能拼接：冲突时取较新版本，
-                                // 销号日期/人员/备注仍取双方有效值。
+                                // 台账按字段合并：两边都改过同一项时取较晚的保存，
+                                // 只有一边改过的字段保持那一边的内容（含清空）。
                                 format!(
-                                    "两边都改过，已按条目自动合并；{c} 处同一项两边不同（问题描述取较新版本，销号信息取双方有效值）"
+                                    "两边的台账条目已合并；{c} 处字段两边都改过且不同，已取修改时间较新的一次（另一方的修改未保留）"
                                 )
                             } else {
                                 format!(
@@ -2569,7 +2789,7 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
                                 root,
                                 "合并",
                                 &entry.path,
-                                "两边都改过，已按条目自动合并（不同楼栋/单位互不覆盖）",
+                                "已按修改时间合并对方的更新",
                                 notes,
                             );
                         }
@@ -2637,6 +2857,7 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
                     );
                     pulled += 1;
                     changed_files.push(describe_path(&entry.path));
+                    pulled_paths.push(entry.path.clone());
                 }
             }
             with_status(|s| s.done = i + 1);
@@ -2647,6 +2868,18 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
                 tombs.insert(path, t);
             }
             save_tombs(root, &tombs);
+        }
+        if !pulled_paths.is_empty() {
+            let mut tombs = load_tombs(root);
+            let mut changed = false;
+            for p in &pulled_paths {
+                if tombs.remove(p).is_some() {
+                    changed = true;
+                }
+            }
+            if changed {
+                save_tombs(root, &tombs);
+            }
         }
         if pulled > 0 {
             save_index(root, &idx);
@@ -3274,6 +3507,96 @@ mod tests {
         assert!(plan(&remote, &local, false).is_empty());
     }
 
+    /// P0：从回收站恢复的文件比对方的删除墓碑新，不能再被删掉。
+    #[test]
+    fn restored_file_newer_than_remote_tombstone_is_kept() {
+        let remote = manifest(vec![entry("ledger/p.json", "h", 100, 1000)]);
+        let local = manifest(vec![entry("ledger/p.json", "h", 2000, 0)]);
+        assert!(
+            plan(&remote, &local, true).is_empty(),
+            "恢复出来的文件比删除墓碑新，应保留"
+        );
+    }
+
+    /// P0：本地留着旧墓碑、远端文件比墓碑新时，要拉回来（随后撤销墓碑）。
+    #[test]
+    fn newer_remote_file_overrides_stale_local_tombstone() {
+        let remote = manifest(vec![entry("ledger/p.json", "h", 2000, 0)]);
+        let local = manifest(vec![entry("ledger/p.json", "h", 100, 1000)]);
+        let actions = plan(&remote, &local, true);
+        assert!(matches!(actions.as_slice(), [Action::Pull(_)]), "{actions:?}");
+    }
+
+    /// P0：同步删除前先把文件挪进 backups/sync_deleted，不直接永久删除。
+    #[test]
+    fn sync_delete_backs_up_before_removing() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "wb_sync_deleted_{}_{}",
+            std::process::id(),
+            stamp
+        ));
+        let data = dir.join("data");
+        fs::create_dir_all(data.join("ledger")).unwrap();
+        fs::write(data.join("ledger/p.json"), b"{}").unwrap();
+
+        assert!(backup_sync_deleted(&dir, Path::new("ledger/p.json")));
+        assert!(!data.join("ledger/p.json").exists(), "原文件应已移走");
+        let mut found = false;
+        if let Ok(rd) = fs::read_dir(dir.join("backups").join("sync_deleted")) {
+            for d in rd.flatten() {
+                if d.path().join("ledger/p.json").is_file() {
+                    found = true;
+                }
+            }
+        }
+        assert!(found, "备份目录里应有这份文件");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// QA-007：关闭照片同步时，photos/ 和 tenant_photos/ 根目录下的文件也要排除。
+    #[test]
+    fn photo_toggle_excludes_root_level_photos() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "wb_walk_photos_{}_{}",
+            std::process::id(),
+            stamp
+        ));
+        let data = dir.join("data");
+        fs::create_dir_all(data.join("photos/p/2026-12/b")).unwrap();
+        fs::create_dir_all(data.join("tenant_photos/p/2026-12")).unwrap();
+        fs::create_dir_all(data.join("ledger")).unwrap();
+        fs::write(data.join("photos/root.jpg"), b"x").unwrap();
+        fs::write(data.join("photos/p/2026-12/b/x.jpg"), b"x").unwrap();
+        fs::write(data.join("tenant_photos/root2.jpg"), b"x").unwrap();
+        fs::write(data.join("tenant_photos/p/2026-12/y.jpg"), b"x").unwrap();
+        fs::write(data.join("ledger/p.json"), b"{}").unwrap();
+
+        let mut off = Vec::new();
+        walk(&data, &data, &mut off, false);
+        let off_paths: Vec<&str> = off.iter().map(|x| x.0.as_str()).collect();
+        assert!(off_paths.contains(&"ledger/p.json"));
+        assert!(
+            off_paths
+                .iter()
+                .all(|p| !p.starts_with("photos/") && !p.starts_with("tenant_photos/")),
+            "关闭照片同步后仍有照片漏网：{off_paths:?}"
+        );
+
+        let mut on = Vec::new();
+        walk(&data, &data, &mut on, true);
+        assert!(on.iter().any(|x| x.0 == "photos/root.jpg"));
+        assert!(on.iter().any(|x| x.0 == "tenant_photos/root2.jpg"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn update_package_is_never_synced() {
         // 升级包只属于本机：两边同时下载会在每次同步时互相覆盖、反复冲突。
@@ -3537,6 +3860,118 @@ mod tests {
         );
         assert_eq!(c, 0);
         assert_eq!(m["记录"][0]["_同步时间"], 200);
+    }
+
+    #[test]
+    fn ledger_local_edit_wins_over_stale_peer_copy() {
+        // A 改了备注 v2，本机记下“备注在 200 秒改过”；B 还是旧值 v1，没有该字段时间。
+        // 必须取 A 的 v2，不能拼成「v2；v1」越积越长。
+        let file = "ledger/p.json";
+        for remote_newer in [false, true] {
+            let l = json!({"记录": [{
+                "id": "a", "创建时间": "20261201_100000",
+                "问题描述": "灭火器过期", "备注": "v2", "_同步时间": 200,
+                                    "_字段时间": {"备注": 200}
+            }]});
+            let r = json!({"记录": [{
+                "id": "a", "创建时间": "20261201_100000",
+                "问题描述": "灭火器过期", "备注": "v1", "_同步时间": 100
+            }]});
+            let (m, c, _) = merge_ledger_file(
+                file, &l, &r, remote_newer, &ItemTombs::new(), 200, 100,
+            );
+            assert_eq!(m["记录"][0]["备注"], "v2", "remote_newer={remote_newer}");
+            assert_eq!(c, 0, "只有一边改过，不算冲突");
+            assert_eq!(m["记录"][0][FIELD_TS]["备注"], 200);
+        }
+        // 反过来：远端是新值，本地是旧副本。
+        let l = json!({"记录": [{
+            "id": "a", "创建时间": "20261201_100000",
+            "问题描述": "灭火器过期", "备注": "v1", "_同步时间": 100
+        }]});
+        let r = json!({"记录": [{
+            "id": "a", "创建时间": "20261201_100000",
+            "问题描述": "灭火器过期", "备注": "v2", "_同步时间": 200,
+            "_字段时间": {"备注": 200}
+        }]});
+        let (m, _, _) = merge_ledger_file(
+            file, &l, &r, false, &ItemTombs::new(), 100, 200,
+        );
+        assert_eq!(m["记录"][0]["备注"], "v2");
+    }
+
+    #[test]
+    fn ledger_clearing_a_field_sticks() {
+        // 清空备注也是一次修改：较晚的一方为空，就保持为空，不能把旧值还原。
+        let file = "ledger/p.json";
+        let l = json!({"记录": [{
+            "id": "a", "问题描述": "灭火器过期", "备注": "", "_同步时间": 300,
+            "_字段时间": {"备注": 300}
+        }]});
+        let r = json!({"记录": [{
+            "id": "a", "问题描述": "灭火器过期", "备注": "旧备注", "_同步时间": 100,
+            "_字段时间": {"备注": 100}
+        }]});
+        let (m, _, _) = merge_ledger_file(file, &l, &r, false, &ItemTombs::new(), 300, 100);
+        assert_eq!(m["记录"][0]["备注"], "");
+    }
+
+    #[test]
+    fn ledger_different_fields_edited_on_both_sides_are_kept() {
+        // A 只改备注、B 只改销号日期：两个字段各自取改过的一方，都保留。
+        let file = "ledger/p.json";
+        let l = json!({"记录": [{
+            "id": "a", "问题描述": "灭火器过期", "备注": "新备注",
+            "销号日期": "", "_同步时间": 200,
+            "_字段时间": {"备注": 200}
+        }]});
+        let r = json!({"记录": [{
+            "id": "a", "问题描述": "灭火器过期", "备注": "旧备注",
+            "销号日期": "2026-12-02", "_同步时间": 300,
+            "_字段时间": {"销号日期": 300}
+        }]});
+        let (m, c, _) = merge_ledger_file(file, &l, &r, false, &ItemTombs::new(), 200, 300);
+        assert_eq!(m["记录"][0]["备注"], "新备注");
+        assert_eq!(m["记录"][0]["销号日期"], "2026-12-02");
+        assert_eq!(c, 0, "改的是不同字段，不算冲突");
+    }
+
+    #[test]
+    fn ledger_both_edited_same_field_takes_later() {
+        // 两端都改了备注：取保存时间较晚的一次（v3），不再拼接。
+        let file = "ledger/p.json";
+        let l = json!({"记录": [{
+            "id": "a", "创建时间": "20261201_100000",
+            "问题描述": "灭火器过期", "备注": "v2", "_同步时间": 200,
+            "_字段时间": {"备注": 200}
+        }]});
+        let r = json!({"记录": [{
+            "id": "a", "创建时间": "20261201_100000",
+            "问题描述": "灭火器过期", "备注": "v3", "_同步时间": 300,
+            "_字段时间": {"备注": 300}
+        }]});
+        let (m, c, _) = merge_ledger_file(
+            file, &l, &r, false, &ItemTombs::new(), 200, 300,
+        );
+        assert_eq!(m["记录"][0]["备注"], "v3");
+        assert_eq!(c, 1, "两边都改了同一字段，记一次冲突");
+    }
+
+    #[test]
+    fn ledger_field_times_are_stable_across_directions() {
+        // 两端各自合并出来的字段时间必须一致，否则下一轮会来回写。
+        let file = "ledger/p.json";
+        let l = json!({"记录": [{
+            "id": "a", "问题描述": "灭火器过期", "备注": "v2", "_同步时间": 200,
+            "_字段时间": {"备注": 200}
+        }]});
+        let r = json!({"记录": [{
+            "id": "a", "问题描述": "灭火器过期", "备注": "v1", "_同步时间": 100
+        }]});
+        let (a, _, _) = merge_ledger_file(file, &l, &r, false, &ItemTombs::new(), 200, 100);
+        let (b, _, _) = merge_ledger_file(file, &r, &l, true, &ItemTombs::new(), 100, 200);
+        assert_eq!(a["记录"][0][FIELD_TS], b["记录"][0][FIELD_TS]);
+        assert_eq!(a["记录"][0]["备注"], b["记录"][0]["备注"]);
     }
 
     #[test]

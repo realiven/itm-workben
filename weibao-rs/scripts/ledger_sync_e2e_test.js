@@ -97,7 +97,7 @@ async function ledger() {
   let row = (data['记录'] || []).find((e) => e['问题描述'] === '2F灭火器过期');
   check('实测记录同步出台账行', !!row, data['记录']);
   check('来源标记正确', row && row['来源'] === '楼栋实测', row);
-  check('楼层从描述派生', row && row['楼层'] === '2F', row);
+  check('楼层信息保留在描述开头', row && String(row['问题描述']).startsWith('2F'), row);
   const sourceId = row && row['来源ID'];
   check('带稳定来源ID', !!sourceId, row);
   const rowId = row && row.id;
@@ -110,7 +110,6 @@ async function ledger() {
       ...row,
       发现日期: '2020-01-01',
       楼宇名称: '被篡改的楼',
-      楼层: '9F',
       问题描述: '被篡改的问题',
       销号日期: '2026-12-02',
       维修人员: '谢赛赛、刘通',
@@ -120,7 +119,6 @@ async function ledger() {
   check('台账保存成功', saved.json.ok, saved.json);
   const got = saved.json.data || {};
   check('事实字段被锁：描述未变', got['问题描述'] === '2F灭火器过期', got);
-  check('事实字段被锁：楼层未变', got['楼层'] === '2F', got);
   check('事实字段被锁：楼宇未变', got['楼宇名称'] === '1#楼', got);
   check('销号字段已保存', got['销号日期'] === '2026-12-02' && got['维修人员'] === '谢赛赛、刘通', got);
 
@@ -163,7 +161,7 @@ async function ledger() {
   data = await ledger();
   let trow = (data['记录'] || []).find((e) => e['来源'] === '承租单位');
   check('承租问题同步到台账', !!trow, data['记录']);
-  check('承租楼层派生', trow && trow['楼层'] === '1F', trow);
+  check('承租楼层信息保留在描述开头', trow && String(trow['问题描述']).startsWith('1F'), trow);
 
   const tNorm = await call('/api/tenant/records/save', {
     project: PROJ,
@@ -178,16 +176,16 @@ async function ledger() {
   const tenantDisk = JSON.parse(fs.readFileSync(tenantFile, 'utf8'));
   check('承租源记录本身按正常状态保存', tenantDisk['老食堂']['状态'] === '正常', tenantDisk);
 
-  // 6) 手工条目：楼层只能从描述派生
+  // 6) 手工条目：楼层信息只保留在描述里（台账已无独立楼层字段）
   const manual = await call('/api/ledger/save', {
     project: PROJ,
     record: {
-      发现日期: '2026-12-03', 楼宇名称: '1#楼', 楼层: '9F',
+      发现日期: '2026-12-03', 楼宇名称: '1#楼',
       问题描述: '3F 走廊应急灯不亮', 销号日期: '', 维修人员: '', 备注: '',
     },
   });
   check('手工条目保存成功', manual.json.ok, manual.json);
-  check('手工条目楼层由描述派生', manual.json.data['楼层'] === '3F', manual.json.data);
+  check('手工条目描述保留楼层前缀', String(manual.json.data['问题描述']).startsWith('3F'), manual.json.data);
 
   // 7) 项目人员库元数据
   data = await ledger();

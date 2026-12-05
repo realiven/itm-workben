@@ -86,10 +86,10 @@ maybe('no tenant collapse rows left', !/data-expand=/.test(appJs));
 // 1.1) 拼音首字母搜索 + WPS 式筛选值列表
 maybe('global pinyin search helper exists', /function pinyinInitials\(/.test(appJs) && /function textSearchMatch\(/.test(appJs));
 maybe('pinyin data is loaded before app.js', /<script src="\/pinyin\.js"><\/script>[\s\S]{0,80}<script src="\/app\.js"><\/script>/.test(indexHtml));
-maybe('ledger search uses textSearchMatch', /textSearchMatch\(hay, q\)/.test(appJs));
+maybe('ledger search uses textSearchMatch', /wtFilterRows\(L\.rows\.map\(\(r\) => \(\{ \.\.\.r, _wtText: LEDGER_FIELDS/.test(appJs) && /textSearchMatch\(String\(row\._wtText \|\| ''\), q\)/.test(appJs));
 maybe('filter condition supports pinyin', /default: return textSearchMatch\(vl, tl\)/.test(appJs));
 maybe('value list search uses textSearchMatch', /textSearchMatch\(el\.dataset\.label \|\| ''/.test(appJs));
-maybe('rule search uses textSearchMatch', /textSearchMatch\(row\.dataset\.text, q\)/.test(appJs));
+maybe('rule search uses textSearchMatch', /wtFilterRows\(phraseData\.map\(\(r\) => \(\{ \.\.\.r, _wtText:/.test(appJs) && /wtFilterRows\(ruleData\.map\(\(r\) => \(\{ \.\.\.r, _wtText:/.test(appJs) && /textSearchMatch\(String\(row\._wtText \|\| ''\), q\)/.test(appJs));
 maybe('filter value hover only-filter actions', /data-lfonly=/.test(appJs) && /data-lfnonempty/.test(appJs));
 maybe('filter value rows hidden correctly', /\.lf-item\[hidden\] \{ display: none !important; \}/.test(styleCss));
 maybe('filter supports custom two conditions', /id="lfOp2"/.test(appJs) && /id="lfCombine"/.test(appJs) && /ledgerMatchCondition/.test(appJs));

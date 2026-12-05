@@ -15,13 +15,17 @@ const matcher = new Function(
 global.pinyinInitials = matcher.pinyinInitials;
 global.textSearchMatch = matcher.textSearchMatch;
 
-const fStart = appJs.indexOf('function ledgerEmptyFilter');
+// ledgerEmptyFilter 现是 const（= wtEmptyFilter 别名），且依赖同区的 wtEmptyFilter。
+// 起点从 wtEmptyFilter 定义处取，切片才能包住它和后续几个 ledger 函数。
+const fStart = appJs.indexOf('function wtEmptyFilter');
 const fEnd = appJs.indexOf('function ledgerFilteredRows');
+// 切片区间内夹着模块级的 `let L = null;`，会和下面注入的 L 形参重名冲突，先剔除。
+const fSlice = appJs.slice(fStart, fEnd).replace(/^let L = null;\s*$/m, '');
 const { ledgerEmptyFilter, ledgerMatchText, ledgerMatchCondition, ledgerFilterActive } = new Function(
   'pinyinInitials',
   'textSearchMatch',
   'L',
-  appJs.slice(fStart, fEnd) +
+  fSlice +
     '\nreturn { ledgerEmptyFilter, ledgerMatchText, ledgerMatchCondition, ledgerFilterActive };'
 )(matcher.pinyinInitials, matcher.textSearchMatch, { meta: {} });
 

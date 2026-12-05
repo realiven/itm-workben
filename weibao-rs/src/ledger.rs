@@ -222,9 +222,13 @@ pub fn save(st: &AppState, project: &str, value: &Value) -> Result<(), String> {
                     let mut b = e.clone();
                     if let Some(o) = a.as_object_mut() {
                         o.remove(crate::sync2::ITEM_TS);
+                        o.remove(crate::sync2::FIELD_TS);
+                        o.remove(crate::sync2::LEGACY_SYNCED);
                     }
                     if let Some(o) = b.as_object_mut() {
                         o.remove(crate::sync2::ITEM_TS);
+                        o.remove(crate::sync2::FIELD_TS);
+                        o.remove(crate::sync2::LEGACY_SYNCED);
                     }
                     a == b
                 }
@@ -238,8 +242,37 @@ pub fn save(st: &AppState, project: &str, value: &Value) -> Result<(), String> {
             } else {
                 now
             };
+            // 每个业务字段各自记「最后一次修改时间」：只给真正变了的字段
+            // 打时间。同步合并靠它判断哪个字段是本机改的，未改的字段保留
+            // 对方的值不被本机覆盖。
+            let old_fts = old_e
+                .and_then(|o| o.get(crate::sync2::FIELD_TS))
+                .and_then(|x| x.as_object())
+                .cloned();
+            let mut fts = serde_json::Map::new();
+            for k in crate::sync2::LEDGER_FIELDS {
+                let changed = match old_e {
+                    Some(ov) => ov.get(k) != e.get(k),
+                    None => true,
+                };
+                let old_t = old_fts
+                    .as_ref()
+                    .and_then(|m| m.get(k))
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0);
+                let t = if changed { now } else { old_t };
+                if t > 0 {
+                    fts.insert(k.to_string(), json!(t));
+                }
+            }
             if let Some(o) = e.as_object_mut() {
                 o.insert(crate::sync2::ITEM_TS.into(), json!(ts));
+                o.remove(crate::sync2::LEGACY_SYNCED);
+                if fts.is_empty() {
+                    o.remove(crate::sync2::FIELD_TS);
+                } else {
+                    o.insert(crate::sync2::FIELD_TS.into(), Value::Object(fts));
+                }
             }
         }
     }
@@ -1708,6 +1741,73 @@ pub fn payload(st: &AppState, project: &str) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 台账保存只给真正变化的字段记修改时间；同步靠它判断某个字段是哪台改的。
+    /// 存量条目（没有字段时间）第一次改备注时，只有备注得到时间，别的字段不补。
+    #[test]
+    fn save_records_field_times_only_for_changed_fields() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "wb_ledger_mark_{}_{}",
+            std::process::id(),
+            stamp
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let st = crate::store::AppState::new(dir.clone());
+        let project = "字段时间测试";
+        let v = json!({"版本": 1, "记录": [{
+            "id":"a","发现日期":"2026-12-01","楼宇名称":"1号楼",
+            "问题描述":"灭火器过期","销号日期":"","维修人员":"","备注":"v1",
+            "更新时间":"20261205_100000"
+        }]});
+        // 模拟升级前的存量文件：没有 _字段时间
+        AppState::write_json_atomic(&ledger_path(&st, project), &v).unwrap();
+        let legacy = load(&st, project).unwrap();
+        save(&st, project, &legacy).unwrap();
+        let same = load(&st, project).unwrap();
+        assert!(
+            same["记录"][0].get(crate::sync2::FIELD_TS).is_none(),
+            "内容没变时不能凭空补字段时间"
+        );
+
+        // 只改备注：只有备注得到修改时间
+        let mut changed = same.clone();
+        changed["记录"][0]["备注"] = json!("v2");
+        save(&st, project, &changed).unwrap();
+        let after = load(&st, project).unwrap();
+        let fts = after["记录"][0][crate::sync2::FIELD_TS]
+            .as_object()
+            .expect("改过备注后应有字段时间");
+        assert!(fts.contains_key("备注"));
+        assert!(!fts.contains_key("问题描述"), "没改的字段不应打时间");
+        let note_t = fts["备注"].as_u64().unwrap();
+        assert!(note_t > 0);
+
+        // 原样再保存：字段时间不变
+        save(&st, project, &after).unwrap();
+        let again = load(&st, project).unwrap();
+        assert_eq!(
+            again["记录"][0][crate::sync2::FIELD_TS],
+            after["记录"][0][crate::sync2::FIELD_TS]
+        );
+
+        // 清空备注：值变空，修改时间刷新（清空也要算一次修改）
+        let mut cleared = again.clone();
+        cleared["记录"][0]["备注"] = json!("");
+        save(&st, project, &cleared).unwrap();
+        let cleared = load(&st, project).unwrap();
+        assert_eq!(cleared["记录"][0]["备注"], "");
+        assert!(
+            cleared["记录"][0][crate::sync2::FIELD_TS]["备注"]
+                .as_u64()
+                .unwrap()
+                >= note_t
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn floor_and_similarity_helpers() {

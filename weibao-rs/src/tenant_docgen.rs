@@ -515,6 +515,73 @@ pub(crate) fn save_problem_library(
     Ok(items)
 }
 
+// ==================== 备注快捷常用语库（全局共用） ====================
+// 隐患台账「备注」字段的快捷候选，存 data/note_library.json，所有项目共用。
+// 与「高频隐患短语库」相互独立：这里只是备注的常用措辞，不参与整改建议匹配。
+const NOTE_LIBRARY_FILE: &str = "note_library.json";
+const NOTE_LIBRARY_MAX_ITEMS: usize = 300;
+const NOTE_ITEM_MAX: usize = 120;
+
+/// 内置备注常用语（用户没改过时使用）。
+pub(crate) const NOTE_LIBRARY_BUILTIN: &[&str] = &[
+    "施工方质保",
+    "集中采购",
+    "已当场恢复",
+    "已修复",
+    "已修复并加固",
+];
+
+/// 解析备注库：兼容 `["a","b"]` 与 `{"notes":[...]}` 两种格式；去重、去空、限长。
+fn parse_note_library(v: &Value) -> Vec<String> {
+    let arr = if let Some(arr) = v.as_array() {
+        arr
+    } else if let Some(arr) = v.get("notes").and_then(|x| x.as_array()) {
+        arr
+    } else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    for item in arr.iter().take(NOTE_LIBRARY_MAX_ITEMS) {
+        let s = item.as_str().unwrap_or("").trim();
+        if s.is_empty() || s.chars().count() > NOTE_ITEM_MAX {
+            continue;
+        }
+        if out.iter().any(|x| x == s) {
+            continue;
+        }
+        out.push(s.to_string());
+    }
+    out
+}
+
+/// 读取当前生效的备注库：用户保存过就用用户版本，否则用内置版本。
+pub(crate) fn load_note_library(st: &AppState) -> Vec<String> {
+    let p = st.data_dir().join(NOTE_LIBRARY_FILE);
+    if let Ok(text) = std::fs::read_to_string(&p) {
+        if let Ok(v) = serde_json::from_str::<Value>(&text) {
+            return parse_note_library(&v);
+        }
+    }
+    NOTE_LIBRARY_BUILTIN.iter().map(|s| s.to_string()).collect()
+}
+
+/// 保存备注库。返回规范化后的完整列表，便于前端立即刷新。空库允许（用户可能清空重来）。
+pub(crate) fn save_note_library(st: &AppState, value: &Value) -> Result<Vec<String>, String> {
+    let raw_len = value
+        .as_array()
+        .or_else(|| value.get("notes").and_then(|x| x.as_array()))
+        .map(|x| x.len())
+        .unwrap_or(0);
+    if raw_len > NOTE_LIBRARY_MAX_ITEMS {
+        return Err(format!("备注常用语最多 {NOTE_LIBRARY_MAX_ITEMS} 条"));
+    }
+    let items = parse_note_library(value);
+    let p = st.data_dir().join(NOTE_LIBRARY_FILE);
+    let value = Value::Array(items.iter().map(|s| json!(s)).collect());
+    AppState::write_json_atomic(&p, &value).map_err(|e| format!("保存失败：{e}"))?;
+    Ok(items)
+}
+
 /// 与前端 TENANT_ADVICE_RULES 完全一致：pattern / advice / group / priority。
 struct AdviceRule {
     pattern: &'static str,

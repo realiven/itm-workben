@@ -138,6 +138,21 @@ fn handle(mut req: Request, st: &Arc<AppState>) {
             let _ = req.respond(resp);
             return;
         }
+        // 亳州学院消防安全场所码（仅该项目的侧边栏展示用）。
+        "/project-qr.png" => {
+            let mut resp = Response::from_data(assets::PROJECT_QR_PNG);
+            resp.add_header(
+                Header::from_bytes(&b"Content-Type"[..], &b"image/png"[..]).unwrap(),
+            );
+            resp.add_header(
+                Header::from_bytes(&b"Cache-Control"[..], &b"no-cache"[..]).unwrap(),
+            );
+            for h in security_headers() {
+                resp.add_header(h);
+            }
+            let _ = req.respond(resp);
+            return;
+        }
         _ => {}
     }
 

@@ -64,5 +64,30 @@ check('QA-001：楼层分别识别为 3F/5F/B1',
   out6[0] && out6[0].startsWith('3F') && out6[1] && out6[1].startsWith('5F') && out6[2] && out6[2].startsWith('B1'), out6);
 check('QA-001：B1 消火栓箱玻璃破裂保留完整', out6[2] && out6[2].includes('消防栓箱玻璃破裂'), out6);
 
+// 7) 用户反馈：「…层」与「一楼/二楼」混写，后半句不能被错误继承成前一句的楼层
+const case7 = '二层西侧南北走廊 2009室疏散指示灯具不亮、一楼东楼梯间楼层标识灯具不亮';
+const out7 = splitTenantProblemInput(case7, { floor: '' });
+check('楼层混写：拆成 2 条', out7.length === 2, out7);
+check('前半句为 2F', out7[0] && out7[0].startsWith('2F'), out7);
+check('后半句为 1F（不是被继承的 2F）', out7[1] && out7[1].startsWith('1F'), out7);
+
+// 8) 「X楼」归一化边界：一楼/二楼/负一楼 转换正确，「X号楼」是楼栋编号不改
+const out8 = splitTenantProblemInput('三楼走道应急灯不亮', { floor: '' });
+check('三楼 -> 3F', out8[0] && out8[0].startsWith('3F'), out8);
+const out9 = splitTenantProblemInput('负一楼库房堆放杂物', { floor: '' });
+check('负一楼 -> B1', out9[0] && out9[0].startsWith('B1'), out9);
+const out10 = splitTenantProblemInput('3号楼前灭火器过期', { floor: '' });
+check('3号楼 不应改成 3F 号', out10[0] && out10[0].includes('3号楼') && !out10[0].includes('3F号'), out10);
+const out11 = splitTenantProblemInput('两楼之间间距不足', { floor: '' });
+check('两楼之间 不应改成 2F', out11[0] && out11[0].includes('两楼之间') && !out11[0].includes('2F'), out11);
+
+// 9) 「X楼之间」里真正的楼层仍要转换，只有「两楼之间」这种数量词保留
+const out12 = splitTenantProblemInput('二楼与三楼之间通道堵塞', { floor: '' });
+check('二楼与三楼之间 -> 2F与3F之间', out12[0] && out12[0].includes('2F与3F之间'), out12);
+const out13 = splitTenantProblemInput('三楼、四楼之间防火门缺失', { floor: '' });
+check('三楼、四楼之间 -> 3F、4F之间', out13[0] && out13[0].includes('3F、4F之间'), out13);
+const out14 = splitTenantProblemInput('5楼与7楼之间防火门损坏', { floor: '' });
+check('5楼与7楼之间 -> 5F与7F之间', out14[0] && out14[0].includes('5F与7F之间'), out14);
+
 console.log(`\nTOTAL PASS ${pass}  FAIL ${fail}`);
 process.exit(fail ? 1 : 0);
