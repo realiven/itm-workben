@@ -966,6 +966,21 @@ function setRememberPref(on) { localStorage.setItem(REMEMBER_KEY, on ? '1' : '0'
 function lastUser() { return localStorage.getItem(LAST_USER_KEY) || ''; }
 function setLastUser(name) { localStorage.setItem(LAST_USER_KEY, name || ''); }
 
+// 带超时的请求：刚升级/刚重启时服务端可能还在迁移数据，
+// 没有超时的 fetch 会一直挂着，用户看到的就是“登录卡半天”。
+async function fetchWithTimeout(url, opts, timeoutMs) {
+  // 普通接口给足 3 分钟：备份打包、导出报告这类请求本来就可能跑很久，
+  // 不能因为加了超时把正常的大任务掐断。启动探测和登录单独传更短的值。
+  const ms = timeoutMs || 180000;
+  const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), ms) : null;
+  try {
+    return await fetch(url, ctrl ? Object.assign({}, opts, { signal: ctrl.signal }) : opts);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 // 探测当前会话是否仍有效（/api/auth/status 免登录，但带令牌时会告知状态）。
 // 没有令牌、或服务端不认这个令牌，都视为需要重新登录。
 let loginPrompted = false;
@@ -973,16 +988,17 @@ async function ensureSession() {
   const tok = sessionToken();
   if (!tok) return false;
   try {
-    const r = await fetch('/api/projects', { headers: { 'X-Session': tok } });
+    const r = await fetchWithTimeout('/api/projects', { headers: { 'X-Session': tok } }, 4000);
     if (r.status === 401) { setSession(''); return false; }
     return r.ok;
   } catch (e) {
-    // 连不上服务不等于未登录，交给后续请求各自报错
-    return true;
+    // 连不上服务说明还没就绪，交给 boot 重试；不能当成“已登录”继续加载，
+    // 否则会把项目列表读成空、让用户以为数据没了。
+    return false;
   }
 }
 
-async function api(path, body, authAttempt) {
+async function api(path, body, authAttempt, timeoutMs) {
   const attempt = authAttempt || 0;
   const usedToken = sessionToken();
   const opts = body === undefined
@@ -990,7 +1006,7 @@ async function api(path, body, authAttempt) {
     : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
   opts.headers = Object.assign({}, opts.headers, { 'X-Session': usedToken });
   try {
-    const r = await fetch(path, opts);
+    const r = await fetchWithTimeout(path, opts, timeoutMs || 180000);
     const text = await r.text();
     let j;
     try { j = JSON.parse(text); } catch (e) { return { ok: false, error: '返回异常' }; }
@@ -1004,7 +1020,7 @@ async function api(path, body, authAttempt) {
         if (now && now !== usedToken) return api(path, body, attempt + 1);
       }
       if (sessionToken() === usedToken) setSession('');
-      if (!sessionToken()) showLogin('登录已过期，请重新登录');
+      if (!sessionToken()) toast('登录状态无法自动恢复，请重启工作台', true);
       return { ok: false, error: j.error || '未登录', need_login: true, silent: true };
     }
     return j;
@@ -1023,10 +1039,10 @@ function autoLogin() {
   autoLoginPromise = (async () => {
     try {
       const tok = sessionToken();
-      const r = await fetch('/api/auth/auto', {
+      const r = await fetchWithTimeout('/api/auth/auto', {
         method: 'POST',
         headers: tok ? { 'X-Session': tok } : {},
-      });
+      }, 5000);
       if (!r.ok) return false;
       const j = await r.json();
       if (!j || !j.ok || !j.data || !j.data.token) return false;
@@ -2646,7 +2662,7 @@ async function renderTenant(main) {
       `<div class="table-wrap work-table-wrap" id="tenantList">
       <table class="tbl work-tbl tenant-work-tbl">
         <colgroup>
-          <col style="width:170px"><col style="width:132px"><col style="width:100px"><col style="width:64px">
+          <col style="width:170px"><col style="width:132px"><col style="width:100px"><col style="width:84px">
           <col><col style="width:88px"><col style="width:150px">
         </colgroup>
         <thead><tr>
@@ -3490,37 +3506,77 @@ function wtHeadCells(st, cols) {
   };
   return cols.map((c) => {
     if (!c.key) return `<th class="${c.cls || ''}"${c.title ? ` title="${esc(c.title)}"` : ''}>${esc(c.label)}</th>`;
-    return `<th class="${c.cls || ''}"${c.title ? ` title="${esc(c.title)}"` : ''}>${esc(c.label)} ${filterBtn(c.key, c.label)}</th>`;
+    return `<th class="${c.cls || ''}" data-wtfilterth="${esc(c.key)}"${c.title ? ` title="${esc(c.title)}"` : ''}>${esc(c.label)} ${filterBtn(c.key, c.label)}</th>`;
   }).join('');
 }
 
 /// 绑定通用交互：搜索输入、漏斗按钮、清除 chip。refresh() 在状态变化后重绘列表。
 function wtBind(root, st, kind, refresh) {
   if (!root) return;
+  // 搜索框重建后把焦点和光标还回来。承租页/实测页的 refresh 是 async 的：
+  // 数据回来才重建整页，如果像以前一样在 refresh() 后立刻找焦点，
+  // 那时旧输入框还在、新页面还没来，等页面重建后焦点就丢了（只能输入一个字母）。
+  const refreshAndRestore = () => {
+    const done = () => {
+      const again = root.querySelector(`[data-wtsearch="${kind}"]`);
+      if (!again) return;
+      again.focus({ preventScroll: true });
+      const n = String(st.search || '').length;
+      try { again.setSelectionRange(n, n); } catch (e) { /* type=date 等无 selection */ }
+    };
+    const p = refresh();
+    if (p && typeof p.then === 'function') p.then(done, done);
+    else done();
+  };
   const search = root.querySelector(`[data-wtsearch="${kind}"]`);
   if (search) {
-    search.addEventListener('input', () => {
+    let timer = null;
+    search.addEventListener('input', (e) => {
       st.search = search.value;
       // 同步显示清空按钮
       const clearBtn = root.querySelector(`[data-wtsearchclear="${kind}"]`);
       if (clearBtn) clearBtn.hidden = !st.search;
-      refresh();
-      // 重绘会重建工具栏；把焦点和光标还回来，保证连续输入不打断。
-      const again = root.querySelector(`[data-wtsearch="${kind}"]`);
-      if (again && again !== search) {
-        again.focus();
-        const L2 = String(st.search || '').length;
-        try { again.setSelectionRange(L2, L2); } catch (e) { /* type=date 等无 selection */ }
+      // 中文拼音还在输入法里组合时不重绘，否则拼音候选会被打断。
+      if (e.isComposing) return;
+      // 停止输入后再重绘：每敲一个字就重建整页会销毁输入框，连续输入会被打断。
+      clearTimeout(timer);
+      timer = setTimeout(refreshAndRestore, 200);
+    });
+    search.addEventListener('compositionend', () => {
+      clearTimeout(timer);
+      timer = setTimeout(refreshAndRestore, 60);
+    });
+    search.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        clearTimeout(timer);
+        refreshAndRestore();
       }
     });
   }
   const searchClear = root.querySelector(`[data-wtsearchclear="${kind}"]`);
-  if (searchClear) searchClear.onclick = () => { st.search = ''; refresh(); };
+  if (searchClear) searchClear.onclick = () => {
+    st.search = '';
+    if (search) search.value = '';
+    refreshAndRestore();
+  };
   root.querySelectorAll('[data-wtfilter]').forEach((btn) => {
     btn.onclick = (e) => {
       e.stopPropagation();
       wtOpenFilterPop(st, btn.dataset.wtfilter, btn, refresh);
     };
+  });
+  // 表头任意位置都能打开筛选：漏斗图标只有 24px，又在 sticky 表头里，经常点不中。
+  root.querySelectorAll('[data-wtfilterth]').forEach((th) => {
+    const key = th.dataset.wtfilterth;
+    if (!key) return;
+    th.style.cursor = 'pointer';
+    th.addEventListener('click', (e) => {
+      if (e.target.closest('[data-wtfilter]')) return; // 图标自己的点击已处理
+      e.stopPropagation();
+      const btn = th.querySelector('[data-wtfilter]') || th;
+      wtOpenFilterPop(st, key, btn, refresh);
+    });
   });
   root.querySelectorAll('[data-wtclear]').forEach((chip) => {
     chip.onclick = () => {
@@ -3852,7 +3908,7 @@ function ledgerTableHtml(rows) {
       </colgroup>
       <thead><tr>
         <th class="ledger-check-cell"><input type="checkbox" id="ledgerCheckAll" title="全选当前筛选结果"></th>
-        ${heads.map(([f, c]) => `<th class="${c}"${headTitle[f] ? ` title="${headTitle[f]}"` : ''}>${ledgerFieldLabel(f)} ${filterBtn(f)}</th>`).join('')}
+        ${heads.map(([f, c]) => `<th class="${c}" data-ledgerfilterth="${f}"${headTitle[f] ? ` title="${headTitle[f]}"` : ''}>${ledgerFieldLabel(f)} ${filterBtn(f)}</th>`).join('')}
         <th class="ledger-ops">操作</th>
       </tr></thead>
       <tbody>${body}</tbody>
@@ -4884,6 +4940,17 @@ function bindLedgerTableEvents(host) {
       wtOpenFilterPop(ledgerWtState(), btn.dataset.filter, btn, renderLedgerBody);
     };
   });
+  // 列名本身也可点：漏斗图标太小，用户经常点不中而以为筛选没反应。
+  host.querySelectorAll('[data-ledgerfilterth]').forEach((th) => {
+    th.style.cursor = 'pointer';
+    th.addEventListener('click', (e) => {
+      if (e.target.closest('[data-filter]')) return;
+      e.stopPropagation();
+      const field = th.dataset.ledgerfilterth;
+      const btn = th.querySelector('[data-filter]') || th;
+      wtOpenFilterPop(ledgerWtState(), field, btn, renderLedgerBody);
+    });
+  });
   host.onclick = (e) => {
     const viewRow = e.target.closest('[data-viewrow]');
     if (viewRow) { openLedgerViewer(viewRow.dataset.viewrow); return; }
@@ -5705,7 +5772,7 @@ async function doBackup(btn) {
       const r = await fetch('/api/backup?task=' + encodeURIComponent(task), {
         headers: { 'X-Session': sessionToken() },
       });
-      if (r.status === 401) { showLogin('登录已过期，请重新登录'); return { ok: false, error: '登录已过期，请重新登录' }; }
+      if (r.status === 401) { toast('登录状态已失效，请重启工作台', true); return { ok: false, error: '登录状态已失效' }; }
       if (!r.ok) {
         const msg = await r.text().catch(() => '');
         return { ok: false, error: '备份失败：' + (msg || ('HTTP ' + r.status)) };
@@ -5757,7 +5824,7 @@ async function doRestore(input, btn) {
       body: file,
     });
     clearInterval(tick);
-    if (resp.status === 401) { op.done(); showLogin('登录已过期，请重新登录'); return; }
+    if (resp.status === 401) { op.done(); toast('登录状态已失效，请重启工作台', true); return; }
     op.set('正在校验并替换数据', 90, '✓ 上传完成，正在校验 zip 并替换（旧数据会留底）…');
     const j = await resp.json().catch(() => ({ ok: false, error: '返回异常' }));
     if (j.ok) {
@@ -5790,21 +5857,21 @@ async function doRestore(input, btn) {
 async function renderDataPage(main) {
   main.innerHTML = `
     <h1 class="page-title">💾 备份与恢复</h1>
-    <div class="page-desc">数据只保存在本机。这一页管三件事：<b>自动同步</b>（两台电脑互传）、<b>备份文件</b>（打包保存）、<b>恢复</b>（用备份文件找回数据）。</div>
+    <div class="page-desc">数据只保存在本机。这一页管三件事：<b>自动同步</b>（局域网内所有电脑互传）、<b>备份文件</b>（打包保存）、<b>恢复</b>（用备份文件找回数据）。</div>
 
-    <div class="data-page-section"><div class="data-page-section-title">① 两台电脑自动同步</div></div>
+    <div class="data-page-section"><div class="data-page-section-title">① 局域网自动同步</div></div>
     <div class="card">
       <div class="card-row">
         <div>
           <div class="card-title" style="margin:0">🔄 局域网直连同步</div>
-          <div class="muted" style="margin:4px 0 0">同一 WiFi / 办公室内，两台电脑打开软件后会自动发现并配对，不用粘贴连接码；照片直接在两台之间传，不经过任何服务器。异地时把一台的连接码复制给另一台，粘贴一次即可。</div>
+          <div class="muted" style="margin:4px 0 0">同一 WiFi / 办公室内，所有打开软件的电脑都会自动发现并配对，不用粘贴连接码；照片直接在各台电脑之间传，不经过任何服务器。三台以上也不用额外设置，所有在线电脑都会互相同步。异地时把一台的连接码复制给其他电脑，粘贴一次即可。</div>
         </div>
         <span class="pill" id="s2NetBadge">等待连接</span>
       </div>
 
       <div class="grid2" style="margin-top:14px">
         <div>
-          <label class="field">本机连接码（复制给另一台）</label>
+          <label class="field">本机连接码（复制给其他电脑）</label>
           <div class="card-row" style="gap:6px">
             <input id="s2Code" class="inp grow" type="text" readonly>
             <button class="btn sm" id="s2CopyCode">复制</button>
@@ -5813,7 +5880,7 @@ async function renderDataPage(main) {
           <div class="muted" id="s2DirectInfo" style="margin-top:6px">正在检测本机地址…</div>
         </div>
         <div>
-          <label class="field">粘贴另一台的连接码</label>
+          <label class="field">粘贴其他电脑的连接码</label>
           <div class="card-row" style="gap:6px">
             <input id="s2CodeInput" class="inp grow" placeholder="ITM1-...">
             <button class="btn primary" id="s2ConnectCode">连接</button>
@@ -5895,7 +5962,7 @@ async function renderDataPage(main) {
         <div class="card-row">
           <div>
             <div class="card-title" style="margin:0">🔄 局域网同步（合并数据）</div>
-            <div class="muted" style="margin:4px 0 0">两台电脑连同一个网络即可。先对比差异清单，勾选后合并；同步时会锁住界面，旧的会被数据留底。对方的数据不会被改动。</div>
+            <div class="muted" style="margin:4px 0 0">各台电脑连同一个网络即可。先对比差异清单，勾选后合并；同步时会锁住界面，旧的会被数据留底。对方的数据不会被改动。</div>
           </div>
         </div>
         <div class="sync-tabs" style="margin-top:12px">
@@ -5922,7 +5989,7 @@ async function renderDataPage(main) {
 
         <!-- 提供方 -->
         <div id="syncPaneHost" style="margin-top:14px" hidden>
-          <div class="muted" style="margin-bottom:8px">开启后，另一台电脑填这里的 IP、端口、配对码就能来拉数据。通道 15 分钟有效，用完请关闭。</div>
+          <div class="muted" style="margin-bottom:8px">开启后，其他电脑填这里的 IP、端口、配对码就能来拉数据。通道 15 分钟有效，用完请关闭。</div>
           <button class="btn primary" id="syncHostBtn">⬆️ 开启提供数据通道</button>
           <div id="syncHostInfo" style="margin-top:12px"></div>
         </div>
@@ -6010,7 +6077,7 @@ async function copySyncCode() {
   const v = $('#s2Code').value;
   try {
     await navigator.clipboard.writeText(v);
-    toast('连接码已复制，发给另一台电脑');
+    toast('连接码已复制，发给其他电脑');
   } catch (e) {
     $('#s2Code').select();
     document.execCommand('copy');
@@ -6019,7 +6086,7 @@ async function copySyncCode() {
 }
 
 async function resetSyncCode() {
-  if (!(await askConfirm('重新生成后，另一台需要重新粘贴新连接码。继续？'))) return;
+  if (!(await askConfirm('重新生成后，其他电脑需要重新粘贴新连接码。继续？'))) return;
   const r = await api('/api/sync2/direct/reset-token', {});
   if (!r.ok) {
     toast(r.error || '生成失败', true);
@@ -6032,7 +6099,7 @@ async function resetSyncCode() {
 async function connectByCode() {
   const code = $('#s2CodeInput').value.trim();
   if (!code) {
-    toast('请先粘贴另一台的连接码', true);
+    toast('请先粘贴其他电脑的连接码', true);
     return;
   }
   const btn = $('#s2ConnectCode');
@@ -6063,7 +6130,7 @@ async function discoverDevices() {
   if (d.names && d.names.length) {
     toast(`已找到：${d.names.join('、')}`);
   } else {
-    toast('没找到同局域网的电脑，请确认另一台也打开了软件、连接码一致');
+    toast('没找到同局域网的电脑，请确认其他电脑也打开了软件、连接码一致');
   }
   startSync2Poll();
 }
@@ -6077,7 +6144,7 @@ function renderS2Devices(d) {
   }
   const peers = Array.isArray(d.peers) ? d.peers : [];
   if (!peers.length) {
-    box.innerHTML = '<div class="muted">还没有连接另一台电脑。同一 WiFi 下打开软件会自动发现并配对；异地请把本机连接码发给另一台，或粘贴对方的连接码。</div>';
+    box.innerHTML = '<div class="muted">还没有连接其他电脑。同一 WiFi 下打开软件会自动发现并配对；异地请把本机连接码发给其他电脑，或粘贴对方的连接码。</div>';
     return;
   }
   box.innerHTML = peers.map((p) => `
@@ -6100,7 +6167,7 @@ function renderS2Status(d) {
   if (d.running) label = '同步中…';
   else if (!d.enabled) label = '自动同步已关闭';
   else if (onlineCount > 0) label = `已连接 ${onlineCount} 台`;
-  else if (peerCount > 0) label = '等待另一台开机';
+  else if (peerCount > 0) label = '等待其他电脑上线';
   else label = '等待连接';
   $('#s2State').textContent = label;
 
@@ -6123,14 +6190,14 @@ function renderS2Status(d) {
     if (keyBad) {
       html += `<div class="alert warn" style="margin:0">同步密钥不一致：${esc(err)}</div>`;
     } else if (offline) {
-      html += `<div class="muted">等待另一台电脑上线（它打开软件后会自动同步）。${d.last_sync ? `上次同步：${esc(d.last_sync_text || '')}` : ''}</div>`;
+      html += `<div class="muted">等待其他电脑上线（它打开软件后会自动同步）。${d.last_sync ? `上次同步：${esc(d.last_sync_text || '')}` : ''}</div>`;
     } else {
       html += `<div class="alert warn" style="margin:0">上次同步失败：${esc(err)}</div>`;
     }
   } else if (d.last_sync) {
     html += `<div class="muted">上次同步：${esc(d.last_sync_text || '')} · ${esc(d.last_result || '')}</div>`;
   } else {
-    html += `<div class="muted">${d.enabled ? '还没有同步过，两台都连上后会自动开始。' : '两台电脑在同一 WiFi 时会自动连接；异地请复制连接码给对方。'}</div>`;
+    html += `<div class="muted">${d.enabled ? '还没有同步过，其他电脑连上后会自动开始。' : '同一 WiFi 下的电脑会自动连接；异地请复制连接码给对方。'}</div>`;
   }
   box.innerHTML = html;
 }
@@ -6217,14 +6284,14 @@ async function runAutoSync() {
 }
 
 async function resetAutoSyncKey() {
-  if (!(await askConfirm('重新生成后，另一台电脑会在下一分钟自动重新配对，期间可能短暂连不上。继续？'))) return;
+  if (!(await askConfirm('重新生成后，其他电脑会在下一分钟自动重新配对，期间可能短暂连不上。继续？'))) return;
   const r = await api('/api/sync2/reset-key', {});
   if (!r.ok) {
     toast(r.error || '生成失败', true);
     return;
   }
   $('#s2Key').value = (r.data && r.data.key) || '';
-  toast('已生成新密钥，另一台会自动重新配对');
+  toast('已生成新密钥，其他电脑会自动重新配对');
 }
 
 async function loadSync2History() {
@@ -6270,13 +6337,13 @@ async function refreshHostStatus() {
   const ips = (d.ips || []).filter((x) => /^\d+\.\d+\.\d+\.\d+$/.test(x));
   box.innerHTML = `
     <div class="alert info">
-      <div style="font-size:15px;font-weight:600">把下面三项告诉另一台电脑：</div>
+      <div style="font-size:15px;font-weight:600">把下面三项告诉其他电脑：</div>
       <div class="sync-code-box">
         <div><span>IP 地址</span><b>${esc(ips.length ? ips.join(' / ') : (d.ips || []).join(' / '))}</b></div>
         <div><span>端口</span><b>${d.port}</b></div>
         <div><span>配对码</span><b class="sync-code">${esc(d.code || '')}</b></div>
       </div>
-      <div class="muted" style="margin-top:8px">剩余 ${d.expires_in} 秒。另一台电脑连上后，这里会显示进度。</div>
+      <div class="muted" style="margin-top:8px">剩余 ${d.expires_in} 秒。其他电脑连上后，这里会显示进度。</div>
       <button class="btn sm danger" id="syncHostCancelBtn" style="margin-top:10px">关闭通道</button>
     </div>`;
   const cancel = $('#syncHostCancelBtn');
@@ -6378,13 +6445,13 @@ async function doSyncHostStart() {
     const ipShow = ipList.length ? ipList.join(' / ') : (d.ips || []).join(' / ');
     $('#syncHostInfo').innerHTML = `
       <div class="alert info">
-        <div style="font-size:15px;font-weight:600">把下面三项告诉另一台电脑：</div>
+        <div style="font-size:15px;font-weight:600">把下面三项告诉其他电脑：</div>
         <div class="sync-code-box">
           <div><span>IP 地址</span><b>${esc(ipShow)}</b></div>
           <div><span>端口</span><b>${d.port}</b></div>
           <div><span>配对码</span><b class="sync-code">${esc(d.code)}</b></div>
         </div>
-        <div class="muted" style="margin-top:8px">有效期 ${d.expires_in} 秒。另一台电脑连上后，这里会显示进度。</div>
+        <div class="muted" style="margin-top:8px">有效期 ${d.expires_in} 秒。其他电脑连上后，这里会显示进度。</div>
         <button class="btn sm danger" id="syncHostCancelBtn" style="margin-top:10px">关闭通道</button>
       </div>`;
     $('#syncHostCancelBtn').onclick = () => doSyncHostCancel();
@@ -6471,7 +6538,7 @@ async function doSyncDiscover() {
     op.set('扫描完成', 100, `✓ 找到 ${list.length} 台正在提供数据的电脑`);
     op.done();
     if (!list.length) {
-      found.innerHTML = `<div class="alert info">没找到正在提供数据的电脑。<br>请确认：① 对方已点「开启提供数据通道」；② 两台电脑连的是同一个网络；③ Windows 防火墙第一次弹窗时点了「允许访问」。</div>`;
+      found.innerHTML = `<div class="alert info">没找到正在提供数据的电脑。<br>请确认：① 对方已点「开启提供数据通道」；② 各台电脑连的是同一个网络；③ Windows 防火墙第一次弹窗时点了「允许访问」。</div>`;
       return;
     }
     // 只自动填 IP 和端口；配对码必须照对方屏幕手输。
@@ -7386,7 +7453,7 @@ function updateSidebarQr() {
     btn._bound = true;
     btn.onclick = () => {
       showModal(`<h3>消防安全场所码</h3>
-        <div style="text-align:center"><img src="/project-qr.png" alt="亳州学院消防安全场所码" style="max-width:100%;height:auto;border-radius:8px"></div>
+        <div style="text-align:center"><img src="/project-qr.png" alt="亳州学院消防安全场所码" style="display:block;margin:0 auto;max-width:100%;max-height:calc(84vh - 170px);width:auto;height:auto;border-radius:8px"></div>
         <div class="toolbar" style="margin-top:14px"><div class="spacer"></div>
           <button type="button" class="btn" id="qrClose">关闭</button></div>`, { dismissable: true });
       $('#qrClose').onclick = closeModal;
@@ -7395,134 +7462,37 @@ function updateSidebarQr() {
 }
 
 // ==================== 登录 ====================
-function showLogin(msg) {
-  setSession('');
-  const scr = document.getElementById('loginScreen');
+function showBootMask(text) {
+  const mask = document.getElementById('bootMask');
+  if (!mask) return;
+  const label = mask.querySelector('.boot-mask-text');
+  if (label) label.textContent = text || '正在启动工作台…';
+  mask.classList.remove('hidden');
+}
+
+function hideBootMask() {
+  const mask = document.getElementById('bootMask');
+  if (mask) mask.classList.add('hidden');
+}
+
+// 本机免登录：不再有登录页。自动登录都恢复不了时，只显示一条可排查的错误，
+// 不把用户挡在登录表单前面。
+function showStartupError(msg) {
+  hideBootMask();
   const app = document.getElementById('appRoot');
-  if (scr) scr.hidden = false;
-  if (app) app.hidden = true;
-  // 回到登录页时始终复位到「登录」表单（密码留空，用户名默认 admin）。
-  const lf = document.getElementById('loginForm');
-  const cp = document.getElementById('changePwdForm');
-  if (lf) lf.hidden = false;
-  if (cp) cp.hidden = true;
-  ['pwdOld', 'pwdNew', 'pwdNew2'].forEach((id) => {
-    const el = document.getElementById(id);
-    if (el) el.value = '';
-  });
-  const pass = document.getElementById('loginPass');
-  if (pass) pass.value = '';
-  const user = document.getElementById('loginUser');
-  if (user) user.value = lastUser() || 'admin';
-  const remember = document.getElementById('rememberPwd');
-  if (remember) remember.checked = rememberPref();
-  const tip = document.getElementById('loginTip');
-  if (tip) tip.textContent = msg || '请登录后使用';
+  const main = document.getElementById('main');
+  if (app) app.hidden = false;
+  if (main) {
+    main.innerHTML = `<div class="alert err" style="max-width:560px;margin:40px auto">
+      ${esc(msg || '无法自动进入工作台')}<br><br>
+      请关闭工作台后重新打开；如果仍然不行，检查 data/accounts.json 是否损坏。
+    </div>`;
+  }
 }
 
 function showApp() {
-  const scr = document.getElementById('loginScreen');
   const app = document.getElementById('appRoot');
-  if (scr) scr.hidden = true;
   if (app) app.hidden = false;
-}
-
-function bindLogin() {
-  const loginBtn = document.getElementById('loginBtn');
-  const loginForm = document.getElementById('loginForm');
-  if (!loginBtn) return;
-
-  const doLogin = async () => {
-    const u = document.getElementById('loginUser').value.trim();
-    const p = document.getElementById('loginPass').value;
-    const rememberEl = document.getElementById('rememberPwd');
-    const remember = !!(rememberEl && rememberEl.checked);
-    if (!u || !p) { toast('请输入用户名和密码', true); return; }
-    loginBtn.disabled = true;
-    const r = await api('/api/auth/login', { username: u, password: p, remember });
-    loginBtn.disabled = false;
-    if (!r.ok) { toast(r.error || '登录失败', true); return; }
-    setSession(r.data.token);
-    setRememberPref(remember);
-    setLastUser(u);
-    showApp();
-    await boot();
-  };
-  loginBtn.onclick = doLogin;
-  document.getElementById('loginPass').onkeydown = (e) => {
-    if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); doLogin(); }
-  };
-  document.getElementById('loginUser').onkeydown = (e) => {
-    if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); document.getElementById('loginPass').focus(); }
-  };
-
-  // 本机自动登录后，密码相关入口没有意义（口令挡不住任何本机访问），
-  // 侧边栏的「修改密码 / 退出登录」不再展示。
-  // 登录页本身保留：自动登录接口万一失败，仍可用默认账号进去排查。
-  ['changePwdBtn', 'logoutBtn'].forEach((id) => {
-    const el = document.getElementById(id);
-    if (el) el.style.display = 'none';
-  });
-
-  const logoutBtn = document.getElementById('logoutBtn');
-  if (logoutBtn) logoutBtn.onclick = async () => {
-    await api('/api/auth/logout', { token: sessionToken() });
-    setRememberPref(false);
-    showLogin('已退出登录');
-  };
-  // 侧边栏的「修改密码」：已登录，直接切到改密表单。
-  // 注意不能用 showLogin()——它会清空会话令牌，改密接口就没有身份了。
-  const changePwdBtn = document.getElementById('changePwdBtn');
-  if (changePwdBtn) changePwdBtn.onclick = () => {
-    const scr = document.getElementById('loginScreen');
-    const app = document.getElementById('appRoot');
-    if (scr) scr.hidden = false;
-    if (app) app.hidden = true;
-    const tip = document.getElementById('loginTip');
-    if (tip) tip.textContent = '修改登录密码';
-    const lf = document.getElementById('loginForm');
-    if (lf) lf.hidden = true;
-    const cp = document.getElementById('changePwdForm');
-    if (cp) cp.hidden = false;
-  };
-
-  // 改密码（已登录时使用；改完强制重新登录）
-  const changePwdForm = document.getElementById('changePwdForm');
-  const pwdBtn = document.getElementById('pwdBtn');
-  const toPwd = document.getElementById('toChangePwd');
-  const toLoginFromPwd = document.getElementById('toLoginFromPwd');
-  if (toPwd) toPwd.onclick = () => {
-    if (!sessionToken()) {
-      toast('请先用当前密码登录，再修改密码', true);
-      return;
-    }
-    loginForm.hidden = true;
-    if (changePwdForm) changePwdForm.hidden = false;
-  };
-  if (toLoginFromPwd) toLoginFromPwd.onclick = () => {
-    if (changePwdForm) changePwdForm.hidden = true;
-    loginForm.hidden = false;
-  };
-  if (pwdBtn && changePwdForm) pwdBtn.onclick = async () => {
-    const old = document.getElementById('pwdOld').value;
-    const nw = document.getElementById('pwdNew').value;
-    const nw2 = document.getElementById('pwdNew2').value;
-    if (!old) { toast('请输入原密码', true); return; }
-    if (nw.length < 6) { toast('新密码至少 6 位', true); return; }
-    if (nw !== nw2) { toast('两次输入的新密码不一致', true); return; }
-    pwdBtn.disabled = true;
-    const r = await api('/api/auth/password', { old, new: nw, token: sessionToken() });
-    pwdBtn.disabled = false;
-    if (!r.ok) { toast(r.error || '修改失败', true); return; }
-    toast('密码已修改，请用新密码重新登录');
-    document.getElementById('pwdOld').value = '';
-    document.getElementById('pwdNew').value = '';
-    document.getElementById('pwdNew2').value = '';
-    if (changePwdForm) changePwdForm.hidden = true;
-    setRememberPref(false);
-    // showLogin 内部会清空本地会话令牌
-    showLogin('密码已修改，请重新登录');
-  };
 }
 
 // ---------- 界面缩放（Ctrl + 滚轮 / Ctrl + 加减） ----------
@@ -7591,8 +7561,6 @@ async function boot() {
   // 登录表单的事件绑定必须在最前面：
   // 未登录时 boot 会提前 return，如果把它放在后面，
   // 登录按钮就永远没有 onclick，整个应用卡死在登录页。
-  bindLogin();
-
   // 支持 ?page=home/fire/baseinfo 直接打开指定页（便于刷新/收藏/自动化检查）
   const qp = new URLSearchParams(location.search);
   const qpPage = qp.get('page');
@@ -7602,10 +7570,18 @@ async function boot() {
   });
   // 先确认会话有效，再加载业务数据。
   // 没有会话就本机自动登录（默认路径）；连自动登录都失败才回登录页。
-  let ready = await ensureSession();
-  if (!ready) ready = await autoLogin();
+  // 升级/重启后的头几秒，服务端可能还在迁移数据或刚绑定端口，
+  // 这时请求会失败。以前只试一次就弹登录页，看起来像“更新后要重新登录、还卡住”。
+  let ready = false;
+  const bootDeadline = Date.now() + 12000;
+  while (Date.now() < bootDeadline) {
+    ready = await ensureSession();
+    if (!ready) ready = await autoLogin();
+    if (ready) break;
+    await new Promise((r) => setTimeout(r, 400));
+  }
   if (!ready) {
-    showLogin('登录已过期，请重新登录');
+    showStartupError('工作台启动较慢，暂时无法自动进入');
     return;
   }
   // 会话有效（页面刷新或“记住密码”自动登录）时必须主动切到工作台。
@@ -7649,6 +7625,8 @@ async function boot() {
   const lib = await api('/api/tenant/library');
   if (lib.ok) applyTenantLibrary(lib.data);
   await render();
+  // 首屏已经画好，这时候才揭开启动遮罩：之前登录页会先闪一下。
+  hideBootMask();
   // 后台查更新（不阻塞）
   checkUpdate();
   initVersionBox();
@@ -7982,7 +7960,7 @@ function renderSyncBar(d) {
     label = `局域网同步 · 已连接 ${d.online_count} 台`;
     cls += ' ok';
   } else if ((d.peer_count || 0) > 0) {
-    label = '同步 · 等待另一台开机';
+    label = '同步 · 等待其他电脑上线';
     cls += ' wait';
   } else {
     label = '同步 · 等待连接';
@@ -8059,7 +8037,7 @@ function syncDetailBodyHtml(d, n, items) {
     : '<div class="muted">还没有配对成功的电脑。</div>';
   const devHtml = devices.length
     ? devices.map((x) => `<div class="sync-dev-row"><b>${esc(x.name)}</b><span class="muted">${esc(x.addr)}</span><span class="pill ${x.online ? 'pill-ok' : 'pill-muted'}">${x.online ? '在线' : '离线'}</span></div>`).join('')
-    : '<div class="muted">局域网内暂未发现其他工作台。请确认另一台已打开软件、连接同一 WiFi。</div>';
+    : '<div class="muted">局域网内暂未发现其他工作台。请确认其他电脑已打开软件、连接同一 WiFi。</div>';
   const pct = d.total ? Math.round((d.done * 100) / d.total) : 0;
   const progress = d.running
     ? `<div class="muted">${esc(d.phase || '正在同步')}${d.total ? ` · ${d.done}/${d.total}` : ''}</div>
@@ -8143,7 +8121,7 @@ async function showSyncDetail() {
     <div class="card-row" style="align-items:flex-start">
       <div>
         <h3 style="margin:0">🔄 同步详情</h3>
-        <div class="muted" style="margin-top:4px">同步方式：局域网直连（照片不经过任何服务器）· 页面会自动刷新</div>
+        <div class="muted" style="margin-top:4px">同步方式：局域网直连 · 所有在线电脑互相同步（照片不经过任何服务器）· 页面会自动刷新</div>
       </div>
       <button class="btn sm" id="sdClose">关闭</button>
     </div>
@@ -8165,4 +8143,9 @@ window.addEventListener('beforeunload', (e) => {
   }
 });
 
-boot();
+boot().catch((e) => {
+  // 启动过程中出现未处理异常时也要揭开遮罩，不能让用户卡在“正在启动”。
+  hideBootMask();
+  const main = $('#main');
+  if (main) main.innerHTML = `<div class="alert err">启动失败：${esc(e && e.message ? e.message : e)}</div>`;
+});

@@ -124,6 +124,8 @@ html, body {
   align-items: center;
 }
 .main > * { width: 100%; max-width: 1160px; flex: 0 0 auto; }
+/* 备份/恢复页内容相对短，全局 90px 的底部留白会显得下面空了一大片。 */
+.main[data-view-key="data"] { padding-bottom: 28px; }
 
 /* 大屏（2K 及以上）适当放宽内容区，避免中间一窄条、两边全空 */
 @media (min-width: 1700px) {
@@ -283,7 +285,8 @@ label.field {
 .progress.slim { height: 4px; margin-top: 4px; }
 
 /* 备份/数据页分区标题 */
-.data-page-section { margin-top: 22px; margin-bottom: -6px; }
+/* 之前用负的 margin-bottom 硬贴卡片，卡片上沿会压住标题文字，这里留出正常间距。 */
+.data-page-section { margin-top: 22px; margin-bottom: 8px; }
 .data-page-section-title {
   font-size: 15px; font-weight: 600; color: var(--text);
   padding-left: 10px; border-left: 3px solid var(--primary);
@@ -924,6 +927,15 @@ hr.sep { border: none; border-top: 1px solid var(--border); margin: 16px 0; }
   .bld-row { grid-template-columns: 1fr 1fr auto; }
   .bld-row .bld-meta { display: none; }
 }
+/* ---------------- 启动遮罩 ---------------- */
+.boot-mask {
+  position: fixed; inset: 0; z-index: 950;
+  display: flex; align-items: center; justify-content: center;
+  background: var(--bg);
+  color: var(--muted); font-size: 14px; letter-spacing: 1px;
+}
+.boot-mask.hidden { display: none; }
+
 /* ---------------- 登录页 ---------------- */
 .login-screen {
   position: fixed; inset: 0; z-index: 900;
@@ -1438,9 +1450,14 @@ body { color: var(--text); }
 }
 .sidebar-qr img {
   display: block;
-  width: 104px;
+  /* 104px 时卡片明显比侧栏窄一圈，二维码看着很小；适当放大。
+     矮窗口（1366×768 / 720 高）再收回 100px，保证同步状态还在可视区内。 */
+  width: 118px;
   height: auto;
   border-radius: 5px;
+}
+@media (max-height: 800px) {
+  .sidebar-qr img { width: 100px; }
 }
 
 /* ---------- 标题与分隔 ---------- */
@@ -1985,6 +2002,8 @@ table.work-tbl thead th {
   background: var(--surface-2); color: var(--text-2); font-weight: 700; font-size: 12px;
   text-align: left; padding: 11px 12px; border-bottom: 1px solid var(--border);
   position: sticky; top: 0; z-index: 2; letter-spacing: .3px;
+  /* 列名后面的漏斗图标不能换行：窄列（如「照片」64px）里折行会掉到表头第二行。 */
+  white-space: nowrap;
 }
 table.work-tbl tbody td {
   padding: 10px 12px; vertical-align: middle; font-size: 13px;

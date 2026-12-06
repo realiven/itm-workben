@@ -258,7 +258,7 @@ pub fn connect_with_code(st: &AppState, code: &str) -> Value {
     }
     // 失败原因只写日志，给用户的提示保持可读，不暴露 socket/解析错误原文。
     crate::api::log_op(st, &format!("直连同步：连接码地址均失败：{last}"));
-    json!({"ok": false, "error": "连接码里的地址都连不上，请确认两台电脑在同一网络、对方工作台已打开后重试"})
+    json!({"ok": false, "error": "连接码里的地址都连不上，请确认各台电脑在同一网络、对方工作台已打开后重试"})
 }
 
 // ---------- 局域网发现 ----------
@@ -299,6 +299,11 @@ fn send_beacon(sock: &UdpSocket, st: &AppState) {
 }
 
 fn handle_beacon(st: &AppState, data: &[u8], from: SocketAddr) {
+    // 本机地址发来的广播＝同一台电脑上的另一个实例（如开发版 + 在用版）。
+    // 绝不自动配对，否则测试数据会通过同步写进真实数据。
+    if crate::sync2::is_self_ip(&from.ip()) {
+        return;
+    }
     let Ok(b) = serde_json::from_slice::<Beacon>(data) else {
         return;
     };

@@ -2124,7 +2124,7 @@ pub fn dispatch(
                 .unwrap_or("")
                 .trim();
             if code.is_empty() {
-                return fail("请先粘贴另一台电脑的连接码");
+                return fail("请先粘贴其他电脑的连接码");
             }
             let r = crate::netdirect::connect_with_code(st, code);
             if r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {

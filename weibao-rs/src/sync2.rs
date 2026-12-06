@@ -144,7 +144,33 @@ pub(crate) fn machine_info(root: &Path) -> (String, String) {
     (m.id, m.name)
 }
 
+/// 是否本机地址（回环，或本机默认出口 IP）。
+/// 同一台电脑同时开开发版/在用版时，UDP 广播会让两个实例互相自动配对，
+/// 测试数据就顺着同步写进真实数据。这里直接排除本机，避免自己同步自己。
+pub(crate) fn is_self_ip(ip: &std::net::IpAddr) -> bool {
+    if ip.is_loopback() {
+        return true;
+    }
+    let s = ip.to_string();
+    local_ips().iter().any(|x| x == &s)
+}
+
+fn peer_is_self(peer: &str) -> bool {
+    let (host, _) = match split_peer(peer, 0) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let host = host.trim();
+    if host.eq_ignore_ascii_case("localhost") || host == "::1" {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .map(|ip| is_self_ip(&ip))
+        .unwrap_or(false)
+}
+
 /// 老配置里的单个 peer 合并进 peers，去重后返回所有对端。
+/// 历史配置里可能残留本机地址（同机测试实例留下的），读取时直接忽略。
 pub fn peer_list(cfg: &Config) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut push = |s: &str| {
@@ -159,6 +185,7 @@ pub fn peer_list(cfg: &Config) -> Vec<String> {
     if !cfg.peer.trim().is_empty() {
         push(&cfg.peer);
     }
+    out.retain(|p| !peer_is_self(p));
     out
 }
 
@@ -2433,18 +2460,85 @@ pub fn status_json(root: &Path) -> Value {
 }
 
 fn local_ips() -> Vec<String> {
-    let mut out = Vec::new();
+    // 解析网卡要跑 ipconfig，状态接口和后台同步会频繁调用，缓存 60 秒。
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<(u64, Vec<String>)>> =
+        std::sync::OnceLock::new();
+    let slot = CACHE.get_or_init(|| std::sync::Mutex::new((0, Vec::new())));
+    let now = now_secs();
+    if let Ok(c) = slot.lock() {
+        if c.0 != 0 && now.saturating_sub(c.0) < 60 {
+            return c.1.clone();
+        }
+    }
+    let fresh = local_ips_now();
+    if let Ok(mut c) = slot.lock() {
+        *c = (now, fresh.clone());
+    }
+    fresh
+}
+
+fn local_ips_now() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |ip: &str| {
+        let ip = ip.trim();
+        if !ip.is_empty() && !out.iter().any(|x| x.as_str() == ip) {
+            out.push(ip.to_string());
+        }
+    };
+    // 默认出口（走默认路由的那块网卡）。
     if let Ok(s) = std::net::UdpSocket::bind("0.0.0.0:0") {
         if s.connect("8.8.8.8:80").is_ok() {
             if let Ok(a) = s.local_addr() {
-                let ip = a.ip().to_string();
-                if !out.contains(&ip) {
-                    out.push(ip);
+                push(&a.ip().to_string());
+            }
+        }
+    }
+    // 多网卡电脑（有线 + 无线 / 虚拟网卡）默认出口只有一个，
+    // 同机另一个实例可能从别的网卡进来，这里把本机所有 IPv4 都收进来。
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = std::process::Command::new("ipconfig");
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        if let Ok(o) = cmd.output() {
+            let text = String::from_utf8_lossy(&o.stdout);
+            for line in text.lines() {
+                // 只取 IPv4 地址行：英文 "IPv4 Address"，中文 "IPv4 地址"。
+                if !line.contains("IPv4") || line.contains("IPv6") {
+                    continue;
+                }
+                if let Some(ip) = first_ipv4(line) {
+                    push(&ip);
                 }
             }
         }
     }
     out
+}
+
+/// 从一行文本里取第一个形如 a.b.c.d 的地址，排除 0.0.0.0 / 255.x 掩码。
+fn first_ipv4(line: &str) -> Option<String> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+            i += 1;
+        }
+        let cand = &line[start..i];
+        let parts: Vec<&str> = cand.split('.').collect();
+        if parts.len() == 4 && parts.iter().all(|p| p.parse::<u8>().is_ok()) {
+            let first: u8 = parts[0].parse().unwrap_or(0);
+            if first != 0 && first != 255 && first != 127 {
+                return Some(cand.to_string());
+            }
+        }
+    }
+    None
 }
 
 // ---------- 同步执行 ----------
@@ -2511,7 +2605,7 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
             Duration::from_secs(120),
         )?;
         if status == 401 {
-            return Err("密钥不正确，请确认两台电脑填的是同一个同步密钥".into());
+            return Err("密钥不正确，请确认各台电脑填的是同一个同步密钥".into());
         }
         if status != 200 {
             return Err(format!("对端返回 {status}"));
@@ -2997,7 +3091,7 @@ pub fn run_once(st: &AppState) -> Result<Value, String> {
     let cfg = load_config(&st.root);
     let peers = peer_list(&cfg);
     if peers.is_empty() {
-        return Err("还没有可同步的电脑，请先在两台电脑上开启异地同步".into());
+        return Err("还没有可同步的电脑，请先在其他电脑上开启自动同步".into());
     }
     with_status(|s| {
         s.running = true;
@@ -3241,6 +3335,12 @@ fn serve_on(st: Arc<AppState>, server: tiny_http::Server) {
                 .to_string();
             if key.chars().count() < 6 || key.chars().count() > 64 {
                 respond_json(req, 400, json!({"ok": false, "error": "密钥长度不正确"}));
+                continue;
+            }
+            // 同一台电脑上的另一个实例（开发版/测试实例）不允许配对，
+            // 否则测试数据会通过自动同步混进真实数据。
+            if is_self_ip(&remote.ip()) {
+                respond_json(req, 403, json!({"ok": false, "error": "同一台电脑上的不同实例不会互相同步"}));
                 continue;
             }
             let mut cfg = load_config(&st.root);

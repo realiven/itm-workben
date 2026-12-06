@@ -12,36 +12,9 @@
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-<!-- 登录门禁：未登录时只显示这个 -->
-<div class="login-screen" id="loginScreen">
-  <div class="login-card">
-    <div class="login-brand"><img class="brand-mark brand-img" src="/logo.png" alt="联齐消防"><span>联齐消防工作台</span></div>
-    <div class="login-tip" id="loginTip">请登录后使用</div>
-    <div id="loginForm">
-      <label class="field">用户名</label>
-      <input type="text" id="loginUser" class="inp" autocomplete="username" value="admin" placeholder="admin">
-      <label class="field" style="margin-top:10px">密码</label>
-      <input type="password" id="loginPass" class="inp" autocomplete="current-password" placeholder="请输入密码">
-      <label class="login-remember" title="仅保存在本机，下次打开自动登录">
-        <input type="checkbox" id="rememberPwd">
-        <span>记住密码</span>
-      </label>
-      <button class="btn primary block" id="loginBtn" style="margin-top:16px">登 录</button>
-      <div class="login-links"><button type="button" class="link-btn" id="toChangePwd">修改密码</button></div>
-    </div>
-    <div id="changePwdForm" hidden>
-      <label class="field">原密码</label>
-      <input type="password" id="pwdOld" class="inp" autocomplete="current-password" placeholder="当前密码">
-      <label class="field" style="margin-top:10px">新密码</label>
-      <input type="password" id="pwdNew" class="inp" autocomplete="new-password" placeholder="至少 6 位">
-      <label class="field" style="margin-top:10px">确认新密码</label>
-      <input type="password" id="pwdNew2" class="inp" autocomplete="new-password" placeholder="再输入一次">
-      <button class="btn primary block" id="pwdBtn" style="margin-top:16px">修改密码</button>
-      <div class="login-links"><button type="button" class="link-btn" id="toLoginFromPwd">返回登录</button></div>
-    </div>
-    <div class="login-foot">账号保存在本机 · 不联网</div>
-  </div>
-</div>
+<!-- 启动遮罩：先盖住整页，等本机会话和首屏数据就绪后再揭开。
+     本机免登录，不再显示登录页。 -->
+<div class="boot-mask" id="bootMask"><div class="boot-mask-text">正在启动工作台…</div></div>
 
 <div class="app" id="appRoot" hidden>
   <!-- 侧边栏 -->
@@ -94,8 +67,6 @@
       </button>
       <div class="version" id="versionText">⚙️ 版本 v1.0.11</div>
       <div class="local-note">本地运行 · 数据保存在本机</div>
-      <button class="link-btn" id="changePwdBtn" style="margin-top:6px;font-size:12px">修改密码</button>
-      <button class="link-btn" id="logoutBtn" style="margin-top:6px;font-size:12px">退出登录</button>
     </div>
   </aside>
 
