@@ -2217,23 +2217,6 @@ pub fn dispatch(
             }
             if let Some(v) = body_json
                 .as_ref()
-                .and_then(|b| b.get("relay_peer"))
-                .and_then(|v| v.as_str())
-            {
-                let s = clean_controls(v, false);
-                let s = s.trim();
-                if s.chars().count() > 200 {
-                    return fail("中继地址过长（最多 200 字）");
-                }
-                if !s.is_empty() {
-                    if let Err(e) = crate::sync2::split_peer(s, cfg.port) {
-                        return fail(format!("中继地址格式不对：{e}"));
-                    }
-                }
-                cfg.relay_peer = s.to_string();
-            }
-            if let Some(v) = body_json
-                .as_ref()
                 .and_then(|b| b.get("auto_discover"))
                 .and_then(|v| v.as_bool())
             {
@@ -2352,6 +2335,29 @@ pub fn dispatch(
             crate::sync2::kick();
             log_op(st, "手动触发自动同步");
             ApiResult::data(json!({"started": true}))
+        }
+
+        "/api/sync2/peer/remove" => {
+            let addr = body_json
+                .as_ref()
+                .and_then(|b| b.get("addr"))
+                .and_then(|v| v.as_str())
+                .map(|s| clean_controls(s, false))
+                .unwrap_or_default();
+            let addr = addr.trim().to_string();
+            if addr.is_empty() {
+                return fail("请指定要移除的电脑");
+            }
+            if addr.chars().count() > 200 {
+                return fail("地址过长");
+            }
+            match crate::sync2::remove_peer(&st.root, &addr) {
+                Ok(()) => {
+                    log_op(st, &format!("移除已配对电脑 {addr}"));
+                    ApiResult::data(crate::sync2::status_json(&st.root))
+                }
+                Err(e) => return fail(e),
+            }
         }
 
         // ---------- 直连同步（局域网自动发现 + 连接码） ----------

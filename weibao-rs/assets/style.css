@@ -1916,7 +1916,11 @@ table.ledger-tbl thead th { background: #f2ebdd; border-bottom: 1px solid var(--
   padding: 6px 0; border-bottom: 1px dashed var(--border);
 }
 .sync-peer-row:last-child { border-bottom: none; }
+.sync-peer-side { display: flex; align-items: center; gap: 8px; flex: none; }
 .sync-dev-row { display: flex; gap: 10px; align-items: center; padding: 4px 0; }
+
+/* 同步开关一行排开，窗口窄了自动换行 */
+.sync-auto-row { display: flex; flex-wrap: wrap; align-items: center; gap: 16px; }
 
 /* ---------- 缩放提示 ---------- */
 .zoom-badge {

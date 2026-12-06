@@ -99,16 +99,13 @@ pub struct Config {
     /// 旧版单对端字段，只用于读取老配置；新配置统一写 peers。
     #[serde(default)]
     pub peer: String,
-    /// 对端地址列表（host:port）。自动发现会自动往里加，用户不用手填。
+    /// 对端地址列表（host:port）。自动发现和连接码会自动往里加，用户不用手填。
     #[serde(default)]
     pub peers: Vec<String>,
-    /// 中继地址（host:port）：反向隧道的数据端口，IPv6 直连不通时兜底用。
-    #[serde(default)]
-    pub relay_peer: String,
     /// 已配对设备的密钥。配对时自动交换，之后双方互相认这台机器。
     #[serde(default)]
     pub trusted: Vec<String>,
-    /// 自动发现同 Tailscale 网络里的其它本软件（默认开）。
+    /// 自动发现同一局域网/虚拟内网里的其它本软件（默认开）。
     #[serde(default = "default_true")]
     pub auto_discover: bool,
     /// 连接码：只有令牌一致的两台电脑才会自动配对。
@@ -128,12 +125,12 @@ fn default_true() -> bool {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            enabled: false,
+            // 默认开启：装好打开就能自动发现、自动同步；用户主动关掉才停。
+            enabled: true,
             port: DEFAULT_PORT,
             key: random_hex(20),
             peer: String::new(),
             peers: Vec::new(),
-            relay_peer: String::new(),
             trusted: Vec::new(),
             auto_discover: true,
             pair_token: random_hex(12),
@@ -186,7 +183,6 @@ pub fn peer_list(cfg: &Config) -> Vec<String> {
     for p in &cfg.peers {
         push(p);
     }
-    push(&cfg.relay_peer);
     if !cfg.peer.trim().is_empty() {
         push(&cfg.peer);
     }
@@ -251,6 +247,27 @@ pub fn reset_pair_token(root: &Path) -> Config {
     c.pair_token = random_hex(12);
     let _ = save_config(root, &c);
     c
+}
+
+/// 从已配对列表里移除一台电脑（通常是长期离线的失效地址）。
+/// 只删地址，不动 trusted：它只影响要不要继续连，不影响已交换的密钥。
+pub fn remove_peer(root: &Path, addr: &str) -> Result<(), String> {
+    let addr = addr.trim();
+    if addr.is_empty() {
+        return Err("要移除的电脑地址为空".into());
+    }
+    let mut cfg = load_config(root);
+    let before = cfg.peers.len();
+    cfg.peers.retain(|p| p != addr);
+    if cfg.peer == addr {
+        cfg.peer.clear();
+    }
+    if cfg.peers.len() == before {
+        return Err("没有找到这台电脑".into());
+    }
+    save_config(root, &cfg)?;
+    with_status(|s| s.peers.retain(|p| p.addr != addr));
+    Ok(())
 }
 
 // ---------- 机器标识 ----------
@@ -2383,6 +2400,9 @@ struct Status {
     phase: String,
     total: usize,
     done: usize,
+    /// 本轮要下载的总字节数和已下载字节数，用来在界面上显示传输速度。
+    bytes_total: u64,
+    bytes_done: u64,
     pulled: usize,
     deleted: usize,
     conflicts: usize,
@@ -2440,7 +2460,6 @@ pub fn status_json(root: &Path) -> Value {
         "port": cfg.port,
         "peer": cfg.peers.first().cloned().unwrap_or_else(|| cfg.peer.clone()),
         "peer_list": peer_list(&cfg),
-        "relay_peer": cfg.relay_peer,
         "peers": peers,
         "peer_count": peer_list(&cfg).len(),
         "online_count": s.peers.iter().filter(|p| p.online).count(),
@@ -2459,6 +2478,8 @@ pub fn status_json(root: &Path) -> Value {
         "phase": s.phase,
         "total": s.total,
         "done": s.done,
+        "bytes_total": s.bytes_total,
+        "bytes_done": s.bytes_done,
         "pulled": s.pulled,
         "deleted": s.deleted,
         "conflicts": s.conflicts,
@@ -2655,24 +2676,6 @@ pub fn test_mode(root: &Path, mode: &str, key_override: Option<&str>) -> Value {
                 targets.push(probe_target(root, &p, "", key_override, timeout));
             }
         }
-        "relay" => {
-            if cfg.relay_peer.trim().is_empty() {
-                return json!({
-                    "ok": false,
-                    "mode": mode,
-                    "summary": "还没有配置中继地址",
-                    "targets": [],
-                    "note": "在高级设置里填中继服务器的数据端口，例如 1.2.3.4:18002",
-                });
-            }
-            targets.push(probe_target(
-                root,
-                cfg.relay_peer.trim(),
-                "中继",
-                key_override,
-                timeout,
-            ));
-        }
         _ => return json!({"ok": false, "error": "未知的测试方式"}),
     }
 
@@ -2768,6 +2771,8 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
         s.phase = "连接对端".into();
         s.total = 0;
         s.done = 0;
+        s.bytes_total = 0;
+        s.bytes_done = 0;
         s.pulled = 0;
         s.deleted = 0;
         s.conflicts = 0;
@@ -2804,6 +2809,14 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
         let actions = plan(&remote, &local, cfg.sync_photos);
         with_status(|s| {
             s.total = actions.len();
+            s.bytes_total = actions
+                .iter()
+                .map(|a| match a {
+                    Action::Pull(e) | Action::Conflict(e) => e.size,
+                    _ => 0,
+                })
+                .sum();
+            s.bytes_done = 0;
             s.phase = if actions.is_empty() {
                 "已是最新".to_string()
             } else {
@@ -3110,6 +3123,7 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
                         add_history(root, "失败", &entry.path, &format!("写入失败：{e}"));
                         continue;
                     }
+                    with_status(|s| s.bytes_done += bytes.len() as u64);
                     remove_thumbs_for(root, &entry.path);
                     // 更新指纹缓存，避免下一次又当成“本地缺失”补墓碑
                     let mtime = fs::metadata(data_dir(root).join(&rel))
@@ -3376,10 +3390,11 @@ fn pair_request(
     }
     // 连接码里的令牌在配对成功这一刻才正式采用。
     // 局域网自动配对不采用对方令牌，只信任对方密钥。
+    // 注意：不在这里改 enabled —— 用户关掉「启用自动同步」后，
+    // 不能被对方的配对请求偷偷打开。
     if let Some(t) = token {
         cfg.pair_token = t.to_string();
     }
-    cfg.enabled = true;
     save_config(root, &cfg)
 }
 
@@ -3562,7 +3577,7 @@ fn serve_on(st: Arc<AppState>, server: tiny_http::Server) {
                 }
                 cfg.trusted.push(key);
             }
-            cfg.enabled = true;
+            // 保留用户「启用自动同步」的开关状态，不因为被请求配对就打开。
             if let Err(e) = save_config(&st.root, &cfg) {
                 respond_json(req, 500, json!({"ok": false, "error": e}));
                 continue;

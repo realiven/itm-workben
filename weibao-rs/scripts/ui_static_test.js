@@ -210,12 +210,20 @@ check('restore wrapped with progress', /beginOperation\('正在恢复备份/.tes
 check('version number not hardcoded in frontend', !/版本 <span id="verNum">\d+\.\d+\.\d+</.test(appJs));
 check('version fetched from backend', /\/api\/version[\s\S]{0,300}verNum/.test(appJs));
 
-// 13) 同步页三种方式的连接测试：局域网 / IPv6 直连 / 中继
-check('sync test buttons for three modes', /data-synctest=/.test(appJs) &&
-  /mode: 'lan'/.test(appJs) && /mode: 'ipv6'/.test(appJs) && /mode: 'relay'/.test(appJs));
+// 13) 同步页连接测试：局域网 / IPv6 直连；手动填项必须全部去掉
+check('sync test buttons for two modes', /data-synctest=/.test(appJs) &&
+  /mode: 'lan'/.test(appJs) && /mode: 'ipv6'/.test(appJs) && !/mode: 'relay'/.test(appJs));
 check('sync test endpoint wired', /\/api\/sync2\/test\/mode/.test(appJs));
 check('sync test reports auto participants', /可以自动参与/.test(appJs) && /sync-test-row/.test(appJs));
-check('relay address field exists', /id="s2Relay"/.test(appJs));
+check('sync progress shows bytes and speed', /function s2ProgressMeta/.test(appJs) &&
+  /bytes_total/.test(appJs) && /MB\/s|\/s'/.test(appJs) && /s2FmtBytes/.test(appJs));
+check('offline peer can be removed', /\/api\/sync2\/peer\/remove/.test(appJs) && /peer-del-btn/.test(appJs));
+check('no manual sync fields', !/id="s2Relay"/.test(appJs) && !/id="s2Key"/.test(appJs) &&
+  !/id="s2Port"/.test(appJs) && !/id="s2PeerInput"/.test(appJs) && !/id="s2PeerList"/.test(appJs));
+check('sync settings only keep switches', /id="s2Enabled"/.test(appJs) && /id="s2Photos"/.test(appJs) &&
+  /端口、密钥、已配对电脑都由程序自动管理，不用填写/.test(appJs));
+check('remote sync hint is step by step', /各台电脑先连进同一个虚拟内网/.test(appJs) &&
+  /把本机连接码发给对方/.test(appJs) && /连上后密钥和地址会自动记住/.test(appJs));
 check('old manual pull removed', !/\/api\/sync\/discover/.test(appJs) && !/id="syncTabPull"/.test(appJs));
 
 // 14) 隐患排查整改台账：Word / Excel 两个版本都走统一导出弹窗
