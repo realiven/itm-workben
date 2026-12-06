@@ -71,6 +71,159 @@ fn export_now_secs() -> u64 {
         .as_secs()
 }
 
+// ---------- 按月忽略名单 ----------
+//
+// 楼栋和承租单位都可能「以前月份还没有、这个月才新增」。直接按当前名单统计
+// 历史月份，会把新楼栋/新单位算成“未录入/未检查”，甚至导进报告。
+// 忽略名单按月存放，只影响该月的统计和导出，不影响任何记录和照片：
+//   项目 JSON：        "忽略楼栋": { "2026-10": ["风雨操场"] }
+//   承租基础数据 JSON： "忽略单位": { "2026-10": ["某新商户"] }
+pub const IGNORE_BUILDINGS: &str = "忽略楼栋";
+pub const IGNORE_TENANTS: &str = "忽略单位";
+
+/// 读取某个月的忽略名单（保持原顺序，去掉空值/重复）。
+pub fn ignored_names(v: &Value, field: &str, month: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if let Some(arr) = v
+        .get(field)
+        .and_then(|m| m.get(month))
+        .and_then(|a| a.as_array())
+    {
+        for item in arr {
+            let Some(s) = item.as_str() else { continue };
+            let s = s.trim();
+            if !s.is_empty() && !out.iter().any(|x| x == s) {
+                out.push(s.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// 把名字加入指定月份的忽略名单。返回真正新增的条数。
+pub fn add_ignored_names(v: &mut Value, field: &str, month: &str, names: &[String]) -> usize {
+    if names.is_empty() || !v.is_object() {
+        return 0;
+    }
+    let mut current = ignored_names(v, field, month);
+    let mut added = 0;
+    for name in names {
+        let name = name.trim();
+        if name.is_empty() || current.iter().any(|x| x == name) {
+            continue;
+        }
+        current.push(name.to_string());
+        added += 1;
+    }
+    if added > 0 {
+        write_ignored_month(v, field, month, &current);
+    }
+    added
+}
+
+/// 忽略 / 恢复一个名字。返回该月最新的忽略名单。
+pub fn set_ignored(
+    v: &mut Value,
+    field: &str,
+    month: &str,
+    name: &str,
+    ignored: bool,
+) -> Result<Vec<String>, String> {
+    if !v.is_object() {
+        return Err("数据格式异常（应为对象）".into());
+    }
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("名称不能为空".into());
+    }
+    let mut current = ignored_names(v, field, month);
+    if ignored {
+        if !current.iter().any(|x| x == name) {
+            current.push(name.to_string());
+        }
+    } else {
+        current.retain(|x| x != name);
+    }
+    write_ignored_month(v, field, month, &current);
+    Ok(current)
+}
+
+/// 只保留仍在名单里的名字（删除楼栋/单位后清掉过期忽略项）。
+pub fn retain_ignored(v: &mut Value, field: &str, valid: &[String]) -> usize {
+    let Some(months) = v.get(field).and_then(|x| x.as_object()).cloned() else {
+        return 0;
+    };
+    let mut changed = 0;
+    for (month, _) in months {
+        let mut current = ignored_names(v, field, &month);
+        let before = current.len();
+        current.retain(|n| valid.iter().any(|x| x == n));
+        if current.len() != before {
+            changed += before - current.len();
+            write_ignored_month(v, field, &month, &current);
+        }
+    }
+    changed
+}
+
+/// 旧名字改名后，所有月份的忽略项一起跟过去。
+pub fn rename_ignored(v: &mut Value, field: &str, old: &str, new: &str) -> usize {
+    let Some(months) = v.get(field).and_then(|x| x.as_object()).cloned() else {
+        return 0;
+    };
+    let mut changed = 0;
+    for (month, _) in months {
+        let mut current = ignored_names(v, field, &month);
+        let mut hit = false;
+        for item in current.iter_mut() {
+            if item == old {
+                *item = new.to_string();
+                hit = true;
+            }
+        }
+        if !hit {
+            continue;
+        }
+        current.sort_by(|a, b| crate::store::name_cmp(a, b));
+        current.dedup();
+        write_ignored_month(v, field, &month, &current);
+        changed += 1;
+    }
+    changed
+}
+
+/// 删除某名字在所有月份的忽略项（合并/删除楼栋后清理）。
+pub fn remove_ignored(v: &mut Value, field: &str, name: &str) -> usize {
+    let Some(months) = v.get(field).and_then(|x| x.as_object()).cloned() else {
+        return 0;
+    };
+    let mut changed = 0;
+    for (month, _) in months {
+        let mut current = ignored_names(v, field, &month);
+        let before = current.len();
+        current.retain(|x| x != name);
+        if current.len() != before {
+            write_ignored_month(v, field, &month, &current);
+            changed += 1;
+        }
+    }
+    changed
+}
+
+/// 写入某个月的忽略数组；空数组时删掉该月键，保持文件干净。
+fn write_ignored_month(v: &mut Value, field: &str, month: &str, names: &[String]) {
+    let Some(root) = v.as_object_mut() else { return };
+    let entry = root
+        .entry(field.to_string())
+        .or_insert_with(|| json!({}));
+    let Some(map) = entry.as_object_mut() else { return };
+    if names.is_empty() {
+        map.remove(month);
+        return;
+    }
+    map.insert(month.to_string(), json!(names));
+}
+
 impl AppState {
     pub fn new(root: PathBuf) -> Self {
         let token = make_instance_token(&root);
@@ -1312,6 +1465,8 @@ impl AppState {
                 *item = json!(new);
             }
         }
+        // 按月忽略名单跟随改名，否则历史月份的旧名字会失效、新名字又变成未忽略。
+        rename_ignored(&mut base, IGNORE_TENANTS, old, new);
         if let Err(e) = self.save_tenant_base(project, &base) {
             for (om, odata) in rec_originals.iter() {
                 let _ = self.save_tenant_record(project, om, odata);
@@ -2341,6 +2496,58 @@ mod tests {
         let (name2, at2) = split_trash_entry("没有时间戳的项目");
         assert_eq!(name2, "没有时间戳的项目");
         assert_eq!(at2, "");
+    }
+
+    #[test]
+    fn ignore_lists_are_month_scoped_and_rename_safe() {
+        let mut v = json!({});
+        assert!(ignored_names(&v, IGNORE_BUILDINGS, "2026-10").is_empty());
+
+        // 按月隔离 + 去重
+        assert_eq!(
+            add_ignored_names(
+                &mut v,
+                IGNORE_BUILDINGS,
+                "2026-10",
+                &["风雨操场".into(), "1#楼".into()]
+            ),
+            2
+        );
+        assert_eq!(
+            ignored_names(&v, IGNORE_BUILDINGS, "2026-10"),
+            vec!["风雨操场", "1#楼"]
+        );
+        assert!(ignored_names(&v, IGNORE_BUILDINGS, "2026-11").is_empty());
+        assert_eq!(
+            add_ignored_names(&mut v, IGNORE_BUILDINGS, "2026-10", &["1#楼".into()]),
+            0
+        );
+
+        // 恢复单个名字；删空后不留下空月份键
+        let left = set_ignored(&mut v, IGNORE_BUILDINGS, "2026-10", "1#楼", false).unwrap();
+        assert_eq!(left, vec!["风雨操场"]);
+        let left = set_ignored(&mut v, IGNORE_BUILDINGS, "2026-10", "风雨操场", false).unwrap();
+        assert!(left.is_empty());
+        assert!(v[IGNORE_BUILDINGS].as_object().unwrap().is_empty());
+
+        // 改名跟随；删除/合并后清理；保留名单过滤过期项
+        add_ignored_names(&mut v, IGNORE_BUILDINGS, "2026-10", &["风雨操场".into()]);
+        assert_eq!(
+            rename_ignored(&mut v, IGNORE_BUILDINGS, "风雨操场", "新风雨操场"),
+            1
+        );
+        assert_eq!(
+            ignored_names(&v, IGNORE_BUILDINGS, "2026-10"),
+            vec!["新风雨操场"]
+        );
+        assert_eq!(
+            retain_ignored(&mut v, IGNORE_BUILDINGS, &["别的楼".to_string()]),
+            1
+        );
+        assert!(ignored_names(&v, IGNORE_BUILDINGS, "2026-10").is_empty());
+        add_ignored_names(&mut v, IGNORE_BUILDINGS, "2026-10", &["新风雨操场".into()]);
+        assert_eq!(remove_ignored(&mut v, IGNORE_BUILDINGS, "新风雨操场"), 1);
+        assert!(ignored_names(&v, IGNORE_BUILDINGS, "2026-10").is_empty());
     }
 
     #[test]

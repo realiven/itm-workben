@@ -54,20 +54,29 @@ const SERVED_PORT = process.argv[2] || '';
     }
     check(name, cond, detail);
   };
+  // 1.4.1 起本机免登录，登录页已移除；相关断言在没有登录页时按能力 SKIP。
+  const hasLogin = /function bindLogin\(/.test(appJs);
+  const loginCheck = (name, cond, detail) => {
+    if (!hasLogin) {
+      console.log('SKIP (登录页已移除) ' + name);
+      return;
+    }
+    check(name, cond, detail);
+  };
 
 console.log('== 前端静态检查 ==');
 
 // 1) bindLogin 必须在 boot 里被调用（曾因提前 return 导致登录按钮失效）
 const bootIdx = appJs.indexOf('async function boot()');
 const bootBody = appJs.slice(bootIdx, appJs.indexOf('async function checkUpdate', bootIdx));
-check('boot() calls bindLogin()', /bindLogin\(\)\s*;/.test(bootBody), {
+loginCheck('boot() calls bindLogin()', /bindLogin\(\)\s*;/.test(bootBody), {
   snippet: bootBody.slice(0, 220),
 });
 const bindPos = bootBody.indexOf('bindLogin()');
 const ensurePos = bootBody.indexOf('ensureSession()');
-check('bindLogin() runs before ensureSession()', bindPos >= 0 && bindPos < ensurePos,
+loginCheck('bindLogin() runs before ensureSession()', bindPos >= 0 && bindPos < ensurePos,
   { bindPos, ensurePos });
-check('boot() switches to app after valid or local auto session',
+loginCheck('boot() switches to app after valid or local auto session',
   /let ready = await ensureSession\(\)[\s\S]{0,400}showApp\(\)/.test(bootBody)
     && /autoLogin\(\)/.test(bootBody),
   { snippet: bootBody.slice(0, 600) });
@@ -154,7 +163,7 @@ const restoreIdx = appJs.indexOf('async function doRestore(');
 const restoreBody = appJs.slice(restoreIdx, restoreIdx + 1600);
 check('restore uses fetch with X-Session', /fetch\('\/api\/restore'/.test(restoreBody) &&
   /X-Session/.test(restoreBody));
-check('restore handles 401 by returning to login', /status === 401[\s\S]{0,80}showLogin/.test(restoreBody));
+loginCheck('restore handles 401 by returning to login', /status === 401[\s\S]{0,80}showLogin/.test(restoreBody));
 
 // 5.2) 独立的「备份与恢复」入口：没建项目时也能恢复备份
 check('sidebar has standalone data page entry', /data-page="data"/.test(indexHtml) && /备份与恢复/.test(indexHtml));
@@ -162,34 +171,28 @@ check('renderDataPage exists and routes to restore', /function renderDataPage\(/
   /S\.page === 'data'/.test(appJs) && /doRestore\(\$\('#dataRestoreFile'\)/.test(appJs));
 
 // 6) 改密功能齐全
-check('password change endpoint wired', /\/api\/auth\/password/.test(appJs));
-check('password change form exists', /id="changePwdForm"/.test(indexHtml));
-check('sidebar has change password button', /id="changePwdBtn"/.test(indexHtml));
+loginCheck('password change endpoint wired', /\/api\/auth\/password/.test(appJs));
+loginCheck('password change form exists', /id="changePwdForm"/.test(indexHtml));
+loginCheck('sidebar has change password button', /id="changePwdBtn"/.test(indexHtml));
 
 // 7) showLogin 复位表单（避免过期后停在注册/改密页）
 const showLoginIdx = appJs.indexOf('function showLogin(');
 const showLoginBody = appJs.slice(showLoginIdx, showLoginIdx + 1200);
-check('showLogin resets to login form', /changePwdForm.*hidden = true|cp.*hidden = true/s.test(showLoginBody));
-check('showLogin restores remember checkbox', /rememberPwd.*checked = rememberPref\(\)/s.test(showLoginBody));
+loginCheck('showLogin resets to login form', /changePwdForm.*hidden = true|cp.*hidden = true/s.test(showLoginBody));
+loginCheck('showLogin restores remember checkbox', /rememberPwd.*checked = rememberPref\(\)/s.test(showLoginBody));
 
 // 8) 记住密码：勾选框、请求参数、令牌持久化与退出清理
-check('login page has remember password checkbox', /id="rememberPwd"/.test(indexHtml) && /记住密码/.test(indexHtml));
+loginCheck('login page has remember password checkbox', /id="rememberPwd"/.test(indexHtml) && /记住密码/.test(indexHtml));
 check('style.css styles remember checkbox', /\.login-remember/.test(styleCss) && /input\[type=checkbox\]/.test(styleCss));
-check('login request sends remember flag', /\/api\/auth\/login[\s\S]{0,160}remember/.test(appJs));
-check('remember preference is persisted', /setRememberPref\(remember\)/.test(appJs) && /wb_remember/.test(appJs));
-check('explicit logout clears remember preference', /logout[\s\S]{0,260}setRememberPref\(false\)/s.test(appJs));
+loginCheck('login request sends remember flag', /\/api\/auth\/login[\s\S]{0,160}remember/.test(appJs));
+loginCheck('remember preference is persisted', /setRememberPref\(remember\)/.test(appJs) && /wb_remember/.test(appJs));
+loginCheck('explicit logout clears remember preference', /logout[\s\S]{0,260}setRememberPref\(false\)/s.test(appJs));
 
 // 9) 规则库与后端一致性（后端单测也有，这里做双保险）
 const libMatch = appJs.match(/TENANT_PROBLEM_LIBRARY\s*=\s*\[/);
 check('TENANT_PROBLEM_LIBRARY defined', !!libMatch);
 
-// 10) 局域网合并式同步：对比清单 -> 勾选 -> 合并 -> 进度/明细
-check('sync probe endpoint wired', /\/api\/sync\/probe/.test(appJs));
-check('sync pull endpoint wired', /\/api\/sync\/pull/.test(appJs));
-check('sync host endpoint wired', /\/api\/sync\/host/.test(appJs) && /data-page="data"/.test(indexHtml));
-check('sync shows four diff kinds', /remote_only/.test(appJs) && /local_only/.test(appJs) && /conflict/.test(appJs));
-check('sync pulls only selected paths', /\.sync-pick:checked/.test(appJs) && /picks\.push/.test(appJs));
-check('sync polls progress with detail', /\/api\/sync\/progress/.test(appJs) && /d\.details/.test(appJs));
+// 10) 旧版局域网手动拉取已移除（相关断言由下面「同步连接测试」覆盖）
 
 // 11) 统一导出弹窗：所有导出走同一组件 + 真实后端进度 + 结果页打开位置/下载/PDF
 check('beginOperation progress helper exists', /function beginOperation\(/.test(appJs));
@@ -207,9 +210,13 @@ check('restore wrapped with progress', /beginOperation\('正在恢复备份/.tes
 check('version number not hardcoded in frontend', !/版本 <span id="verNum">\d+\.\d+\.\d+</.test(appJs));
 check('version fetched from backend', /\/api\/version[\s\S]{0,300}verNum/.test(appJs));
 
-// 13) 局域网自动扫描：一键发现提供数据的电脑，自动填 IP/端口/配对码（配对码仍保留）
-check('sync auto discover button', /id="syncDiscoverBtn"/.test(appJs) && /\/api\/sync\/discover/.test(appJs));
-check('discover fills ip/port but not pairing code', /syncIp'\)\.value\s*=\s*item\.ip/.test(appJs) && !/syncCode'\)\.value\s*=\s*item\.code/.test(appJs) && /配对码/.test(appJs));
+// 13) 同步页三种方式的连接测试：局域网 / IPv6 直连 / 中继
+check('sync test buttons for three modes', /data-synctest=/.test(appJs) &&
+  /mode: 'lan'/.test(appJs) && /mode: 'ipv6'/.test(appJs) && /mode: 'relay'/.test(appJs));
+check('sync test endpoint wired', /\/api\/sync2\/test\/mode/.test(appJs));
+check('sync test reports auto participants', /可以自动参与/.test(appJs) && /sync-test-row/.test(appJs));
+check('relay address field exists', /id="s2Relay"/.test(appJs));
+check('old manual pull removed', !/\/api\/sync\/discover/.test(appJs) && !/id="syncTabPull"/.test(appJs));
 
 // 14) 隐患排查整改台账：Word / Excel 两个版本都走统一导出弹窗
 check('tenant ledger export button exists', /id="tenantLedgerBtn"/.test(appJs));

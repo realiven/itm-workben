@@ -58,9 +58,54 @@ pub fn dispatch(
                         }
                     }
                     let _guard = st.lock_writes();
-                    match st.save_project(name, data) {
+                    let old = st.load_project(name).ok();
+                    let mut out = data.clone();
+                    let old_names = building_names(old.as_ref());
+                    let new_names = building_names(Some(&out));
+                    // 忽略名单只由「忽略/恢复」接口维护。保存基础信息时以磁盘上的
+                    // 最新名单为准，避免基础信息页拿着旧快照把刚做的忽略覆盖掉。
+                    if let Some(disk) = old.as_ref().and_then(|p| p.get(crate::store::IGNORE_BUILDINGS)) {
+                        out[crate::store::IGNORE_BUILDINGS] = disk.clone();
+                    }
+                    crate::store::retain_ignored(
+                        &mut out,
+                        crate::store::IGNORE_BUILDINGS,
+                        &new_names,
+                    );
+                    // 新加的楼栋在已经过去的月份里本来就不存在：自动加入那些月份的
+                    // 忽略名单，当月及以后仍照常要求录入。
+                    let added: Vec<String> = new_names
+                        .iter()
+                        .filter(|n| !old_names.contains(n))
+                        .cloned()
+                        .collect();
+                    let mut auto_ignored = 0usize;
+                    if !added.is_empty() {
+                        for m in past_months(st, name, false) {
+                            // 该月已经录过这栋楼的，不自动忽略：它本来就在统计里。
+                            let recs = st.load_record(name, &m).unwrap_or_default();
+                            let missing: Vec<String> = added
+                                .iter()
+                                .filter(|n| !recs.contains_key(n.as_str()))
+                                .cloned()
+                                .collect();
+                            auto_ignored += crate::store::add_ignored_names(
+                                &mut out,
+                                crate::store::IGNORE_BUILDINGS,
+                                &m,
+                                &missing,
+                            );
+                        }
+                    }
+                    match st.save_project(name, &out) {
                         Ok(_) => {
-                            log_op(st, &format!("保存项目基础信息：{name}"));
+                            log_op(
+                                st,
+                                &format!(
+                                    "保存项目基础信息：{name}（新增楼栋 {} 栋，自动忽略历史月份 {auto_ignored} 项）",
+                                    added.len()
+                                ),
+                            );
                             ApiResult::ok()
                         }
                         Err(e) => ApiResult::err(format!("保存失败：{e}")),
@@ -185,6 +230,117 @@ pub fn dispatch(
             }
             None => ApiResult::err("缺少 name"),
         },
+
+        // 按月忽略楼栋 / 承租单位：只影响该月的统计和报告导出，不动任何记录。
+        "/api/ignore/set" => {
+            let project = body_json
+                .as_ref()
+                .and_then(|b| b.get("project"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let month = body_json
+                .as_ref()
+                .and_then(|b| b.get("month"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let kind = body_json
+                .as_ref()
+                .and_then(|b| b.get("kind"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let name = body_json
+                .as_ref()
+                .and_then(|b| b.get("name"))
+                .and_then(|v| v.as_str())
+                .map(|s| clean_controls(s, false).trim().to_string())
+                .unwrap_or_default();
+            let ignored = body_json
+                .as_ref()
+                .and_then(|b| b.get("ignored"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            if project.is_empty() {
+                return fail("缺少 project");
+            }
+            if !crate::docgen::valid_month(&month) {
+                return fail("月份格式不正确（应为 YYYY-MM）");
+            }
+            if name.is_empty() {
+                return fail("名称不能为空");
+            }
+            if name.chars().count() > 80 {
+                return fail("名称最多 80 字");
+            }
+            if kind != "building" && kind != "tenant" {
+                return fail("类型不正确（应为 building 或 tenant）");
+            }
+            let _guard = st.lock_writes();
+            let list = if kind == "building" {
+                let mut proj = match st.load_project(&project) {
+                    Ok(v) => v,
+                    Err(e) => return fail(e),
+                };
+                let exists = building_names(Some(&proj)).iter().any(|n| n == &name);
+                if !exists {
+                    return fail("楼栋不存在（可能已从基础信息中删除）");
+                }
+                let list = match crate::store::set_ignored(
+                    &mut proj,
+                    crate::store::IGNORE_BUILDINGS,
+                    &month,
+                    &name,
+                    ignored,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => return fail(e),
+                };
+                if let Err(e) = st.save_project(&project, &proj) {
+                    return fail(format!("保存忽略名单失败：{e}"));
+                }
+                list
+            } else {
+                let mut base = match st.load_tenant_base(&project) {
+                    Ok(v) => v,
+                    Err(e) => return fail(e),
+                };
+                let exists = base
+                    .get("承租单位")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().any(|x| x.as_str().map(str::trim) == Some(name.as_str())))
+                    .unwrap_or(false);
+                if !exists {
+                    return fail("承租单位不存在（可能已从基础信息中删除）");
+                }
+                let list = match crate::store::set_ignored(
+                    &mut base,
+                    crate::store::IGNORE_TENANTS,
+                    &month,
+                    &name,
+                    ignored,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => return fail(e),
+                };
+                if let Err(e) = st.save_tenant_base(&project, &base) {
+                    return fail(format!("保存忽略名单失败：{e}"));
+                }
+                list
+            };
+            log_op(
+                st,
+                &format!(
+                    "{}：{project} / {month} / {kind} / {name}",
+                    if ignored { "忽略统计项" } else { "恢复统计项" }
+                ),
+            );
+            ApiResult::data(json!({ "ignored": list }))
+        }
 
         // ---------- 每月记录 ----------
         "/api/months" => match q.get("project") {
@@ -558,20 +714,61 @@ pub fn dispatch(
                             }
                         }
                     }
+                    let _guard = st.lock_writes();
+                    let old_base = match st.load_tenant_base(p) {
+                        Ok(v) => v,
+                        Err(e) => return fail(e),
+                    };
                     // 基础信息页已不再维护「检查问题项」；未传该字段时保留历史值，
                     // 避免用户保存承租单位时把旧数据清空。
                     let problems = if d.get("检查问题项").is_some() {
                         sanitize_string_list(d.get("检查问题项"), 300, 120)
                     } else {
-                        st.load_tenant_base(p)
-                            .map(|b| sanitize_string_list(b.get("检查问题项"), 300, 120))
-                            .unwrap_or_default()
+                        sanitize_string_list(old_base.get("检查问题项"), 300, 120)
                     };
-                    let value = json!({
+                    // 忽略名单只由「忽略/恢复」接口维护；这里以磁盘上的最新名单为准。
+                    // 注意：store 里的名单函数都以「整个基础数据对象」为根，
+                    // 所以先放进 holder，最后再取出来写回 value，避免多包一层。
+                    let mut holder = json!({});
+                    holder[crate::store::IGNORE_TENANTS] = old_base
+                        .get(crate::store::IGNORE_TENANTS)
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
+                    crate::store::retain_ignored(&mut holder, crate::store::IGNORE_TENANTS, &units);
+                    let old_units = sanitize_string_list(old_base.get("承租单位"), 300, 80);
+                    let added: Vec<String> = units
+                        .iter()
+                        .filter(|n| !old_units.contains(n))
+                        .cloned()
+                        .collect();
+                    // 新加的承租单位在已经过去的月份里本来就不存在，自动忽略，
+                    // 避免选到历史月份时被算成“未检查”。当月及以后照常显示。
+                    let mut auto_ignored = 0usize;
+                    if !added.is_empty() {
+                        for m in past_months(st, p, true) {
+                            // 该月已经检查过这家单位的，不自动忽略：历史记录照常统计。
+                            let recs = st.load_tenant_record(p, &m).unwrap_or_default();
+                            let missing: Vec<String> = added
+                                .iter()
+                                .filter(|n| !recs.contains_key(n.as_str()))
+                                .cloned()
+                                .collect();
+                            auto_ignored += crate::store::add_ignored_names(
+                                &mut holder,
+                                crate::store::IGNORE_TENANTS,
+                                &m,
+                                &missing,
+                            );
+                        }
+                    }
+                    let mut value = json!({
                         "承租单位": units,
                         "检查问题项": problems,
                     });
-                    let _guard = st.lock_writes();
+                    value[crate::store::IGNORE_TENANTS] = holder
+                        .get(crate::store::IGNORE_TENANTS)
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
                     match st.save_tenant_base(p, &value) {
                         Ok(_) => {
                             let n_units = value
@@ -587,7 +784,8 @@ pub fn dispatch(
                             log_op(
                                 st,
                                 &format!(
-                                    "保存承租单位基础信息：{p}，单位 {n_units} 家，问题项 {n_problems} 条"
+                                    "保存承租单位基础信息：{p}，单位 {n_units} 家，问题项 {n_problems} 条（新增 {} 家，自动忽略历史月份 {auto_ignored} 项）",
+                                    added.len()
                                 ),
                             );
                             ApiResult::data(value)
@@ -1964,8 +2162,6 @@ pub fn dispatch(
         }
 
         // ---------- 自动同步（常驻端口 + 墓碑） ----------
-        // 注意：/api/sync2/ 和旧的 /api/sync/ 是两套东西；旧的由 web.rs
-        // 的临时通道处理，这里只负责本机配置和状态。
         "/api/sync2/status" => ApiResult::data(crate::sync2::status_json(&st.root)),
 
         "/api/sync2/config" => {
@@ -2018,6 +2214,23 @@ pub fn dispatch(
                 }
                 cfg.peers = list;
                 cfg.peer.clear();
+            }
+            if let Some(v) = body_json
+                .as_ref()
+                .and_then(|b| b.get("relay_peer"))
+                .and_then(|v| v.as_str())
+            {
+                let s = clean_controls(v, false);
+                let s = s.trim();
+                if s.chars().count() > 200 {
+                    return fail("中继地址过长（最多 200 字）");
+                }
+                if !s.is_empty() {
+                    if let Err(e) = crate::sync2::split_peer(s, cfg.port) {
+                        return fail(format!("中继地址格式不对：{e}"));
+                    }
+                }
+                cfg.relay_peer = s.to_string();
             }
             if let Some(v) = body_json
                 .as_ref()
@@ -2091,6 +2304,34 @@ pub fn dispatch(
                     r.get("error")
                         .and_then(|v| v.as_str())
                         .unwrap_or("连接失败"),
+                )
+            }
+        }
+
+        "/api/sync2/test/mode" => {
+            let mode = body_json
+                .as_ref()
+                .and_then(|b| b.get("mode"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if mode.is_empty() {
+                return fail("缺少测试方式");
+            }
+            let key = body_json
+                .as_ref()
+                .and_then(|b| b.get("key"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty());
+            let r = crate::sync2::test_mode(&st.root, &mode, key);
+            if r.get("summary").is_some() {
+                ApiResult::data(r)
+            } else {
+                ApiResult::err(
+                    r.get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("测试失败"),
                 )
             }
         }
@@ -2370,8 +2611,6 @@ fn is_quiet_path(path: &str) -> bool {
             | "/api/log"
             | "/api/log/tail"
             | "/api/update/status"
-            | "/api/sync/progress"
-            | "/api/sync/host-status"
             // 自动同步页每 2 秒轮询一次状态；记访问日志会一天刷几万条。
             | "/api/sync2/status"
             // 导出期间每 400ms 轮询一次进度，同样不记访问日志。
@@ -2414,12 +2653,49 @@ fn merge_builtin_problems(v: &Value, library: &[(String, String)]) -> Value {
         }
     }
     let added = problems.len() - before;
-    json!({
-        "承租单位": units,
-        "检查问题项": problems,
-        "内置库新增": added,
-    })
+    // 以原对象为底：按月忽略名单等后来新增的字段不能被读取合并顺手丢掉。
+    let mut out = v.clone();
+    if !out.is_object() {
+        out = json!({});
+    }
+    out["承租单位"] = json!(units);
+    out["检查问题项"] = json!(problems);
+    out["内置库新增"] = json!(added);
+    out
 }
+/// 当前本地月份（YYYY-MM）。东八区，避免月初 UTC 偏差。
+fn current_month_label() -> String {
+    chrono_like_now().chars().take(7).collect()
+}
+
+/// 已经过去的记录月份（不含当月）：新加的楼栋/单位在这些月份里本来就不存在。
+/// `include_tenant` 为 true 时连承租检查月份一起算，供承租单位名单使用。
+fn past_months(st: &AppState, project: &str, include_tenant: bool) -> Vec<String> {
+    let current = current_month_label();
+    let mut months: Vec<String> = st.record_months(project);
+    if include_tenant {
+        months.extend(st.tenant_record_months(project));
+    }
+    months.retain(|m| crate::docgen::valid_month(m) && m.as_str() < current.as_str());
+    months.sort();
+    months.dedup();
+    months
+}
+
+/// 项目「楼栋」清单里的名称。
+fn building_names(v: Option<&Value>) -> Vec<String> {
+    v.and_then(|p| p.get("楼栋"))
+        .and_then(|x| x.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|b| b.get("名称").and_then(|n| n.as_str()))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn sanitize_string_list(v: Option<&Value>, max_items: usize, max_len: usize) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let Some(arr) = v.and_then(|x| x.as_array()) else {
@@ -2595,6 +2871,8 @@ fn merge_buildings(
     }
     if whole_building {
         arr.remove(src_idx);
+        // 源楼栋被整体并入目标：它所有月份的忽略项一起清掉，避免留下旧名字。
+        crate::store::remove_ignored(&mut proj, crate::store::IGNORE_BUILDINGS, src);
     }
 
     // 先把所有月份记录读入内存；任何一个月损坏都在改动前终止。

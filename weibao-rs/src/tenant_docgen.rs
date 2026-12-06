@@ -931,8 +931,16 @@ pub fn export_word(
             tenants.push(name.clone());
         }
     }
+    let had_any = !tenants.is_empty();
+    // 该月已忽略的单位整体跳过：封面统计、逐户明细、整改建议和照片都不再包含。
+    let ignored = crate::store::ignored_names(&base, crate::store::IGNORE_TENANTS, month);
+    tenants.retain(|n| !ignored.iter().any(|x| x == n));
     if tenants.is_empty() {
-        return ApiResult::err("还没有承租单位，请先在「基础信息管理」添加");
+        return ApiResult::err(if had_any {
+            "本月需要统计的承租单位都已忽略，没有可导出的内容"
+        } else {
+            "还没有承租单位，请先在「基础信息管理」添加"
+        });
     }
     // 工作台显示和 Word 导出共用同一个排序参数，避免两边顺序不一致。
     sort_tenants(&mut tenants, &configured, &recs, parse_tenant_sort(sort_key));

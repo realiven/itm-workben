@@ -24,7 +24,6 @@ mod netdirect;
 mod pdf;
 mod schema;
 mod store;
-mod sync;
 mod sync2;
 mod tenant_docgen;
 mod updater;

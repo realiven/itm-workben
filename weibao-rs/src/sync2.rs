@@ -102,6 +102,9 @@ pub struct Config {
     /// 对端地址列表（host:port）。自动发现会自动往里加，用户不用手填。
     #[serde(default)]
     pub peers: Vec<String>,
+    /// 中继地址（host:port）：反向隧道的数据端口，IPv6 直连不通时兜底用。
+    #[serde(default)]
+    pub relay_peer: String,
     /// 已配对设备的密钥。配对时自动交换，之后双方互相认这台机器。
     #[serde(default)]
     pub trusted: Vec<String>,
@@ -130,6 +133,7 @@ impl Default for Config {
             key: random_hex(20),
             peer: String::new(),
             peers: Vec::new(),
+            relay_peer: String::new(),
             trusted: Vec::new(),
             auto_discover: true,
             pair_token: random_hex(12),
@@ -182,6 +186,7 @@ pub fn peer_list(cfg: &Config) -> Vec<String> {
     for p in &cfg.peers {
         push(p);
     }
+    push(&cfg.relay_peer);
     if !cfg.peer.trim().is_empty() {
         push(&cfg.peer);
     }
@@ -2435,6 +2440,7 @@ pub fn status_json(root: &Path) -> Value {
         "port": cfg.port,
         "peer": cfg.peers.first().cloned().unwrap_or_else(|| cfg.peer.clone()),
         "peer_list": peer_list(&cfg),
+        "relay_peer": cfg.relay_peer,
         "peers": peers,
         "peer_count": peer_list(&cfg).len(),
         "online_count": s.peers.iter().filter(|p| p.online).count(),
@@ -2544,6 +2550,16 @@ fn first_ipv4(line: &str) -> Option<String> {
 // ---------- 同步执行 ----------
 
 pub fn test_peer(root: &Path, peer_override: Option<&str>, key_override: Option<&str>) -> Value {
+    test_peer_timeout(root, peer_override, key_override, Duration::from_secs(8))
+}
+
+/// 带超时的握手测试：设置页的连通性测试和三种方式的诊断共用。
+fn test_peer_timeout(
+    root: &Path,
+    peer_override: Option<&str>,
+    key_override: Option<&str>,
+    timeout: Duration,
+) -> Value {
     let mut cfg = load_config(root);
     let peer = match peer_override {
         Some(p) if !p.trim().is_empty() => p.trim().to_string(),
@@ -2553,11 +2569,13 @@ pub fn test_peer(root: &Path, peer_override: Option<&str>, key_override: Option<
         return json!({"ok": false, "error": "还没有可连接的电脑，请先开启异地同步"});
     }
     if let Some(k) = key_override {
-        cfg.key = k.to_string();
+        if !k.trim().is_empty() {
+            cfg.key = k.to_string();
+        }
     }
     match split_peer(&peer, cfg.port) {
         Ok((host, port)) => {
-            match http_get(&host, port, "/sync2/ping", &cfg.key, Duration::from_secs(8)) {
+            match http_get(&host, port, "/sync2/ping", &cfg.key, timeout) {
                 Ok((200, body)) => match serde_json::from_slice::<Value>(&body) {
                     Ok(v) => json!({"ok": true, "data": v}),
                     Err(_) => json!({"ok": false, "error": "对端返回的不是同步数据，端口可能填错了"}),
@@ -2570,6 +2588,165 @@ pub fn test_peer(root: &Path, peer_override: Option<&str>, key_override: Option<
             }
         }
         Err(e) => json!({"ok": false, "error": e}),
+    }
+}
+
+/// 按同步方式做一次连通性测试。
+/// 返回的 targets 里，auto=true 表示这台对端握手成功、可以自动参与同步。
+pub fn test_mode(root: &Path, mode: &str, key_override: Option<&str>) -> Value {
+    let cfg = load_config(root);
+    let timeout = Duration::from_millis(2500);
+    let mut targets: Vec<Value> = Vec::new();
+    match mode {
+        "lan" => {
+            crate::netdirect::discover_now();
+            let st = crate::netdirect::status_json(root);
+            let devices = st
+                .get("devices")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            if devices.is_empty() {
+                return json!({
+                    "ok": false,
+                    "mode": mode,
+                    "summary": "没发现同一局域网的电脑",
+                    "targets": [],
+                    "note": "请确认对方也打开了软件，并且连的是同一个网络",
+                });
+            }
+            for d in devices.into_iter().take(8) {
+                let addr = d.get("addr").and_then(|v| v.as_str()).unwrap_or("");
+                let name = d.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                if addr.is_empty() {
+                    continue;
+                }
+                targets.push(probe_target(root, addr, name, key_override, timeout));
+            }
+        }
+        "ipv6" => {
+            let mut peers: Vec<String> = Vec::new();
+            for p in peer_list(&cfg) {
+                if let Ok((host, _)) = split_peer(&p, cfg.port) {
+                    // 链路本地 IPv6 可能带 %网卡序号，比较时去掉作用域。
+                    let host_only = host.split('%').next().unwrap_or(&host);
+                    if host_only.parse::<std::net::Ipv6Addr>().is_ok() {
+                        peers.push(p);
+                    }
+                }
+            }
+            let st = crate::netdirect::status_json(root);
+            let local_v6 = st.get("ipv6").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if peers.is_empty() {
+                let summary = if local_v6.is_empty() {
+                    "本机没有公网 IPv6，也还没有配置 IPv6 对端"
+                } else {
+                    "本机有公网 IPv6，但还没有配置 IPv6 对端"
+                };
+                return json!({
+                    "ok": false,
+                    "mode": mode,
+                    "summary": summary,
+                    "targets": [],
+                    "ipv6": local_v6,
+                });
+            }
+            for p in peers.into_iter().take(8) {
+                targets.push(probe_target(root, &p, "", key_override, timeout));
+            }
+        }
+        "relay" => {
+            if cfg.relay_peer.trim().is_empty() {
+                return json!({
+                    "ok": false,
+                    "mode": mode,
+                    "summary": "还没有配置中继地址",
+                    "targets": [],
+                    "note": "在高级设置里填中继服务器的数据端口，例如 1.2.3.4:18002",
+                });
+            }
+            targets.push(probe_target(
+                root,
+                cfg.relay_peer.trim(),
+                "中继",
+                key_override,
+                timeout,
+            ));
+        }
+        _ => return json!({"ok": false, "error": "未知的测试方式"}),
+    }
+
+    let ok_count = targets
+        .iter()
+        .filter(|t| t.get("ok").and_then(|v| v.as_bool()).unwrap_or(false))
+        .count();
+    let names: Vec<String> = targets
+        .iter()
+        .filter(|t| t.get("auto").and_then(|v| v.as_bool()).unwrap_or(false))
+        .filter_map(|t| {
+            t.get("name")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .or_else(|| t.get("addr").and_then(|v| v.as_str()))
+                .map(|s| s.to_string())
+        })
+        .collect();
+    let summary = if ok_count > 0 {
+        if names.is_empty() {
+            format!("可用 · {ok_count} 台可以自动参与")
+        } else {
+            format!("可用 · 可以自动参与：{}", names.join("、"))
+        }
+    } else {
+        let err = targets
+            .iter()
+            .find_map(|t| t.get("error").and_then(|v| v.as_str()))
+            .unwrap_or("没有可测试的目标");
+        format!("不可用：{err}")
+    };
+    json!({
+        "ok": ok_count > 0,
+        "mode": mode,
+        "summary": summary,
+        "targets": targets,
+    })
+}
+
+/// 测一台目标：握手成功记 auto=true，名称优先用对端自报的电脑名。
+fn probe_target(
+    root: &Path,
+    addr: &str,
+    fallback_name: &str,
+    key_override: Option<&str>,
+    timeout: Duration,
+) -> Value {
+    let started = std::time::Instant::now();
+    let r = test_peer_timeout(root, Some(addr), key_override, timeout);
+    let ms = started.elapsed().as_millis() as u64;
+    if r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+        let d = r.get("data").cloned().unwrap_or_else(|| json!({}));
+        let name = d
+            .get("name")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback_name);
+        json!({
+            "addr": addr,
+            "name": name,
+            "ok": true,
+            "auto": true,
+            "ms": ms,
+            "version": d.get("version").cloned().unwrap_or(Value::Null),
+        })
+    } else {
+        json!({
+            "addr": addr,
+            "name": fallback_name,
+            "ok": false,
+            "auto": false,
+            "ms": ms,
+            "error": r.get("error").and_then(|v| v.as_str()).unwrap_or("连接失败"),
+        })
     }
 }
 

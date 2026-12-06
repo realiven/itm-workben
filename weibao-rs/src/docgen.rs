@@ -150,13 +150,16 @@ pub fn export_word(
         return ApiResult::err("本月还没有录入记录");
     }
 
-    // 楼栋顺序 = 名称顺序（load_project 已按资源管理器同款规则排好），末尾补记录里有的遗留楼栋
+    // 楼栋顺序 = 名称顺序（load_project 已按资源管理器同款规则排好），末尾补记录里有的遗留楼栋。
+    // 该月已忽略的楼栋整体跳过：不参与汇总、总览、明细和照片。
+    let ignored = crate::store::ignored_names(&proj, crate::store::IGNORE_BUILDINGS, month);
     let order: Vec<String> = proj
         .get("楼栋")
         .and_then(|v| v.as_array())
         .map(|arr| {
             arr.iter()
                 .filter_map(|b| b.get("名称").and_then(|n| n.as_str()).map(|s| s.to_string()))
+                .filter(|n| !ignored.iter().any(|x| x == n))
                 .collect()
         })
         .unwrap_or_default();
@@ -171,7 +174,7 @@ pub fn export_word(
     // 这样报告顺序与工作台、资源管理器里的文件夹顺序一致。
     let mut orphans: Vec<String> = recs
         .keys()
-        .filter(|name| !order.contains(name))
+        .filter(|name| !order.contains(name) && !ignored.iter().any(|x| x == *name))
         .cloned()
         .collect();
     orphans.sort_by(|a, b| crate::store::name_cmp(a, b));
@@ -179,6 +182,9 @@ pub fn export_word(
         if let Some(r) = recs.get(&name) {
             buildings.push((name, r.clone()));
         }
+    }
+    if buildings.is_empty() {
+        return ApiResult::err("本月需要统计的楼栋都已忽略，没有可导出的内容");
     }
 
     // 解析导出内容

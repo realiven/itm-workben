@@ -252,6 +252,9 @@ pub(crate) fn collect_sheet_data(
             tenants.push(name.clone());
         }
     }
+    // 该月已忽略的单位不列入台账（与工作台、月检查报告保持同一口径）。
+    let ignored = crate::store::ignored_names(&base, crate::store::IGNORE_TENANTS, month);
+    tenants.retain(|n| !ignored.iter().any(|x| x == n));
     sort_tenants(&mut tenants, &configured, &recs, parse_tenant_sort(sort_key));
 
     let library = load_problem_library(st);
