@@ -2270,27 +2270,6 @@ pub fn dispatch(
             }
         }
 
-        "/api/sync2/test" => {
-            let peer = body_json
-                .as_ref()
-                .and_then(|b| b.get("peer"))
-                .and_then(|v| v.as_str());
-            let key = body_json
-                .as_ref()
-                .and_then(|b| b.get("key"))
-                .and_then(|v| v.as_str());
-            let r = crate::sync2::test_peer(&st.root, peer, key);
-            if r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
-                ApiResult::data(r.get("data").cloned().unwrap_or_else(|| json!({})))
-            } else {
-                ApiResult::err(
-                    r.get("error")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("连接失败"),
-                )
-            }
-        }
-
         "/api/sync2/test/mode" => {
             let mode = body_json
                 .as_ref()
@@ -2319,18 +2298,12 @@ pub fn dispatch(
             }
         }
 
-        "/api/sync2/reset-key" => {
-            let c = crate::sync2::reset_key(&st.root);
-            log_op(st, "重新生成自动同步密钥");
-            let mut v = crate::sync2::status_json(&st.root);
-            v["key"] = json!(c.key);
-            ApiResult::data(v)
-        }
+        "/api/sync2/peers/probe" => ApiResult::data(crate::sync2::probe_peers(&st.root)),
 
         "/api/sync2/run" => {
             let cfg = crate::sync2::load_config(&st.root);
             if crate::sync2::peer_list(&cfg).is_empty() {
-                return fail("还没有配对成功的电脑，请先点「开启异地同步」");
+                return fail("还没有配对成功的电脑，同一局域网里打开软件会自动配对");
             }
             crate::sync2::kick();
             log_op(st, "手动触发自动同步");
@@ -2363,38 +2336,24 @@ pub fn dispatch(
         // ---------- 直连同步（局域网自动发现 + 连接码） ----------
         "/api/sync2/direct/status" => ApiResult::data(crate::netdirect::status_json(&st.root)),
 
-        "/api/sync2/direct/connect" => {
-            let code = body_json
+        "/api/sync2/discover" => {
+            let r = crate::sync2::discover(st);
+            ApiResult::data(r)
+        }
+
+        "/api/sync2/direct/connect-addrs" => {
+            let text = body_json
                 .as_ref()
-                .and_then(|b| b.get("code"))
+                .and_then(|b| b.get("addrs"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .trim();
-            if code.is_empty() {
-                return fail("请先粘贴其他电脑的连接码");
+            if text.is_empty() {
+                return fail("请先填对方 IP");
             }
-            let r = crate::netdirect::connect_with_code(st, code);
-            if r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
-                ApiResult::data(r)
-            } else {
-                ApiResult::err(
-                    r.get("error")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("连接失败"),
-                )
-            }
-        }
-
-        "/api/sync2/direct/reset-token" => {
-            let c = crate::sync2::reset_pair_token(&st.root);
-            log_op(st, "重新生成同步连接码");
-            let mut v = crate::netdirect::status_json(&st.root);
-            v["pair_token"] = json!(c.pair_token);
-            ApiResult::data(v)
-        }
-
-        "/api/sync2/discover" => {
-            let r = crate::sync2::discover(st);
+            let r = crate::netdirect::connect_addrs(&st.root, text);
+            let n = r.get("ok_count").and_then(|v| v.as_u64()).unwrap_or(0);
+            log_op(st, &format!("直连同步：手动填地址配对，成功 {n} 台"));
             ApiResult::data(r)
         }
 
@@ -3241,10 +3200,16 @@ fn write_log(st: &AppState, level: &str, msg: &str) {
     // 按天分文件：出问题时要看的是「今天/出问题那天」，而不是翻一个
     // 越来越大的单文件。文件名固定 YYYY-MM-DD.log，方便按日期筛选。
     let p = dir.join(format!("{date}.log"));
+    // 多个请求线程会同时写日志。Windows 上先 open 再格式化写入时，
+    // 两行会互相穿插成半截（实测 1000 行里十几行坏）。用一把全局锁
+    // 把「判断是否跨天 → 一次写完一整行」串起来，保证日志始终可读。
+    static LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let is_new_day = !p.exists();
+    let line = format!("{now} [{level}] {msg}\n");
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
         use std::io::Write;
-        let _ = writeln!(f, "{now} [{level}] {msg}");
+        let _ = f.write_all(line.as_bytes());
     }
     if is_new_day {
         prune_logs(&dir, 90);

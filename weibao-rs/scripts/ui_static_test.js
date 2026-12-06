@@ -210,9 +210,9 @@ check('restore wrapped with progress', /beginOperation\('正在恢复备份/.tes
 check('version number not hardcoded in frontend', !/版本 <span id="verNum">\d+\.\d+\.\d+</.test(appJs));
 check('version fetched from backend', /\/api\/version[\s\S]{0,300}verNum/.test(appJs));
 
-// 13) 同步页连接测试：局域网 / IPv6 直连；手动填项必须全部去掉
-check('sync test buttons for two modes', /data-synctest=/.test(appJs) &&
-  /mode: 'lan'/.test(appJs) && /mode: 'ipv6'/.test(appJs) && !/mode: 'relay'/.test(appJs));
+// 13) 同步页：局域网自动发现；异网一次填多个虚拟 IP；手动填项必须全部去掉
+check('sync test has only lan mode', /data-synctest=/.test(appJs) &&
+  /mode: 'lan'/.test(appJs) && !/mode: 'ipv6'/.test(appJs) && !/mode: 'relay'/.test(appJs));
 check('sync test endpoint wired', /\/api\/sync2\/test\/mode/.test(appJs));
 check('sync test reports auto participants', /可以自动参与/.test(appJs) && /sync-test-row/.test(appJs));
 check('sync progress shows bytes and speed', /function s2ProgressMeta/.test(appJs) &&
@@ -222,8 +222,14 @@ check('no manual sync fields', !/id="s2Relay"/.test(appJs) && !/id="s2Key"/.test
   !/id="s2Port"/.test(appJs) && !/id="s2PeerInput"/.test(appJs) && !/id="s2PeerList"/.test(appJs));
 check('sync settings only keep switches', /id="s2Enabled"/.test(appJs) && /id="s2Photos"/.test(appJs) &&
   /端口、密钥、已配对电脑都由程序自动管理，不用填写/.test(appJs));
-check('remote sync hint is step by step', /各台电脑先连进同一个虚拟内网/.test(appJs) &&
-  /把本机连接码发给对方/.test(appJs) && /连上后密钥和地址会自动记住/.test(appJs));
+check('remote sync takes a list of virtual IPs', /id="s2Addrs"/.test(appJs) &&
+  /\/api\/sync2\/direct\/connect-addrs/.test(appJs) && /连接这些电脑/.test(appJs));
+check('old connection code removed', !/ITM1-/.test(appJs) && !/id="s2CodeInput"/.test(appJs));
+check('sync computer list has both IP columns', /function syncDetailBodyHtml/.test(appJs) &&
+  /远程 IP/.test(appJs) && /局域网 IP/.test(appJs) && /pc-row/.test(appJs));
+check('detail probes peers every 3s', /\/api\/sync2\/peers\/probe/.test(appJs) &&
+  /_s2ProbeTimer = setInterval\(probePeers, 3000\)/.test(appJs));
+check('status bar shows offline count', /台离线/.test(appJs));
 check('old manual pull removed', !/\/api\/sync\/discover/.test(appJs) && !/id="syncTabPull"/.test(appJs));
 
 // 14) 隐患排查整改台账：Word / Excel 两个版本都走统一导出弹窗

@@ -5918,31 +5918,17 @@ async function renderDataPage(main) {
           <div class="card-title" style="margin:0">🔄 自动同步</div>
           <div class="muted" style="margin:4px 0 0">同一 WiFi / 办公室内，打开软件就会自动发现、自动配对、自动同步，不用填任何东西；照片直接在各台电脑之间传，不经过任何服务器。三台以上也不用额外设置，所有在线电脑都会互相同步。</div>
         </div>
-        <span class="pill" id="s2NetBadge">等待连接</span>
+        <span class="pill" id="s2NetBadge">读取中…</span>
       </div>
 
-      <div class="grid2" style="margin-top:14px">
-        <div>
-          <label class="field">本机连接码（复制给其他电脑）</label>
-          <div class="card-row" style="gap:6px">
-            <input id="s2Code" class="inp grow" type="text" readonly>
-            <button class="btn sm" id="s2CopyCode">复制</button>
-            <button class="btn sm" id="s2ResetCode">重新生成</button>
-          </div>
-          <div class="muted" id="s2DirectInfo" style="margin-top:6px">正在检测本机地址…</div>
+      <div style="margin-top:14px">
+        <label class="field">异网连接：填对方电脑的虚拟 IP（可一次填多个）</label>
+        <textarea id="s2Addrs" class="inp" style="height:72px" placeholder="把每台的虚拟 IP 都填进来，包括本机，例如：&#10;172.16.0.95&#10;172.16.1.187&#10;端口不用写；本机会自动跳过"></textarea>
+        <div class="card-row" style="gap:8px;margin-top:8px">
+          <button class="btn primary" id="s2ConnectAddrs">连接这些电脑</button>
+          <span class="muted">局域网内打开软件会自动配对；异地填一次所有虚拟 IP（含本机），连上就记住，以后可逐台增补。</span>
         </div>
-        <div>
-          <label class="field">粘贴其他电脑的连接码</label>
-          <div class="card-row" style="gap:6px">
-            <input id="s2CodeInput" class="inp grow" placeholder="ITM1-...">
-            <button class="btn primary" id="s2ConnectCode">连接</button>
-          </div>
-          <div class="muted" style="margin-top:6px;line-height:1.75">同一局域网不用管，打开软件会自动配对。异地时按三步做：<br>
-            1. 各台电脑先连进同一个虚拟内网（例如都登录蒲公英的同一个账号，并显示在线）；<br>
-            2. 在上面点「复制」，把本机连接码发给对方；<br>
-            3. 对方粘贴到这个框里，点「连接」。连上后密钥和地址会自动记住，以后不用再操作。
-          </div>
-        </div>
+        <div id="s2AddrResults" style="margin-top:8px"></div>
       </div>
 
       <div class="toolbar" style="margin-top:14px">
@@ -6012,12 +5998,11 @@ let _s2Timer = null;
 let _s2Direct = null;
 let _s2LastStatus = null;
 
-// ---------- 连接测试：局域网 / IPv6 直连 ----------
-// 两种方式各测一次，结果按目标列出；auto=true 表示这台可以自动参与同步。
+// ---------- 连接测试：局域网 ----------
+// 结果按目标列出；auto=true 表示这台可以自动参与同步。
 let _syncTestState = { busy: '', results: {} };
 const SYNC_TEST_MODES = [
   { mode: 'lan', label: '🏠 测试局域网', hint: '同一 WiFi / 办公室内' },
-  { mode: 'ipv6', label: '🌐 测试 IPv6 直连', hint: '异地直连，不用服务器' },
 ];
 
 function syncTestResultHtml(mode) {
@@ -6046,7 +6031,7 @@ function syncTestPanelHtml() {
   }).join('');
   return `<div class="card">
       <div class="card-title">连接测试</div>
-      <div class="muted">分别测试局域网和 IPv6 直连，看当前能走哪条；能走时会列出哪几台电脑可以自动参与。</div>
+      <div class="muted">点一下看当前局域网内能不能发现其他电脑；能发现时会列出哪几台可以自动参与。</div>
       <div class="toolbar" style="margin-top:8px">${btns}</div>
       ${SYNC_TEST_MODES.map((m) => `<div data-synctest-result="${m.mode}">${syncTestResultHtml(m.mode)}</div>`).join('')}
     </div>`;
@@ -6085,23 +6070,18 @@ function bindSyncTests(root, getKey) {
   });
 }
 
-// 公网能力说明 + 当前实际连接状态：避免用户把「需要路由器开端口」误当成当前问题。
-function s2JudgeText(noteOverride) {
-  const note = noteOverride != null ? noteOverride : ((_s2Direct && _s2Direct.note) || '未知');
-  const online = (_s2LastStatus && _s2LastStatus.online_count) || 0;
-  return online > 0 ? `${note}（局域网已连接 ${online} 台，无需路由器开端口）` : note;
-}
-
 async function initAutoSync() {
-  if (!$('#s2Code')) return;
+  if (!$('#s2Addrs')) return;
   const [cfgR, dirR] = await Promise.all([
     api('/api/sync2/config'),
     api('/api/sync2/direct/status'),
   ]);
-  if (!$('#s2Code')) return;
+  if (!$('#s2Addrs')) return;
   const d = cfgR.ok ? (cfgR.data || {}) : {};
   $('#s2Enabled').checked = !!d.enabled;
   $('#s2Photos').checked = d.sync_photos !== false;
+  // 回显上次填过的完整地址列表（包含本机，本机连接时会自动跳过）。
+  $('#s2Addrs').value = (Array.isArray(d.manual_peers) ? d.manual_peers : []).join('\n');
   renderS2Status(d);
   if (dirR.ok) renderDirect(dirR.data || {});
   const testPanel = $('#s2TestPanel');
@@ -6110,9 +6090,7 @@ async function initAutoSync() {
     bindSyncTests(testPanel, () => '');
   }
 
-  $('#s2CopyCode').onclick = () => copySyncCode();
-  $('#s2ResetCode').onclick = () => resetSyncCode();
-  $('#s2ConnectCode').onclick = () => connectByCode();
+  $('#s2ConnectAddrs').onclick = () => connectAddrs();
   $('#s2Discover').onclick = () => discoverDevices();
   $('#s2Save').onclick = () => saveAutoSync();
   $('#s2Run').onclick = () => runAutoSync();
@@ -6122,68 +6100,51 @@ async function initAutoSync() {
 
 function renderDirect(n) {
   _s2Direct = n;
-  if (!$('#s2Code')) return;
-  $('#s2Code').value = n.code || '';
-  renderDirectInfo();
 }
 
-function renderDirectInfo() {
-  const n = _s2Direct;
-  if (!n || !$('#s2DirectInfo')) return;
-  // 首屏只给一句人话；IPv4/IPv6/端口映射等技术细节折叠在下方「网络详情」里。
-  const online = (_s2LastStatus && _s2LastStatus.online_count) || 0;
-  const simple = online > 0
-    ? `已连接 ${online} 台电脑，数据会自动同步，无需任何设置。`
-    : '同一办公室内打开软件会自动发现并配对；异地才需要粘贴一次连接码。';
-  const bits = [`<b>${simple}</b>`];
-  bits.push(`<details class="net-detail"><summary>网络详情（一般不用看）</summary><div class="muted">公网 IPv6：${n.ipv6 || '未检测到（不影响局域网同步）'}${n.public_ip ? `<br>公网 IPv4：${n.public_ip}（外部默认连不进来）` : ''}<br>局域网：${n.lan_ip || '—'}<br>判断：${s2JudgeText()}</div></details>`);
-  $('#s2DirectInfo').innerHTML = bits.join('');
-}
-
-async function copySyncCode() {
-  const v = $('#s2Code').value;
-  try {
-    await navigator.clipboard.writeText(v);
-    toast('连接码已复制，发给其他电脑');
-  } catch (e) {
-    $('#s2Code').select();
-    document.execCommand('copy');
-    toast('连接码已复制');
-  }
-}
-
-async function resetSyncCode() {
-  if (!(await askConfirm('重新生成后，其他电脑需要重新粘贴新连接码。继续？'))) return;
-  const r = await api('/api/sync2/direct/reset-token', {});
-  if (!r.ok) {
-    toast(r.error || '生成失败', true);
+// 异网连接：一次填多个虚拟 IP，逐个配对，结果逐条显示。
+async function connectAddrs() {
+  const box = $('#s2Addrs');
+  const text = ((box && box.value) || '').trim();
+  if (!text) {
+    toast('请先填对方电脑的虚拟 IP', true);
     return;
   }
-  renderDirect(r.data || {});
-  toast('已生成新连接码');
-}
-
-async function connectByCode() {
-  const code = $('#s2CodeInput').value.trim();
-  if (!code) {
-    toast('请先粘贴其他电脑的连接码', true);
-    return;
-  }
-  const btn = $('#s2ConnectCode');
+  const btn = $('#s2ConnectAddrs');
+  const out = $('#s2AddrResults');
   btn.disabled = true;
   btn.textContent = '正在连接…';
+  if (out) out.innerHTML = '<div class="muted">正在逐个连接，连不上的最多等 3 秒…</div>';
   try {
-    const r = await api('/api/sync2/direct/connect', { code });
+    const r = await api('/api/sync2/direct/connect-addrs', { addrs: text });
     if (!r.ok) {
       toast(r.error || '连接失败', true);
+      if (out) out.innerHTML = '';
       return;
     }
-    $('#s2CodeInput').value = '';
-    toast('连接成功，已开始同步');
-    startSync2Poll();
+    const d = r.data || {};
+    if (box && Array.isArray(d.manual_peers)) box.value = d.manual_peers.join('\n');
+    const rows = (d.results || []).map((x) => {
+      const label = x.self ? '本机' : (x.ok ? '已连上' : '未连上');
+      const cls = x.self ? 'pill-muted' : (x.ok ? 'pill-ok' : 'pill-muted');
+      const note = x.self ? '本机地址，已跳过' : (x.ok ? '' : (x.error || ''));
+      return `<div class="sync-test-row">
+        <span class="pill ${cls}">${label}</span>
+        <b>${esc(x.addr)}</b>
+        <span class="muted">${esc(note)}</span>
+      </div>`;
+    }).join('');
+    if (out) out.innerHTML = rows || '<div class="muted">没有识别到地址</div>';
+    if (d.ok_count) toast(`已连接 ${d.ok_count} 台`);
+    else if (d.self_count) toast('只填了本机地址，已自动跳过');
+    else toast('都没有连上，请确认对方已打开软件、地址正确', true);
+    const st = await api('/api/sync2/status');
+    if (st.ok) renderS2Status(st.data || {});
+  } catch (e) {
+    toast('连接失败，请稍后重试', true);
   } finally {
     btn.disabled = false;
-    btn.textContent = '连接';
+    btn.textContent = '连接这些电脑';
   }
 }
 
@@ -6197,7 +6158,7 @@ async function discoverDevices() {
   if (d.names && d.names.length) {
     toast(`已找到：${d.names.join('、')}`);
   } else {
-    toast('没找到同局域网的电脑，请确认其他电脑也打开了软件、连接码一致');
+    toast('没找到同局域网的电脑，请确认其他电脑也打开了软件、并且开着自动同步');
   }
   startSync2Poll();
 }
@@ -6211,7 +6172,7 @@ function renderS2Devices(d) {
   }
   const peers = Array.isArray(d.peers) ? d.peers : [];
   if (!peers.length) {
-    box.innerHTML = '<div class="muted">还没有连接其他电脑。同一 WiFi 下打开软件会自动发现并配对；异地请把本机连接码发给其他电脑，或粘贴对方的连接码。</div>';
+    box.innerHTML = '<div class="muted">还没有连接其他电脑。同一 WiFi 下打开软件会自动发现并配对；异地请在「异网连接」里填一次对方虚拟 IP。</div>';
     return;
   }
   box.innerHTML = peers.map((p) => `
@@ -6257,18 +6218,24 @@ function s2ProgressMeta(d) {
 
 function renderS2Status(d) {
   _s2LastStatus = d;
-  renderDirectInfo();
   if (!$('#s2State')) return;
   if (!d.running) _s2Speed = { at: 0, bytes: 0, text: '' };
   const onlineCount = d.online_count || 0;
   const peerCount = d.peer_count || 0;
+  const offlineCount = d.offline_count || 0;
   let label;
   if (d.running) label = '同步中…';
   else if (!d.enabled) label = '自动同步已关闭';
-  else if (onlineCount > 0) label = `已连接 ${onlineCount} 台`;
+  else if (onlineCount > 0 || offlineCount > 0) label = `已连接 ${onlineCount} 台${offlineCount ? ` · ${offlineCount} 台离线` : ''}`;
   else if (peerCount > 0) label = '等待其他电脑上线';
   else label = '等待连接';
   $('#s2State').textContent = label;
+  // 卡片标题右侧的状态徽标也显示同一个真实状态，不再写死「等待连接」。
+  const badge = $('#s2NetBadge');
+  if (badge) {
+    badge.textContent = label;
+    badge.className = 'pill ' + (d.running || (d.enabled && onlineCount > 0) ? 'pill-ok' : 'pill-muted');
+  }
 
   const ips = Array.isArray(d.local_ips) && d.local_ips.length ? d.local_ips.join(' / ') : '未获取到本机 IP';
   const local = $('#s2Local');
@@ -6296,7 +6263,7 @@ function renderS2Status(d) {
   } else if (d.last_sync) {
     html += `<div class="muted">上次同步：${esc(d.last_sync_text || '')} · ${esc(d.last_result || '')}</div>`;
   } else {
-    html += `<div class="muted">${d.enabled ? '还没有同步过，其他电脑连上后会自动开始。' : '同一 WiFi 下的电脑会自动连接；异地请复制连接码给对方。'}</div>`;
+    html += `<div class="muted">${d.enabled ? '还没有同步过，其他电脑连上后会自动开始。' : '同一 WiFi 下的电脑会自动连接；异地填一次对方虚拟 IP 即可。'}</div>`;
   }
   box.innerHTML = html;
 }
@@ -6508,11 +6475,11 @@ function exportFmtSize(n) {
   return Math.max(1, Math.round(kb)) + ' KB';
 }
 
-function exportHeadHtml(cfg, icon) {
+function exportHeadHtml(cfg, icon, titleOverride) {
   return `<div class="export-head">
     <div class="export-icon">${icon || cfg.icon || '📄'}</div>
     <div class="export-head-text">
-      <h3>${esc(cfg.title)}</h3>
+      <h3>${esc(titleOverride || cfg.title)}</h3>
       ${cfg.summary ? `<div class="muted">${cfg.summary}</div>` : ''}
     </div>
   </div>`;
@@ -6536,7 +6503,7 @@ function openExportDialog(cfg) {
 }
 
 function showExportProgress(cfg, pct, phase, details, sec) {
-  showModal(`${exportHeadHtml(cfg, cfg.icon)}
+  showModal(`${exportHeadHtml(cfg, cfg.icon, cfg.progressTitle)}
     <div class="export-progress">
       <div class="progress-phase" id="expPhase">${esc(phase || '准备中…')}</div>
       <div class="progress-track"><i id="expBar" style="width:${pct || 1}%"></i></div>
@@ -6595,7 +6562,7 @@ function showExportResult(cfg, data, sec) {
   const isDownload = cfg.kind === 'download';
   const filename = data.filename || '';
   const canPdf = !isDownload && cfg.pdf !== false && /\.docx$/i.test(filename);
-  showModal(`${exportHeadHtml(cfg, '✅')}
+  showModal(`${exportHeadHtml(cfg, '✅', cfg.resultTitle)}
     <div class="export-result">
       <div class="er-icon">${isDownload ? '📦' : '📄'}</div>
       <div class="er-info">
@@ -6658,8 +6625,10 @@ function showExportResult(cfg, data, sec) {
     $('#expPdf').onclick = () => {
       runExportDialog({
         ...cfg,
-        title: '正在转换成 PDF',
         summary: '文件：' + esc(filename),
+        progressTitle: '正在转换成 PDF',
+        resultTitle: 'PDF 已生成',
+        errorTitle: 'PDF 转换失败',
         pdf: false,
         run: (task) => api('/api/convert/pdf', { file: filename, task }),
       });
@@ -6727,7 +6696,7 @@ async function loadDownloadRecent() {
 }
 
 function showExportError(cfg, message, sec) {
-  showModal(`${exportHeadHtml(cfg, '⚠️')}
+  showModal(`${exportHeadHtml(cfg, '⚠️', cfg.errorTitle || cfg.title)}
     <div class="alert err">${esc(message)}</div>
     <div class="muted">已用时 ${sec} 秒。如需重试，点「重新生成」。</div>
     <div class="toolbar export-actions"><div class="spacer"></div>
@@ -7653,13 +7622,34 @@ async function syncNow() {
 
 let _syncDetailTimer = null;
 let _syncDetailSeq = 0;
+// 同步详情打开时，每 3 秒轻探测一次（只连端口，不传数据）。
+let _s2ProbeOnline = {};
+let _s2ProbeTimer = null;
 
 function stopSyncDetailTimer() {
   if (_syncDetailTimer) {
     clearInterval(_syncDetailTimer);
     _syncDetailTimer = null;
   }
+  if (_s2ProbeTimer) {
+    clearInterval(_s2ProbeTimer);
+    _s2ProbeTimer = null;
+  }
+  _s2ProbeOnline = {};
   _syncDetailSeq += 1;
+}
+
+async function probePeers() {
+  try {
+    const r = await api('/api/sync2/peers/probe', {});
+    if (!r.ok) return;
+    const map = {};
+    (r.data && r.data.results || []).forEach((x) => {
+      if (x && x.addr) map[x.addr] = !!x.online;
+    });
+    _s2ProbeOnline = map;
+    refreshSyncDetail();
+  } catch (e) { /* 页面关闭时忽略 */ }
 }
 
 function syncHistHtml(items) {
@@ -7699,17 +7689,31 @@ function syncHistHtml(items) {
 }
 
 function syncDetailBodyHtml(d, n, items) {
-  const peers = Array.isArray(d.peers) ? d.peers : [];
+  const computers = Array.isArray(d.computers) ? d.computers : [];
   const devices = Array.isArray(n.devices) ? n.devices : [];
-  const peerHtml = peers.length
-    ? peers.map((p) => `<div class="sync-peer-row">
-        <div><b>${esc(p.name || p.addr)}</b><div class="muted">${esc(p.addr)} · ${p.last_sync_text ? '上次同步 ' + esc(p.last_sync_text) : '尚未同步'}</div></div>
-        <div class="sync-peer-side">
-          <span class="pill ${p.online ? 'pill-ok' : 'pill-muted'}">${p.online ? '在线' : '离线'}</span>
-          ${p.online ? '' : `<button class="btn sm peer-del-btn" type="button" data-addr="${esc(p.addr)}">移除</button>`}
-        </div>
-      </div>`).join('')
-    : '<div class="muted">还没有配对成功的电脑。</div>';
+  const kindText = { self: '本机', lan: '局域', remote: '远程' };
+  const pcRows = computers.map((c, i) => {
+    const isSelf = c.kind === 'self';
+    const online = isSelf ? true : (_s2ProbeOnline[c.addr] !== undefined ? _s2ProbeOnline[c.addr] : !!c.online);
+    const tag = online ? (kindText[c.kind] || '局域') : '离线';
+    const tagCls = online ? 'pill-ok' : 'pill-bad';
+    const remote = c.remote ? esc(c.remote) : '<span class="pc-none">无</span>';
+    const lan = c.lan ? esc(c.lan) : '<span class="pc-none">无</span>';
+    const del = !isSelf && !online
+      ? `<button class="peer-del-btn" type="button" data-addr="${esc(c.addr)}" title="移除这台离线电脑">✕</button>`
+      : '';
+    return `<div class="pc-row">
+      <span class="pc-no${online ? '' : ' is-off'}">${i + 1}</span>
+      <span class="pc-name" title="${esc(c.name || c.addr)}">${esc(c.name || c.addr)}</span>
+      <span class="pill ${tagCls}" title="在线＝本机刚连上它；对方能否连回本机，取决于对方的防火墙和端口">${tag}</span>
+      <span class="pc-ip">${remote}</span>
+      <span class="pc-ip">${lan}</span>
+      <span class="pc-act">${del}</span>
+    </div>`;
+  }).join('');
+  const connected = Number(d.connected_count) || 0;
+  const offline = Number(d.offline_count) || 0;
+  const summary = `已连接 ${connected} 台${offline ? ` · ${offline} 台离线` : ''}`;
   const devHtml = devices.length
     ? devices.map((x) => `<div class="sync-dev-row"><b>${esc(x.name)}</b><span class="muted">${esc(x.addr)}</span><span class="pill ${x.online ? 'pill-ok' : 'pill-muted'}">${x.online ? '在线' : '离线'}</span></div>`).join('')
     : '<div class="muted">局域网内暂未发现其他工作台。请确认其他电脑已打开软件、连接同一 WiFi。</div>';
@@ -7719,23 +7723,18 @@ function syncDetailBodyHtml(d, n, items) {
        <div class="progress-track" style="margin-top:6px"><i style="width:${pct}%"></i></div>`
     : `<div class="muted">${d.last_sync ? '上次同步：' + esc(d.last_sync_text || '') + ' · ' + esc(d.last_result || '') : '还没有同步过。'}</div>
        ${d.last_error ? `<div class="alert warn" style="margin:8px 0 0">${esc(d.last_error)}</div>` : ''}`;
-  const ipv6 = n.ipv6
-    ? `<span class="ok-text">${esc(n.ipv6)}</span>`
-    : '<span class="muted">未检测到（当前网络没有分配公网 IPv6，不影响局域网同步）</span>';
   return `
     <div class="card" style="margin-top:12px">
-      <div class="card-title">本机</div>
-      <div class="muted">${esc(d.name || '本机')} · 端口 ${d.port || 17878}</div>
-      <div class="muted">局域网 IP：${esc(n.lan_ip || '未获取')}</div>
-      <div class="muted">公网 IPv6：${ipv6}</div>
-      <div class="muted">公网 IPv4：${esc(n.public_ip || '未获取')}</div>
-      <div class="muted">判断：${esc(s2JudgeText(n.note || '未知'))}</div>
-      <div style="margin-top:8px"><span class="muted">连接码：</span><code style="font-size:12px;word-break:break-all">${esc(n.code || '')}</code></div>
-    </div>
-
-    <div class="card" style="margin-top:12px">
-      <div class="card-title">已配对电脑（${peers.length}）</div>
-      ${peerHtml}
+      <div class="card-row" style="align-items:baseline">
+        <div class="card-title" style="margin:0">电脑（${computers.length}）</div>
+        <div class="spacer"></div>
+        <div class="muted">${summary}</div>
+      </div>
+      <div class="pc-row pc-head">
+        <span></span><span>电脑</span><span>状态</span><span>远程 IP</span><span>局域网 IP</span><span></span>
+      </div>
+      ${pcRows || '<div class="muted">还没有电脑。</div>'}
+      <div class="muted" style="margin-top:6px">本机端口 ${d.port || 17878}。在线＝本机刚连上它；两边状态可能不同，是网络可达性差异。</div>
     </div>
 
     <div class="card" style="margin-top:12px">
@@ -7794,7 +7793,7 @@ async function refreshSyncDetail() {
   body.querySelectorAll('.peer-del-btn').forEach((btn) => {
     btn.onclick = async () => {
       const addr = btn.dataset.addr || '';
-      const ok = await askConfirm(`这台电脑已离线：${addr}\n\n确定从已配对列表里移除？局域网里再遇到会自动重新配对；异地需要重新粘贴一次连接码。`);
+      const ok = await askConfirm(`这台电脑已离线：${addr}\n\n确定从已配对列表里移除？局域网里再遇到会自动重新配对；异地需要重新填一次虚拟 IP。`);
       if (!ok) return;
       const r = await api('/api/sync2/peer/remove', { addr });
       if (!r.ok) {
@@ -7815,7 +7814,7 @@ async function showSyncDetail() {
     <div class="card-row" style="align-items:flex-start">
       <div>
         <h3 style="margin:0">🔄 同步详情</h3>
-        <div class="muted" style="margin-top:4px">同步方式：局域网直连 · 所有在线电脑互相同步（照片不经过任何服务器）· 页面会自动刷新</div>
+        <div class="muted" style="margin-top:4px">局域网内自动配对；异地填一次虚拟 IP。列表状态 3 秒刷新一次。</div>
       </div>
       <button class="btn sm" id="sdClose">关闭</button>
     </div>
@@ -7826,6 +7825,8 @@ async function showSyncDetail() {
   await refreshSyncDetail();
   // 对方连上、同步开始/结束时，详情页自己更新，不用关掉再点左下角。
   _syncDetailTimer = setInterval(refreshSyncDetail, 1500);
+  probePeers();
+  _s2ProbeTimer = setInterval(probePeers, 3000);
 }
 
 
