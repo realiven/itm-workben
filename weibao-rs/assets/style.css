@@ -1205,7 +1205,9 @@ textarea.ledger-inline-input { min-height: 60px; resize: vertical; }
 .ledger-stat {
   background: transparent; border: none; border-left: 1px solid var(--border);
   border-radius: 0; padding: 10px 14px; min-height: 52px;
-  display: flex; flex-direction: row; align-items: baseline; gap: 8px;
+  /* 行内只有一行字：用 center 让文字在整格里上下居中。
+     原来 baseline 会把内容顶在格子上沿，下面留一大截空白，显得没对齐。 */
+  display: flex; flex-direction: row; align-items: center; gap: 8px;
 }
 .ledger-stat:first-child { border-left: none; }
 .ledger-stat .k { font-size: 12px; color: var(--muted); white-space: nowrap; }
@@ -1366,6 +1368,22 @@ table.ledger-tbl tbody td:last-child { border-right: none; }
   0%, 100% { opacity: 1; }
   50% { opacity: 0.35; }
 }
+
+/* ===== 同步弹窗（左下角点开）：顶部摘要与折叠区 ===== */
+.sync-summary {
+  margin-top: 10px; padding: 9px 12px;
+  border: 1px solid var(--border); border-radius: 8px;
+  background: var(--surface-2); font-size: 13px; color: var(--muted);
+}
+.sync-summary.is-running { color: #1d4ed8; border-color: #bfdbfe; background: #eff6ff; }
+.sync-summary.is-paused { color: #94591a; border-color: #e7cfa9; background: #fdf6e9; }
+.sync-summary.is-bad { color: #b91c1c; border-color: #f0c3bd; background: #fdf0ee; }
+.sync-fold {
+  margin-top: 10px; padding: 9px 12px;
+  border: 1px solid var(--border); border-radius: 8px; background: var(--surface);
+}
+.sync-fold > summary { cursor: pointer; color: var(--text-2); font-size: 13px; font-weight: 600; }
+.sync-fold[open] > summary { margin-bottom: 2px; }
 
 /* ================================================================
    水墨主题 · 2026-12 整体视觉调整

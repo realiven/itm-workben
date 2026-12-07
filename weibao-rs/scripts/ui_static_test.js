@@ -210,20 +210,30 @@ check('restore wrapped with progress', /beginOperation\('正在恢复备份/.tes
 check('version number not hardcoded in frontend', !/版本 <span id="verNum">\d+\.\d+\.\d+</.test(appJs));
 check('version fetched from backend', /\/api\/version[\s\S]{0,300}verNum/.test(appJs));
 
-// 13) 同步页：局域网自动发现；异网一次填多个虚拟 IP；手动填项必须全部去掉
-check('sync test has only lan mode', /data-synctest=/.test(appJs) &&
-  /mode: 'lan'/.test(appJs) && !/mode: 'ipv6'/.test(appJs) && !/mode: 'relay'/.test(appJs));
-check('sync test endpoint wired', /\/api\/sync2\/test\/mode/.test(appJs));
-check('sync test reports auto participants', /可以自动参与/.test(appJs) && /sync-test-row/.test(appJs));
+// 13) 同步统一收在左下角弹窗：备份页不再重复一套同步界面
+check('backup page no longer has auto-sync block', !/id="s2Enabled"/.test(appJs) &&
+  !/id="s2Addrs"/.test(appJs) && !/id="s2State"/.test(appJs) && !/id="s2TestPanel"/.test(appJs));
+check('duplicate sync test panel removed', !/data-synctest=/.test(appJs) &&
+  !/\/api\/sync2\/test\/mode/.test(appJs) && !/syncTestPanelHtml/.test(appJs));
 check('sync progress shows bytes and speed', /function s2ProgressMeta/.test(appJs) &&
   /bytes_total/.test(appJs) && /MB\/s|\/s'/.test(appJs) && /s2FmtBytes/.test(appJs));
 check('offline peer can be removed', /\/api\/sync2\/peer\/remove/.test(appJs) && /peer-del-btn/.test(appJs));
 check('no manual sync fields', !/id="s2Relay"/.test(appJs) && !/id="s2Key"/.test(appJs) &&
   !/id="s2Port"/.test(appJs) && !/id="s2PeerInput"/.test(appJs) && !/id="s2PeerList"/.test(appJs));
-check('sync settings only keep switches', /id="s2Enabled"/.test(appJs) && /id="s2Photos"/.test(appJs) &&
-  /端口、密钥、已配对电脑都由程序自动管理，不用填写/.test(appJs));
-check('remote sync takes a list of virtual IPs', /id="s2Addrs"/.test(appJs) &&
+check('sync settings live in sync dialog', /id="sdEnabled"/.test(appJs) && /id="sdPhotos"/.test(appJs) &&
+  /端口、密钥、已配对电脑都由程序自动管理/.test(appJs));
+check('remote sync takes a list of virtual IPs', /id="sdAddrs"/.test(appJs) &&
   /\/api\/sync2\/direct\/connect-addrs/.test(appJs) && /连接这些电脑/.test(appJs));
+check('sync dialog close button in bottom toolbar', /id="sdClose">关闭</.test(appJs) &&
+  /class="toolbar"[\s\S]{0,700}id="sdClose"/.test(appJs));
+check('sync pause wired for update', /\/api\/sync2\/pause/.test(appJs) && /pauseSyncForUpdate/.test(appJs));
+
+// 台账排序：漏斗里的排序必须原地写回列表状态，不能整体替换临时对象
+check('ledger sort writes back in place', /st\.sort\.key = next\.key/.test(appJs) &&
+  /st\.sort\.dir = next\.dir/.test(appJs));
+// 统计条文字在格子里上下居中（原来 baseline 会把文字顶在上沿）
+check('ledger stat vertically centered', /\.ledger-stat \{[\s\S]{0,420}align-items: center/.test(styleCss));
+
 check('old connection code removed', !/ITM1-/.test(appJs) && !/id="s2CodeInput"/.test(appJs));
 check('sync computer list has both IP columns', /function syncDetailBodyHtml/.test(appJs) &&
   /远程 IP/.test(appJs) && /局域网 IP/.test(appJs) && /pc-row/.test(appJs));

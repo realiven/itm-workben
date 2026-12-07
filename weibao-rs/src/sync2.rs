@@ -638,6 +638,9 @@ fn is_local_only_name(name: &str) -> bool {
             | "apply_update.ps1"
             | ".shortcut-version"
     ) || name.contains(".bak-")
+        // write_atomic 写到一半被强杀时会留下 .sync-tmp-*；内容不完整，
+        // 绝不能当成正式数据扫进清单同步出去（否则对端会收到半截垃圾）。
+        || name.starts_with(".sync-tmp-")
         || name.starts_with(".backup_")
         || name.starts_with(".restore_upload_")
         || name.ends_with(".tmp")
@@ -2388,6 +2391,10 @@ struct Status {
     running: bool,
     peer_online: bool,
     last_sync: u64,
+    /// 上次「完整检查过一轮」的时间（即使没有数据变化也更新）。
+    /// 界面用它显示「上次检查」，与「上次同步（真的有变化）」区分开，
+    /// 不再每 20 秒把「上次同步」时间刷新一次、让人以为一直在同步数据。
+    last_check: u64,
     /// 上次「尝试」同步的时间。失败时 last_sync 不会更新，
     /// 用它做节流，否则从未成功过时会每 2 秒重试一次。
     last_attempt: u64,
@@ -2519,9 +2526,12 @@ pub fn status_json(root: &Path) -> Value {
         "name": m.name,
         "local_ips": local_ips(),
         "running": s.running,
+        "paused": is_paused(),
         "peer_online": s.peer_online,
         "last_sync": s.last_sync,
         "last_sync_text": if s.last_sync == 0 { "尚未同步".to_string() } else { fmt_time(s.last_sync) },
+        "last_check": s.last_check,
+        "last_check_text": if s.last_check == 0 { "尚未检查".to_string() } else { fmt_time(s.last_check) },
         "last_result": s.last_result,
         "last_error": s.last_error,
         "sync_failed": sync_failed,
@@ -2808,6 +2818,21 @@ fn probe_target(
 
 static KICK: AtomicBool = AtomicBool::new(false);
 
+/// 更新程序期间把自动同步停住：不再开启新一轮，避免升级替换文件时
+/// 同步还在写 data。只停「新一轮」，正在跑的那一轮会到文件边界自然收尾；
+/// 每个文件都是临时文件写完整再改名，所以停在哪都算完整，下一轮按清单
+/// 只补缺的文件，等同于断点续传，不会留下半截垃圾。
+static PAUSED: AtomicBool = AtomicBool::new(false);
+
+/// 暂停/恢复自动同步。更新失败或取消时必须恢复，否则同步会一直停着。
+pub fn pause(paused: bool) {
+    PAUSED.store(paused, Ordering::Relaxed);
+}
+
+pub fn is_paused() -> bool {
+    PAUSED.load(Ordering::Relaxed)
+}
+
 /// 保存/删除后调用，让后台尽快跑一次，而不是等下一个轮询周期。
 pub fn kick() {
     KICK.store(true, Ordering::Relaxed);
@@ -2870,11 +2895,14 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
                 })
                 .sum();
             s.bytes_done = 0;
-            s.phase = if actions.is_empty() {
-                "已是最新".to_string()
-            } else {
-                "正在同步".to_string()
-            };
+            s.done = 0;
+            // 只有真的算出有文件要传/合并时才宣布「正在同步」；
+            // 空检查（拉取 0 项）不再把 running 置 true，界面就不会
+            // 每 20 秒闪一次「同步中」却没有数据变化。
+            if !actions.is_empty() {
+                s.running = true;
+                s.phase = "正在同步".to_string();
+            }
         });
 
         let mut pulled = 0usize;
@@ -3260,11 +3288,16 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
             crate::api::log_op(st, &format!("自动同步完成：{summary}"));
         }
         let now = now_secs();
+        let changed = pulled + deleted + conflicts > 0;
         let peer_name = remote.name.clone();
         with_peer_stat(peer, |p| {
             p.name = peer_name;
             p.online = true;
-            p.last_sync = now;
+            // 只有真的有数据变化才更新「上次同步」时间；空检查只更新
+            // 全局的 last_check，界面才不会每 20 秒闪一次新时间。
+            if changed {
+                p.last_sync = now;
+            }
             p.last_error.clear();
             p.pulled = pulled;
             p.deleted = deleted;
@@ -3272,8 +3305,15 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
         });
         with_status(|s| {
             s.peer_online = true;
-            s.last_sync = now;
-            s.last_result = summary.clone();
+            s.last_check = now;
+            if changed {
+                s.last_sync = now;
+            }
+            s.last_result = if changed {
+                summary.clone()
+            } else {
+                "没有数据变化".to_string()
+            };
             s.last_error.clear();
             s.phase = "完成".into();
             s.pulled = pulled;
@@ -3306,6 +3346,7 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
         with_status(|s| {
             s.peer_online = !msg.contains("连接对端失败");
             s.last_error = msg.clone();
+            s.last_check = now_secs();
             s.phase = "失败".into();
         });
         if changed {
@@ -3337,9 +3378,8 @@ pub fn run_once(st: &AppState) -> Result<Value, String> {
         return Err("还没有可同步的电脑，请先在其他电脑上开启自动同步".into());
     }
     with_status(|s| {
-        s.running = true;
         s.last_attempt = now_secs();
-        s.phase = "连接对端".into();
+        s.phase = "检查中".into();
     });
     let mut ok = 0usize;
     let mut errs: Vec<String> = Vec::new();
@@ -3734,8 +3774,31 @@ fn query_param(query: &str, name: &str) -> Option<String> {
     })
 }
 
+/// 清掉上次中断留下的临时文件（.sync-tmp-*）。
+/// write_atomic 是「写完整临时文件再改名」，被强杀时正式文件仍是旧的、
+/// 临时文件是半截的；启动时删掉这些残留，既不会同步出去，也不会越积越多。
+fn clean_stale_temp(root: &Path) {
+    let mut stack = vec![data_dir(root)];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_dir() {
+                if !is_skip_dir(&name) {
+                    stack.push(e.path());
+                }
+            } else if name.starts_with(".sync-tmp-") {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
 /// 启动常驻服务 + 后台同步循环。
 pub fn start(st: Arc<AppState>) {
+    // 上一轮进程如果在写文件时被更新/关机杀掉，这里把半截临时文件清掉。
+    clean_stale_temp(&st.root);
     let cfg = load_config(&st.root);
     let port = cfg.port;
     let peers = peer_list(&cfg);
@@ -3759,6 +3822,12 @@ pub fn start(st: Arc<AppState>) {
     // 局域网自动发现：持续广播、自动配对，不依赖任何第三方。
     crate::netdirect::start(st.clone());
     std::thread::spawn(move || loop {
+        // 更新程序期间把整轮自动同步停住：不读 config、不消费 KICK。
+        // 恢复后第一次轮询会立刻补跑，等于从中断处继续，不丢数据。
+        if is_paused() {
+            std::thread::sleep(Duration::from_secs(2));
+            continue;
+        }
         let cfg = load_config(&st.root);
         let kicked = KICK.swap(false, Ordering::Relaxed);
         let peers = peer_list(&cfg);

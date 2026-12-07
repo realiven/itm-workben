@@ -1928,18 +1928,30 @@ pub fn dispatch(
 
         "/api/update/status" => ApiResult::data(crate::updater::status_snapshot()),
 
-        "/api/update/apply" => match crate::updater::apply(&st.root) {
-            Ok((cur, latest)) => {
-                // 只有真的要升级时才退出当前进程：
-                // 旧进程不退，exe 文件始终被占用，更新脚本无法覆盖它。
-                if latest != cur {
-                    log_op(st, &format!("更新程序：{cur} → {latest}"));
-                    ApiResult::data(json!({ "current": cur, "latest": latest, "restarting": true }))
-                } else {
-                    ApiResult::data(json!({ "current": cur, "latest": latest, "restarting": false }))
+        "/api/update/apply" => {
+            // 兜底：即使前端是旧版、没有先调暂停接口，更新一开始也由后端
+            // 停住自动同步，避免替换程序与同步写 data 叠在一起。
+            // 每个同步文件都是完整落盘再改名，停在哪一轮都可安全续上。
+            crate::sync2::pause(true);
+            match crate::updater::apply(&st.root) {
+                Ok((cur, latest)) => {
+                    // 只有真的要升级时才退出当前进程：
+                    // 旧进程不退，exe 文件始终被占用，更新脚本无法覆盖它。
+                    if latest != cur {
+                        log_op(st, &format!("更新程序：{cur} → {latest}"));
+                        ApiResult::data(json!({ "current": cur, "latest": latest, "restarting": true }))
+                    } else {
+                        // 已是最新、不重启：立刻把同步恢复，不能一直停着。
+                        crate::sync2::pause(false);
+                        ApiResult::data(json!({ "current": cur, "latest": latest, "restarting": false }))
+                    }
+                }
+                Err(e) => {
+                    // 更新失败必须恢复同步，否则用户之后的保存都不会再自动同步。
+                    crate::sync2::pause(false);
+                    ApiResult::err(e)
                 }
             }
-            Err(e) => ApiResult::err(e),
         },
 
         // ---------- 登录 / 会话 ----------
@@ -2308,6 +2320,19 @@ pub fn dispatch(
             crate::sync2::kick();
             log_op(st, "手动触发自动同步");
             ApiResult::data(json!({"started": true}))
+        }
+
+        // 更新程序前后由前端显式调用：true=停住自动同步，false=恢复。
+        // 只影响内存里的标志，不落盘；程序重启后自动恢复同步。
+        "/api/sync2/pause" => {
+            let paused = body_json
+                .as_ref()
+                .and_then(|b| b.get("paused"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            crate::sync2::pause(paused);
+            log_op(st, if paused { "自动同步已暂停（更新程序）" } else { "自动同步已恢复" });
+            ApiResult::data(crate::sync2::status_json(&st.root))
         }
 
         "/api/sync2/peer/remove" => {
