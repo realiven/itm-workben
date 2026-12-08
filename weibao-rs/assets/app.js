@@ -17,7 +17,6 @@ const S = {
   projects: [],
   records: {},
   standard: {},
-  anomalyTypes: {},   // { 系统名: [异常类型...] }，录入时点选用
 };
 // 支持 ?page=rules 这类直达链接；正常打开时不传参数，不改变原有记忆。
 (() => {
@@ -789,9 +788,10 @@ async function filesToUploadPayload(files) {
  */
 async function uploadPhotosWithProgress(prefix, files, endpoint, buildBody) {
   const imgs = Array.from(files || []).filter(isImageFile);
-  if (!imgs.length) return { saved: 0, failed: [], cancelled: false };
+  if (!imgs.length) return { saved: 0, failed: [], names: [], cancelled: false };
   const op = beginOperation(`${prefix}：0 / ${imgs.length} 张`);
   const failed = [];
+  const names = [];
   let saved = 0;
   for (let i = 0; i < imgs.length; i++) {
     const f = imgs[i];
@@ -808,6 +808,8 @@ async function uploadPhotosWithProgress(prefix, files, endpoint, buildBody) {
     }
     if (r && r.ok) {
       saved += (r.data && r.data.saved) || 1;
+      // 后端返回实际写入的文件名（重名会自动加序号），撤销时才删得准。
+      if (r.data && Array.isArray(r.data.names)) names.push(...r.data.names);
       op.setTitle(`${prefix}：${i + 1} / ${imgs.length} 张`);
       op.set(`第 ${i + 1} / ${imgs.length} 张完成`, Math.round((i + 1) / imgs.length * 100), `✓ ${label}`);
     } else {
@@ -820,11 +822,15 @@ async function uploadPhotosWithProgress(prefix, files, endpoint, buildBody) {
   op.set('上传结束', 100, `共 ${imgs.length} 张，成功 ${saved} 张${failed.length ? `，失败 ${failed.length} 张` : ''}`);
   await new Promise(res => setTimeout(res, 600)); // 让用户看到 100% 和汇总
   op.done();
-  if (failed.length) toast(`${prefix}完成：成功 ${saved} 张，失败 ${failed.length} 张`, true);
-  return { saved, failed, cancelled: false };
+  if (failed.length) {
+    // 指出具体哪几张失败，用户才知道要重传哪张，而不是只看到"失败 N 张"。
+    const names = failed.length > 3 ? failed.slice(0, 3).join('、') + ` 等 ${failed.length} 张` : failed.join('、');
+    toast(`${prefix}：成功 ${saved} 张，失败 ${failed.length} 张（${names}）`, true);
+  }
+  return { saved, failed, names, cancelled: false };
 }
 
-const PHOTO_PASTE_HINT = '点“粘贴照片”选中位置后，按 Ctrl+V 完成粘贴（也可直接拖入图片）';
+const PHOTO_PASTE_HINT = '复制或截图后，直接在这里按 Ctrl+V 就能粘贴（也可以点区域选择文件、或把图片拖进来）';
 
 function clipboardFilesFromEvent(e) {
   const out = [];
@@ -853,6 +859,46 @@ function clearPhotoPasteTarget() {
     el.textContent = PHOTO_PASTE_HINT;
     el.classList.remove('active');
   });
+}
+
+// 当前页面/弹窗里唯一确定的上传位置：直接 Ctrl+V 就落到这里
+// （消防录入=当前楼栋，承租编辑=当前单位）。列表页有多个单位、落点不唯一，
+// 仍保留“先点选中”的两步式。
+let photoPasteFallback = null;
+let _activeDraftFlush = null;
+
+function setPhotoPasteFallback(target, handler, isActive) {
+  photoPasteFallback = target && handler ? { target, handler, isActive } : null;
+}
+
+function clearPhotoPasteFallback() {
+  photoPasteFallback = null;
+}
+
+// ---- 未保存内容草稿（本机 localStorage，不写业务数据、不进同步）----
+// 输入后自动暂存；切月份/切楼栋/意外关闭都能回来恢复，避免白填一场。
+const DRAFT_PREFIX = 'wb_draft_v1_';
+function saveDraftJson(key, data) {
+  try {
+    localStorage.setItem(key, JSON.stringify({ t: Date.now(), data }));
+  } catch (_) { /* 本地存储满/被禁用时静默放弃，不影响正常录入 */ }
+}
+function readDraftJson(key) {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return null;
+    const o = JSON.parse(raw);
+    if (!o || typeof o !== 'object' || !o.data) return null;
+    // 超过 14 天的草稿不再提示，避免很久以后突然恢复一份过期内容。
+    if (!o.t || Date.now() - o.t > 14 * 24 * 3600 * 1000) {
+      localStorage.removeItem(key);
+      return null;
+    }
+    return o;
+  } catch (_) { return null; }
+}
+function clearDraftKey(key) {
+  try { localStorage.removeItem(key); } catch (_) { /* 忽略 */ }
 }
 
 function setPhotoPasteTarget(target, handler) {
@@ -894,14 +940,18 @@ document.addEventListener('click', (e) => {
 }, true);
 
 document.addEventListener('paste', async (e) => {
-  if (!photoPasteTarget || !photoPasteHandler) return;
+  const selected = !!(photoPasteTarget && photoPasteHandler);
+  const fb = photoPasteFallback;
+  const target = selected ? null : (fb && (!fb.isActive || fb.isActive()) ? fb : null);
+  if (!selected && !target) return;
   const files = clipboardFilesFromEvent(e);
   if (!files.length) {
-    toast('剪贴板里没有图片，请先复制图片或截图', true);
+    // 只在用户明确选了粘贴位置时提示；在输入框粘贴文字时不要打扰。
+    if (selected) toast('剪贴板里没有图片，请先复制图片或截图', true);
     return;
   }
   e.preventDefault();
-  const handler = photoPasteHandler;
+  const handler = selected ? photoPasteHandler : target.handler;
   clearPhotoPasteTarget();
   try {
     await handler(files);
@@ -910,15 +960,59 @@ document.addEventListener('paste', async (e) => {
   }
 });
 
-function toast(msg, isErr) {
+// 可堆叠、可手动关闭的全局提示。每条独立计时，不再用新消息覆盖旧消息；
+// #toast 是 aria-live 容器，读屏能播报。#toast._timer 保留给旧代码清理用。
+// 最近提示的历史，点侧栏「消息中心」能回看（错过 toast 也不怕）。
+const _msgHistory = [];
+function toast(msg, isErr, opts) {
+  const o = opts || {};
   const t = $('#toast');
+  if (!t) return;
+  try {
+    const d = new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    _msgHistory.push({ t: `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`, msg: String(msg), err: !!isErr });
+    if (_msgHistory.length > 100) _msgHistory.shift();
+  } catch (_) { /* 记录失败不影响提示本身 */ }
   const bar = $('#updateBar');
-  // 更新条也固定在页面底部；它显示时把 toast 上移一层，避免两者叠在一起。
   const above = bar && !bar.classList.contains('hidden');
-  t.textContent = msg;
-  t.className = 'toast' + (isErr ? ' err' : '') + (above ? ' above-update' : '');
-  clearTimeout(t._timer);
-  t._timer = setTimeout(() => t.classList.add('hidden'), 3200);
+  const el = document.createElement('div');
+  el.className = 'toast-item' + (isErr ? ' err' : '');
+  t.classList.toggle('above-update', !!above);
+  const text = document.createElement('span');
+  text.textContent = msg;
+  // 可执行动作（如上传后的「撤销」）：点一下执行并收起这条提示。
+  if (o.actionLabel && typeof o.action === 'function') {
+    const act = document.createElement('button');
+    act.type = 'button';
+    act.className = 'toast-action';
+    act.textContent = o.actionLabel;
+    act.onclick = async () => {
+      el.remove();
+      try { await o.action(); } catch (_) { /* 动作内部自行提示错误 */ }
+    };
+    el.appendChild(text);
+    el.appendChild(act);
+  } else {
+    el.appendChild(text);
+  }
+  const close = document.createElement('button');
+  close.type = 'button';
+  close.className = 'toast-close';
+  close.textContent = '×';
+  close.setAttribute('aria-label', '关闭提示');
+  close.onclick = () => el.remove();
+  el.appendChild(close);
+  t.appendChild(el);
+  t.classList.remove('hidden');
+  // 同时最多 4 条，避免刷屏挡住界面。
+  while (t.children.length > 4) t.firstElementChild.remove();
+  // 带动作的提示留久一点，给用户反应时间。
+  el._timer = setTimeout(() => {
+    el.classList.add('is-out');
+    setTimeout(() => el.remove(), 260);
+  }, o.actionLabel ? 9000 : 3200);
+  t._timer = el._timer;
 }
 
 /**
@@ -1081,11 +1175,70 @@ function saveState() {
   localStorage.setItem('wb_tenant_sort', S.tenantSort || 'base');
 }
 
+// 各列表的搜索词 / 筛选条件 / 排序记到本机，刷新或下次打开还在。
+// 只存纯数据（不存行引用），结构变了也不会把页面搞坏。
+function wtSaveState(kind, st) {
+  try {
+    localStorage.setItem('wb_wt_' + kind, JSON.stringify({
+      search: st.search || '', filters: st.filters || {}, sort: st.sort || null,
+    }));
+  } catch (_) { /* 隐私模式等禁写 localStorage 时静默降级 */ }
+}
+function wtLoadState(kind, st) {
+  try {
+    const raw = localStorage.getItem('wb_wt_' + kind);
+    if (!raw) return;
+    const o = JSON.parse(raw);
+    if (!o || typeof o !== 'object') return;
+    st.search = o.search || '';
+    st.filters = o.filters || {};
+    if (o.sort) st.sort = o.sort;
+  } catch (_) { /* 坏数据直接忽略，用默认状态 */ }
+}
+
 // ==================== 路由 ====================
 async function confirmTenantLeave(msg) {
   if (!(T && T.dirty)) return true;
   return askConfirm(msg || '有未保存的检查数据，确定离开并丢弃？', { okText: '离开', danger: true });
 }
+
+// 全局刷新细条：加载超过 120ms 才出现，快速操作不会闪一下。
+let _pageBusyTimer = null;
+// 连续触发刷新时（例如切排序同时触发了表格重绘），只让最后一次收尾，
+// 否则先完成的那次会把后一次的细条提前关掉。
+let _renderSeq = 0;
+function showPageBusy(text) {
+  clearTimeout(_pageBusyTimer);
+  _pageBusyTimer = setTimeout(() => {
+    const el = $('#pageBusy');
+    if (!el) return;
+    const t = el.querySelector('.page-busy-text');
+    if (t) t.textContent = text || '正在刷新…';
+    el.classList.remove('hidden');
+  }, 120);
+}
+function hidePageBusy() {
+  clearTimeout(_pageBusyTimer);
+  const el = $('#pageBusy');
+  if (el) el.classList.add('hidden');
+}
+
+// 全局「有未保存内容」标记：侧栏常驻 + 窗口标题前缀。
+// 轮询而不是在几十处改代码里手动调用，状态永远不会漏。
+const APP_TITLE = '联齐消防工作台';
+function hasUnsavedWork() {
+  return !!((T && T.dirty) || (S.page === 'fire' && S.editing && S.editorDirty));
+}
+function syncGlobalDirty() {
+  const on = hasUnsavedWork();
+  const flag = $('#globalDirty');
+  if (flag) flag.classList.toggle('hidden', !on);
+  if (document.title !== (on ? `● ${APP_TITLE}` : APP_TITLE)) {
+    document.title = on ? `● ${APP_TITLE}` : APP_TITLE;
+  }
+}
+setInterval(syncGlobalDirty, 1200);
+setTimeout(syncGlobalDirty, 0); // 等 T 等后置声明完成后再跑，避免初始化顺序问题
 
 async function go(page) {
   if (S.page === 'tenant' && !(await confirmTenantLeave('离开或刷新承租页会丢失未保存的检查数据，确定继续？'))) return;
@@ -1113,18 +1266,26 @@ function currentViewKey() {
 }
 
 async function render() {
+  const renderSeq = ++_renderSeq;
   clearPhotoPasteTarget();
+  clearPhotoPasteFallback();
+  _activeDraftFlush = null;
   // 旧版本保存过「导出中心」页面状态：该入口已撤销，照片导出移到备份与恢复。
   if (S.page === 'export') S.page = 'data';
   const main = $('#main');
   const prevKey = main.dataset.viewKey || '';
   if (prevKey) VIEW_SCROLL.set(prevKey, main.scrollTop);
   const key = currentViewKey();
+  const sameView = !!prevKey && prevKey === key;
   main.dataset.viewKey = key;
   document.querySelectorAll('.nav-item').forEach((el) => {
     el.classList.toggle('active', el.dataset.page === S.page);
   });
-  main.innerHTML = '<div class="loading">加载中……</div>';
+  // 同页刷新（筛选/排序/保存后）保留旧内容并压暗，顶部细条提示正在刷新，
+  // 不再整页闪白；换页才显示加载占位。
+  showPageBusy(sameView ? '正在刷新…' : '加载中…');
+  if (sameView) main.classList.add('is-refreshing');
+  else main.innerHTML = '<div class="loading">加载中……</div>';
   try {
     if (S.page === 'home') await renderHome(main);
     else if (S.page === 'fire') await renderFire(main);
@@ -1136,6 +1297,11 @@ async function render() {
     main.scrollTop = VIEW_SCROLL.get(key) || 0;
   } catch (e) {
     main.innerHTML = `<div class="alert err">页面出错：${esc(e.message)}</div>`;
+  } finally {
+    if (renderSeq === _renderSeq) {
+      main.classList.remove('is-refreshing');
+      hidePageBusy();
+    }
   }
 }
 
@@ -1143,7 +1309,17 @@ async function render() {
 async function renderHome(main) {
   if (!S.projects.length) {
     main.innerHTML = `<h1 class="page-title">🏠 首页 · 数据看板</h1>
-      <div class="alert info">还没有项目。请先到「🗂️ 基础信息管理」创建项目并配置楼栋。</div>`;
+      <div class="card onboard-card">
+        <div class="card-title">👋 欢迎使用联齐消防工作台</div>
+        <div class="muted" style="margin:6px 0 14px">跟着下面 4 步走一遍就会用了。数据只存在本机，不用联网。</div>
+        <ol class="onboard-steps">
+          <li><b>第 1 步 · 建项目</b><span>先建一个项目，后面所有检查都归在它下面。</span><button class="btn sm" data-go="baseinfo">去建项目 →</button></li>
+          <li><b>第 2 步 · 加楼栋和系统</b><span>在基础信息里加楼栋，点「编辑」勾选它包含的系统。</span><button class="btn sm" data-go="baseinfo">去配置 →</button></li>
+          <li><b>第 3 步 · 录实测 / 承租检查</b><span>消防维保实测记录、承租单位月检查，逐栋逐户录。</span><button class="btn sm" data-go="fire">去录入 →</button></li>
+          <li><b>第 4 步 · 导出报告、备份</b><span>导出 Word 报告，并到「备份与恢复」存一份备份。</span><button class="btn sm" data-go="data">去备份 →</button></li>
+        </ol>
+      </div>`;
+    main.querySelectorAll('[data-go]').forEach((b) => { b.onclick = () => go(b.dataset.go); });
     return;
   }
   if (!S.project || !S.projects.includes(S.project)) S.project = S.projects[0];
@@ -1253,7 +1429,7 @@ async function renderHome(main) {
             <div class="ring" style="--p:${pct * 3.6}deg"><div class="ring-in"><b>${pct}%</b></div></div>
             <div class="ring-side">
               ${done === total
-                ? `<div class="alert ok" style="margin:0">✅ 全部 ${total} 栋楼都已录入，可以到「导出中心」生成报告了。</div>`
+                ? `<div class="alert ok" style="margin:0">✅ 全部 ${total} 栋楼都已录入，可以点消防页右上「导出 Word」生成报告了。</div>`
                 : (() => {
                     const left = latest.active.filter(n => !latest.recs[n]);
                     return `<div class="alert warn" style="margin:0">⚠️ 还有 ${left.length} 栋未录入：${left.map(esc).join('、')}</div>`;
@@ -1279,7 +1455,7 @@ async function renderHome(main) {
           </button>
           <button class="quick-item" data-go="tenant">
             <span class="quick-ico">🏬</span>
-            <span><b>承租单位月检查</b><small>逐户勾选正常/问题，再到导出中心生成报告</small></span>
+            <span><b>承租单位月检查</b><small>逐户登记正常/问题，再在页面右上「导出报告」生成</small></span>
           </button>
           <button class="quick-item" data-go="baseinfo">
             <span class="quick-ico">🗂️</span>
@@ -1459,6 +1635,7 @@ async function renderFire(main) {
       });
       if (!S.fireTable) S.fireTable = { search: '', filters: {}, sort: { key: '楼栋', dir: 'asc' } };
       const st = S.fireTable;
+      wtLoadState('fire', st);
       st.fields = [
         { key: '楼栋', label: '楼栋' },
         { key: '检查日期', label: '检查日期', date: true },
@@ -1502,7 +1679,9 @@ async function renderFire(main) {
             { label: '操作', cls: 'work-ops-col' },
           ])}
         </tr></thead>
-        <tbody>${shownNames.map(name => bldRow(name, S.records[name], orphanSet.has(name))).join('')}</tbody>
+        <tbody>${shownNames.length
+          ? shownNames.map(name => bldRow(name, S.records[name], orphanSet.has(name))).join('')
+          : `<tr><td colspan="99" class="ledger-empty">没有符合当前筛选条件的楼栋。可点上方「清除全部筛选」后再看。</td></tr>`}</tbody>
       </table>
     </div>`;
     })()}
@@ -1754,7 +1933,7 @@ async function renderEditor(main, proj, buildings) {
           <label class="field">实测日期<input type="date" id="dateInput" class="inp" value="${esc(draft['日期'] || today)}"></label>
           <div id="extraDatesBox" class="extra-dates" style="margin-top:6px">
             ${extraDates.map((d, i) => `
-              <span class="extra-date-chip">📅 ${esc(d)} <button type="button" data-rmextra="${i}" title="删除这个补测日期">✕</button></span>`).join('')}
+              <span class="extra-date-chip">📅 ${esc(d)} <button type="button" data-rmextra="${i}" title="删除这个补测日期" aria-label="删除这个补测日期">✕</button></span>`).join('')}
           </div>
           <div style="margin-top:6px;display:flex;gap:6px;align-items:center">
             <input type="date" id="extraDateInput" style="width:auto">
@@ -1778,16 +1957,16 @@ async function renderEditor(main, proj, buildings) {
         </div>
         <div class="photo-upload-actions">
           <button type="button" class="btn sm" id="pasteFirePhotos">📋 粘贴照片（Ctrl+V）</button>
-          <span class="muted">复制图片后点这里；点上方区域后按 Ctrl+V 也可以</span>
+          <span class="muted">复制图片后直接按 Ctrl+V 就行，不用先点按钮</span>
         </div>
-        <div class="photo-paste-hint" id="firePasteHint" data-paste-hint="fire">先点“粘贴照片”或点此区域选中楼栋，再按 Ctrl+V 完成粘贴</div>
+        <div class="photo-paste-hint" id="firePasteHint" data-paste-hint="fire">${PHOTO_PASTE_HINT}</div>
       </div>
       <div class="photo-grid" id="photoGrid">
         ${photos.map(f => `
           <div class="photo-item" data-photo="${esc(f)}">
             <img src="/thumb/${encodeURIComponent(S.project)}/${encodeURIComponent(S.month)}/${encodeURIComponent(bname)}/${encodeURIComponent(f)}" loading="lazy">
             <div class="cap"><span title="${esc(f)}">${esc(f.length > 18 ? f.slice(0, 18) + '…' : f)}</span>
-              <button data-delphoto="${esc(f)}" title="删除">🗑️</button></div>
+              <button data-delphoto="${esc(f)}" title="删除" aria-label="删除这张照片">🗑️</button></div>
           </div>`).join('')}
       </div>
     </div>
@@ -1815,6 +1994,24 @@ async function renderEditor(main, proj, buildings) {
     _editingIdx: -1,
     _desc: '',   // 录入中的异常项描述
   }));
+
+  // 自动草稿：输入停手半秒就存本机（localStorage），切楼栋、切月份、
+  // 意外关窗都不会白填；下次进入有明显提示可恢复，不偷偷覆盖已保存记录。
+  const fireDraftKey = `${DRAFT_PREFIX}fire::${S.project}::${S.month}::${bname}`;
+  let extraDatesLive = [...extraDates];
+  let fireDraftTimer = null;
+  const snapshotFireDraft = () => ({
+    date: ($('#dateInput') || {}).value || '',
+    extraDates: extraDatesLive.slice(),
+    systems: state.map((s) => ({ 名称: s.名称, 异常: s.异常.map((a) => ({ ...a })) })),
+    descs: state.map((s) => s._desc || ''),
+  });
+  const flushFireDraft = () => saveDraftJson(fireDraftKey, snapshotFireDraft());
+  const markFireDirty = () => {
+    S.editorDirty = true;
+    clearTimeout(fireDraftTimer);
+    fireDraftTimer = setTimeout(flushFireDraft, 500);
+  };
 
   // 录入行：直接手写异常项描述 → 确认添加。
   // 和承租单位问题项、台账新增同一套：可整段粘贴，按换行/分号/顿号/逗号
@@ -1902,6 +2099,7 @@ async function renderEditor(main, proj, buildings) {
       const si = +el.dataset.desc;
       el.oninput = () => {
         state[si]._desc = el.value;
+        markFireDirty();
         const preview = area.querySelector(`[data-preview="${si}"]`);
         if (preview) preview.innerHTML = tenantProblemPreviewHtml(el.value);
       };
@@ -1925,7 +2123,7 @@ async function renderEditor(main, proj, buildings) {
           added += 1;
         }
         if (!added) { toast(dup ? '这些异常项都已经登记过了' : '请先写一下具体是什么异常', true); return; }
-        S.editorDirty = true;
+        markFireDirty();
         s._desc = '';
         renderSystems();
         if (added > 1) toast(`已自动拆分为 ${added} 条异常${dup ? `，跳过 ${dup} 条重复` : ''}`);
@@ -1935,7 +2133,7 @@ async function renderEditor(main, proj, buildings) {
       el.onclick = () => {
         const [si, ai] = el.dataset.rmabn.split(':').map(Number);
         state[si].异常.splice(ai, 1);
-        S.editorDirty = true;
+        markFireDirty();
         if (state[si]._editingIdx === ai) state[si]._editingIdx = -1;
         renderSystems();
       };
@@ -1971,7 +2169,7 @@ async function renderEditor(main, proj, buildings) {
         };
         delete s.异常[ai]['设备'];
         s._editingIdx = -1;
-        S.editorDirty = true;
+        markFireDirty();
         renderSystems();
         toast('已修改这条异常');
       };
@@ -2045,7 +2243,7 @@ async function renderEditor(main, proj, buildings) {
         || { 名称: OTHER_SYS, 异常: [], 正常: true, _open: false, _editingIdx: -1, _desc: '' };
       state.length = 0;
       state.push(...next, other);
-      S.editorDirty = true;
+      markFireDirty();
       closeModal();
       renderSystems();
       toast('系统清单已更新，保存本楼栋实测后生效');
@@ -2061,7 +2259,7 @@ async function renderEditor(main, proj, buildings) {
       <div class="photo-item">
         <img src="/thumb/${encodeURIComponent(S.project)}/${encodeURIComponent(S.month)}/${encodeURIComponent(bname)}/${encodeURIComponent(f)}" loading="lazy">
         <div class="cap"><span title="${esc(f)}">${esc(f.length > 18 ? f.slice(0, 18) + '…' : f)}</span>
-          <button data-delphoto="${esc(f)}" title="删除">🗑️</button></div>
+          <button data-delphoto="${esc(f)}" title="删除" aria-label="删除这张照片">🗑️</button></div>
       </div>`).join('');
     $('#photoCount').textContent = `已归档 ${list.length} 张`;
     const clearBtn = $('#clearFirePhotos');
@@ -2099,13 +2297,31 @@ async function renderEditor(main, proj, buildings) {
   async function uploadFirePhotos(files) {
     if (!files || !files.length) return;
     clearPhotoPasteTarget();
+    const project = S.project;
+    const month = S.month;
     const r = await uploadPhotosWithProgress(
       '上传现场照片',
       files,
       '/api/photo/upload',
-      (file) => ({ project: S.project, month: S.month, building: bname, files: [file] }),
+      (file) => ({ project, month, building: bname, files: [file] }),
     );
-    if (r.saved > 0) refreshPhotos();
+    if (r.saved > 0) {
+      refreshPhotos();
+      // 传错了楼栋/选错了图片，能一键撤回，不用逐张点垃圾桶。
+      const names = (r.names || []).slice();
+      if (names.length) {
+        toast(`已上传 ${r.saved} 张照片`, false, {
+          actionLabel: '撤销',
+          action: async () => {
+            for (const fn of names) {
+              await api('/api/photo/delete', { project, month, building: bname, filename: fn });
+            }
+            if (S.page === 'fire' && S.month === month) refreshPhotos();
+            toast('已撤销本次上传');
+          },
+        });
+      }
+    }
   }
 
   const photoInput = $('#photoFiles');
@@ -2146,18 +2362,17 @@ async function renderEditor(main, proj, buildings) {
     };
   }
 
-  // 补测日期：页面内存里维护一个列表（从 draft 带出来的初值），添加/删除只重画小片区域；
-  // 保存时随记录一起提交。
-  let extraDatesLive = [...extraDates];
+  // 补测日期：页面内存里维护一个列表（extraDatesLive 在上面和草稿一起声明），
+  // 添加/删除只重画小片区域；保存时随记录一起提交。
   const renderExtraDates = () => {
     const box = $('#extraDatesBox');
     if (!box) return;
     box.innerHTML = extraDatesLive.map((d, i) => `
-      <span class="extra-date-chip">📅 ${esc(d)} <button type="button" data-rmextra="${i}" title="删除这个补测日期">✕</button></span>`).join('');
+      <span class="extra-date-chip">📅 ${esc(d)} <button type="button" data-rmextra="${i}" title="删除这个补测日期" aria-label="删除这个补测日期">✕</button></span>`).join('');
     box.querySelectorAll('[data-rmextra]').forEach(el => {
       el.onclick = () => {
         extraDatesLive.splice(+el.dataset.rmextra, 1);
-        S.editorDirty = true;
+        markFireDirty();
         renderExtraDates();
       };
     });
@@ -2172,14 +2387,14 @@ async function renderEditor(main, proj, buildings) {
       if (extraDatesLive.includes(d)) { toast('这个补测日期已经加过了', true); return; }
       extraDatesLive.push(d);
       extraDatesLive.sort();
-      S.editorDirty = true;
+      markFireDirty();
       inp.value = '';
       renderExtraDates();
     };
   }
   renderExtraDates();
   const dateInputEl = $('#dateInput');
-  if (dateInputEl) dateInputEl.onchange = () => { S.editorDirty = true; };
+  if (dateInputEl) dateInputEl.onchange = markFireDirty;
 
   // 保存
   $('#saveBtn').onclick = async () => {
@@ -2232,6 +2447,9 @@ async function renderEditor(main, proj, buildings) {
         toast(`已保存「${bname}」，但基础信息同步失败：${syncErr}`, true);
       }
       S.editorDirty = false;
+      clearDraftKey(fireDraftKey);
+      clearTimeout(fireDraftTimer);
+      _activeDraftFlush = null;
       S.editing = null;
       // 从台账「去实测记录修改」跳过来的：保存后回到台账原位置。
       if (await returnToLedgerIfNeeded()) return;
@@ -2243,18 +2461,20 @@ async function renderEditor(main, proj, buildings) {
   };
 
   const leaveEditor = async (msg) => !S.editorDirty
-    || await askConfirm(msg || '录入内容还没保存，确定离开并丢弃？', { okText: '离开', danger: true });
+    || await askConfirm(msg || '录入内容还没保存，会保留为本机草稿，下次进入可恢复。确定离开？', { okText: '离开' });
   const cancel = async () => {
-    if (!(await leaveEditor('这个楼栋的录入还没保存，返回会丢弃已添加的异常项，确定返回？'))) return;
+    if (!(await leaveEditor('这次录入还没保存，返回后会保留为草稿（下次进这个楼栋可恢复）；已经上传的照片会保留。确定返回？'))) return;
+    flushFireDraft();
     S.editing = null;
     if (await returnToLedgerIfNeeded()) return;
     render();
+    toast('已返回，未保存的录入已存为草稿');
   };
   $('#cancelTop').onclick = cancel;
   $('#cancelBottom').onclick = cancel;
   $('#bldSel').onchange = async (e) => {
     const name = e.target.value;
-    if (!(await leaveEditor('当前楼栋的录入还没保存，切换楼栋会丢弃已添加的异常项，确定切换？'))) {
+    if (!(await leaveEditor('切换楼栋会保留当前录入为本机草稿（下次可恢复）；已经上传的照片会保留。确定切换？'))) {
       e.target.value = bname;
       return;
     }
@@ -2265,8 +2485,57 @@ async function renderEditor(main, proj, buildings) {
     } else {
       S.editing = { building: name, draft: null, isNew: true };
     }
+    flushFireDraft(); // 切走前先把当前录入落草稿，别等 500ms 防抖
     render();
   };
+
+  // Ctrl+V 直接落到当前楼栋，不需要先点「粘贴照片」。
+  setPhotoPasteFallback({ kind: 'fire' }, uploadFirePhotos, () => !!$('#saveBtn'));
+  _activeDraftFlush = flushFireDraft;
+
+  // 有上次未保存的草稿：明确问一句再恢复，不偷偷覆盖已保存的记录。
+  const applyFireDraft = (d) => {
+    if (!d || typeof d !== 'object') return;
+    if (typeof d.date === 'string' && d.date) {
+      const el = $('#dateInput');
+      if (el) el.value = d.date;
+    }
+    if (Array.isArray(d.extraDates)) {
+      extraDatesLive.length = 0;
+      extraDatesLive.push(...d.extraDates);
+      renderExtraDates();
+    }
+    if (Array.isArray(d.systems) && d.systems.length) {
+      const next = d.systems.filter((s) => s && s.名称).map((s, i) => ({
+        名称: s.名称,
+        异常: Array.isArray(s.异常) ? s.异常.map((a) => ({ ...a })) : [],
+        正常: !(Array.isArray(s.异常) && s.异常.length),
+        _open: !!(Array.isArray(s.异常) && s.异常.length),
+        _editingIdx: -1,
+        _desc: (Array.isArray(d.descs) && d.descs[i]) || '',
+      }));
+      if (!next.some((s) => s.名称 === OTHER_SYS)) {
+        next.push({ 名称: OTHER_SYS, 异常: [], 正常: true, _open: false, _editingIdx: -1, _desc: '' });
+      }
+      state.length = 0;
+      state.push(...next);
+    }
+    markFireDirty();
+    renderSystems();
+    toast('已恢复上次未保存的草稿，核对后记得点保存');
+  };
+  const pendingFireDraft = readDraftJson(fireDraftKey);
+  if (pendingFireDraft) {
+    const when = new Date(pendingFireDraft.t).toLocaleString('zh-CN', { hour12: false });
+    askConfirm(`发现这个楼栋 ${when} 未保存的录入草稿，要恢复吗？`, {
+      okText: '恢复草稿', cancelText: '丢弃草稿',
+    }).then((ok) => {
+      // 弹确认期间可能已经离开这个楼栋/月份
+      if (!S.editing || S.editing.building !== bname || !$('#saveBtn')) return;
+      if (ok) applyFireDraft(pendingFireDraft.data);
+      else { clearDraftKey(fireDraftKey); toast('已丢弃上次的草稿'); }
+    });
+  }
   refreshPhotos();
 }
 
@@ -2410,7 +2679,7 @@ function openTenantEditor(idx) {
   let advice = String(row.rec.整改建议 || '');
   const renderBody = () => {
     $('#teProblemList').innerHTML = problems.length
-      ? problems.map((p, pi) => `<span class="tag">${esc(p)} <button type="button" data-teprobd="${pi}" title="移除">×</button></span>`).join('')
+      ? problems.map((p, pi) => `<span class="tag">${esc(p)} <button type="button" data-teprobd="${pi}" title="移除" aria-label="移除问题项">×</button></span>`).join('')
       : '<span class="muted">还没有登记问题项</span>';
     $('#teProblemList').querySelectorAll('[data-teprobd]').forEach((b) => {
       b.onclick = () => { problems.splice(+b.dataset.teprob, 1); refresh(); };
@@ -2424,7 +2693,23 @@ function openTenantEditor(idx) {
     const st = $('#teStatus') ? $('#teStatus').value : status;
     $('#teAbnBox').hidden = st !== '异常';
   };
-  const refresh = () => { if (!advice || row.adviceSource !== 'manual') advice = tenantAdviceFor(problems); const ta = $('#teAdvice'); if (ta) ta.value = advice; renderBody(); };
+  const refresh = () => { if (!advice || row.adviceSource !== 'manual') advice = tenantAdviceFor(problems); const ta = $('#teAdvice'); if (ta) ta.value = advice; renderBody(); markTenantDraft(); };
+
+  // 本户自动草稿：关了弹窗/切了月份也不丢，下次打开同一户询问是否恢复。
+  const teDraftKey = `${DRAFT_PREFIX}tenant::${T.project}::${T.month}::${row.name}`;
+  let teDraftTimer = null;
+  const snapshotTenantDraft = () => ({
+    date: ($('#teDate') || {}).value || '',
+    status: ($('#teStatus') || {}).value || status,
+    problems: problems.slice(),
+    advice: $('#teAdvice') ? $('#teAdvice').value : advice,
+    adviceSource: row.adviceSource || '',
+  });
+  const flushTenantDraft = () => saveDraftJson(teDraftKey, snapshotTenantDraft());
+  const markTenantDraft = () => {
+    clearTimeout(teDraftTimer);
+    teDraftTimer = setTimeout(flushTenantDraft, 500);
+  };
 
   showModal(`<div class="detail-view">
     <div class="detail-head">
@@ -2462,17 +2747,26 @@ function openTenantEditor(idx) {
     <div id="tePhotoWrap"></div>
     <div class="toolbar" style="margin-top:16px"><div class="spacer"></div>
       <button type="button" class="btn" id="teCancel">取消</button>
-      <button type="button" class="btn primary" id="teSave">保存本户</button>
+      <button type="button" class="btn primary" id="teSave">暂存本户</button>
     </div>
   </div>`);
   renderBody();
   if ($('#teAdvice')) $('#teAdvice').value = advice || (status === '异常' ? tenantAdviceFor(problems) : '');
-  $('#teStatus').onchange = () => {
+  $('#teStatus').onchange = async () => {
     const v = $('#teStatus').value;
+    // 从"异常"切走会清空已登记的问题项，误点损失很大，先确认再清。
+    if (v !== '异常' && problems.length) {
+      const ok = await askConfirm(
+        `从「异常」改成「${v}」会清空已登记的 ${problems.length} 条问题项和整改建议，确定继续？`,
+        { okText: '清空并切换', danger: true });
+      if (!ok) { $('#teStatus').value = '异常'; return; }
+    }
     $('#teAbnBox').hidden = v !== '异常';
     if (v !== '异常') { problems.length = 0; advice = ''; renderBody(); }
     else { if (!advice) advice = tenantAdviceFor(problems); if ($('#teAdvice')) $('#teAdvice').value = advice; renderBody(); }
+    markTenantDraft();
   };
+  if ($('#teDate')) $('#teDate').oninput = markTenantDraft;
   // 问题项联想：词库按原文或拼音首字母实时过滤，点选即登记，减少手打和错别字。
   const hideProblemSuggest = () => {
     const box = $('#teProblemSuggest');
@@ -2519,8 +2813,8 @@ function openTenantEditor(idx) {
     if (!added) { toast('输入的问题项都已登记', true); return; }
     refresh();
   };
-  $('#teRegen').onclick = () => { advice = tenantAdviceFor(problems); row.adviceSource = 'auto'; $('#teAdvice').value = advice; };
-  $('#teAdvice').oninput = () => { advice = $('#teAdvice').value; row.adviceSource = 'manual'; };
+  $('#teRegen').onclick = () => { advice = tenantAdviceFor(problems); row.adviceSource = 'auto'; $('#teAdvice').value = advice; markTenantDraft(); };
+  $('#teAdvice').oninput = () => { advice = $('#teAdvice').value; row.adviceSource = 'manual'; markTenantDraft(); };
   $('#teUpload').onchange = async () => {
     const files = Array.from($('#teUpload').files || []);
     $('#teUpload').value = '';
@@ -2532,6 +2826,7 @@ function openTenantEditor(idx) {
   $('#teDrop').onclick = () => { setPhotoPasteTarget({ kind: 'tenant', idx }, async (files) => { await uploadTenantPhotoFiles(idx, files); photos.length = 0; photos.push(...(T.rows[idx].rec._photos || [])); renderBody(); }); $('#teUpload').click(); };
   $('#tePaste').onclick = () => tryPastePhotos({ kind: 'tenant', idx }, async (files) => { await uploadTenantPhotoFiles(idx, files); photos.length = 0; photos.push(...(T.rows[idx].rec._photos || [])); renderBody(); });
   $('#teCancel').onclick = async () => {
+    flushTenantDraft(); // 取消不等于丢弃：已填内容先存草稿，下次打开可恢复
     closeModal();
     // 从台账跳过来的链路：取消也回到台账原视图，和实测记录页行为一致。
     if (S.returnTo) await returnToLedgerIfNeeded('已取消，已返回台账');
@@ -2551,10 +2846,56 @@ function openTenantEditor(idx) {
     }
     row.saved = false;
     T.dirty = true;
+    clearDraftKey(teDraftKey);
+    clearTimeout(teDraftTimer);
     closeModal();
     updateTenantRow(idx);
-    toast('已修改，记得点「保存本月检查」写入');
+    updateTenantUnsavedHint();
+    toast('已暂存本户，还没写入磁盘；请点底部「保存本月检查」真正保存');
   };
+
+  // Ctrl+V 直接落到本户，不用先点「粘贴照片」。
+  setPhotoPasteFallback({ kind: 'tenant', idx },
+    async (files) => {
+      await uploadTenantPhotoFiles(idx, files);
+      photos.length = 0;
+      photos.push(...(T.rows[idx].rec._photos || []));
+      renderBody();
+    },
+    () => !$('#modalMask').classList.contains('hidden') && !!$('#teSave'));
+  _activeDraftFlush = flushTenantDraft;
+
+  const applyTenantDraft = (d) => {
+    if (!d || typeof d !== 'object') return;
+    if (typeof d.date === 'string') { const el = $('#teDate'); if (el) el.value = d.date; }
+    if (typeof d.status === 'string') { const sel = $('#teStatus'); if (sel) sel.value = d.status; }
+    problems.length = 0;
+    if (Array.isArray(d.problems)) problems.push(...d.problems.filter((p) => typeof p === 'string'));
+    if (typeof d.advice === 'string') advice = d.advice;
+    if (d.adviceSource) row.adviceSource = d.adviceSource;
+    const ta = $('#teAdvice');
+    if (ta) ta.value = advice;
+    const abn = $('#teAbnBox');
+    if (abn) abn.hidden = ($('#teStatus').value || '') !== '异常';
+    renderBody();
+    markTenantDraft();
+    toast('已恢复上次未保存的内容，核对后点「暂存本户」');
+  };
+  const pendingTe = readDraftJson(teDraftKey);
+  if (pendingTe) {
+    if (JSON.stringify(snapshotTenantDraft()) === JSON.stringify(pendingTe.data)) {
+      clearDraftKey(teDraftKey); // 草稿和当前内容一致，不用打扰
+    } else {
+      const when = new Date(pendingTe.t).toLocaleString('zh-CN', { hour12: false });
+      askConfirm(`发现「${row.name}」${when} 未保存的内容，要恢复吗？`, {
+        okText: '恢复内容', cancelText: '丢弃',
+      }).then((ok) => {
+        if (!S.page || S.page !== 'tenant' || $('#modalMask').classList.contains('hidden')) return;
+        if (ok) applyTenantDraft(pendingTe.data);
+        else { clearDraftKey(teDraftKey); toast('已丢弃草稿'); }
+      });
+    }
+  }
 }
 
 async function editTenantDeletePhoto(idx, filename, onDone) {
@@ -2764,6 +3105,7 @@ async function renderTenant(main) {
       });
       if (!S.tenantTable) S.tenantTable = { search: '', filters: {}, sort: { key: '承租单位', dir: 'asc' } };
       const st = S.tenantTable;
+      wtLoadState('tenant', st);
       st.fields = [
         { key: '承租单位', label: '承租单位' },
         { key: '检查日期', label: '检查日期', date: true },
@@ -2796,23 +3138,34 @@ async function renderTenant(main) {
             { label: '操作', cls: 'work-ops-col' },
           ])}
         </tr></thead>
-        <tbody>${shownRows.map((r) => tenantRowHtml(rows[r.idx], r.idx)).join('')}</tbody>
+        <tbody>${shownRows.length
+          ? shownRows.map((r) => tenantRowHtml(rows[r.idx], r.idx)).join('')
+          : `<tr><td colspan="99" class="ledger-empty">没有符合当前筛选条件的承租单位。可点上方「清除全部筛选」后再看。</td></tr>`}</tbody>
       </table>
     </div>`;
     })()}
 
     <div class="toolbar editor-actions">
-
+      <span id="tenantUnsavedHint" class="muted"></span>
       <button class="btn primary" id="tenantSave" style="flex:1">💾 保存本月检查</button>
-    </div>
-    <div id="tenantMsg"></div>`;
+    </div>`;
+  updateTenantUnsavedHint();
 
   document.querySelector('#tMonthSel').onchange = async (e) => {
     const old = S.tenantMonth;
     const val = e.target.value;
-    if (val !== old && !(await confirmTenantLeave('切换月份会丢失未保存的检查数据，确定继续？'))) {
-      e.target.value = old;
-      return;
+    if (val !== old) {
+      // 不再“偷偷保存”，也不直接丢：明确告诉用户还有几户没写盘，
+      // 让他自己决定「保存并切换」还是「留在本月」。
+      if (T && T.dirty) {
+        const n = T.rows.filter((r) => !r.saved).length;
+        const ok = await askConfirm(
+          `切换月份前，当前 ${n ? `${n} 户` : '有'}改动还没写入磁盘。要先保存再切换吗？`,
+          { okText: '保存并切换', cancelText: '留在本月' });
+        if (!ok) { e.target.value = old; return; }
+        if (!(await saveTenantRecords(false))) { e.target.value = old; return; }
+        toast(`已保存 ${old} 的检查数据`);
+      }
     }
     S.tenantMonth = val;
     saveState();
@@ -2821,13 +3174,16 @@ async function renderTenant(main) {
   document.querySelector('#tSortSel').onchange = async (e) => {
     const old = S.tenantSort;
     const val = e.target.value || 'base';
-    // 先保存再重排，避免 renderTenant 重新拉取服务端数据时丢掉未保存的检查内容。
+    // 排序会重新拉取服务端数据。有未写盘的改动时先问一句再保存，
+    // 不再静默写盘（用户可能只是随手点开看看排序效果）。
     if (T && T.dirty) {
-      const ok = await saveTenantRecords(false);
-      if (!ok) {
-        e.target.value = old;
-        return;
-      }
+      const n = T.rows.filter((r) => !r.saved).length;
+      const ok = await askConfirm(
+        `切换排序前，当前 ${n ? `${n} 户` : '有'}改动还没写入磁盘。要先保存再重排吗？`,
+        { okText: '保存并重排', cancelText: '保持原排序' });
+      if (!ok) { e.target.value = old; return; }
+      if (!(await saveTenantRecords(false))) { e.target.value = old; return; }
+      toast('已保存，正在按新排序显示');
     }
     S.tenantSort = val;
     saveState();
@@ -2902,6 +3258,15 @@ function updateTenantStats() {
   set('tMetricUnchecked', unchecked);
   set('tMetricPhotos', photos);
   set('tSavedText', `${saved} / ${total} 户`);
+}
+
+// 主页面常驻提示：还有几户只是"暂存"，没真正写盘。
+function updateTenantUnsavedHint() {
+  const hint = document.getElementById('tenantUnsavedHint');
+  if (!hint) return;
+  const n = document.querySelectorAll('[data-saved-pill].pill-muted').length;
+  hint.textContent = n ? `还有 ${n} 户未写入磁盘` : '本月已全部写入磁盘';
+  hint.className = n ? 'unsaved-hint' : 'muted';
 }
 
 function updateTenantRow(idx) {
@@ -3033,6 +3398,28 @@ async function uploadTenantPhotoFiles(rowIdx, files) {
       T.dirty = true;
     }
     updateTenantRow(T.rows.indexOf(current));
+    // 上传错了单位也能一键撤回。
+    const names = (r.names || []).slice();
+    if (names.length) {
+      toast(`已上传 ${r.saved} 张照片`, false, {
+        actionLabel: '撤销',
+        action: async () => {
+          for (const fn of names) {
+            await api('/api/tenant/photo/delete', { project, month, tenant: name, filename: fn });
+          }
+          const cur = T && T.rows.find((x) => x.name === name);
+          if (cur && T.project === project && T.month === month) {
+            const lr = await api(`/api/tenant/photos?project=${encodeURIComponent(project)}&month=${encodeURIComponent(month)}&tenant=${encodeURIComponent(name)}`);
+            cur.rec._photos = lr.ok && Array.isArray(lr.data) ? lr.data : (cur.rec._photos || []);
+            cur.saved = false;
+            T.dirty = true;
+            updateTenantRow(T.rows.indexOf(cur));
+            updateTenantUnsavedHint();
+          }
+          toast('已撤销本次上传');
+        },
+      });
+    }
   }
 }
 
@@ -3130,6 +3517,7 @@ async function saveTenantRecords(showToast) {
   const exp = document.querySelector('#tenantExportBtn');
   if (exp) exp.disabled = false;
   if (showToast) {
+    updateTenantUnsavedHint();
     // 从台账跳过来改的：保存后回到台账原位置。
     if (await returnToLedgerIfNeeded()) return true;
     flash('已保存本月检查数据');
@@ -3355,7 +3743,7 @@ function wtToolbarHtml(st, shownCount, totalCount, placeholder, kind) {
     <div class="ledger-searchbox">
       <span class="ledger-search-ico">🔍</span>
       <input class="ledger-search" data-wtsearch="${kind}" placeholder="${esc(placeholder)}" value="${esc(st.search)}">
-      <button type="button" class="ledger-search-clear" data-wtsearchclear="${kind}" title="清空搜索" ${st.search ? '' : 'hidden'}>✕</button>
+      <button type="button" class="ledger-search-clear" data-wtsearchclear="${kind}" title="清空搜索" aria-label="清空搜索" ${st.search ? '' : 'hidden'}>✕</button>
     </div>
     <span class="ledger-count" data-wtcount="${kind}">显示 ${shownCount} / ${totalCount} 条</span>
     <button type="button" class="btn sm" data-wtclearall="${kind}">清除全部筛选</button>
@@ -3425,7 +3813,7 @@ function wtOpenFilterPop(st, field, btn, onDone) {
     return `<button type="button" class="btn sm ${on ? 'primary' : ''}" data-lfsort="${dir}">${lbl}</button>`;
   };
   const sortDefault = st.sort.isDefault ? !!st.sort.isDefault() : (st.sort.key === (st.defaultSortKey || field) && st.sort.dir === (st.defaultSortDir || 'desc'));
-  let h = `<div class="lf-head"><b>筛选 · ${esc(label)}</b><button type="button" class="lf-x" id="lfClose" title="关闭">✕</button></div>`;
+  let h = `<div class="lf-head"><b>筛选 · ${esc(label)}</b><button type="button" class="lf-x" id="lfClose" title="关闭" aria-label="关闭">✕</button></div>`;
   h += `<div class="lf-section"><div class="lf-label">排序</div>
     <div class="lf-sort">${sortBtn('asc', '↑ 升序')}${sortBtn('desc', '↓ 降序')}<button type="button" class="btn sm ${sortDefault ? 'primary' : ''}" data-lfsort="default">↺ 恢复默认</button></div>
     ${st.defaultSortHint ? `<div class="lf-sort-hint">${esc(st.defaultSortHint)}</div>` : ''}</div>`;
@@ -3461,7 +3849,12 @@ function wtOpenFilterPop(st, field, btn, onDone) {
     </div></div>`;
   }
   if (!textOnly) {
-    const vals = wtUniqueValues(st.allRows || st.rows || [], field);
+    // 值列表的计数基于"其他条件已筛过、唯独当前列不筛"的结果，
+    // 这样勾某个值之前就能看到它大概会有多少条，而不是拿全量误导。
+    const baseSt = Object.assign({}, st, { filters: Object.assign({}, st.filters || {}) });
+    delete baseSt.filters[field];
+    const countBase = wtFilterRows(st.allRows || st.rows || [], baseSt);
+    const vals = wtUniqueValues(countBase, field);
     const selected = draft.values ? new Set(draft.values) : null;
     h += `<div class="lf-section"><div class="lf-label">值列表 <span class="lf-label-hint">支持首字母搜索</span></div>
       <input class="inp lf-vsearch" id="lfValueSearch" placeholder="输入文字或首字母筛选下面的列表…">
@@ -3484,12 +3877,17 @@ function wtOpenFilterPop(st, field, btn, onDone) {
     }
     h += `</div></div>`;
   }
-  h += `<div class="lf-foot"><button type="button" class="btn sm" id="lfReset">清除此列</button><span class="spacer"></span><button type="button" class="btn primary sm" id="lfApply">应用</button></div>`;
+  h += `<div class="lf-foot"><span class="lf-preview" id="lfPreview"></span><button type="button" class="btn sm" id="lfReset">清除此列</button><span class="spacer"></span><button type="button" class="btn primary sm" id="lfApply">应用</button></div>`;
   const holder = document.createElement('div');
   holder.innerHTML = `<div class="ledger-filter-pop" id="wtFilterPop">${h}</div>`;
   const pop = holder.firstElementChild;
   document.body.appendChild(pop);
   btn.setAttribute('aria-expanded', 'true');
+  pop.setAttribute('role', 'dialog');
+  pop.setAttribute('aria-label', `筛选：${cfg.label || field}`);
+  // 打开就把焦点移进面板，键盘用户可以直接操作，不必从页面顶端 Tab 过来。
+  const firstInput = pop.querySelector('input:not([type=hidden]), button');
+  if (firstInput) firstInput.focus();
   // 面板贴着触发按钮下方弹出，绝不盖住按钮本身：下方放不下就放上方。
   const rect = btn.getBoundingClientRect();
   const gap = 6;
@@ -3516,6 +3914,23 @@ function wtOpenFilterPop(st, field, btn, onDone) {
   }
   pop.style.left = left + 'px';
   pop.style.top = top + 'px';
+
+  // 应用前预览：把面板里正在编辑的条件套到当前数据上，实时告诉用户会筛出多少条，
+  // 不用点「应用」再回来数。任何输入/选择变化都重算。
+  const previewEl = pop.querySelector('#lfPreview');
+  const updatePreview = () => {
+    if (!previewEl) return;
+    try {
+      const tmp = Object.assign({}, st, { filters: Object.assign({}, st.filters || {}) });
+      tmp.filters[field] = draft;
+      const n = wtFilterRows(st.allRows || st.rows || [], tmp).length;
+      const total = (st.allRows || st.rows || []).length;
+      previewEl.textContent = `将显示 ${n} / ${total} 条`;
+    } catch (_) { previewEl.textContent = ''; }
+  };
+  pop.addEventListener('input', updatePreview);
+  pop.addEventListener('change', updatePreview);
+  updatePreview();
 
   const text = pop.querySelector('#lfText');
   const op = pop.querySelector('#lfOp');
@@ -3547,24 +3962,30 @@ function wtOpenFilterPop(st, field, btn, onDone) {
     el.onclick = () => {
       const p = el.dataset.lfpreset;
       const now = new Date();
+      // 正在查看历史月份时，「本月 / 上月 / 今年」按该月份算，才对得上当前数据；
+      // 「今天」仍按真实今天。没有选定月份时退回今天。
+      const bm = /^\d{4}-\d{2}$/.test(String(S.month || '')) ? S.month
+        : (/^\d{4}-\d{2}$/.test(String(S.tenantMonth || '')) ? S.tenantMonth : '');
+      const base = bm ? new Date(Number(bm.slice(0, 4)), Number(bm.slice(5, 7)) - 1, 1) : now;
       const fmt = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
       let f = '';
       let t = '';
       if (p === 'today') { f = t = fmt(now); }
       else if (p === 'month') {
-        f = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-01`;
-        t = fmt(new Date(now.getFullYear(), now.getMonth() + 1, 0));
+        f = `${base.getFullYear()}-${String(base.getMonth() + 1).padStart(2, '0')}-01`;
+        t = fmt(new Date(base.getFullYear(), base.getMonth() + 1, 0));
       } else if (p === 'lastmonth') {
-        const s = new Date(now.getFullYear(), now.getMonth() - 1, 1);
-        const e = new Date(now.getFullYear(), now.getMonth(), 0);
+        const s = new Date(base.getFullYear(), base.getMonth() - 1, 1);
+        const e = new Date(base.getFullYear(), base.getMonth(), 0);
         f = fmt(s); t = fmt(e);
       } else if (p === 'year') {
-        f = `${now.getFullYear()}-01-01`;
-        t = `${now.getFullYear()}-12-31`;
+        f = `${base.getFullYear()}-01-01`;
+        t = `${base.getFullYear()}-12-31`;
       }
       draft.from = f; draft.to = t;
       if (from) from.value = f;
       if (to) to.value = t;
+      updatePreview();
     };
   });
   pop.querySelectorAll('[data-lfsort]').forEach((el) => {
@@ -3588,6 +4009,9 @@ function wtOpenFilterPop(st, field, btn, onDone) {
     el.onchange = () => { if (el.checked) draft.status = el.value; };
   });
   const boxes = () => [...pop.querySelectorAll('.lf-check')];
+  // 搜索值列表后隐藏的项不算在内：全选/清空/反选只作用于眼前可见的项，
+  // 否则用户勾了 3 条可见的，结果把搜索隐藏的几十条也一起选了。
+  const visibleBoxes = () => boxes().filter((b) => !b.closest('.lf-item') || !b.closest('.lf-item').hidden);
   const syncBoxes = () => {
     const bs = boxes();
     if (!bs.length) return;
@@ -3596,11 +4020,11 @@ function wtOpenFilterPop(st, field, btn, onDone) {
   };
   boxes().forEach((b) => { b.onchange = syncBoxes; });
   const allBtn = pop.querySelector('#lfAll');
-  if (allBtn) allBtn.onclick = () => { boxes().forEach((b) => { b.checked = true; }); draft.values = null; };
+  if (allBtn) allBtn.onclick = () => { visibleBoxes().forEach((b) => { b.checked = true; }); syncBoxes(); };
   const noneBtn = pop.querySelector('#lfNone');
-  if (noneBtn) noneBtn.onclick = () => { boxes().forEach((b) => { b.checked = false; }); draft.values = ['__NONE__']; };
+  if (noneBtn) noneBtn.onclick = () => { visibleBoxes().forEach((b) => { b.checked = false; }); syncBoxes(); };
   const invBtn = pop.querySelector('#lfInv');
-  if (invBtn) invBtn.onclick = () => { boxes().forEach((b) => { b.checked = !b.checked; }); syncBoxes(); };
+  if (invBtn) invBtn.onclick = () => { visibleBoxes().forEach((b) => { b.checked = !b.checked; }); syncBoxes(); };
   const applyOnly = (values, opv) => {
     const f = wtEmptyFilter();
     f.op = opv || 'contains';
@@ -3670,8 +4094,92 @@ function wtHeadCells(st, cols) {
 }
 
 /// 绑定通用交互：搜索输入、漏斗按钮、清除 chip。refresh() 在状态变化后重绘列表。
+// 表格列宽拖拽：拖动表头右边缘调整列宽，按表（key）记忆到本机，下次打开还在。
+function attachColumnResize(table, key) {
+  if (!table) return;
+  const cols = table.querySelectorAll('colgroup col');
+  const ths = table.querySelectorAll('thead th');
+  if (!cols.length || !ths.length) return;
+  let saved = {};
+  try { saved = JSON.parse(localStorage.getItem('wb_colw_' + key) || '{}') || {}; } catch (_) { saved = {}; }
+  ths.forEach((th, i) => {
+    const col = cols[i];
+    if (col && saved[i]) col.style.width = saved[i] + 'px';
+    if (th.querySelector('.col-resizer')) return;
+    const grip = document.createElement('span');
+    grip.className = 'col-resizer';
+    grip.title = '拖动调整列宽（会记住）';
+    th.appendChild(grip);
+    grip.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const startX = e.clientX;
+      const startW = th.getBoundingClientRect().width;
+      const onMove = (ev) => {
+        const w = Math.max(48, Math.round(startW + (ev.clientX - startX)));
+        if (col) col.style.width = w + 'px';
+      };
+      const onUp = () => {
+        document.removeEventListener('mousemove', onMove);
+        document.removeEventListener('mouseup', onUp);
+        if (col) {
+          saved[i] = Math.max(48, Math.round(th.getBoundingClientRect().width));
+          try { localStorage.setItem('wb_colw_' + key, JSON.stringify(saved)); } catch (_) { /* 隐私模式忽略 */ }
+        }
+      };
+      document.addEventListener('mousemove', onMove);
+      document.addEventListener('mouseup', onUp);
+    });
+  });
+}
+
+// 搜索命中标黄：只处理表格里的文本节点，不碰按钮/输入框，重绘后自动重算。
+// 拼音首字母搜索无法高亮原文（原文里没有那几个字母），属正常降级。
+function wtHighlight(root, query) {
+  const q = String(query || '').trim();
+  const tables = root.querySelectorAll('table.tbl');
+  tables.forEach((tbl) => {
+    tbl.querySelectorAll('mark.wt-hit').forEach((m) => {
+      m.replaceWith(document.createTextNode(m.textContent));
+    });
+  });
+  if (!q) return;
+  const lq = q.toLowerCase();
+  tables.forEach((tbl) => {
+    const walker = document.createTreeWalker(tbl, NodeFilter.SHOW_TEXT, {
+      acceptNode: (n) => {
+        if (!n.nodeValue || n.nodeValue.toLowerCase().indexOf(lq) < 0) return NodeFilter.FILTER_REJECT;
+        const p = n.parentElement;
+        if (p && /^(MARK|BUTTON|INPUT|SCRIPT|STYLE)$/.test(p.tagName)) return NodeFilter.FILTER_REJECT;
+        return NodeFilter.FILTER_ACCEPT;
+      },
+    });
+    const nodes = [];
+    while (walker.nextNode()) nodes.push(walker.currentNode);
+    nodes.forEach((node) => {
+      const txt = node.nodeValue;
+      const frag = document.createDocumentFragment();
+      let pos = 0;
+      let idx = txt.toLowerCase().indexOf(lq);
+      while (idx >= 0) {
+        if (idx > pos) frag.appendChild(document.createTextNode(txt.slice(pos, idx)));
+        const mark = document.createElement('mark');
+        mark.className = 'wt-hit';
+        mark.textContent = txt.slice(idx, idx + q.length);
+        frag.appendChild(mark);
+        pos = idx + q.length;
+        idx = txt.toLowerCase().indexOf(lq, pos);
+      }
+      if (pos < txt.length) frag.appendChild(document.createTextNode(txt.slice(pos)));
+      node.parentNode.replaceChild(frag, node);
+    });
+  });
+}
+
 function wtBind(root, st, kind, refresh) {
   if (!root) return;
+  // 每次列表重绘后重新挂上列宽拖拽（并把记住的宽度恢复回来）。
+  attachColumnResize(root.querySelector('table.tbl'), kind);
   // 搜索框重建后把焦点和光标还回来。承租页/实测页的 refresh 是 async 的：
   // 数据回来才重建整页，如果像以前一样在 refresh() 后立刻找焦点，
   // 那时旧输入框还在、新页面还没来，等页面重建后焦点就丢了（只能输入一个字母）。
@@ -3682,6 +4190,8 @@ function wtBind(root, st, kind, refresh) {
       again.focus({ preventScroll: true });
       const n = String(st.search || '').length;
       try { again.setSelectionRange(n, n); } catch (e) { /* type=date 等无 selection */ }
+      wtHighlight(root, st.search);
+      wtSaveState(kind, st);
     };
     const p = refresh();
     if (p && typeof p.then === 'function') p.then(done, done);
@@ -3813,7 +4323,7 @@ function ledgerMatchText(raw, f) {
 }
 
 function ledgerState(project, data) {
-  return {
+  const st = {
     project,
     rows: Array.isArray(data && data['记录']) ? data['记录'] : [],
     meta: (data && data['元数据']) || {},
@@ -3824,6 +4334,8 @@ function ledgerState(project, data) {
     selected: new Set(),
     focusSearch: false,
   };
+  wtLoadState('ledger', st);
+  return st;
 }
 
 function ledgerIsTenant(name) {
@@ -4120,7 +4632,7 @@ function ledgerHtml() {
       <div class="ledger-searchbox">
         <span class="ledger-search-ico">🔍</span>
         <input id="ledgerSearch" class="ledger-search" placeholder="搜索楼宇、问题、整改人、备注…（可用首字母）" value="${esc(L.search)}">
-        <button type="button" class="ledger-search-clear" id="ledgerSearchClear" title="清空搜索" ${L.search ? '' : 'hidden'}>✕</button>
+        <button type="button" class="ledger-search-clear" id="ledgerSearchClear" title="清空搜索" aria-label="清空搜索" ${L.search ? '' : 'hidden'}>✕</button>
       </div>
       <span class="ledger-count" id="ledgerCount">显示 ${rows.length} / ${L.rows.length} 条</span>
       <button type="button" class="btn sm" id="ledgerClear">清除全部筛选</button>
@@ -4168,6 +4680,8 @@ function renderLedgerBody() {
   bindLedgerTableEvents(host);
   bindLedgerChipsEvents();
   bindLedgerBulkEvents();
+  attachColumnResize(host.querySelector('table.tbl'), 'ledger');
+  wtSaveState('ledger', L);
 }
 
 function paintLedger() {
@@ -4355,7 +4869,7 @@ function openLedgerStaffPicker(initial, onDone) {
     $('#spPicked').textContent = chosen.size ? [...chosen].join(' ') : '未选择';
   };
   showModal(`<h3>选择整改人</h3>
-    <div class="alert info">最多选两个人；名单在「基础信息管理 → 项目设置 → 整改人名单」里维护。输入名单外的新名字会自动加入基础库。</div>
+    <div class="alert info">最多选两个人；名单在「基础信息管理 → 项目信息 → 整改人名单」里维护。输入名单外的新名字会自动加入基础库。</div>
     <div id="spChips" class="staff-chips"></div>
     <div class="entry-line" style="margin-top:10px">
       <div class="entry-grow"><input id="spAdd" class="inp" placeholder="名单里没有？输入姓名后点添加"></div>
@@ -5113,6 +5627,8 @@ async function renderRules(main) {
   if (!S.rulesTable) S.rulesTable = { phrase: { search: '', filters: {}, sort: { key: '隐患短语', dir: 'asc' } }, rules: { search: '', filters: {}, sort: { key: '分组', dir: 'asc' } } };
   const phraseSt = S.rulesTable.phrase;
   const rulesSt = S.rulesTable.rules;
+  wtLoadState('rulephrase', phraseSt);
+  wtLoadState('rulerules', rulesSt);
   phraseSt.fields = [
     { key: '序号', label: '序号' },
     { key: '隐患短语', label: '隐患短语' },
@@ -5230,7 +5746,7 @@ async function renderRules(main) {
               { label: '操作' },
             ])}
           </tr></thead>
-          ${phraseRows}
+          ${phraseRows || `<tr><td colspan="99" class="ledger-empty">没有符合当前筛选条件的短语。可点上方「清除全部筛选」后再看。</td></tr>`}
         </table>
       </div>
     </div>
@@ -5250,7 +5766,7 @@ async function renderRules(main) {
               { key: '短语库命中示例', label: '短语库命中示例' },
             ])}
           </tr></thead>
-          ${ruleRows}
+          ${ruleRows || `<tr><td colspan="99" class="ledger-empty">没有符合当前筛选条件的规则。可点上方「清除全部筛选」后再看。</td></tr>`}
         </table>
       </div>
     </div>
@@ -5557,41 +6073,6 @@ async function renderBaseinfo(main) {
         <button class="btn primary" id="addBld">➕ 添加楼栋</button>
       </div>
     </div>
-
-    <h2 class="section">数据工具</h2>
-    <div class="grid2">
-      <div class="card tool-card">
-        <div class="card-title">📦 一键备份</div>
-        <div class="muted" style="margin:6px 0 12px">把所有项目数据打包下载，防止误删。</div>
-        <button class="btn block" id="backupBtn">📦 生成备份文件</button>
-      </div>
-      <div class="card tool-card">
-        <div class="card-title">📜 运行日志</div>
-        <div class="muted" style="margin:6px 0 12px">查看最近的操作记录和错误。</div>
-        <button class="btn block" id="logBtn">📜 查看日志</button>
-      </div>
-      <div class="card tool-card">
-        <div class="card-title">🔗 合并楼栋</div>
-        <div class="muted" style="margin:6px 0 12px">把重复楼栋的系统、记录和照片合并成一个。</div>
-        <button class="btn block" id="mergeBtn" ${buildings.length < 2 ? 'disabled' : ''}>🔗 合并楼栋</button>
-      </div>
-      <div class="card tool-card">
-        <div class="card-title">🏷️ 异常类型库</div>
-        <div class="muted" style="margin:6px 0 12px">按系统整理的常用异常问题清单，可添加、删除，写描述时参考用。</div>
-        <button class="btn block" id="atypesBtn">🏷️ 管理异常类型</button>
-      </div>
-      <div class="card tool-card">
-        <div class="card-title">♻️ 恢复备份</div>
-        <div class="muted" style="margin:6px 0 12px">用之前下载的备份 zip 覆盖当前数据；旧数据会保留在 backups 目录。</div>
-        <input type="file" id="restoreFile" accept=".zip" style="font-size:12px;margin:0 0 10px;width:100%">
-        <button class="btn block danger" id="restoreBtn">♻️ 恢复备份</button>
-      </div>
-      <div class="card tool-card">
-        <div class="card-title">🗑️ 回收站</div>
-        <div class="muted" style="margin:6px 0 12px">删除项目时数据会移到这里，可查看占用空间并永久清空。</div>
-        <button class="btn block" id="trashBtn">🗑️ 管理回收站</button>
-      </div>
-    </div>
   `;
 
   // 承租单位基础数据：只局部刷新列表，不再整页 render()
@@ -5830,14 +6311,8 @@ async function renderBaseinfo(main) {
     if (r.ok) { toast('已添加'); render(); } else toast(r.error, true);
   };
 
-  // 数据工具
-  $('#backupBtn').onclick = () => doBackup($('#backupBtn'));
-  $('#logBtn').onclick = () => showLog();
-  const trashBtn = $('#trashBtn');
-  if (trashBtn) trashBtn.onclick = () => showTrash();
-  $('#mergeBtn').onclick = () => showMerge(buildings, proj);
-  $('#atypesBtn').onclick = () => showAnomalyTypes();
-  $('#restoreBtn').onclick = () => doRestore($('#restoreFile'), $('#restoreBtn'));
+  // 备份、恢复、日志、回收站、合并楼栋统一在「备份与恢复」页，
+  // 这里不再重复一套入口（同一件事只保留一处）。
 }
 
 // 备份接口需要登录鉴权（备份包里是全部客户照片和台账），
@@ -5868,7 +6343,7 @@ async function doBackup(btn) {
     title: '生成数据备份',
     summary: '把项目、记录、台账和照片打成 zip（跳过缩略图缓存），保存到你选的文件夹。',
     kind: 'download',
-    optionsHtml: '<div class="alert info">备份包含全部客户数据，请妥善保管；文件可随时在「备份与恢复」页恢复。<br>点「开始生成」后会先让你选保存文件夹。</div>',
+    optionsHtml: '<div class="alert info">备份包含全部客户数据，请妥善保管；文件可随时在「备份与恢复」页恢复。<br>点「开始生成」后会先让你选保存文件夹。<br><span class="muted">照片越多备份包越大；缩略图缓存不打包，恢复后浏览时会自动重建，照片原图一张不少。</span></div>',
     prepare: async () => {
       const loc = await askSaveLocation(defaultName, () => openExportDialog(cfg));
       return loc || false;
@@ -5876,6 +6351,23 @@ async function doBackup(btn) {
     run: (task, p) => api('/api/backup/save-to', { dir: p.dir, name: p.name, task }),
   };
   openExportDialog(cfg);
+}
+
+// 用 XHR 上传并显示真实进度（fetch 拿不到上传中的字节数）。
+function xhrUpload(url, file, headers, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', url, true);
+    Object.keys(headers || {}).forEach((k) => xhr.setRequestHeader(k, headers[k]));
+    if (xhr.upload) {
+      xhr.upload.onprogress = (e) => {
+        if (e.lengthComputable && e.total > 0) onProgress(Math.round(e.loaded / e.total * 100));
+      };
+    }
+    xhr.onload = () => resolve({ status: xhr.status, text: xhr.responseText });
+    xhr.onerror = () => reject(new Error('网络错误，上传中断'));
+    xhr.send(file);
+  });
 }
 
 async function doRestore(input, btn) {
@@ -5887,18 +6379,15 @@ async function doRestore(input, btn) {
   btn.disabled = true;
   btn.textContent = '⏳ 正在恢复……';
   const op = beginOperation('正在恢复备份');
-  op.set('正在上传备份包', 10, '文件：' + file.name + '（' + (file.size / 1048576).toFixed(1) + ' MB）');
-  let rp = 10;
-  const tick = setInterval(() => { rp = Math.min(85, rp + 4); op.set(undefined, rp); }, 400);
+  op.set('正在上传备份包', 1, '文件：' + file.name + '（' + (file.size / 1048576).toFixed(1) + ' MB）');
+  let resp;
   try {
-    // /api/restore 走登录鉴权；令牌存在 localStorage，不会自动进 Cookie，
-    // 必须像 /api/backup 一样显式带上 X-Session，否则一律 401。
-    const resp = await fetch('/api/restore', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/zip', 'X-Session': sessionToken() },
-      body: file,
-    });
-    clearInterval(tick);
+    // 上传阶段用浏览器报的真实字节进度（0-90%）；90% 之后是服务端校验替换，
+    // 这段时间不再假爬坡，只显示阶段文案，完成后直接到 100%。
+    const up = await xhrUpload('/api/restore', file,
+      { 'Content-Type': 'application/zip', 'X-Session': sessionToken() },
+      (pct) => op.set('正在上传备份包', Math.max(1, Math.min(90, Math.round(pct * 0.9)))));
+    resp = { status: up.status, json: async () => JSON.parse(up.text || '{}') };
     if (resp.status === 401) { op.done(); toast('登录状态已失效，请重启工作台', true); return; }
     op.set('正在校验并替换数据', 90, '✓ 上传完成，正在校验 zip 并替换（旧数据会留底）…');
     const j = await resp.json().catch(() => ({ ok: false, error: '返回异常' }));
@@ -5918,7 +6407,6 @@ async function doRestore(input, btn) {
       toast(j.error || '恢复失败', true);
     }
   } catch (e) {
-    clearInterval(tick);
     op.done();
     toast('恢复失败：' + e.message, true);
   } finally {
@@ -5935,7 +6423,16 @@ async function renderDataPage(main) {
   const monthOpts = months.map((m) => `<option value="${esc(m)}" ${m === selected ? 'selected' : ''}>${esc(m)}</option>`).join('');
   main.innerHTML = `
     <h1 class="page-title">💾 备份与恢复</h1>
-    <div class="page-desc">数据只保存在本机。这一页打包备份、导出照片包，也负责恢复、运行日志和回收站。自动同步放在左下角「同步」弹窗里。</div>
+    <div class="page-desc">数据只保存在本机。这一页打包备份、导出照片包，也负责恢复、运行日志、回收站和合并楼栋。自动同步放在左下角「同步」弹窗里。</div>
+
+    <div class="card" style="margin:0 0 14px">
+      <div class="card-title">📁 数据保存在哪里</div>
+      <div class="muted" id="dataDirPath" style="margin:6px 0 10px;word-break:break-all">正在读取…</div>
+      <div class="card-row" style="gap:8px">
+        <button class="btn sm" id="dataOpenData">📁 打开数据文件夹</button>
+        <button class="btn sm" id="dataOpenBackups">📂 打开备份文件夹</button>
+      </div>
+    </div>
 
     <div class="data-page-section"><div class="data-page-section-title">① 打包备份文件</div></div>
     <div class="grid2">
@@ -5966,7 +6463,7 @@ async function renderDataPage(main) {
     <div class="grid2">
       <div class="card tool-card">
         <div class="card-title">♻️ 从备份文件恢复</div>
-        <div class="muted" style="margin:6px 0 10px">三步：选择 zip → 确认 → 自动恢复。恢复会<b>覆盖当前全部数据</b>；当前数据会先自动留底到 backups 目录，恢复错了还能再找回。</div>
+        <div class="muted" style="margin:6px 0 10px">三步：选择 zip → 确认 → 自动恢复。恢复会<b>覆盖当前全部数据</b>；当前数据会先自动留底到 backups 目录，恢复错了还能再找回。单个备份文件上限 4GB。</div>
         <input type="file" id="dataRestoreFile" accept=".zip" style="font-size:12px;margin:0 0 10px;width:100%">
         <button class="btn block danger" id="dataRestoreBtn">♻️ 开始恢复</button>
       </div>
@@ -5982,7 +6479,32 @@ async function renderDataPage(main) {
       </div>
     </div>
 
+    <div class="data-page-section"><div class="data-page-section-title">③ 数据整理</div></div>
+    <div class="grid2">
+      <div class="card tool-card">
+        <div class="card-title">🔗 合并楼栋</div>
+        <div class="muted" style="margin:6px 0 12px">把重复楼栋的系统、记录和照片并成一个。可以只并某一个月（源楼栋保留），也可以整栋并入后删除源楼栋。</div>
+        <button class="btn block" id="dataMergeBtn">🔗 合并楼栋</button>
+      </div>
+    </div>
+
   `;
+  // 告诉用户数据到底在哪，省得换电脑/重装时找不到。
+  api('/api/data/dir').then((r) => {
+    const el = $('#dataDirPath');
+    if (!el) return;
+    if (r.ok && r.data) {
+      el.innerHTML = `全部数据在这个文件夹：<b>${esc(r.data.data)}</b><br>导出的报告在：<b>${esc(r.data.outputs)}</b>`;
+    } else {
+      el.textContent = '读取失败；数据一般在程序所在文件夹的 data 子目录里。';
+    }
+  });
+  const revealDir = async (which) => {
+    const r = await api('/api/data/reveal', { dir: which });
+    if (!r.ok) toast(r.error || '打开文件夹失败', true);
+  };
+  $('#dataOpenData').onclick = () => revealDir('data');
+  $('#dataOpenBackups').onclick = () => revealDir('backups');
   $('#dataBackupBtn').onclick = () => doBackup($('#dataBackupBtn'));
   $('#dataPhotoExportBtn').onclick = () => {
     const month = $('#dataPhotoMonth')?.value || '';
@@ -5993,6 +6515,15 @@ async function renderDataPage(main) {
   $('#dataRestoreBtn').onclick = () => doRestore($('#dataRestoreFile'), $('#dataRestoreBtn'));
   $('#dataLogBtn').onclick = () => showLog();
   $('#dataTrashBtn').onclick = () => showTrash();
+  $('#dataMergeBtn').onclick = async () => {
+    if (!S.project) { toast('还没有项目：先在「基础信息管理」创建项目和楼栋', true); return; }
+    const pr = await api(`/api/project?name=${encodeURIComponent(S.project)}`);
+    const proj = pr && pr.ok ? pr.data : null;
+    const buildings = proj && Array.isArray(proj['楼栋']) ? proj['楼栋'] : [];
+    if (!buildings.length) { toast('这个项目还没有楼栋', true); return; }
+    if (buildings.length < 2) { toast('这个项目只有 1 个楼栋，不需要合并', true); return; }
+    showMerge(buildings, proj);
+  };
 }
 
 // ---------- 局域网直连同步（只在左下角「同步」弹窗里用） ----------
@@ -6070,7 +6601,7 @@ async function connectAddrsInDialog() {
       return;
     }
     const d = r.data || {};
-    if (box && Array.isArray(d.manual_peers)) box.value = d.manual_peers.join('\n');
+    if (box && Array.isArray(d.manual_peers)) box.value = d.manual_peers.join(', ');
     const rows = (d.results || []).map((x) => {
       const label = x.self ? '本机' : (x.ok ? '已连上' : '未连上');
       const cls = x.self ? 'pill-muted' : (x.ok ? 'pill-ok' : 'pill-muted');
@@ -6133,26 +6664,7 @@ async function runSyncFromDialog() {
 }
 
 // ---------- 通用进度组件：非瞬时操作都用它，锁界面 + 进度条 + 明细 ----------
-function showProgress(title, phase, percent, details) {
-  let box = $('#wbProgressMask');
-  if (!box) {
-    box = document.createElement('div');
-    box.id = 'wbProgressMask';
-    box.className = 'progress-mask';
-    document.body.appendChild(box);
-  }
-  const pct = Math.max(0, Math.min(100, Math.round(percent || 0)));
-  const list = (details || []).slice(-40).map(d => `<div>${esc(d)}</div>`).join('');
-  box.innerHTML = `
-    <div class="progress-card">
-      <div class="progress-title">${esc(title)}</div>
-      <div class="progress-phase">${esc(phase || '')}</div>
-      <div class="progress-track"><i style="width:${pct}%"></i></div>
-      <div class="progress-pct">${pct}%</div>
-      <div class="progress-detail">${list}</div>
-    </div>`;
-  box.classList.remove('hidden');
-}
+// 隐藏进度遮罩（beginOperation.done() 用）。渲染逻辑已并入 beginOperation。
 function hideProgress() {
   const box = $('#wbProgressMask');
   if (box) box.classList.add('hidden');
@@ -6244,15 +6756,34 @@ async function renderBldConfig(bname, buildings, proj, target) {
 // 全局规则：弹窗只能靠用户点「取消 / 关闭 / 保存」关闭，点遮罩不关闭。
 // 原因：编辑类弹窗（尤其新增隐患）里敲了半天的文字，一旦误点遮罩或误操作就
 // 整窗消失、白填一场。需要「点外面就关」的场景（如放大看图）显式传 dismissable。
+let _modalReturnFocus = null;
 function showModal(html, opts) {
   const o = opts || {};
   const box = $('#modalBox');
   box.className = 'modal' + (o.cls ? ' ' + o.cls : '');
   box.innerHTML = html;
+  box.setAttribute('role', 'dialog');
+  box.setAttribute('aria-modal', 'true');
   _modalDismissable = !!o.dismissable;
+  _modalReturnFocus = document.activeElement;
   $('#modalMask').classList.remove('hidden');
+  // 打开就把焦点放进弹窗，键盘用户不用先 Tab 过整个背景页面。
+  const first = box.querySelector('input:not([type=hidden]), textarea, select, button, [tabindex]:not([tabindex="-1"])');
+  if (first) first.focus();
 }
-function closeModal() { $('#modalMask').classList.add('hidden'); _modalDismissable = false; stopSyncDetailTimer(); }
+function closeModal() {
+  $('#modalMask').classList.add('hidden');
+  _modalDismissable = false;
+  stopSyncDetailTimer();
+  // 弹窗里注册的草稿落盘/粘贴落点随弹窗一起失效，避免关窗后 Ctrl+V
+  // 还往上一个承租单位传照片。
+  _activeDraftFlush = null;
+  // 关闭后焦点回到打开它的按钮，避免键盘用户"飘"在页面顶端。
+  if (_modalReturnFocus && typeof _modalReturnFocus.focus === 'function') {
+    try { _modalReturnFocus.focus(); } catch (_) { /* 元素可能已被重绘移除 */ }
+  }
+  _modalReturnFocus = null;
+}
 let _modalDismissable = false;
 $('#modalMask').onclick = (e) => {
   // 默认点遮罩不关闭；仅 dismissable 的弹窗允许点遮罩关闭。
@@ -6261,6 +6792,50 @@ $('#modalMask').onclick = (e) => {
   if (_exportDialog && _exportDialog.busy) return;
   if (_modalDismissable) closeModal();
 };
+
+// 这些弹窗的「关闭」统一走 closeModal()，不能裸写 DOM 隐藏：
+// 否则 _modalDismissable 不复位、同步弹窗的定时器也不会停。
+document.addEventListener('click', (e) => {
+  const btn = e.target && e.target.closest && e.target.closest('[data-close-modal]');
+  if (btn) closeModal();
+});
+
+// 键盘规则：Esc 按"确认框 → 筛选面板 → 可关闭弹窗"的顺序退一层。
+// 编辑类弹窗默认不可 Esc 关闭（与点遮罩不关闭同理，防误丢已填内容）。
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    const confirms = document.querySelectorAll('.confirm-mask');
+    if (confirms.length) {
+      const no = confirms[confirms.length - 1].querySelector('[data-no]');
+      if (no) { e.preventDefault(); no.click(); }
+      return;
+    }
+    const pop = document.getElementById('wtFilterPop');
+    if (pop) {
+      const x = pop.querySelector('#lfClose');
+      if (x) { e.preventDefault(); x.click(); }
+      return;
+    }
+    const mask = $('#modalMask');
+    if (mask && !mask.classList.contains('hidden') && _modalDismissable) {
+      e.preventDefault();
+      closeModal();
+    }
+    return;
+  }
+  if (e.key !== 'Tab') return;
+  // 弹窗内焦点陷阱：Tab 只在弹窗里循环，不会跑到背景页面。
+  const mask = $('#modalMask');
+  if (!mask || mask.classList.contains('hidden')) return;
+  const box = $('#modalBox');
+  const items = Array.from(box.querySelectorAll('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'))
+    .filter((el) => !el.disabled && el.offsetParent !== null);
+  if (!items.length) return;
+  const first = items[0];
+  const last = items[items.length - 1];
+  if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+  else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+});
 
 // ==================== 统一导出弹窗 ====================
 // 所有导出都走这里：选择范围 → 真实进度 → 结果（打开位置 / 下载副本 / 转 PDF）。
@@ -6355,7 +6930,17 @@ function showExportProgress(cfg, pct, phase, details, sec) {
       <div class="progress-pct" id="expPct">${pct || 1}%</div>
       <div class="progress-detail" id="expDetail">${(details || []).slice(-20).map((d) => `<div>${esc(d)}</div>`).join('')}</div>
       <div class="muted" id="expElapsed">已用时 ${sec || 0} 秒</div>
+      <div class="toolbar" style="margin-top:10px"><span class="spacer"></span>
+        <button class="btn sm danger" id="expStop">停止生成</button>
+      </div>
     </div>`);
+  const stop = $('#expStop');
+  if (stop) stop.onclick = async () => {
+    stop.disabled = true;
+    stop.textContent = '正在停止…';
+    const p = await api('/api/export/cancel', { task: _exportDialog && _exportDialog.task });
+    if (!p.ok) toast(p.error || '停止失败', true);
+  };
 }
 
 function updateExportProgress(pct, phase, details, sec) {
@@ -6378,6 +6963,7 @@ function updateExportProgress(pct, phase, details, sec) {
 async function runExportDialog(cfg, prepared) {
   if (_exportDialog) _exportDialog.busy = true;
   const task = exportTaskId();
+  if (_exportDialog) _exportDialog.task = task;
   const t0 = Date.now();
   showExportProgress(cfg, 1, '准备中…', [], 0);
   const poll = setInterval(async () => {
@@ -6547,9 +7133,15 @@ async function loadDownloadRecent() {
 }
 
 function showExportError(cfg, message, sec) {
-  showModal(`${exportHeadHtml(cfg, '⚠️', cfg.errorTitle || cfg.title)}
-    <div class="alert err">${esc(message)}</div>
-    <div class="muted">已用时 ${sec} 秒。如需重试，点「重新生成」。</div>
+  const cancelled = /取消|已停止/.test(String(message || ''));
+  const isPdf = /pdf/i.test(String(cfg.errorTitle || ''));
+  const pdfHint = (!cancelled && isPdf)
+    ? `<div class="alert info" style="margin-top:8px">怎么办：这台电脑需要装有 Microsoft Word 或 WPS 才能转 PDF。装好后点「重新生成」再试；排查用的日志在程序目录的 <code>.convert_pdf.log</code>。</div>`
+    : '';
+  showModal(`${exportHeadHtml(cfg, cancelled ? '⏹' : '⚠️', cancelled ? '已停止生成' : (cfg.errorTitle || cfg.title))}
+    <div class="alert ${cancelled ? 'info' : 'err'}">${cancelled ? '你已停止生成，没有生成半成品文件。' : esc(message)}</div>
+    ${pdfHint}
+    <div class="muted">已用时 ${sec} 秒。${cancelled ? '需要的话可以重新生成。' : '如需重试，点「重新生成」。'}</div>
     <div class="toolbar export-actions"><div class="spacer"></div>
       <button class="btn" id="expClose">关闭</button>
       <button class="btn primary" id="expRetry">↻ 重新生成</button>
@@ -6599,6 +7191,8 @@ function askConfirm(message, opts) {
   return new Promise((resolve) => {
     const mask = document.createElement('div');
     mask.className = 'confirm-mask';
+    mask.setAttribute('role', 'dialog');
+    mask.setAttribute('aria-modal', 'true');
     mask.innerHTML = `<div class="confirm-box">
       <h3>${esc(o.title || '请确认')}</h3>
       <div class="confirm-msg">${esc(message)}</div>
@@ -6620,6 +7214,8 @@ function askPrompt(message, defaultValue, opts) {
   return new Promise((resolve) => {
     const mask = document.createElement('div');
     mask.className = 'confirm-mask';
+    mask.setAttribute('role', 'dialog');
+    mask.setAttribute('aria-modal', 'true');
     mask.innerHTML = `<div class="confirm-box">
       <h3>${esc(o.title || '请输入')}</h3>
       <div class="confirm-msg">${esc(message)}</div>
@@ -6662,7 +7258,7 @@ async function showLog(date) {
     <textarea id="logText" class="inp" style="height:380px;font-size:12px;font-family:monospace" readonly>${esc(d.text || '')}</textarea>
     <div class="muted" id="logCount" style="margin-top:6px"></div>
     <div class="toolbar"><div class="spacer"></div>
-      <button class="btn" onclick="document.getElementById('modalMask').classList.add('hidden')">关闭</button></div>
+      <button class="btn" data-close-modal>关闭</button></div>
   `);
   const ta = $('#logText');
   const count = $('#logCount');
@@ -6727,7 +7323,7 @@ async function showTrash() {
     ${items.length ? `<div class="muted" style="margin-bottom:10px">共 ${items.length} 项，占用 ${fmtSize(total)}</div>` : ''}
     <div class="trash-list">${rows}</div>
     <div class="toolbar"><div class="spacer"></div>
-      <button class="btn" onclick="document.getElementById('modalMask').classList.add('hidden')">关闭</button></div>
+      <button class="btn" data-close-modal>关闭</button></div>
   `);
 
   document.querySelectorAll('[data-restore]').forEach((btn) => {
@@ -6756,7 +7352,7 @@ async function showTrash() {
       const entry = btn.dataset.purge;
       const row = btn.closest('.trash-row');
       const label = row ? row.querySelector('b').textContent : entry;
-      if (!(await askConfirm(`永久删除「${label}」？这会真正删除磁盘上的项目数据（含照片），无法恢复。`, { okText: '永久删除', danger: true }))) return;
+      if (!(await askConfirm(`永久删除「${label}」？\n\n这会真正删除磁盘上的项目数据（含照片），无法恢复。\n如果还不确定，先关掉这个窗口，到「备份与恢复」生成一份备份再删。`, { okText: '永久删除', danger: true }))) return;
       btn.disabled = true;
       btn.textContent = '删除中…';
       const res = await api('/api/trash/purge', { entry });
@@ -6832,88 +7428,8 @@ function showMerge(buildings, proj) {
   };
 }
 
-// 异常类型库统一管理：系统 → 类型。每个系统直接列出类型、行内删除、就地添加；
-// 保存是整份提交，任何一次增删都立即持久化。设备层已移除。
-async function showAnomalyTypes() {
-  const r = await api('/api/anomaly-types');
-  if (!r.ok) { toast(r.error || '读取异常类型库失败', true); return; }
-  const lib = r.data || {};
-  // 系统按名称排（资源管理器同款），和别处顺序一致
-  const sysNames = Object.keys(lib).sort(nameCmp);
-  // 后端已归一化为扁平数组；这里再兜底一次旧「系统→设备→类型」结构
-  const typesOf = (sys) => {
-    const v = lib[sys];
-    if (Array.isArray(v)) return v;
-    if (v && typeof v === 'object') return Object.values(v).flat();
-    return [];
-  };
-  const body = sysNames.length ? sysNames.map(sys => {
-    const types = typesOf(sys);
-    return `
-    <div class="atype-sys">
-      <div class="card-title" style="margin:14px 0 6px">${esc(sys)} <span class="muted">（${types.length} 项）</span></div>
-      <div class="phrase-list">
-        ${types.map(t => `<span class="atype-chip">${esc(t)}<button type="button" class="atype-del" data-atdel="${esc(sys)}|${esc(t)}" title="删除这个类型">✕</button></span>`).join('')}
-        <button type="button" class="btn sm type-add" data-atadd="${esc(sys)}">＋ 添加类型</button>
-      </div>
-    </div>`;
-  }).join('') : '<div class="muted">类型库是空的，点下面「添加系统」开始。</div>';
-  showModal(`
-    <h3>🏷️ 异常类型库</h3>
-    <div class="alert info">按系统整理的常用异常问题清单，写现场描述时参考用。删除/添加立即生效，对所有项目通用。</div>
-    <div style="max-height:50vh;overflow:auto" id="atypeBody">${body}</div>
-    <div class="toolbar" style="margin-top:12px">
-      <button class="btn sm" id="atypeAddSys">➕ 添加系统分类</button>
-      <button class="btn sm danger" id="atypeReset">↺ 恢复内置库</button>
-      <div class="spacer"></div>
-      <button class="btn" onclick="document.getElementById('modalMask').classList.add('hidden')">关闭</button>
-    </div>
-  `);
-  const save = async (next) => {
-    const rr = await api('/api/anomaly-types/save', { data: next });
-    if (!rr.ok) { toast(rr.error || '保存失败', true); return false; }
-    S.anomalyTypes = rr.data || next;
-    return true;
-  };
-  $('#atypeBody').addEventListener('click', async (e) => {
-    const del = e.target.closest('[data-atdel]');
-    if (del) {
-      const [sys, ...rest] = del.dataset.atdel.split('|');
-      const t = rest.join('|');
-      const next = JSON.parse(JSON.stringify(lib));
-      next[sys] = typesOf(sys).filter(x => x !== t);
-      if (await save(next)) { toast('已删除'); showAnomalyTypes(); }
-      return;
-    }
-    const add = e.target.closest('[data-atadd]');
-    if (add) {
-      const sys = add.dataset.atadd;
-      const name = ((await askPrompt(`给「${sys}」添加异常类型：`, '', { title: '添加异常类型' })) || '').trim();
-      if (!name) return;
-      const next = JSON.parse(JSON.stringify(lib));
-      const list = typesOf(sys);
-      if (list.includes(name)) { toast('这个类型已存在', true); return; }
-      next[sys] = [...list, name];
-      if (await save(next)) { toast('已添加'); showAnomalyTypes(); }
-    }
-  });
-  $('#atypeAddSys').onclick = async () => {
-    const sys = ((await askPrompt('新的系统分类名称（如：细水雾灭火系统）：', '', { title: '新增系统分类' })) || '').trim();
-    if (!sys) return;
-    if (S.anomalyTypes[sys]) { toast('这个系统已存在', true); return; }
-    const next = { ...JSON.parse(JSON.stringify(S.anomalyTypes)), [sys]: [] };
-    if (await save(next)) { toast('已添加，继续往里加类型'); showAnomalyTypes(); }
-  };
-  $('#atypeReset').onclick = async () => {
-    if (!(await askConfirm('恢复内置异常类型库？你自己添加的类型会被清除。', { okText: '恢复', danger: true }))) return;
-    const rr = await api('/api/anomaly-types/reset', {});
-    if (rr.ok) {
-      S.anomalyTypes = rr.data || {};
-      toast('已恢复内置库');
-      showAnomalyTypes();
-    } else toast(rr.error || '恢复失败', true);
-  };
-}
+// 异常类型库（后端 /api/anomaly-types）目前没有任何录入界面实际使用，
+// 只保留后端与数据文件兼容旧备份，前端不再提供入口，避免出现「能编辑但没用」的功能。
 
 // ==================== 启动 ====================
 async function reloadProjects() {
@@ -6977,7 +7493,8 @@ function showStartupError(msg) {
   if (main) {
     main.innerHTML = `<div class="alert err" style="max-width:560px;margin:40px auto">
       ${esc(msg || '无法自动进入工作台')}<br><br>
-      请关闭工作台后重新打开；如果仍然不行，检查 data/accounts.json 是否损坏。
+      请先把工作台完全关掉（任务栏右下角托盘图标 → 关闭）再重新打开。<br>
+      如果还是进不去：可能是数据文件损坏，可以到「💾 备份与恢复」用最近的备份恢复；不确定怎么弄，就把 <code>data\\logs</code> 里当天的日志发给维护人员。
     </div>`;
   }
 }
@@ -7015,6 +7532,8 @@ function applyZoom(level, show) {
   _zoomLevel = clamped;
   document.documentElement.style.zoom = clamped === 1 ? '' : String(clamped);
   try { localStorage.setItem(ZOOM_KEY, String(clamped)); } catch (e) { /* 本地存储被禁用时忽略 */ }
+  const hint = document.getElementById('zoomHint');
+  if (hint) hint.textContent = `Ctrl+滚轮缩放 · ${Math.round(clamped * 100)}%`;
   if (show) zoomBadge(`界面缩放 ${Math.round(clamped * 100)}%`);
 }
 
@@ -7049,17 +7568,62 @@ function initZoom() {
   });
 }
 
+// 消息中心：错过 toast 后还能回看最近 100 条提示。
+function showMessageCenter() {
+  const rows = _msgHistory.length
+    ? _msgHistory.slice().reverse().map((m) => `<div class="msg-item ${m.err ? 'is-err' : ''}">
+        <span class="msg-time">${esc(m.t)}</span><span class="msg-text">${esc(m.msg)}</span>
+      </div>`).join('')
+    : '<div class="muted" style="padding:20px;text-align:center">还没有提示记录。</div>';
+  showModal(`
+    <h3>🔔 消息中心</h3>
+    <div class="muted" style="margin-bottom:10px">最近 100 条操作提示，按时间倒序。红色的需要留意。</div>
+    <div class="msg-list">${rows}</div>
+    <div class="toolbar"><span class="spacer"></span><button class="btn" id="msgClear">清空记录</button><button class="btn primary" id="msgClose">关闭</button></div>
+  `);
+  $('#msgClose').onclick = closeModal;
+  $('#msgClear').onclick = () => { _msgHistory.length = 0; closeModal(); toast('消息记录已清空'); };
+}
+
+
+// 内置简明帮助：非专业用户不用去翻 USER-GUIDE.md 也能看懂第一步做什么。
+function showHelp() {
+  showModal(`
+    <h3>❓ 使用帮助</h3>
+    <div class="alert info">按下面的顺序用，数据只保存在本机，不用联网。</div>
+    <ol style="line-height:2;padding-left:22px">
+      <li><b>先建项目和楼栋</b>：基础信息管理 → 新建项目 → 加楼栋 → 点「编辑」勾选系统（决定导出报告内容）。</li>
+      <li><b>录消防实测</b>：消防维保实测记录 → 新增楼栋实测 → 登记异常、传照片 → 保存。</li>
+      <li><b>承租月检</b>：承租单位月检查 → 逐户检查 → 「暂存本户」→ 再点底部「保存本月检查」才真正写盘。</li>
+      <li><b>看台账、销号</b>：隐患台账 → 填销号日期和整改人 → 可导出 Excel。</li>
+      <li><b>导出报告</b>：在实测/承租页点导出，完成后可打开位置、下载副本、转 PDF。</li>
+      <li><b>备份和换电脑</b>：备份与恢复 → 生成备份 zip；新电脑打开后 → 恢复备份。这一页还能看到数据目录在哪并一键打开。</li>
+      <li><b>多台电脑同步</b>：点左下角同步状态 → 同一 WiFi 全自动；异地填一次虚拟 IP。</li>
+    </ol>
+    <p class="muted">详细手册见程序目录里的 USER-GUIDE.md；出问题可看「备份与恢复 → 运行日志」。</p>
+    <div class="toolbar"><span class="spacer"></span><button class="btn primary" id="helpClose">知道了</button></div>
+  `);
+  const b = $('#helpClose');
+  if (b) b.onclick = closeModal;
+}
+
 async function boot() {
-  // 登录表单的事件绑定必须在最前面：
-  // 未登录时 boot 会提前 return，如果把它放在后面，
-  // 登录按钮就永远没有 onclick，整个应用卡死在登录页。
-  // 支持 ?page=home/fire/baseinfo 直接打开指定页（便于刷新/收藏/自动化检查）
-  const qp = new URLSearchParams(location.search);
-  const qpPage = qp.get('page');
-  if (['home', 'fire', 'tenant', 'ledger', 'baseinfo', 'export'].includes(qpPage)) S.page = qpPage;
+  // ?page= 直达参数已在文件顶部统一解析，这里只负责接线和加载数据。
   document.querySelectorAll('.nav-item').forEach(el => {
     el.onclick = () => go(el.dataset.page);
+    // 侧栏是 <a> 没有 href，原生 Tab 到不了；补上键盘可达与 Enter/空格激活。
+    el.setAttribute('tabindex', '0');
+    el.setAttribute('role', 'button');
+    el.onkeydown = (ev) => {
+      if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); el.click(); }
+    };
   });
+  const helpBtn = document.getElementById('helpBtn');
+  if (helpBtn) helpBtn.onclick = showHelp;
+  const msgBtn = document.getElementById('msgCenterBtn');
+  if (msgBtn) msgBtn.onclick = showMessageCenter;
+  // 先确认会话有效，再加载业务数据。
+  // 先确认会话有效，再加载业务数据。
   // 先确认会话有效，再加载业务数据。
   // 没有会话就本机自动登录（默认路径）；连自动登录都失败才回登录页。
   // 升级/重启后的头几秒，服务端可能还在迁移数据或刚绑定端口，
@@ -7106,13 +7670,6 @@ async function boot() {
     S.standard = {};
     // 未登录已由 api() 统一跳登录页，这里不再重复弹错
     if (!std.silent) toast('标准系统库读取失败：' + (std.error || '未知错误'), true);
-  }
-  const at = await api('/api/anomaly-types');
-  if (at.ok) {
-    S.anomalyTypes = at.data || {};
-  } else {
-    S.anomalyTypes = {};
-    if (!at.silent) toast('异常类型库读取失败：' + (at.error || '未知错误'), true);
   }
   const lib = await api('/api/tenant/library');
   if (lib.ok) applyTenantLibrary(lib.data);
@@ -7195,8 +7752,8 @@ async function checkUpdate(manual) {
       }
       const cur = v.data.current, latest = v.data.latest;
       if (v.data.update_configured === false) {
-        if (op) { op.set('本地版本', 100, `当前为本地版本 v${cur}，尚未接入自动更新`); op.done(); }
-        if (manual) toast('当前为本地版本 v' + cur + '，尚未接入自动更新');
+        if (op) { op.set('本地版本', 100, `当前是本地构建版 v${cur}，不用管更新，不影响使用`); op.done(); }
+        if (manual) toast('当前是本地构建版 v' + cur + '，不用管更新，不影响使用');
         return;
       }
       if (v.data.update_reachable === false) {
@@ -7456,12 +8013,15 @@ function initVersionBox() {
 
 // ---------- 左下角同步状态 ----------
 let _syncBarTimer = null;
+let _syncBarVisibilityBound = false;
 
 function initSyncBar() {
   const bar = $('#syncBar');
   if (!bar) return;
   bar.onclick = () => showSyncDetail();
   const tick = async () => {
+    // 窗口在后台时不轮询，省电省请求；切回前台时下面会立刻补一次。
+    if (document.hidden) return;
     try {
       const r = await api('/api/sync2/status');
       if (r.ok) renderSyncBar(r.data || {});
@@ -7470,6 +8030,12 @@ function initSyncBar() {
   tick();
   if (_syncBarTimer) clearInterval(_syncBarTimer);
   _syncBarTimer = setInterval(tick, 3000);
+  if (!_syncBarVisibilityBound) {
+    _syncBarVisibilityBound = true;
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) tick();
+    });
+  }
 }
 
 function renderSyncBar(d) {
@@ -7675,7 +8241,7 @@ function syncDetailBodyHtml(d, items, part) {
     const lanHtml = lan ? esc(lan) : '<span class="pc-none">无</span>';
     const addrs = [c.addr, ...(c.extraAddrs || [])].filter(Boolean);
     const del = !c.isSelf && !c.online
-      ? `<button class="peer-del-btn" type="button" data-addrs="${esc(addrs.join(' '))}" title="移除这台离线电脑">✕</button>`
+      ? `<button class="peer-del-btn" type="button" data-addrs="${esc(addrs.join(' '))}" title="只是从配对列表移除，不会删除任何数据">移除</button>`
       : '';
     return `<div class="pc-row">
       <span class="pc-no${c.online ? '' : ' is-off'}">${i + 1}</span>
@@ -7766,7 +8332,7 @@ async function refreshSyncDetail() {
     btn.onclick = async () => {
       const addrs = String(btn.dataset.addrs || '').split(/\s+/).filter(Boolean);
       if (!addrs.length) return;
-      const ok = await askConfirm(`这台电脑已离线：${addrs.join(' / ')}\n\n确定从已配对列表里移除？局域网里再遇到会自动重新配对；异地需要重新填一次虚拟 IP。`);
+      const ok = await askConfirm(`移除这台离线电脑：${addrs.join(' / ')}\n\n只是把它从配对列表里去掉，不会删除本机或对方的数据。以后在同一 WiFi 下再遇到会自动重新配对；异地需要重新填一次虚拟 IP。`, { okText: '移除', danger: true });
       if (!ok) return;
       let err = '';
       for (const addr of addrs) {
@@ -7802,11 +8368,11 @@ async function showSyncDetail() {
     </div>
     <div id="syncDeviceList"><div class="muted" style="margin-top:12px">正在读取设备…</div></div>
 
-    <div class="card sync-connect-card" style="margin-top:12px">
-      <div class="card-title">远程连接与同步设置</div>
-      <div class="muted" style="margin:6px 0 8px">同一 WiFi 内打开软件会自动发现并配对；异地在这里填一次对方虚拟 IP（可多个，本机自动跳过）。</div>
+    <details class="sync-fold">
+      <summary>远程连接与同步设置</summary>
+      <div class="muted" style="margin:8px 0">同一 WiFi 内打开软件会自动发现并配对；异地在这里填一次对方虚拟 IP（可多个，本机自动跳过）。<br>不知道虚拟 IP 在哪看？打开蒲公英 / ZeroTier 客户端，上面显示的那串 172.16 / 10.x 地址就是。</div>
       <div class="sd-remote-row">
-        <input id="sdAddrs" class="inp grow" style="min-width:0" placeholder="每台虚拟 IP 用空格或逗号分隔，端口不用写" value="${esc(addrs)}">
+        <input id="sdAddrs" class="inp" type="text" style="width:220px;min-width:0" placeholder="对方虚拟 IP，例如 172.16.2.150；多个用逗号隔开" value="${esc(addrs)}">
         <button class="btn primary" id="sdConnect">连接这些电脑</button>
       </div>
       <div id="sdAddrResults" style="margin-top:8px"></div>
@@ -7815,7 +8381,7 @@ async function showSyncDetail() {
         <button class="btn sm" id="sdSaveCfg">保存设置</button>
       </div>
       <div class="muted" style="margin-top:6px">端口、密钥、已配对电脑都由程序自动管理。</div>
-    </div>
+    </details>
 
     <div id="syncDetailBody"><div class="muted" style="margin-top:12px">正在读取同步状态…</div></div>
 
@@ -7845,15 +8411,24 @@ async function showSyncDetail() {
   // 探测期间用户可能已经关掉弹窗：不要再把定时器装回去。
   if (!$('#syncDetailBody')) return;
   // 对方连上、同步开始/结束时，弹窗自己更新，不用关掉再点左下角。
-  _syncDetailTimer = setInterval(refreshSyncDetail, 1500);
-  _s2ProbeTimer = setInterval(probePeers, 3000);
+  // 窗口在后台时跳过轮询，切回前台自动继续。
+  _syncDetailTimer = setInterval(() => { if (!document.hidden) refreshSyncDetail(); }, 1500);
+  _s2ProbeTimer = setInterval(() => { if (!document.hidden) probePeers(); }, 3000);
 }
 
 // 关标签页/刷新前提示未保存的承租检查数据
 window.addEventListener('beforeunload', (e) => {
+  // 先把当前录入内容落草稿，即便用户选择离开也不白填。
+  try { if (_activeDraftFlush) _activeDraftFlush(); } catch (_) { /* 忽略 */ }
   if ((T && T.dirty) || (S.page === 'fire' && S.editing && S.editorDirty)) {
     e.preventDefault();
     e.returnValue = '';
+  }
+});
+// 切到后台（如直接关窗、系统睡眠）也立刻落一次草稿。
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden && _activeDraftFlush) {
+    try { _activeDraftFlush(); } catch (_) { /* 忽略 */ }
   }
 });
 

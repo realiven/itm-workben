@@ -602,6 +602,9 @@ pub fn dispatch(
                     // 同时防止两个同名上传互相截断。
                     let _guard = st.lock_writes();
                     let mut n = 0;
+                    // 记录实际落盘的文件名：前端「撤销本次上传」要按名字精确删除，
+                    // 同名文件后端会自动加序号，不能用用户原始文件名猜。
+                    let mut names = Vec::new();
                     let mut errs = Vec::new();
                     for f in files {
                         let name = f
@@ -626,10 +629,14 @@ pub fn dispatch(
                                     errs.push(format!("{name}（不是有效图片）"));
                                     continue;
                                 }
-                                if st.save_photo_bytes(p, m, bld, name, &bytes).is_ok() {
-                                    n += 1;
-                                } else {
-                                    errs.push(name.to_string());
+                                match st.save_photo_bytes(p, m, bld, name, &bytes) {
+                                    Ok(path) => {
+                                        n += 1;
+                                        if let Some(fname) = path.file_name() {
+                                            names.push(fname.to_string_lossy().to_string());
+                                        }
+                                    }
+                                    Err(_) => errs.push(name.to_string()),
                                 }
                             }
                             _ => errs.push(format!("{name}（解码失败或内容为空）")),
@@ -641,7 +648,7 @@ pub fn dispatch(
                     if !errs.is_empty() {
                         log_warn(st, &format!("上传现场照片有失败：{}", errs.join("；")));
                     }
-                    ApiResult::data(json!({"saved": n, "failed": errs}))
+                    ApiResult::data(json!({"saved": n, "names": names, "failed": errs}))
                 }
                 _ => ApiResult::err("缺少参数"),
             }
@@ -1371,6 +1378,8 @@ pub fn dispatch(
                     }
                     let mut errs = Vec::new();
                     let mut saved = 0;
+                    // 和现场照片一样，返回实际写入的文件名，供前端「撤销本次上传」精确删除。
+                    let mut names = Vec::new();
                     for f in files {
                         let name = f
                             .get("name")
@@ -1393,13 +1402,16 @@ pub fn dispatch(
                                     errs.push(format!("{name}（不是有效图片）"));
                                     continue;
                                 }
-                                if st
+                                match st
                                     .save_tenant_photo_bytes(p, m, tenant, name, &bytes)
-                                    .is_ok()
                                 {
-                                    saved += 1;
-                                } else {
-                                    errs.push(name.to_string());
+                                    Ok(path) => {
+                                        saved += 1;
+                                        if let Some(fname) = path.file_name() {
+                                            names.push(fname.to_string_lossy().to_string());
+                                        }
+                                    }
+                                    Err(_) => errs.push(name.to_string()),
                                 }
                             }
                             _ => errs.push(format!("{name}（解码失败或内容为空）")),
@@ -1416,6 +1428,7 @@ pub fn dispatch(
                     }
                     ApiResult::data(json!({
                         "saved": saved,
+                        "names": names,
                         "photos": st.list_tenant_photos(p, m, tenant),
                         "failed": errs,
                     }))
@@ -1454,62 +1467,8 @@ pub fn dispatch(
             }
         }
 
-        "/api/tenant/template" => {
-            let project = q.get("project").map(|s| s.as_str()).unwrap_or("");
-            match crate::tenant_docgen::load_template_json(st, project) {
-                Ok(v) => ApiResult::data(v),
-                Err(e) => ApiResult::err(e),
-            }
-        }
-
-        "/api/tenant/template/save" => match body_json.as_ref() {
-            Some(b) => {
-                let project = b
-                    .get("project")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                if !project.is_empty() {
-                    if let Err(e) = st.load_project(&project) {
-                        return fail(e);
-                    }
-                }
-                // 只更新请求里真正出现的字段，其余保留旧值。
-                // 早先是「整份按默认值重建」，导致用户只改一个字段时，
-                // 其它已保存的字段（标题、检查人员等）会被悄悄清空。
-                let existing = crate::tenant_docgen::load_template_json(st, &project)
-                    .unwrap_or_else(|_| json!({}));
-                let pick = |key: &str, max_len: usize, multiline: bool| -> Value {
-                    match b.get(key) {
-                        Some(v) => json!(text_of(Some(v), max_len, multiline)),
-                        None => json!(existing.get(key).and_then(|x| x.as_str()).unwrap_or("")),
-                    }
-                };
-                let photos = match b.get("附现场照片").and_then(|v| v.as_bool()) {
-                    Some(v) => v,
-                    None => existing
-                        .get("附现场照片")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(true),
-                };
-                let value = json!({
-                    "报告标题": pick("报告标题", 100, false),
-                    "检查单位": pick("检查单位", 100, false),
-                    "检查人员": pick("检查人员", 100, false),
-                    "报告说明": pick("报告说明", 2000, true),
-                    "默认整改建议": pick("默认整改建议", 1000, true),
-                    "结尾说明": pick("结尾说明", 500, true),
-                    "附现场照片": photos,
-                });
-                let _guard = st.lock_writes();
-                match crate::tenant_docgen::save_template(st, &project, &value) {
-                    Ok(v) => ApiResult::data(v),
-                    Err(e) => ApiResult::err(e),
-                }
-            }
-            None => ApiResult::err("缺少参数"),
-        },
+        // 报表模板只由导出流程读取（tenant_docgen），界面不再提供编辑入口，
+        // 因此也不再暴露 /api/tenant/template 的读写接口。
 
         "/api/tenant/export/word" => {
             let p = body_json
@@ -1824,51 +1783,11 @@ pub fn dispatch(
             }
         }
 
-        // ---------- 标准库 / 短语 ----------
+        // ---------- 标准库 ----------
+        // 界面只读取标准系统库（S.standard），不再提供保存/重置入口。
         "/api/standard" => match load_standard(st) {
             Ok(v) => ApiResult::data(v),
             Err(e) => ApiResult::err(e),
-        },
-        "/api/standard/save" => match body_json.as_ref().and_then(|b| b.get("data")) {
-            Some(data) => {
-                let p = st.data_dir().join("standard_systems.json");
-                let _guard = st.lock_writes();
-                match AppState::write_json_atomic(&p, data) {
-                    Ok(_) => ApiResult::ok(),
-                    Err(e) => ApiResult::err(format!("保存失败：{e}")),
-                }
-            }
-            None => ApiResult::err("缺少 data"),
-        },
-        "/api/standard/reset" => {
-            let p = st.data_dir().join("standard_systems.json");
-            let _guard = st.lock_writes();
-            let _ = std::fs::remove_file(p);
-            match load_standard(st) {
-                Ok(v) => ApiResult::data(v),
-                Err(e) => ApiResult::err(e),
-            }
-        }
-
-        "/api/phrases" => match load_phrases(st) {
-            Ok(v) => ApiResult::data(json!(v)),
-            Err(e) => ApiResult::err(e),
-        },
-        "/api/phrases/save" => match body_json
-            .as_ref()
-            .and_then(|b| b.get("phrases"))
-            .and_then(|v| v.as_array())
-        {
-            Some(arr) => {
-                let p = st.data_dir().join("abnormal_phrases.json");
-                let value = Value::Array(arr.clone());
-                let _guard = st.lock_writes();
-                match AppState::write_json_atomic(&p, &value) {
-                    Ok(_) => ApiResult::ok(),
-                    Err(e) => ApiResult::err(format!("保存失败：{e}")),
-                }
-            }
-            None => ApiResult::err("缺少 phrases"),
         },
 
         // ---------- 异常类型库（按系统分类，录入时点选） ----------
@@ -2136,85 +2055,8 @@ pub fn dispatch(
                 }
             }
         }
-        "/api/auth/login" => {
-            let u = body_json
-                .as_ref()
-                .and_then(|b| b.get("username"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let p = body_json
-                .as_ref()
-                .and_then(|b| b.get("password"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let remember = body_json
-                .as_ref()
-                .and_then(|b| b.get("remember"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            match crate::auth::verify(&st.root, u, p) {
-                Ok(acc) => {
-                    let token = if remember {
-                        match st.sessions.create_persistent(&acc.username) {
-                            Ok(t) => t,
-                            Err(e) => return fail(e),
-                        }
-                    } else {
-                        // 未勾选记住密码：清掉该账号以前留下的持久令牌。
-                        st.sessions.forget_remembered(&acc.username);
-                        st.sessions.create(&acc.username)
-                    };
-                    ApiResult::data(json!({
-                        "token": token,
-                        "username": acc.username,
-                        "admin": acc.admin,
-                        "remember": remember,
-                    }))
-                }
-                Err(e) => ApiResult::err(e),
-            }
-        }
-        "/api/auth/logout" => {
-            let tok = body_json
-                .as_ref()
-                .and_then(|b| b.get("token"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            st.sessions.drop_token(tok);
-            ApiResult::ok()
-        }
-        // 改密码：只允许改「当前会话对应的那个账号」，不接受前端指定用户名，
-        // 否则任何登录用户都能改别人的密码。
-        "/api/auth/password" => {
-            let old = body_json
-                .as_ref()
-                .and_then(|b| b.get("old"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let new = body_json
-                .as_ref()
-                .and_then(|b| b.get("new"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if old.is_empty() || new.is_empty() {
-                ApiResult::err("缺少参数")
-            } else {
-                match token.and_then(|t| st.sessions.user_of(t)) {
-                    None => ApiResult::err("登录已过期，请重新登录"),
-                    Some(me) => match crate::auth::change_password(&st.root, &me, old, new) {
-                        // 改密成功后强制下线：其它标签页/窗口的旧会话必须重新登录。
-                        Ok(()) => {
-                            if let Some(t) = token {
-                                st.sessions.drop_token(t);
-                            }
-                            log_op(st, &format!("修改登录密码：{me}"));
-                            ApiResult::ok()
-                        }
-                        Err(e) => ApiResult::err(e),
-                    },
-                }
-            }
-        }
+        // 本机免登录：只有 /api/auth/auto 一种取会话方式。
+        // 旧的登录、退出、改密接口随登录页一起移除，不再对外暴露账号密码校验。
 
         "/api/merge" => {
             let p = body_json
@@ -2570,6 +2412,41 @@ pub fn dispatch(
             },
             None => ApiResult::err("缺少 task"),
         },
+
+        // 停止生成：标记取消，导出循环在下一个缩略图处收尾。
+        "/api/export/cancel" => match body_json.as_ref().and_then(|b| b.get("task")).and_then(|v| v.as_str()) {
+            Some(task) if !task.is_empty() => {
+                st.export_task_cancel(task);
+                ApiResult::ok()
+            }
+            _ => ApiResult::err("缺少 task"),
+        },
+
+        // 数据目录：让界面直接告诉用户数据存在哪，并能一键打开。
+        "/api/data/dir" => ApiResult::data(json!({
+            "root": st.root.to_string_lossy().to_string(),
+            "data": st.root.join("data").to_string_lossy().to_string(),
+            "outputs": st.outputs_dir().to_string_lossy().to_string(),
+        })),
+
+        // 打开数据/备份目录。路径由服务端白名单决定，不拼用户传来的任意路径。
+        "/api/data/reveal" => {
+            let which = body_json
+                .as_ref()
+                .and_then(|b| b.get("dir"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("data");
+            let path = match which {
+                "data" => st.root.join("data"),
+                "backups" => st.root.join("backups"),
+                "outputs" => st.outputs_dir(),
+                _ => return fail("不支持的目录"),
+            };
+            match reveal_dir_in_explorer(&path) {
+                Ok(_) => ApiResult::ok(),
+                Err(e) => ApiResult::err(e),
+            }
+        }
 
         // 导出结果定位：在资源管理器里选中 outputs 下的文件，而不是让用户自己找。
         "/api/outputs/reveal" => {
@@ -3002,16 +2879,6 @@ fn clean_controls(s: &str, allow_newlines: bool) -> String {
         .collect()
 }
 
-/// 单行/多行文本：去控制字符并限制字符数。
-fn text_of(v: Option<&Value>, max_len: usize, allow_newlines: bool) -> String {
-    let s = v.and_then(|x| x.as_str()).unwrap_or("");
-    clean_controls(s, allow_newlines)
-        .trim()
-        .chars()
-        .take(max_len)
-        .collect()
-}
-
 /// 校验 YYYY-MM-DD，并按真实日历校验（含闰年）。
 fn valid_date(s: &str) -> bool {
     let b = s.as_bytes();
@@ -3385,17 +3252,6 @@ fn load_standard(st: &AppState) -> Result<Value, String> {
         .map_err(|e| format!("内置标准库异常：{e}"))
 }
 
-fn load_phrases(st: &AppState) -> Result<Vec<String>, String> {
-    let p = st.data_dir().join("abnormal_phrases.json");
-    if p.exists() {
-        let text = std::fs::read_to_string(&p).map_err(|e| format!("读取常用短语失败：{e}"))?;
-        return serde_json::from_str(&text)
-            .map_err(|e| format!("常用短语数据损坏（{}）：{e}", p.display()));
-    }
-    serde_json::from_str(include_str!("../assets/phrases.json"))
-        .map_err(|e| format!("内置常用短语异常：{e}"))
-}
-
 /// 异常类型库：{ 系统名: [异常类型...] }。
 ///
 /// 设备层已移除，录入时直接按系统选类型、或手写描述。
@@ -3680,6 +3536,14 @@ fn downloads_dir() -> PathBuf {
 /// 在资源管理器里选中文件。
 /// 必须用 raw_arg 原样传 `/select,"路径"`：std::process 会自动给参数再加一层
 /// 引号并转义里面的引号，结果 explorer 认不出 /select，只会打开「此电脑」。
+/// 在资源管理器里打开一个文件夹（与选中文件的 reveal_in_explorer 区分）。
+fn reveal_dir_in_explorer(path: &Path) -> Result<(), String> {
+    if !path.is_dir() {
+        return Err("文件夹不存在".into());
+    }
+    open::that(path).map_err(|e| format!("打开文件夹失败：{e}"))
+}
+
 fn reveal_in_explorer(path: &Path) -> Result<(), String> {
     if !path.is_file() {
         return Err("文件不存在，可能已被移动或删除".into());
@@ -3926,11 +3790,6 @@ mod tests {
         );
         assert_eq!(clean_controls("甲\n乙", true), "甲\n乙");
         assert_eq!(clean_controls("甲\n乙", false), "甲乙");
-        assert_eq!(text_of(Some(&json!("  标题\u{1}  ")), 10, false), "标题");
-        assert_eq!(
-            text_of(Some(&json!("说明\n第二行")), 20, true),
-            "说明\n第二行"
-        );
     }
 
     fn temp_state(tag: &str) -> (AppState, PathBuf) {

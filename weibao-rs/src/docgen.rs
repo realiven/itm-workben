@@ -250,6 +250,9 @@ pub fn export_word(
         // 关键性能步骤：先并行生成缺失的 3:4 缩略图缓存
         // （266 张原图串行解码要 3 分钟；8 线程并行 + 写缓存后，第二次导出 <2 秒）
         prepare_thumbnails(st, project, month, &buildings, task);
+        if st.export_task_is_cancelled(task) {
+            return ApiResult::err("导出已取消");
+        }
         st.export_task_report(task, 66, "照片准备完成，正在排版");
     }
     if with_detail {
@@ -1881,6 +1884,10 @@ fn prepare_thumbnails(
         for part in jobs.chunks(chunk.max(1)) {
             s.spawn(move || {
                 for (src, thumb) in part {
+                    // 用户点了"停止生成"：做完当前这张就停，不再处理后续。
+                    if st.export_task_is_cancelled(task) {
+                        break;
+                    }
                     let _ = make_thumb_file(src, thumb, EMBED_THUMB_WIDTH);
                     let n = done_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                     if n.is_multiple_of(10) || n == total {

@@ -28,12 +28,10 @@ const q = encodeURIComponent;
 const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
 
 (async () => {
-  // 兼容默认密码、e2e 收尾恢复值和中断残留
-  for (const pwd of ['admin', 'admin123', 'newpass123']) {
-    const l = await call('/api/auth/login', { username: 'admin', password: pwd });
-    if (l.json && l.json.ok && l.json.data && l.json.data.token) { SESSION = l.json.data.token; break; }
-  }
-  if (!SESSION) { console.log('ABORT: login'); process.exit(1); }
+  // 本机免登录：走 /api/auth/auto 领会话
+  const auto = await call('/api/auth/auto');
+  SESSION = auto.json && auto.json.ok && auto.json.data ? auto.json.data.token : null;
+  if (!SESSION) { console.log('ABORT: 无法获得本机会话'); process.exit(1); }
 
   // 清理上一次残留
   await call('/api/project/delete', { name: PROJ });

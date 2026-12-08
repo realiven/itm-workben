@@ -29,6 +29,8 @@ pub struct ExportTask {
     pub phase: String,
     pub detail: Vec<String>,
     pub done: bool,
+    /// 用户在进度弹窗点了"停止生成"：各耗时循环看到后尽快收尾。
+    pub cancelled: bool,
     pub error: String,
     pub started: u64,
     pub updated: u64,
@@ -269,6 +271,7 @@ impl AppState {
                 phase: "准备中".into(),
                 detail: Vec::new(),
                 done: false,
+                cancelled: false,
                 error: String::new(),
                 started: now,
                 updated: now,
@@ -324,6 +327,24 @@ impl AppState {
         }
     }
 
+    /// 用户点"停止生成"：标记取消，导出循环下次检查时收尾。
+    pub fn export_task_cancel(&self, task: &str) {
+        if let Some(t) = self.export_tasks.lock().unwrap_or_else(|e| e.into_inner()).get_mut(task) {
+            t.cancelled = true;
+            t.updated = export_now_secs();
+        }
+    }
+
+    pub fn export_task_is_cancelled(&self, task: Option<&str>) -> bool {
+        let Some(task) = task.filter(|t| !t.is_empty()) else { return false };
+        self.export_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(task)
+            .map(|t| t.cancelled)
+            .unwrap_or(false)
+    }
+
     pub fn export_task_snapshot(&self, task: &str) -> Option<Value> {
         let now = export_now_secs();
         let mut m = self.export_tasks.lock().unwrap_or_else(|e| e.into_inner());
@@ -335,6 +356,7 @@ impl AppState {
                 "phase": t.phase,
                 "detail": t.detail,
                 "done": t.done,
+                "cancelled": t.cancelled,
                 "error": t.error,
                 "elapsed_secs": now.saturating_sub(t.started),
             })

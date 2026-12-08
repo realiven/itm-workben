@@ -803,6 +803,10 @@ pub(crate) fn prepare_thumbnails(
         for part in jobs.chunks(chunk.max(1)) {
             s.spawn(move || {
                 for (tenant, fname) in part {
+                    // 用户点了"停止生成"：做完当前这张就停，不再处理后续。
+                    if st.export_task_is_cancelled(task) {
+                        break;
+                    }
                     let _ = st.tenant_fit_thumb(project, month, tenant, fname, 2400);
                     let n = done_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                     if n.is_multiple_of(5) || n == total {

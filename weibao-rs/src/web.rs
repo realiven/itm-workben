@@ -249,14 +249,13 @@ fn handle(mut req: Request, st: &Arc<AppState>) {
                 return;
             }
         };
-        // ---------- 登录鉴权 ----------
-        // 不需要登录的接口：登录/本机自动登录、账号状态、版本号、健康检查
+        // ---------- 本机会话鉴权 ----------
+        // 不需要登录的接口：本机自动登录、账号状态、版本号、健康检查
         let open_api = matches!(
             path.as_str(),
-            "/api/auth/login" | "/api/auth/auto" | "/api/auth/status" | "/api/version"
+            "/api/auth/auto" | "/api/auth/status" | "/api/version"
         );
-        // 会话令牌在鉴权阶段已经取出来了，直接传给 dispatch：
-        // 「改密码」这类接口必须知道当前登录的是谁，不能靠前端自报用户名。
+        // 会话令牌在鉴权阶段已经取出来了，直接传给 dispatch。
         let token = auth_token(&req);
         if !open_api {
             let user = token.as_deref().and_then(|t| st.sessions.user_of(t));

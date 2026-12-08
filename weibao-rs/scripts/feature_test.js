@@ -42,30 +42,11 @@ async function call(p, body) {
 }
 
 (async () => {
-  // ---- 登录（兼容默认密码、e2e 收尾恢复值和中断残留）----
-  let loginPwd = null;
-  for (const pwd of ['admin', 'admin123', 'newpass123']) {
-    const r = await call('/api/auth/login', { username: 'admin', password: pwd });
-    if (r.json && r.json.ok && r.json.data && r.json.data.token) {
-      SESSION = r.json.data.token;
-      loginPwd = pwd;
-      break;
-    }
-  }
-  check('login', !!SESSION, { tried: 'admin / admin123 / newpass123' });
-  if (!SESSION) { console.log('ABORT: 无法登录'); process.exit(1); }
-
-  // 记住密码：后端应接受 remember 并签发可持久化的令牌。
-  // 测试完立刻注销，避免在用户数据目录里留下测试令牌。
-  const remembered = await call('/api/auth/login', {
-    username: 'admin', password: loginPwd, remember: true,
-  });
-  check('login remember flag accepted',
-    remembered.json.ok === true && remembered.json.data?.remember === true &&
-    !!remembered.json.data?.token, remembered.json);
-  if (remembered.json.data?.token) {
-    await call('/api/auth/logout', { token: remembered.json.data.token });
-  }
+  // ---- 本机免登录：走 /api/auth/auto 领会话 ----
+  const auto = await call('/api/auth/auto');
+  SESSION = auto.json && auto.json.ok && auto.json.data ? auto.json.data.token : null;
+  check('login (local auto)', !!SESSION, auto.json);
+  if (!SESSION) { console.log('ABORT: 无法获得本机会话'); process.exit(1); }
 
   // ---- 1. 业务数据读取 ----
   console.log('\n== 1. 业务数据读取 ==');
@@ -137,10 +118,6 @@ async function call(p, body) {
 
   r = await call('/api/standard');
   check('standard library loads', r.json.ok && r.json.data && Object.keys(r.json.data).length > 0);
-
-  r = await call('/api/phrases');
-  check('phrases loads', r.json.ok && Array.isArray(r.json.data) && r.json.data.length > 0,
-    { count: r.json.data?.length });
 
   // ---- 2. Word 导出 ----
   console.log('\n== 2. Word 导出 ==');
@@ -220,15 +197,9 @@ async function call(p, body) {
   }
 
   // ---- 4. 规则库 ----
-  // 规则库有两套东西，别混：
-  //   - /api/phrases          实测记录的「常用异常短语」（14 条，可编辑，存 data/）
-  //   - TENANT_PROBLEM_LIBRARY 承租单位的「高频隐患短语」95 条（前端常量 + 后端副本，单测校验一致）
-  // 规则库页面展示的是后者，所以这里检查前端常量条数，而不是接口返回。
+  // 规则库页面展示的是承租单位高频隐患短语库（前端常量 + 后端副本，单测校验一致）。
+  // 旧的 /api/phrases「实测异常短语」接口随无人使用的界面一起移除。
   console.log('\n== 4. 规则库 ==');
-  r = await call('/api/phrases');
-  const phraseCount = Array.isArray(r.json.data) ? r.json.data.length : 0;
-  check('inspection phrases endpoint works', r.json.ok && phraseCount > 0, { count: phraseCount });
-
   const appJs = fs.readFileSync(
     path.join(__dirname, '..', 'assets', 'app.js'), 'utf8');
   const libStart = appJs.indexOf('TENANT_PROBLEM_LIBRARY');

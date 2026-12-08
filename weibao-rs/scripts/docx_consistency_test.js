@@ -201,12 +201,10 @@ async function call(p, body) {
 }
 
 (async () => {
-  // 兼容默认密码、e2e 收尾恢复值和中断残留
-  for (const pwd of ['admin', 'admin123', 'newpass123']) {
-    const l = await call('/api/auth/login', { username: 'admin', password: pwd });
-    if (l.json && l.json.ok && l.json.data && l.json.data.token) { SESSION = l.json.data.token; break; }
-  }
-  check('login', !!SESSION);
+  // 本机免登录：走 /api/auth/auto 领会话
+  const l = await call('/api/auth/auto');
+  SESSION = l.json && l.json.ok && l.json.data ? l.json.data.token : null;
+  check('login (local auto)', !!SESSION);
   if (!SESSION) process.exit(1);
 
   console.log('\n== 导出两份报告 ==');

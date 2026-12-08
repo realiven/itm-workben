@@ -41,12 +41,10 @@ async function call(p, body) {
 }
 
 (async () => {
-  // 兼容默认密码、e2e 收尾恢复值和中断残留
-  for (const pwd of ['admin', 'admin123', 'newpass123']) {
-    const l = await call('/api/auth/login', { username: 'admin', password: pwd });
-    if (l.json && l.json.ok && l.json.data && l.json.data.token) { SESSION = l.json.data.token; break; }
-  }
-  check('login for write tests', !!SESSION);
+  // 本机免登录：走 /api/auth/auto 领会话
+  const l = await call('/api/auth/auto');
+  SESSION = l.json && l.json.ok && l.json.data ? l.json.data.token : null;
+  check('login for write tests (local auto)', !!SESSION);
   if (!SESSION) process.exit(1);
 
   console.log(`\n== 临时项目：${PROJ} ==`);
@@ -165,34 +163,7 @@ async function call(p, body) {
     !!r.json.data?.['测试店铺甲改'] && !r.json.data?.['测试店铺甲'],
     { keys: Object.keys(r.json.data || {}) });
 
-  // 7) 模板保存（字段名是 报告标题 / 结尾说明，都是 body 顶层）
-  r = await call('/api/tenant/template/save', {
-    project: PROJ,
-    '报告标题': '测试报告标题',
-    '检查人员': '张三',
-  });
-  check('save report template', r.json.ok, r.json);
-  r = await call('/api/tenant/template?project=' + encodeURIComponent(PROJ));
-  check('template read back', r.json.ok && r.json.data?.['报告标题'] === '测试报告标题',
-    { title: r.json.data?.['报告标题'] });
-
-  // 关键回归：只改一个字段时，其它已保存字段不能被清空
-  // （曾经的 BUG：部分保存会把整份模板按默认值重建）
-  r = await call('/api/tenant/template/save', {
-    project: PROJ,
-    '报告说明': '补充说明文字',
-  });
-  check('partial template save ok', r.json.ok, r.json);
-  r = await call('/api/tenant/template?project=' + encodeURIComponent(PROJ));
-  check('partial save keeps previous title',
-    r.json.data?.['报告标题'] === '测试报告标题',
-    { title: r.json.data?.['报告标题'] });
-  check('partial save keeps previous personnel',
-    r.json.data?.['检查人员'] === '张三',
-    { person: r.json.data?.['检查人员'] });
-  check('partial save applies new field',
-    r.json.data?.['报告说明'] === '补充说明文字',
-    { note: r.json.data?.['报告说明'] });
+  // 7) 报表模板编辑接口已移除（导出仍读取旧模板文件），这里不再测试模板保存。
 
   // 8) 导出（临时项目也能导出）
   r = await call('/api/tenant/export/word', { project: PROJ, month: '2026-11' });

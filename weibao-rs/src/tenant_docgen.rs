@@ -68,18 +68,6 @@ impl TenantTemplate {
                 .unwrap_or(true),
         }
     }
-
-    fn to_value(&self) -> Value {
-        json!({
-            "报告标题": self.title.clone(),
-            "检查单位": self.unit.clone(),
-            "检查人员": self.staff.clone(),
-            "报告说明": self.intro.clone(),
-            "默认整改建议": self.default_advice.clone(),
-            "结尾说明": self.closing.clone(),
-            "附现场照片": self.include_photos,
-        })
-    }
 }
 
 fn legacy_template_path(st: &AppState) -> PathBuf {
@@ -112,28 +100,6 @@ fn load_template_file(p: &Path) -> Result<TenantTemplate, String> {
     let v: Value = serde_json::from_str(&text)
         .map_err(|e| format!("报告模板文件损坏（{}）：{e}", p.display()))?;
     Ok(TenantTemplate::from_value(&v))
-}
-
-pub fn load_template_json(st: &AppState, project: &str) -> Result<Value, String> {
-    Ok(load_template_result(st, project)?.to_value())
-}
-
-pub fn save_template(st: &AppState, project: &str, value: &Value) -> Result<Value, String> {
-    let t = TenantTemplate::from_value(value);
-    let value = t.to_value();
-    let p = if project.trim().is_empty() {
-        legacy_template_path(st)
-    } else {
-        st.tenant_template_path(project)
-    };
-    // 已损坏的模板不能被一次保存静默覆盖，否则用户无法排查。
-    if p.exists() {
-        let old = std::fs::read_to_string(&p).map_err(|e| format!("读取现有报告模板失败：{e}"))?;
-        serde_json::from_str::<Value>(&old)
-            .map_err(|e| format!("现有报告模板已损坏，拒绝覆盖：{e}"))?;
-    }
-    AppState::write_json_atomic(&p, &value).map_err(|e| format!("保存模板失败：{e}"))?;
-    Ok(value)
 }
 
 fn raw_field(v: &Value, key: &str, max_len: usize) -> Option<String> {
@@ -1689,6 +1655,10 @@ fn prepare_tenant_thumbnails(
         for part in jobs.chunks(chunk.max(1)) {
             s.spawn(move || {
                 for (tenant, fname) in part {
+                    // 用户点了"停止生成"：做完当前这张就停，不再处理后续。
+                    if st.export_task_is_cancelled(task) {
+                        break;
+                    }
                     let _ = st.tenant_fit_thumb(project, month, tenant, fname, 2400);
                     let n = done_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                     if n.is_multiple_of(5) || n == total {
@@ -2159,7 +2129,7 @@ mod tests {
     }
 
     #[test]
-    fn template_is_per_project_and_corrupt_is_not_overwritten() {
+    fn template_is_per_project_and_corrupt_is_reported() {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -2169,26 +2139,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let st = AppState::new(dir.clone());
 
-        save_template(&st, "甲项目", &json!({"报告标题": "甲标题"})).unwrap();
-        save_template(&st, "乙项目", &json!({"报告标题": "乙标题"})).unwrap();
+        // 模板文件仍由旧版本/备份提供，这里直接落文件验证按项目隔离读取。
+        AppState::write_json_atomic(
+            &st.tenant_template_path("甲项目"),
+            &json!({"报告标题": "甲标题"}),
+        )
+        .unwrap();
+        AppState::write_json_atomic(
+            &st.tenant_template_path("乙项目"),
+            &json!({"报告标题": "乙标题"}),
+        )
+        .unwrap();
+        assert_eq!(load_template_result(&st, "甲项目").unwrap().title, "甲标题");
+        assert_eq!(load_template_result(&st, "乙项目").unwrap().title, "乙标题");
         assert_eq!(
-            load_template_json(&st, "甲项目").unwrap()["报告标题"],
-            "甲标题"
-        );
-        assert_eq!(
-            load_template_json(&st, "乙项目").unwrap()["报告标题"],
-            "乙标题"
-        );
-        assert_eq!(
-            load_template_json(&st, "丙项目").unwrap()["报告标题"],
+            load_template_result(&st, "丙项目").unwrap().title,
             DEFAULT_TITLE
         );
 
-        // 损坏文件：读取报错，保存拒绝覆盖
+        // 损坏文件：读取必须报错，不能静默用默认值导出。
         let p = st.tenant_template_path("甲项目");
         std::fs::write(&p, "{bad json").unwrap();
-        assert!(load_template_json(&st, "甲项目").is_err());
-        assert!(save_template(&st, "甲项目", &json!({})).is_err());
+        assert!(load_template_result(&st, "甲项目").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

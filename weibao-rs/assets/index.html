@@ -68,6 +68,10 @@
       </button>
       <div class="version" id="versionText">⚙️ 版本获取中…</div>
       <div class="local-note">本地运行 · 数据保存在本机</div>
+      <div class="local-note zoom-note" id="zoomHint">Ctrl+滚轮缩放 · 100%</div>
+      <div class="dirty-flag hidden" id="globalDirty" role="status">● 有未保存内容</div>
+      <button class="help-btn" id="helpBtn" type="button">❓ 使用帮助</button>
+      <button class="help-btn" id="msgCenterBtn" type="button">🔔 消息中心</button>
     </div>
   </aside>
 
@@ -80,7 +84,11 @@
 <!-- 更新提示条 -->
 <div id="updateBar" class="update-bar hidden"></div>
 <!-- 全局提示 -->
-<div id="toast" class="toast hidden"></div>
+<div id="toast" class="toast hidden" aria-live="polite" aria-atomic="false"></div>
+<!-- 页面刷新反馈：保留旧内容，顶部细条提示正在刷新，不再整页闪白 -->
+<div id="pageBusy" class="page-busy hidden" role="status" aria-live="polite">
+  <span class="page-busy-bar"></span><span class="page-busy-text">正在刷新…</span>
+</div>
 <!-- 弹窗 -->
 <div id="modalMask" class="modal-mask hidden">
   <div class="modal" id="modalBox"></div>

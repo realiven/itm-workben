@@ -45,22 +45,15 @@ async function assertAuthGuard() {
   );
 }
 
-// 测试账号密码可能是默认 admin、测试恢复值 admin123，或上一轮中断留下的 newpass123。
-// 每次都按顺序尝试，避免测试顺序或残留状态互相影响。
-const TEST_PWDS = ['admin', 'admin123', 'newpass123'];
-let CURRENT_PWD = null;
-
+// 本机免登录：和前端一样走 /api/auth/auto 领会话，不再依赖账号密码。
 async function login() {
-  for (const pwd of TEST_PWDS) {
-    const r = await call('/api/auth/login', { username: 'admin', password: pwd });
-    if (r.json && r.json.ok && r.json.data && r.json.data.token) {
-      SESSION = r.json.data.token;
-      CURRENT_PWD = pwd;
-      console.log('PASS login' + (pwd === 'admin' ? '' : `（当前密码 ${pwd}）`));
-      return true;
-    }
+  const r = await call('/api/auth/auto');
+  if (r.json && r.json.ok && r.json.data && r.json.data.token) {
+    SESSION = r.json.data.token;
+    console.log('PASS login (local auto)');
+    return true;
   }
-  console.log('FAIL login :: 已尝试 admin / admin123 / newpass123');
+  console.log('FAIL login :: /api/auth/auto 未返回会话');
   failed++;
   return false;
 }
@@ -192,30 +185,12 @@ const TINY_JPEG = '/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLD
   r = await call('/api/tenant/records?project=' + encodeURIComponent(proj) + '&month=2026-11');
   check('tenant rename migrated record', !!r.json.data['E2E乙新'] && !r.json.data['E2E乙'], r);
 
-  r = await call('/api/tenant/template/save', {
-    project: proj,
-    '报告标题': 'E2E报告',
-    '检查单位': '测试单位',
-    '检查人员': '测试人',
-    '报告说明': '第一段\n第二段',
-    '默认整改建议': '请按报告要求限期整改并复查。',
-    '结尾说明': '结尾一\n结尾二',
-    '附现场照片': true,
-  });
-  check('project template save', r.json.ok, r);
-  r = await call('/api/tenant/template?project=' + encodeURIComponent(other));
-  check('template is per project', r.json.data['报告标题'] !== 'E2E报告', r);
-
-  r = await call('/api/tenant/template/save', {
-    project: proj, '报告标题': '标题\u0001测试', '报告说明': '说明\u0001文字',
-    '检查单位': '', '检查人员': '', '结尾说明': '', '附现场照片': true,
-  });
-  check('template control chars cleaned', r.json.ok && !/\u0001/.test(JSON.stringify(r.json.data)), r);
+  // 报表模板编辑接口已移除（导出仍读取旧模板文件），这里不再测试模板保存。
 
   r = await call('/api/tenant/export/word', { project: proj, month: '2026-11' });
   check('tenant export', r.json.ok && r.json.data.filename, r);
   if (r.json.ok) {
-    fs.writeFileSync('e2e-report.txt', r.json.data.filename);
+    fs.writeFileSync(require('path').join(DATA_ROOT, 'e2e-report.txt'), r.json.data.filename);
     const buf = fs.readFileSync(DATA_ROOT + '/outputs/' + r.json.data.filename);
     check('exported docx is zip', buf[0] === 0x50 && buf[1] === 0x4b, buf.slice(0, 4));
   }
@@ -236,43 +211,7 @@ const TINY_JPEG = '/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLD
   r = await call('/api/tenant/base?project=' + encodeURIComponent(other));
   check('recreated project is clean', r.json.ok && r.json.data['承租单位'].length === 0, r);
 
-  // ---- 改密码（必须放在最后：改完当前会话会失效）----
-  // 上一轮若在改密中途中断，密码可能停在 newpass123；先回到稳定的测试密码，
-  // 否则「新旧密码相同」会让后面的断言失真。
-  let origPwd = CURRENT_PWD;
-  if (origPwd === 'newpass123') {
-    await call('/api/auth/password', { old: 'newpass123', new: 'admin123' });
-    const relog = await call('/api/auth/login', { username: 'admin', password: 'admin123' });
-    SESSION = relog.json && relog.json.data ? relog.json.data.token : SESSION;
-    origPwd = 'admin123';
-  }
-  const origToken = SESSION;
-  r = await call('/api/auth/password', { old: 'wrong-old', new: 'newpass123' });
-  check('wrong old password rejected', r.json.ok === false, r);
-
-  r = await call('/api/auth/password', { old: origPwd, new: '123' });
-  check('short new password rejected', r.json.ok === false, r);
-
-  r = await call('/api/auth/password', { old: origPwd, new: 'newpass123' });
-  check('change password ok', r.json.ok === true, r);
-
-  // 改密后旧令牌必须立即失效
-  SESSION = origToken;
-  r = await call('/api/project/list');
-  check('old session invalidated after password change', r.status === 401, r);
-
-  // 新密码可登录，旧密码不能
-  SESSION = null;
-  r = await call('/api/auth/login', { username: 'admin', password: origPwd });
-  check('old password no longer works', r.json.ok === false, r);
-  r = await call('/api/auth/login', { username: 'admin', password: 'newpass123' });
-  check('new password works', r.json.ok === true && !!r.json.data.token, r);
-  SESSION = r.json && r.json.data ? r.json.data.token : null;
-
-  // 收尾：统一恢复到 6 位测试密码 admin123，后续脚本会自动兼容。
-  // 默认密码 admin 只有 5 位，改密接口要求至少 6 位，无法改回。
-  r = await call('/api/auth/password', { old: 'newpass123', new: 'admin123' });
-  check('password restored to test default admin123', r.json.ok === true, r);
+  // ---- 本机免登录：登录/退出/改密接口已移除，不再测试密码流程 ----
 
   console.log('\nTOTAL FAIL ' + failed);
   process.exit(failed ? 1 : 0);

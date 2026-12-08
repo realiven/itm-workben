@@ -24,6 +24,7 @@ let appJs = fs.readFileSync(path.join(__dirname, '..', 'assets', 'app.js'), 'utf
 let indexHtml = fs.readFileSync(path.join(__dirname, '..', 'assets', 'index.html'), 'utf8');
 let styleCss = fs.readFileSync(path.join(__dirname, '..', 'assets', 'style.css'), 'utf8');
 const updaterRs = fs.readFileSync(path.join(__dirname, '..', 'src', 'updater.rs'), 'utf8');
+const apiRs = fs.readFileSync(path.join(__dirname, '..', 'src', 'api.rs'), 'utf8');
 
 // 用法：
 //   node ui_static_test.js            —— 读本地源码（开发自检）
@@ -142,7 +143,7 @@ check('style.css styles input[type=password]',
 check('api() marks 401 as silent', /silent:\s*true/.test(appJs));
 // 已移除只加载、从不使用的 /api/phrases 死接口，改为检查启动时仍在
 // 加载的标准库与异常类型库都不会在 401 时弹业务错误。
-check('boot skips toast when silent', /!std\.silent/.test(appJs) && /!at\.silent/.test(appJs));
+check('boot skips toast when silent', /!std\.silent/.test(appJs));
 
 // 4) 图标引用带版本参数（防浏览器缓存）
 check('favicon has cache-busting param', /favicon\.ico\?v=/.test(indexHtml));
@@ -159,10 +160,13 @@ check('backup saves to chosen folder with session', /api\('\/api\/backup\/save-t
 check('backup no longer uses a.href navigation', !/a\.href\s*=\s*'\/api\/backup'/.test(backupBody));
 
 // 5.1) 恢复按钮必须同样带会话头（曾漏带，导致"恢复备份"在界面上必定 401）
+// 改成 XHR 以显示真实上传进度（xhrUpload 内部 setRequestHeader('X-Session')），旧的 fetch 形式也接受。
 const restoreIdx = appJs.indexOf('async function doRestore(');
 const restoreBody = appJs.slice(restoreIdx, restoreIdx + 1600);
-check('restore uses fetch with X-Session', /fetch\('\/api\/restore'/.test(restoreBody) &&
-  /X-Session/.test(restoreBody));
+const xhrUploadBody = appJs.slice(appJs.indexOf('function xhrUpload('), appJs.indexOf('function xhrUpload(') + 1200);
+check('restore sends X-Session header',
+  ((/fetch\('\/api\/restore'/.test(restoreBody) || /xhrUpload\('\/api\/restore'/.test(restoreBody)) && /X-Session/.test(restoreBody)) ||
+  /setRequestHeader\(['"]X-Session['"]/.test(xhrUploadBody));
 loginCheck('restore handles 401 by returning to login', /status === 401[\s\S]{0,80}showLogin/.test(restoreBody));
 
 // 5.2) 独立的「备份与恢复」入口：没建项目时也能恢复备份
@@ -183,7 +187,7 @@ loginCheck('showLogin restores remember checkbox', /rememberPwd.*checked = remem
 
 // 8) 记住密码：勾选框、请求参数、令牌持久化与退出清理
 loginCheck('login page has remember password checkbox', /id="rememberPwd"/.test(indexHtml) && /记住密码/.test(indexHtml));
-check('style.css styles remember checkbox', /\.login-remember/.test(styleCss) && /input\[type=checkbox\]/.test(styleCss));
+loginCheck('style.css styles remember checkbox', /\.login-remember/.test(styleCss) && /input\[type=checkbox\]/.test(styleCss));
 loginCheck('login request sends remember flag', /\/api\/auth\/login[\s\S]{0,160}remember/.test(appJs));
 loginCheck('remember preference is persisted', /setRememberPref\(remember\)/.test(appJs) && /wb_remember/.test(appJs));
 loginCheck('explicit logout clears remember preference', /logout[\s\S]{0,260}setRememberPref\(false\)/s.test(appJs));
@@ -230,9 +234,9 @@ check('sync dialog close button in bottom toolbar', /id="sdClose">关闭</.test(
 check('remote connection is single row', /远程连接与同步设置/.test(appJs) &&
   /sd-remote-row/.test(appJs) && !/<textarea id="sdAddrs"/.test(appJs));
 check('workbench list before connection settings', /<div id="syncDeviceList">/.test(appJs) &&
-  /sync-connect-card/.test(appJs) && /<div id="syncDetailBody">/.test(appJs) &&
-  appJs.indexOf('<div id="syncDeviceList">') < appJs.indexOf('sync-connect-card') &&
-  appJs.indexOf('sync-connect-card') < appJs.indexOf('<div id="syncDetailBody">'));
+  /sync-connect-card|sync-fold/.test(appJs) && /<div id="syncDetailBody">/.test(appJs) &&
+  appJs.indexOf('<div id="syncDeviceList">') < appJs.indexOf('远程连接与同步设置') &&
+  appJs.indexOf('远程连接与同步设置') < appJs.indexOf('<div id="syncDetailBody">'));
 check('duplicate sync summary and local line removed', !/id="sdSummary"/.test(appJs) && !/id="sdLocal"/.test(appJs));
 check('save location picker wired', /function askSaveLocation/.test(appJs) &&
   /\/api\/pick-folder/.test(appJs) && /\/api\/downloads\/default/.test(appJs) &&
@@ -249,7 +253,12 @@ check('export center removed', !/data-page="export"/.test(indexHtml) &&
 check('original export buttons restored', /id="exportBtn"/.test(appJs) &&
   /id="tenantExportBtn"/.test(appJs) && /id="tenantLedgerBtn"/.test(appJs) &&
   /id="tenantLedgerXlsxBtn"/.test(appJs) && /id="ledgerExport"/.test(appJs) &&
-  /id="backupBtn"/.test(appJs) && /id="dataBackupBtn"/.test(appJs));
+  /id="dataBackupBtn"/.test(appJs) && /id="dataMergeBtn"/.test(appJs));
+// 备份/恢复/日志/回收站/合并楼栋只能有一处入口，基础信息页不再重复
+check('no duplicate data tools in baseinfo', !/id="backupBtn"/.test(appJs) && !/id="logBtn"/.test(appJs)
+  && !/id="trashBtn"/.test(appJs) && !/id="mergeBtn"/.test(appJs) && !/id="restoreBtn"/.test(appJs));
+check('dead anomaly type ui removed', !/showAnomalyTypes/.test(appJs) && !/id="atypesBtn"/.test(appJs)
+  && !/S\.anomalyTypes/.test(appJs) && !/\.atype-chip/.test(styleCss));
 check('ledger export scope restored', /name="expScope"/.test(appJs) && /function doLedgerExport\(/.test(appJs));
 check('photo-only months reach backup page', /\/api\/photo\/months/.test(appJs) &&
   /function exportMonthsFor/.test(appJs) && /dataPhotoMonth/.test(appJs));
@@ -273,7 +282,7 @@ check('old connection code removed', !/ITM1-/.test(appJs) && !/id="s2CodeInput"/
 check('sync computer list has both IP columns', /function syncDetailBodyHtml/.test(appJs) &&
   /远程 IP/.test(appJs) && /局域网 IP/.test(appJs) && /pc-row/.test(appJs));
 check('detail probes peers every 3s', /\/api\/sync2\/peers\/probe/.test(appJs) &&
-  /_s2ProbeTimer = setInterval\(probePeers, 3000\)/.test(appJs));
+  /_s2ProbeTimer = setInterval\([\s\S]{0,60}probePeers\(\)[\s\S]{0,20}3000\)/.test(appJs));
 check('status bar shows offline count', /台离线/.test(appJs));
 check('old manual pull removed', !/\/api\/sync\/discover/.test(appJs) && !/id="syncTabPull"/.test(appJs));
 
@@ -320,6 +329,37 @@ check('ledger export button wired', /id="ledgerExport"/.test(appJs) && /exp\.onc
 check('ledger filter icon uses svg', /ledger-filter-btn[\s\S]{0,200}<svg/.test(appJs));
 check('ledger ui redesigned', /\.ledger-stats\s*\{/.test(styleCss) && /\.ledger-panel\s*\{/.test(styleCss)
   && /\.ledger-searchbox\s*\{/.test(styleCss));
+
+// 18) 本轮新增能力（防止以后改回去）
+check('toast stackable with close + aria-live', /toast-item/.test(appJs) && /toast-close/.test(appJs) && /aria-live="polite"/.test(indexHtml));
+check('message center wired', /function showMessageCenter/.test(appJs) && /msgCenterBtn/.test(indexHtml));
+check('help panel wired', /function showHelp/.test(appJs) && /helpBtn/.test(indexHtml));
+check('data dir endpoints wired', /\/api\/data\/dir/.test(appJs) && /\/api\/data\/reveal/.test(appJs));
+check('export cancel wired', /\/api\/export\/cancel/.test(appJs) && /id="expStop"/.test(appJs));
+check('filter persistence wired', /function wtSaveState/.test(appJs) && /wtLoadState\('fire'/.test(appJs) && /wtLoadState\('ledger'/.test(appJs));
+check('first-use onboarding card', /onboard-steps/.test(appJs));
+check('no raw modal-mask hide onclick', !/onclick="document\.getElementById\('modalMask'\)\.classList\.add\('hidden'\)"/.test(appJs));
+check('hidden tab pauses polling', /document\.hidden/.test(appJs));
+check('sync settings collapsed by default', /<details class="sync-fold">/.test(appJs) && !/\$\{addrs \? 'open'/.test(appJs));
+check('sync settings narrow input', /id="sdAddrs"[\s\S]{0,120}width:220px/.test(appJs));
+check('progress mask above modal', /\.progress-mask\s*\{[^}]*z-index:\s*10000/.test(styleCss));
+check('zoom hint in sidebar', /id="zoomHint"/.test(indexHtml) && /getElementById\('zoomHint'\)/.test(appJs));
+check('tenant unsaved hint wired', /updateTenantUnsavedHint/.test(appJs) && /tenantUnsavedHint/.test(appJs));
+check('upload failure lists filenames', /failed\.slice\(0,\s*3\)/.test(appJs));
+
+// 19) P0 体验补强：一步粘贴、自动草稿、显式保存、全局未保存标记、撤销上传、局部刷新
+check('paste one-step fallback wired', /photoPasteFallback/.test(appJs) && /setPhotoPasteFallback\(\{ kind: 'fire' \}/.test(appJs)
+  && /setPhotoPasteFallback\(\{ kind: 'tenant'/.test(appJs));
+check('draft autosave helpers wired', /wb_draft_v1_/.test(appJs) && /function saveDraftJson/.test(appJs)
+  && /readDraftJson\(fireDraftKey\)/.test(appJs) && /readDraftJson\(teDraftKey\)/.test(appJs));
+check('draft flushed before unload', /_activeDraftFlush/.test(appJs) && /beforeunload[\s\S]{0,400}_activeDraftFlush/.test(appJs));
+check('month/sort switches ask before saving', /保存并切换/.test(appJs) && /保存并重排/.test(appJs));
+check('global unsaved flag wiring', /id="globalDirty"/.test(indexHtml) && /function syncGlobalDirty/.test(appJs)
+  && /\.dirty-flag\s*\{/.test(styleCss));
+check('upload undo action wired', /actionLabel: '撤销'/.test(appJs) && /\.toast-action\s*\{/.test(styleCss)
+  && /"names": names/.test(apiRs));
+check('page refresh busy bar wired', /id="pageBusy"/.test(indexHtml) && /function showPageBusy/.test(appJs)
+  && /main\.classList\.add\('is-refreshing'\)/.test(appJs) && /\.page-busy-bar\s*\{/.test(styleCss));
 
 console.log(`\n${'='.repeat(46)}`);
 console.log(`TOTAL PASS ${pass}  FAIL ${fail}`);

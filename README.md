@@ -63,11 +63,20 @@ Windows 10 / 11（64 位）。无需 .NET、Java、Python 等任何运行环境�
 
 ## 开发者
 
+本工作区源码在 `dev/weibao-rs/`，构建产物统一输出到项目根 `dist/`（不提交 git）：
+
 ```powershell
-cd weibao-rs
-cargo build --release          # 产物：target\release\itm-workben.exe
+cd dev\weibao-rs
+powershell -ExecutionPolicy Bypass -File scripts\build.ps1
+# 产出：<项目根>\dist\
+#   itm-workben-dev.exe
+#   WebView2Loader.dll
+#   itm-workben.ico
+#   SHA256SUMS.txt
 cargo test --release           # 单元测试
 ```
+
+`dist/` 里的 exe 必须和同目录的 `WebView2Loader.dll` 一起运行；单独拷 exe 会启动失败。
 
 发布：改 `weibao-rs/Cargo.toml` 的版本号 → 打同名 tag 推送，CI 自动跑测试、构建 exe 与便携 zip 并发布到 Releases。
 
