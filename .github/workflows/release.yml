@@ -143,9 +143,15 @@ jobs:
           Write-Host ("便携包：{0}  {1:N0} 字节" -f $zip.Name, $zip.Length)
           # 校验值只针对便携包：Release 只发布整包，不单独挂裸 exe，
           # 避免用户误下载单个 exe 放到别处运行、结果在新位置新建空数据。
-          Get-FileHash $zip.FullName -Algorithm SHA256 |
-            ForEach-Object { "$($_.Hash)  $zipName" } |
-            Set-Content -Path 'dist\SHA256SUMS.txt' -Encoding utf8
+          # 必须写 LF：Set-Content 在 Windows 上写 CRLF，文件名的 \r 会让
+          # Linux/macOS 的 `sha256sum -c` 把文件名当成带 \r 的另一个文件。
+          $hash = (Get-FileHash $zip.FullName -Algorithm SHA256).Hash
+          $sumLine = "$hash  $zipName`n"
+          [System.IO.File]::WriteAllText(
+            (Join-Path $PWD 'dist\SHA256SUMS.txt'),
+            $sumLine,
+            [System.Text.UTF8Encoding]::new($false)
+          )
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
