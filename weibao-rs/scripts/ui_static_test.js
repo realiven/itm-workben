@@ -154,8 +154,8 @@ check('sidebar uses logo.png', (indexHtml.match(/logo\.png/g) || []).length >= 2
 // 逻辑已抽成共用函数 doBackup，供基础信息页与独立的「备份与恢复」页复用。
 const backupIdx = appJs.indexOf('async function doBackup(');
 const backupBody = appJs.slice(backupIdx, backupIdx + 2600);
-check('backup uses fetch with X-Session', /fetch\('\/api\/backup\?task='/.test(backupBody) &&
-  /X-Session/.test(backupBody));
+check('backup saves to chosen folder with session', /api\('\/api\/backup\/save-to'/.test(backupBody) &&
+  /askSaveLocation/.test(backupBody));
 check('backup no longer uses a.href navigation', !/a\.href\s*=\s*'\/api\/backup'/.test(backupBody));
 
 // 5.1) 恢复按钮必须同样带会话头（曾漏带，导致"恢复备份"在界面上必定 401）
@@ -203,7 +203,7 @@ check('export result can reveal file', /\/api\/outputs\/reveal/.test(appJs) && /
 maybe('export result has download copy', /\/api\/outputs\/download-copy/.test(appJs) && /id="expDownload"/.test(appJs) && /function renderExportCopy\(/.test(appJs));
 maybe('downloaded copy can be opened from dialog', /function loadDownloadRecent\(/.test(appJs) && /\/api\/downloads\/list/.test(appJs) && /\/api\/file\/open/.test(appJs));
 check('export result has recent exports', /\/api\/outputs\/list/.test(appJs) && /function loadExportRecent\(/.test(appJs));
-check('backup wrapped with export dialog', /doBackup[\s\S]{0,200}openExportDialog/.test(appJs));
+check('backup wrapped with export dialog', /async function doBackup[\s\S]{0,900}openExportDialog/.test(appJs));
 check('restore wrapped with progress', /beginOperation\('正在恢复备份/.test(appJs));
 
 // 12) 版本号不得硬编码在前端（曾写死 1.0.8，发版漏改会显示旧版本）
@@ -227,22 +227,32 @@ check('remote sync takes a list of virtual IPs', /id="sdAddrs"/.test(appJs) &&
   /\/api\/sync2\/direct\/connect-addrs/.test(appJs) && /连接这些电脑/.test(appJs));
 check('sync dialog close button in bottom toolbar', /id="sdClose">关闭</.test(appJs) &&
   /class="toolbar"[\s\S]{0,700}id="sdClose"/.test(appJs));
-check('remote connection is single row', /<summary>远程连接/.test(appJs) &&
+check('remote connection is single row', /远程连接与同步设置/.test(appJs) &&
   /sd-remote-row/.test(appJs) && !/<textarea id="sdAddrs"/.test(appJs));
+check('workbench list before connection settings', /<div id="syncDeviceList">/.test(appJs) &&
+  /sync-connect-card/.test(appJs) && /<div id="syncDetailBody">/.test(appJs) &&
+  appJs.indexOf('<div id="syncDeviceList">') < appJs.indexOf('sync-connect-card') &&
+  appJs.indexOf('sync-connect-card') < appJs.indexOf('<div id="syncDetailBody">'));
+check('duplicate sync summary and local line removed', !/id="sdSummary"/.test(appJs) && !/id="sdLocal"/.test(appJs));
+check('save location picker wired', /function askSaveLocation/.test(appJs) &&
+  /\/api\/pick-folder/.test(appJs) && /\/api\/downloads\/default/.test(appJs) &&
+  /\/api\/backup\/save-to/.test(appJs));
+check('download copy uses chosen folder', /dir: loc\.dir/.test(appJs) && /name: loc\.name/.test(appJs));
+check('no forced downloads folder wording', !/可下载副本到系统「下载」文件夹/.test(appJs) &&
+  !/保存在系统「下载」文件夹/.test(appJs));
 check('workbench device list merged and renamed', /工作台列表/.test(appJs) &&
   /设备名称/.test(appJs) && !appJs.includes('<span>电脑</span>'));
-check('photo export endpoint wired', /\/api\/export\/photos/.test(appJs) && /ecPhotoExport/.test(appJs));
-check('export center exists in sidebar and router', /data-page="export"/.test(indexHtml) &&
-  /S\.page === 'export'/.test(appJs) && /renderExportCenter/.test(appJs));
-check('export center is the single export entry', !/id="exportBtn"/.test(appJs) &&
-  !/id="tenantExportBtn"/.test(appJs) && !/id="tenantLedgerBtn"/.test(appJs) &&
-  !/id="tenantLedgerXlsxBtn"/.test(appJs) && !/id="ledgerExport"/.test(appJs) &&
-  !/id="backupBtn"/.test(appJs) && !/id="dataBackupBtn"/.test(appJs));
-check('export center calls export APIs directly', /function openFireWordExport/.test(appJs) &&
-  /function openTenantWordExport/.test(appJs) && /function openLedgerExcelExport/.test(appJs) &&
-  !/await go\('fire'\)/.test(appJs));
-check('photo-only months reach export center', /\/api\/photo\/months/.test(appJs) &&
-  /function exportMonthsFor/.test(appJs));
+check('photo export endpoint wired in backup page', /\/api\/export\/photos/.test(appJs) &&
+  /dataPhotoExportBtn/.test(appJs) && /function openPhotoExportDialog/.test(appJs));
+check('export center removed', !/data-page="export"/.test(indexHtml) &&
+  !/renderExportCenter/.test(appJs));
+check('original export buttons restored', /id="exportBtn"/.test(appJs) &&
+  /id="tenantExportBtn"/.test(appJs) && /id="tenantLedgerBtn"/.test(appJs) &&
+  /id="tenantLedgerXlsxBtn"/.test(appJs) && /id="ledgerExport"/.test(appJs) &&
+  /id="backupBtn"/.test(appJs) && /id="dataBackupBtn"/.test(appJs));
+check('ledger export scope restored', /name="expScope"/.test(appJs) && /function doLedgerExport\(/.test(appJs));
+check('photo-only months reach backup page', /\/api\/photo\/months/.test(appJs) &&
+  /function exportMonthsFor/.test(appJs) && /dataPhotoMonth/.test(appJs));
 check('sync dialog template has no stray fragment', !appJs.includes(").join(' '))}"));
 check('offline LAN history hidden, remote kept', /c\.isSelf \|\| c\.online \|\| c\.remoteAddr/.test(appJs));
 check('device IPs show only connected paths', /remoteOnline \? c\.remoteAddr : ''/.test(appJs) &&
@@ -268,15 +278,13 @@ check('status bar shows offline count', /台离线/.test(appJs));
 check('old manual pull removed', !/\/api\/sync\/discover/.test(appJs) && !/id="syncTabPull"/.test(appJs));
 
 // 14) 隐患排查整改台账：Word / Excel 两个版本都走统一导出弹窗
-// 原承租页不再保留导出按钮，统一从「导出中心」进入。
-check('tenant ledger export moved to export center', !/id="tenantLedgerBtn"/.test(appJs) &&
-  /ecTenantLedgerWord/.test(appJs));
+// 承租页保留原导出按钮（导出中心已撤销）。
+check('tenant ledger export button restored', /id="tenantLedgerBtn"/.test(appJs));
 check('tenant ledger export endpoint wired', /\/api\/tenant\/export\/ledger/.test(appJs));
-check('tenant xlsx ledger moved to export center', !/id="tenantLedgerXlsxBtn"/.test(appJs) &&
-  /ecTenantLedgerXlsx/.test(appJs));
+check('tenant xlsx ledger button restored', /id="tenantLedgerXlsxBtn"/.test(appJs));
 check('tenant xlsx ledger endpoint wired', /\/api\/tenant\/export\/ledger-xlsx/.test(appJs));
 check('tenant ledger dialogs share component', /function openTenantLedgerDialog\(/.test(appJs) &&
-  /openTenantLedgerDialog\('xlsx'/.test(appJs));
+  /openTenantLedgerDialog\(kind/.test(appJs));
 
 // 15) 台账单向同步：不允许任何「台账回写检查记录」的入口，确认框必须居中
 check('no ledger push_source path', !/push_source|ledgerPushDefault|lePush/.test(appJs));
@@ -308,8 +316,7 @@ check('search updates only table body', /search\.oninput[\s\S]{0,260}renderLedge
 check('excel-like filter operators exist', /LEDGER_FILTER_OPS/.test(appJs) && /function ledgerMatchText\(/.test(appJs));
 check('filter value list searchable', /id="lfValueSearch"/.test(appJs));
 check('filter supports date presets', /data-lfpreset/.test(appJs));
-check('export center hosts ledger xlsx directly', /function openLedgerExcelExport\(/.test(appJs) &&
-  /ecLedgerXlsx/.test(appJs) && !/id="ledgerExport"/.test(appJs));
+check('ledger export button wired', /id="ledgerExport"/.test(appJs) && /exp\.onclick = doLedgerExport/.test(appJs));
 check('ledger filter icon uses svg', /ledger-filter-btn[\s\S]{0,200}<svg/.test(appJs));
 check('ledger ui redesigned', /\.ledger-stats\s*\{/.test(styleCss) && /\.ledger-panel\s*\{/.test(styleCss)
   && /\.ledger-searchbox\s*\{/.test(styleCss));

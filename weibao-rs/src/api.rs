@@ -2613,11 +2613,41 @@ pub fn dispatch(
             if file.is_empty() || pure_name != file {
                 return fail("文件名不正确");
             }
+            // 用户自选保存位置；不传时兼容旧调用，落到系统下载文件夹。
+            let dir_text = body_json
+                .as_ref()
+                .and_then(|b| b.get("dir"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            let target_dir = if dir_text.is_empty() {
+                downloads_dir()
+            } else {
+                let d = PathBuf::from(dir_text);
+                if !d.is_dir() {
+                    return fail("保存位置不存在或不是文件夹");
+                }
+                d
+            };
+            let custom_name = body_json
+                .as_ref()
+                .and_then(|b| b.get("name"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&file);
+            let pure_custom = Path::new(custom_name)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if pure_custom != custom_name {
+                return fail("保存文件名不正确");
+            }
             let src = st.outputs_dir().join(&file);
             if !src.is_file() {
                 return fail("文件不存在，可能已被移动或删除");
             }
-            match copy_to_downloads(&st.root, &file, &src) {
+            match copy_to_dir(&st.root, &target_dir, custom_name, &src) {
                 Ok((name, path, size)) => {
                     log_op(st, &format!("下载副本：{name}（{} KB）", size / 1024));
                     ApiResult::data(json!({
@@ -2627,6 +2657,82 @@ pub fn dispatch(
                     }))
                 }
                 Err(e) => ApiResult::err(e),
+            }
+        }
+
+        // 系统「下载」文件夹的实际路径，供前端预填保存位置输入框。
+        "/api/downloads/default" => {
+            ApiResult::data(json!({ "dir": downloads_dir().to_string_lossy() }))
+        }
+
+        // 打开 Windows 文件夹选择框，让用户自己挑保存位置。
+        "/api/pick-folder" => match crate::filedlg::pick_folder() {
+            Ok(dir) => ApiResult::data(json!({ "dir": dir })),
+            Err(e) => ApiResult::err(e),
+        },
+
+        // 备份直接保存到用户指定的文件夹（不再偷偷塞进「下载」）。
+        "/api/backup/save-to" => {
+            let dir_text = body_json
+                .as_ref()
+                .and_then(|b| b.get("dir"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if dir_text.is_empty() {
+                return fail("请选择保存位置");
+            }
+            let dir = PathBuf::from(dir_text);
+            if !dir.is_dir() {
+                return fail("保存位置不存在或不是文件夹");
+            }
+            let fallback = format!("联齐消防工作台_数据备份_{}.zip", crate::api_now_stamp());
+            let name = body_json
+                .as_ref()
+                .and_then(|b| b.get("name"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&fallback);
+            let pure_name = Path::new(name)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if pure_name != name {
+                return fail("保存文件名不正确");
+            }
+            let task = export_task_id(&body_json);
+            st.export_task_begin(task);
+            let result = (|| -> Result<(String, PathBuf, u64), String> {
+                let tmp = crate::web::build_backup_zip(st, task)?;
+                let mut target = dir.join(name);
+                if target.exists() {
+                    target = unique_download_target(&dir, name);
+                }
+                let size =
+                    std::fs::copy(&tmp, &target).map_err(|e| format!("保存备份失败：{e}"))?;
+                let _ = std::fs::remove_file(&tmp);
+                let real = target
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| name.to_string());
+                Ok((real, target, size))
+            })();
+            match result {
+                Ok((name, path, size)) => {
+                    record_download(&st.root, &name, &path, size);
+                    log_op(st, &format!("生成备份：{name}（{} KB）", size / 1024));
+                    st.export_task_finish(task, true, "");
+                    ApiResult::data(json!({
+                        "filename": name,
+                        "path": path.to_string_lossy(),
+                        "size": size,
+                    }))
+                }
+                Err(e) => {
+                    st.export_task_finish(task, false, &e);
+                    ApiResult::err(e)
+                }
             }
         }
 
@@ -3617,7 +3723,15 @@ fn allow_user_file(st: &AppState, raw: &str) -> Option<PathBuf> {
         .canonicalize()
         .map(|d| canon.starts_with(d))
         .unwrap_or(false);
-    if ok_outputs || ok_downloads {
+    // 自选目录里刚下载的副本也要能定位：它已经登记在本机下载记录里。
+    let ok_logged = read_download_log(&st.root).iter().any(|v| {
+        v.get("path")
+            .and_then(|x| x.as_str())
+            .and_then(|s| Path::new(s).canonicalize().ok())
+            .map(|p| p == canon)
+            .unwrap_or(false)
+    });
+    if ok_outputs || ok_downloads || ok_logged {
         Some(canon)
     } else {
         None
@@ -3691,21 +3805,21 @@ fn unique_download_target(dir: &Path, filename: &str) -> PathBuf {
     dir.join(format!("{stem}-{}.{}", std::process::id(), ext))
 }
 
-/// 复制成品到系统下载文件夹：同名已存在就覆盖；被占用（比如 Word 正开着）
-/// 则自动改用「文件名 (2)」，绝不因为一个锁文件让下载失败。
-fn copy_to_downloads(
+/// 把成品复制到指定文件夹：同名被占用时改用「文件名-进程号」，
+/// 绝不因为一个锁文件让下载失败。
+fn copy_to_dir(
     root: &Path,
+    dir: &Path,
     filename: &str,
     src: &Path,
 ) -> Result<(String, PathBuf, u64), String> {
-    let dir = downloads_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("创建下载文件夹失败：{e}"))?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("创建保存文件夹失败：{e}"))?;
     let mut target = dir.join(filename);
     let size = match std::fs::copy(src, &target) {
         Ok(n) => n,
         Err(_) => {
-            target = unique_download_target(&dir, filename);
-            std::fs::copy(src, &target).map_err(|e| format!("复制到下载文件夹失败：{e}"))?
+            target = unique_download_target(dir, filename);
+            std::fs::copy(src, &target).map_err(|e| format!("保存到指定文件夹失败：{e}"))?
         }
     };
     let name = target

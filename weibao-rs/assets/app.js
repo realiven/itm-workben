@@ -1114,6 +1114,8 @@ function currentViewKey() {
 
 async function render() {
   clearPhotoPasteTarget();
+  // 旧版本保存过「导出中心」页面状态：该入口已撤销，照片导出移到备份与恢复。
+  if (S.page === 'export') S.page = 'data';
   const main = $('#main');
   const prevKey = main.dataset.viewKey || '';
   if (prevKey) VIEW_SCROLL.set(prevKey, main.scrollTop);
@@ -1124,8 +1126,7 @@ async function render() {
   });
   main.innerHTML = '<div class="loading">加载中……</div>';
   try {
-    if (S.page === 'export') await renderExportCenter(main);
-    else if (S.page === 'home') await renderHome(main);
+    if (S.page === 'home') await renderHome(main);
     else if (S.page === 'fire') await renderFire(main);
     else if (S.page === 'tenant') await renderTenant(main);
     else if (S.page === 'ledger') await renderLedger(main);
@@ -1272,9 +1273,9 @@ async function renderHome(main) {
             <span class="quick-ico">📝</span>
             <span><b>新增楼栋实测</b><small>选择楼栋，录入日期、照片和系统状态</small></span>
           </button>
-          <button class="quick-item" data-go="export">
-            <span class="quick-ico">📤</span>
-            <span><b>导出中心</b><small>生成报告、台账、照片包和全量备份</small></span>
+          <button class="quick-item" data-go="fire" data-export="1">
+            <span class="quick-ico">📄</span>
+            <span><b>导出 Word</b><small>生成汇总、总览、明细和现场影像</small></span>
           </button>
           <button class="quick-item" data-go="tenant">
             <span class="quick-ico">🏬</span>
@@ -1298,7 +1299,16 @@ async function renderHome(main) {
   `;
   $('#goFire').onclick = () => go('fire');
   document.querySelectorAll('[data-go]').forEach(el => {
-    el.onclick = () => go(el.dataset.go);
+    el.onclick = async () => {
+      await go(el.dataset.go);
+      if (!el.dataset.export) return;
+      // render() 是异步的：等消防页的导出按钮真正出现、且本月有记录再打开弹窗。
+      for (let i = 0; i < 30; i++) {
+        const b = $('#exportBtn');
+        if (b) { if (!b.disabled) doExport(); return; }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+    };
   });
 }
 
@@ -1398,7 +1408,16 @@ async function renderFire(main) {
             ${opts.map(m => `<option value="${esc(m)}" ${m === S.month ? 'selected' : ''}>${esc(m)}</option>`).join('')}
           </select>
         </div>
-        <button class="btn primary" id="addBld">➕ 新增楼栋实测</button>
+        <div class="field-inline">
+          <span class="muted">内容</span>
+          <select class="inp" id="secSel" style="width:150px">
+            <option value="all">全套</option>
+            <option value="summary">仅汇总</option>
+            <option value="detail">仅明细</option>
+          </select>
+        </div>
+        <button class="btn primary" id="exportBtn">📄 导出 Word</button>
+        <button class="btn" id="addBld">➕ 新增楼栋实测</button>
       </div>
     </div>
 
@@ -1543,6 +1562,8 @@ async function renderFire(main) {
       if (r.ok) { flash('已删除'); render(); } else toast(r.error, true);
     };
   });
+  const exportBtn = $('#exportBtn');
+  if (exportBtn) exportBtn.onclick = () => doExport();
 }
 
 function bldRow(name, rec, orphan = false) {
@@ -1636,10 +1657,11 @@ function openFireRecordView(name) {
 }
 
 /// 导出中心与消防页共用：不再依赖页面上的下拉框，直接按传入的项目/月份生成。
-function openFireWordExport(project, month, months) {
+function openFireWordExport(project, month, months, sec) {
   const secMap = { all: null, summary: ['summary', 'overview'], detail: ['detail', 'photos'] };
   const secLabel = { all: '全套（汇总 + 总览 + 明细 + 照片）', summary: '仅汇总', detail: '仅明细（含照片）' };
   const opts = (months && months.length ? months : [month]).filter(Boolean);
+  const presetSec = sec || 'all';
   openExportDialog({
     icon: '📄',
     title: '导出消防维保 Word 报告',
@@ -1651,12 +1673,20 @@ function openFireWordExport(project, month, months) {
         <select class="inp" id="expMonth">${opts.map((m) => `<option value="${esc(m)}" ${m === month ? 'selected' : ''}>${esc(m)}</option>`).join('')}</select>
       </label>
       <label class="field">内容
-        <select class="inp" id="expSec">${Object.entries(secLabel).map(([v, t]) => `<option value="${v}">${esc(t)}</option>`).join('')}</select>
+        <select class="inp" id="expSec">${Object.entries(secLabel).map(([v, t]) => `<option value="${v}" ${v === presetSec ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select>
       </label>
     </div>`,
     prepare: () => ({ month: $('#expMonth').value, sections: secMap[$('#expSec').value] }),
     run: (task, p) => api('/api/export/word', { project, month: p.month, sections: p.sections, task }),
   });
+}
+
+/// 消防页原导出按钮：沿用页面上的月份/内容选择作为默认值。
+async function doExport() {
+  if (!S.project) return;
+  const months = Array.from($('#monthSel')?.options || []).map((o) => o.value);
+  const sec = $('#secSel')?.value || 'all';
+  openFireWordExport(S.project, S.month, months, sec);
 }
 
 // ==================== 编辑楼栋 ====================
@@ -2690,6 +2720,11 @@ async function renderTenant(main) {
             ${TENANT_SORT_OPTIONS.map(([v, label]) => `<option value="${v}" ${S.tenantSort === v ? 'selected' : ''}>${label}</option>`).join('')}
           </select>
         </div>
+        <div class="export-group">
+          <button class="btn primary" id="tenantExportBtn">📄 导出报告</button>
+          <button class="btn" id="tenantLedgerBtn" title="横版仿宋 12 列表格 + 隐患清单与现场照片">📋 导出 Word 版台账</button>
+          <button class="btn" id="tenantLedgerXlsxBtn" title="与 Word 版台账内容一致，可直接在 Excel 中编辑">📊 导出 Excel 版台账</button>
+        </div>
       </div>
     </div>
 
@@ -2800,6 +2835,21 @@ async function renderTenant(main) {
   };
 
   document.querySelector('#tenantSave').onclick = () => saveTenantRecords(true);
+  document.querySelector('#tenantExportBtn').onclick = () => {
+    if (!T) return;
+    const opts = Array.from(document.querySelectorAll('#tMonthSel option')).map((o) => o.value);
+    openTenantWordExport(T.project, T.month, opts);
+  };
+  const bindTenantLedger = (kind) => {
+    if (!T) return;
+    if (!T.rows.some((r) => !r.ignored && r.rec.状态 === '异常')) {
+      toast('本月没有异常承租单位，暂无可导出的隐患台账', true);
+      return;
+    }
+    openTenantLedgerDialog(kind, T.project, T.month);
+  };
+  document.querySelector('#tenantLedgerBtn').onclick = () => bindTenantLedger('word');
+  document.querySelector('#tenantLedgerXlsxBtn').onclick = () => bindTenantLedger('xlsx');
   main.querySelectorAll('[data-unignoretenant]').forEach(el => {
     el.onclick = async () => {
       el.disabled = true;
@@ -3011,7 +3061,7 @@ async function deleteTenantPhoto(rowIdx, filename) {
 }
 
 function setTenantPageBusy(busy) {
-  ['#tenantSave', '#tMonthSel'].forEach((sel) => {
+  ['#tenantSave', '#tenantExportBtn', '#tenantLedgerBtn', '#tenantLedgerXlsxBtn', '#tMonthSel'].forEach((sel) => {
     const el = document.querySelector(sel);
     if (el) el.disabled = busy;
   });
@@ -3077,6 +3127,8 @@ async function saveTenantRecords(showToast) {
   T.dirty = false;
   T.rows.forEach((_, i) => updateTenantRow(i));
   updateTenantStats();
+  const exp = document.querySelector('#tenantExportBtn');
+  if (exp) exp.disabled = false;
   if (showToast) {
     // 从台账跳过来改的：保存后回到台账原位置。
     if (await returnToLedgerIfNeeded()) return true;
@@ -4058,6 +4110,7 @@ function ledgerHtml() {
     </div>
     <div class="page-actions">
       <button type="button" class="btn primary" id="ledgerAdd">＋ 新增隐患</button>
+      <button type="button" class="btn" id="ledgerExport">⬇️ 导出 Excel</button>
       <button type="button" class="btn" id="ledgerImport">📥 导入 Excel</button>
     </div>
   </div>
@@ -4863,123 +4916,41 @@ async function exportMonthsFor(project) {
     .reverse();
 }
 
-function exportCenterOptionsHtml(opts, selected) {
-  return opts.map((m) => `<option value="${esc(m)}" ${m === selected ? 'selected' : ''}>${esc(m)}</option>`).join('');
+function ledgerHasActiveFilter() {
+  if (L.search) return true;
+  return Object.keys(L.filters).some((k) => ledgerFilterActive(L.filters[k]));
 }
 
-/// 导出中心：侧边栏统一入口，所有导出都收在这里。
-async function renderExportCenter(main) {
-  if (!S.projects.length) {
-    main.innerHTML = `<h1 class="page-title">📤 导出中心</h1><div class="alert info">还没有项目。请先到「🗂️ 基础信息管理」创建项目。</div>`;
-    return;
-  }
-  if (!S.project || !S.projects.includes(S.project)) S.project = S.projects[0];
-  main.innerHTML = '<div class="loading">加载中……</div>';
-  const months = await exportMonthsFor(S.project);
-  const selected = months.includes(S.month) ? S.month : months[0] || '';
-  main.innerHTML = `
-    <div class="page-head export-center-head">
-      <div>
-        <h1 class="page-title">📤 导出中心</h1>
-        <div class="page-desc">项目、月份、报告、台账、照片包和全量备份都在这里生成；其他页面不再提供导出按钮。</div>
-      </div>
-    </div>
-    ${statsBarHtml([
-      { k: '当前项目', v: esc(S.project || '未选择') },
-      { k: '可导出月份', v: months.length },
-    ])}
-    <div class="card export-center-card">
-      <div class="card-title">照片导出</div>
-      <div class="export-opts export-center-opts">
-        <label class="field">月份
-          <select class="inp" id="ecPhotoMonth">${exportCenterOptionsHtml(months, selected)}</select>
-        </label>
-        <label class="field">照片类型
-          <select class="inp" id="ecPhotoKind">
-            <option value="all">全部照片</option>
-            <option value="fire">实测记录照片</option>
-            <option value="tenant">租赁单位检查照片</option>
-          </select>
-        </label>
-      </div>
-      <div class="toolbar" style="margin-top:12px">
-        <button class="btn primary" id="ecPhotoExport">📷 导出照片包</button>
-        <span class="muted">按“月份 → 照片类型 → 楼栋或承租单位”分目录打包。</span>
-      </div>
-    </div>
-    <div class="card export-center-card">
-      <div class="card-title">文档导出</div>
-      <div class="export-center-grid">
-        <button class="btn block" id="ecFireExport">📄 消防维保实测 Word</button>
-        <button class="btn block" id="ecTenantExport">📄 承租单位月检查 Word</button>
-        <button class="btn block" id="ecTenantLedgerWord">📋 承租隐患 Word 台账</button>
-        <button class="btn block" id="ecTenantLedgerXlsx">📊 承租隐患 Excel 台账</button>
-        <button class="btn block" id="ecLedgerXlsx">📒 隐患台账 Excel</button>
-        <button class="btn block" id="ecBackup">📦 全量数据备份</button>
-      </div>
-      <div class="muted" style="margin-top:10px">导出结果仍走统一导出弹窗，可打开位置、下载副本或转 PDF。</div>
-    </div>
-  `;
-  const monthSel = $('#ecPhotoMonth');
-  const kindSel = $('#ecPhotoKind');
-  const pickMonth = () => (monthSel ? monthSel.value : selected);
-  const needMonth = () => {
-    const m = pickMonth();
-    if (!m) toast('还没有可导出的月份：先录入记录或上传照片', true);
-    return m;
-  };
-  $('#ecPhotoExport').onclick = () => {
-    const month = needMonth();
-    if (!month) return;
-    const kind = kindSel ? kindSel.value : 'all';
-    const kindText = kind === 'all' ? '全部照片' : kind === 'fire' ? '实测记录照片' : '租赁单位检查照片';
-    openExportDialog({
-      icon: '📷',
-      title: '导出照片包',
-      summary: `项目：${esc(S.project || '')} · 月份：${esc(month)} · 类型：${esc(kindText)}`,
-      kind: 'zip',
-      pdf: false,
-      optionsHtml: '<div class="alert info">按「月份 → 照片类型 → 楼栋或承租单位」分目录打包；同名文件自动加序号。</div>',
-      prepare: () => ({ month, kind }),
-      run: (task, p) => api('/api/export/photos', { project: S.project, month: p.month, kind: p.kind, task }),
-    });
-  };
-  $('#ecFireExport').onclick = () => {
-    const month = needMonth();
-    if (month) openFireWordExport(S.project, month, months);
-  };
-  $('#ecTenantExport').onclick = async () => {
-    const month = needMonth();
-    if (month) await openTenantWordExport(S.project, month, months);
-  };
-  $('#ecTenantLedgerWord').onclick = async () => {
-    const month = needMonth();
-    if (month) await openTenantLedgerDialog('word', S.project, month);
-  };
-  $('#ecTenantLedgerXlsx').onclick = async () => {
-    const month = needMonth();
-    if (month) await openTenantLedgerDialog('xlsx', S.project, month);
-  };
-  $('#ecLedgerXlsx').onclick = () => openLedgerExcelExport(S.project);
-  $('#ecBackup').onclick = () => doBackup($('#ecBackup'));
-}
-
-/// 隐患台账 Excel：导出中心直接导出该项目全部台账，不依赖台账页的筛选状态。
-async function openLedgerExcelExport(project) {
-  const r = await api(`/api/ledger?project=${encodeURIComponent(project)}`);
-  if (!r.ok) { toast(r.error || '读取台账失败', true); return; }
-  const rows = r.data && Array.isArray(r.data['记录']) ? r.data['记录'] : [];
-  if (!rows.length) { toast('台账还是空的，没有可导出的数据', true); return; }
-  const ids = rows.map((x) => x.id).filter(Boolean);
+/// 隐患台账导出：保留原来的「当前筛选结果 / 全部台账」选择。
+async function doLedgerExport() {
+  const filtered = ledgerFilteredRows();
+  const total = L.rows.length;
+  const active = ledgerHasActiveFilter();
+  if (!filtered.length && !total) { toast('台账还是空的，没有可导出的数据', true); return; }
+  // 点击后马上给反馈，避免窄窗口下弹框渲染慢半拍被当成「没反应」而重复点击。
+  const btn = $('#ledgerExport');
+  if (btn) { btn.disabled = true; btn.textContent = '打开导出选项…'; }
+  await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 0)));
+  if (btn) { btn.disabled = false; btn.textContent = '⬇️ 导出 Excel'; }
   openExportDialog({
     icon: '📊',
     title: '导出隐患台账 Excel',
-    summary: `项目：${esc(project)} · 全部台账 ${ids.length} 条`,
+    summary: '6 列与导入模板一致：发现日期、楼宇名称、问题描述、销号日期、整改人、备注。',
     kind: 'xlsx',
     pdf: false,
-    optionsHtml: `<div class="alert info">6 列与导入模板一致：发现日期、楼宇名称、问题描述、销号日期、整改人、备注。<br>导出范围：该项目全部 ${ids.length} 条台账。</div>`,
-    prepare: () => ({ ids }),
-    run: (task, p) => api('/api/ledger/export', { project, ids: p.ids, task }),
+    optionsHtml: `<div class="export-scope">
+      <label class="scope-item"><input type="radio" name="expScope" value="filtered" ${active ? 'checked' : ''} ${filtered.length ? '' : 'disabled'}>
+        <div><b>当前筛选结果</b><span>${filtered.length} 条${active ? '（已应用搜索/筛选）' : '（当前没有筛选，等同全部）'}</span></div></label>
+      <label class="scope-item"><input type="radio" name="expScope" value="all" ${active ? '' : 'checked'}>
+        <div><b>全部台账</b><span>${total} 条</span></div></label>
+    </div>`,
+    prepare: () => {
+      const scope = (document.querySelector('input[name="expScope"]:checked') || {}).value || 'all';
+      const rows = scope === 'filtered' ? filtered : L.rows.slice();
+      if (!rows.length) { toast('所选范围没有数据', true); return false; }
+      return { ids: rows.map((r) => r.id), scopeLabel: scope === 'filtered' ? '当前筛选' : '全部台账', count: rows.length };
+    },
+    run: (task, p) => api('/api/ledger/export', { project: S.project, ids: p.ids, task }),
   });
 }
 
@@ -5025,6 +4996,8 @@ function bindLedgerShellEvents(main) {
   if (add) add.onclick = () => openLedgerEditor(null);
   const imp = main.querySelector('#ledgerImport');
   if (imp) imp.onclick = openLedgerImport;
+  const exp = main.querySelector('#ledgerExport');
+  if (exp) exp.onclick = doLedgerExport;
 }
 
 /// 表格区域里的事件：每次重绘表格后重新绑定。
@@ -5588,6 +5561,11 @@ async function renderBaseinfo(main) {
     <h2 class="section">数据工具</h2>
     <div class="grid2">
       <div class="card tool-card">
+        <div class="card-title">📦 一键备份</div>
+        <div class="muted" style="margin:6px 0 12px">把所有项目数据打包下载，防止误删。</div>
+        <button class="btn block" id="backupBtn">📦 生成备份文件</button>
+      </div>
+      <div class="card tool-card">
         <div class="card-title">📜 运行日志</div>
         <div class="muted" style="margin:6px 0 12px">查看最近的操作记录和错误。</div>
         <button class="btn block" id="logBtn">📜 查看日志</button>
@@ -5852,7 +5830,8 @@ async function renderBaseinfo(main) {
     if (r.ok) { toast('已添加'); render(); } else toast(r.error, true);
   };
 
-  // 数据工具（备份文件统一在导出中心生成，这一页保留日志、合并、恢复等）
+  // 数据工具
+  $('#backupBtn').onclick = () => doBackup($('#backupBtn'));
   $('#logBtn').onclick = () => showLog();
   const trashBtn = $('#trashBtn');
   if (trashBtn) trashBtn.onclick = () => showTrash();
@@ -5864,48 +5843,39 @@ async function renderBaseinfo(main) {
 // 备份接口需要登录鉴权（备份包里是全部客户照片和台账），
 // 不能用 a.href 直接跳转——那样带不上 X-Session 头，会被 401 拦掉。
 // 改成 fetch 拿 blob 再触发下载，顺便能显示进度与失败原因。
+/// 备份与恢复页的照片包导出（从导出中心迁回此处）。
+function openPhotoExportDialog(month, kind) {
+  const kindText = kind === 'all' ? '全部照片' : kind === 'fire' ? '实测记录照片' : '租赁单位检查照片';
+  openExportDialog({
+    icon: '📷',
+    title: '导出照片包',
+    summary: `项目：${esc(S.project || '')} · 月份：${esc(month)} · 类型：${esc(kindText)}`,
+    kind: 'zip',
+    pdf: false,
+    optionsHtml: '<div class="alert info">按「月份 → 照片类型 → 楼栋或承租单位」分目录打包；同名文件自动加序号。</div>',
+    prepare: () => ({ month, kind }),
+    run: (task, p) => api('/api/export/photos', { project: S.project, month: p.month, kind: p.kind, task }),
+  });
+}
+
 async function doBackup(btn) {
   if (!btn) return;
-  openExportDialog({
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  const defaultName = `联齐消防工作台_数据备份_${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}.zip`;
+  const cfg = {
     icon: '💾',
     title: '生成数据备份',
-    summary: '把项目、记录、台账和照片打成 zip（跳过缩略图缓存），保存在系统「下载」文件夹。',
+    summary: '把项目、记录、台账和照片打成 zip（跳过缩略图缓存），保存到你选的文件夹。',
     kind: 'download',
-    optionsHtml: `<div class="alert info">备份包含全部客户数据，请妥善保管；文件可随时在「备份与恢复」页恢复。</div>`,
-    prepare: () => ({}),
-    run: async (task) => {
-      const r = await fetch('/api/backup?task=' + encodeURIComponent(task), {
-        headers: { 'X-Session': sessionToken() },
-      });
-      if (r.status === 401) { toast('登录状态已失效，请重启工作台', true); return { ok: false, error: '登录状态已失效' }; }
-      if (!r.ok) {
-        const msg = await r.text().catch(() => '');
-        return { ok: false, error: '备份失败：' + (msg || ('HTTP ' + r.status)) };
-      }
-      // 服务端通过 Content-Disposition 给文件名；取不到就用时间戳兜底
-      const cd = r.headers.get('Content-Disposition') || '';
-      let filename = '';
-      const m = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(cd);
-      if (m) {
-        try { filename = decodeURIComponent(m[1]); } catch (e) { filename = m[1]; }
-      }
-      if (!filename) {
-        const d = new Date();
-        const pad = (n) => String(n).padStart(2, '0');
-        filename = `备份_${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}.zip`;
-      }
-      const blob = await r.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 30000);
-      return { ok: true, data: { filename, size: blob.size } };
+    optionsHtml: '<div class="alert info">备份包含全部客户数据，请妥善保管；文件可随时在「备份与恢复」页恢复。<br>点「开始生成」后会先让你选保存文件夹。</div>',
+    prepare: async () => {
+      const loc = await askSaveLocation(defaultName, () => openExportDialog(cfg));
+      return loc || false;
     },
-  });
+    run: (task, p) => api('/api/backup/save-to', { dir: p.dir, name: p.name, task }),
+  };
+  openExportDialog(cfg);
 }
 
 async function doRestore(input, btn) {
@@ -5960,11 +5930,39 @@ async function doRestore(input, btn) {
 
 // 独立于项目的「备份与恢复」页：刚登录、还没建项目时也能恢复备份。
 async function renderDataPage(main) {
+  const months = S.project ? await exportMonthsFor(S.project) : [];
+  const selected = months.includes(S.month) ? S.month : months[0] || '';
+  const monthOpts = months.map((m) => `<option value="${esc(m)}" ${m === selected ? 'selected' : ''}>${esc(m)}</option>`).join('');
   main.innerHTML = `
     <h1 class="page-title">💾 备份与恢复</h1>
-    <div class="page-desc">数据只保存在本机。生成备份文件统一在「📤 导出中心 → 全量数据备份」；这一页负责<b>恢复</b>、运行日志和回收站。自动同步放在左下角「同步」弹窗里。</div>
+    <div class="page-desc">数据只保存在本机。这一页打包备份、导出照片包，也负责恢复、运行日志和回收站。自动同步放在左下角「同步」弹窗里。</div>
 
-    <div class="data-page-section"><div class="data-page-section-title">① 从备份文件恢复</div></div>
+    <div class="data-page-section"><div class="data-page-section-title">① 打包备份文件</div></div>
+    <div class="grid2">
+      <div class="card tool-card">
+        <div class="card-title">📦 生成备份文件</div>
+        <div class="muted" style="margin:6px 0 12px">把全部项目数据（含照片）打包成一个 zip，保存到你选的文件夹。<br>建议每次检查完随手备份一份，防止误删。</div>
+        <button class="btn block" id="dataBackupBtn">📦 生成备份文件</button>
+      </div>
+      <div class="card tool-card">
+        <div class="card-title">📷 导出照片包</div>
+        <div class="export-opts" style="margin:6px 0 12px">
+          <label class="field">月份
+            <select class="inp" id="dataPhotoMonth">${monthOpts || '<option value="">暂无可导出的月份</option>'}</select>
+          </label>
+          <label class="field">照片类型
+            <select class="inp" id="dataPhotoKind">
+              <option value="all">全部照片</option>
+              <option value="fire">实测记录照片</option>
+              <option value="tenant">租赁单位检查照片</option>
+            </select>
+          </label>
+        </div>
+        <button class="btn block" id="dataPhotoExportBtn">📷 导出照片包</button>
+      </div>
+    </div>
+
+    <div class="data-page-section"><div class="data-page-section-title">② 从备份文件恢复</div></div>
     <div class="grid2">
       <div class="card tool-card">
         <div class="card-title">♻️ 从备份文件恢复</div>
@@ -5985,13 +5983,17 @@ async function renderDataPage(main) {
     </div>
 
   `;
+  $('#dataBackupBtn').onclick = () => doBackup($('#dataBackupBtn'));
+  $('#dataPhotoExportBtn').onclick = () => {
+    const month = $('#dataPhotoMonth')?.value || '';
+    const kind = $('#dataPhotoKind')?.value || 'all';
+    if (!month) { toast('还没有可导出的月份：先录入记录或上传照片', true); return; }
+    openPhotoExportDialog(month, kind);
+  };
   $('#dataRestoreBtn').onclick = () => doRestore($('#dataRestoreFile'), $('#dataRestoreBtn'));
   $('#dataLogBtn').onclick = () => showLog();
   $('#dataTrashBtn').onclick = () => showTrash();
-
 }
-
-
 
 // ---------- 局域网直连同步（只在左下角「同步」弹窗里用） ----------
 // 备份与恢复页不再重复一套同步界面：状态、配对、异网 IP、设置、记录
@@ -6284,6 +6286,49 @@ function exportHeadHtml(cfg, icon, titleOverride) {
   </div>`;
 }
 
+/// 让用户自己选保存位置：可粘贴路径，也可点「选择文件夹」打开 Windows 目录选择框。
+/// 返回 { dir, name }；取消返回 null。
+async function askSaveLocation(defaultName, onCancel) {
+  const def = await api('/api/downloads/default');
+  const defaultDir = def.ok && def.data ? (def.data.dir || '') : '';
+  return new Promise((resolve) => {
+    showModal(`
+      <h3>选择保存位置</h3>
+      <div class="muted" style="margin:6px 0 10px">文件会直接保存到你指定的文件夹，不再默认放进「下载」。</div>
+      <label class="field" style="margin-bottom:10px">文件名
+        <input class="inp" id="saveName" value="${esc(defaultName || '')}">
+      </label>
+      <label class="field">保存到
+        <span class="card-row" style="gap:8px">
+          <input class="inp grow" id="saveDir" style="min-width:0" value="${esc(defaultDir)}">
+          <button class="btn" id="savePick" type="button">选择文件夹…</button>
+        </span>
+      </label>
+      <div class="toolbar" style="margin-top:14px"><div class="spacer"></div>
+        <button class="btn" id="saveCancel" type="button">取消</button>
+        <button class="btn primary" id="saveOk" type="button">确定</button>
+      </div>`);
+    const finish = (value) => { closeModal(); resolve(value); };
+    $('#savePick').onclick = async () => {
+      const r = await api('/api/pick-folder', {});
+      if (r.ok && r.data && r.data.dir) $('#saveDir').value = r.data.dir;
+      else toast(r.error || '已取消选择', true);
+    };
+    $('#saveCancel').onclick = () => {
+      closeModal();
+      if (onCancel) onCancel();
+      resolve(null);
+    };
+    $('#saveOk').onclick = () => {
+      const dir = ($('#saveDir').value || '').trim();
+      const name = ($('#saveName').value || '').trim();
+      if (!dir || !name) { toast('请填好文件名和保存位置', true); return; }
+      if (/[\\/:*?"<>|]/.test(name)) { toast('文件名不能包含 \\ / : * ? " < > |', true); return; }
+      finish({ dir, name });
+    };
+  });
+}
+
 function openExportDialog(cfg) {
   _exportDialog = { busy: false, cfg };
   showModal(`${exportHeadHtml(cfg, cfg.icon)}
@@ -6293,9 +6338,10 @@ function openExportDialog(cfg) {
       <button class="btn primary" id="expStart">开始生成</button>
     </div>`);
   $('#expCancel').onclick = () => { if (!_exportDialog.busy) closeModal(); };
-  $('#expStart').onclick = () => {
+  $('#expStart').onclick = async () => {
     // 先读选项再切到进度态，避免弹窗内容被替换后读不到范围选择。
-    const prepared = cfg.prepare ? cfg.prepare() : null;
+    // prepare 可以是异步的（比如先让用户选保存位置）。
+    const prepared = cfg.prepare ? await cfg.prepare() : null;
     if (prepared === false) return;
     runExportDialog(cfg, prepared);
   };
@@ -6369,13 +6415,15 @@ function showExportResult(cfg, data, sec) {
         <div class="er-name">${esc(filename)}</div>
         <div class="er-meta">${exportFmtSize(data.size)} · 用时 ${sec} 秒</div>
         ${data.notice ? `<div class="alert warn" style="margin:8px 0 0">${esc(data.notice)}</div>` : ''}
-        <div class="er-path">${isDownload ? '已保存到系统的「下载」文件夹' : '保存位置：程序目录下的 outputs 文件夹；可下载副本到系统「下载」文件夹'}</div>
+        <div class="er-path">${isDownload
+          ? `已保存到：${esc(data.path || '你选择的文件夹')}`
+          : '保存位置：程序目录下的 outputs 文件夹；点「下载副本」可自选保存位置'}</div>
       </div>
     </div>
     <div id="expCopyBox" class="export-copy hidden"></div>
     <div class="toolbar export-actions"><div class="spacer"></div>
       ${isDownload
-        ? `<button class="btn primary" id="expOpenFolder">📂 打开下载文件夹</button>`
+        ? `<button class="btn primary" id="expOpenFolder">📂 打开所在文件夹</button>`
         : `<button class="btn primary" id="expReveal">📂 打开文件位置</button>
            <button class="btn" id="expDownload">⬇️ 下载副本</button>`}
       ${canPdf ? `<button class="btn" id="expPdf">📄 转成 PDF</button>` : ''}
@@ -6400,26 +6448,28 @@ function showExportResult(cfg, data, sec) {
   }
   if ($('#expDownload')) {
     $('#expDownload').onclick = async () => {
-      const btn = $('#expDownload');
-      const old = btn.textContent;
-      btn.disabled = true;
-      btn.textContent = '⏳ 正在下载副本…';
-      const r = await api('/api/outputs/download-copy', { file: filename });
+      const restore = () => showExportResult(cfg, data, sec);
+      const loc = await askSaveLocation(filename, restore);
+      if (!loc) return;
+      const r = await api('/api/outputs/download-copy', { file: filename, dir: loc.dir, name: loc.name });
       if (!r.ok) {
-        btn.disabled = false;
-        btn.textContent = old;
+        restore();
         toast(r.error || '下载副本失败', true);
         return;
       }
-      btn.textContent = '✅ 已下载副本';
+      restore();
       renderExportCopy(r.data || {});
       loadDownloadRecent();
+      toast('副本已保存到你选的文件夹', true);
     };
   }
   if ($('#expOpenFolder')) {
     $('#expOpenFolder').onclick = async () => {
-      const r = await api('/api/downloads/open', {});
-      if (!r.ok) toast(r.error || '打开下载文件夹失败', true);
+      const path = data.path || '';
+      const r = path
+        ? await api('/api/file/reveal', { path })
+        : await api('/api/downloads/open', {});
+      if (!r.ok) toast(r.error || '打开所在文件夹失败', true);
     };
   }
   if ($('#expPdf')) {
@@ -6445,7 +6495,7 @@ function renderExportCopy(d) {
   const box = $('#expCopyBox');
   if (!box) return;
   box.classList.remove('hidden');
-  box.innerHTML = `<div class="export-copy-title">✅ 已下载副本</div>
+  box.innerHTML = `<div class="export-copy-title">✅ 已保存副本</div>
     <div class="export-copy-row">
       <button type="button" class="link-btn" id="expCopyOpen">${esc(d.filename || '')}</button>
       <span class="muted">${exportFmtSize(d.size)}</span>
@@ -6453,7 +6503,7 @@ function renderExportCopy(d) {
     <div class="export-copy-path">位置：${esc(d.path || '')}</div>
     <div class="toolbar" style="margin-top:8px"><div class="spacer"></div>
       <button class="btn sm" id="expCopyReveal">📍 定位副本</button>
-      <button class="btn sm" id="expCopyFolder">📂 打开下载文件夹</button>
+      <button class="btn sm" id="expCopyFolder">📂 打开所在文件夹</button>
     </div>`;
   $('#expCopyOpen').onclick = async () => {
     const r = await api('/api/file/open', { path: d.path || '' });
@@ -6464,8 +6514,8 @@ function renderExportCopy(d) {
     if (!r.ok) toast(r.error || '打开文件位置失败', true);
   };
   $('#expCopyFolder').onclick = async () => {
-    const r = await api('/api/downloads/open', {});
-    if (!r.ok) toast(r.error || '打开下载文件夹失败', true);
+    const r = await api('/api/file/reveal', { path: d.path || '' });
+    if (!r.ok) toast(r.error || '打开所在文件夹失败', true);
   };
 }
 
@@ -7547,7 +7597,7 @@ function syncHistHtml(items, status = {}) {
   }).join('');
 }
 
-function syncDetailBodyHtml(d, items) {
+function syncDetailBodyHtml(d, items, part) {
   const computers = Array.isArray(d.computers) ? d.computers : [];
 
   // 同一台电脑可能同时有远程地址和局域网地址：只在“同设备名 + 同端口，
@@ -7654,7 +7704,7 @@ function syncDetailBodyHtml(d, items) {
       ${d.last_sync ? `<div class="muted">上次有数据变化：${esc(d.last_sync_text || '')}</div>` : ''}
       ${d.last_error ? `<div class="alert warn" style="margin:8px 0 0">${esc(d.last_error)}</div>` : ''}`;
   }
-  return `
+  const listHtml = `
     <div class="card" style="margin-top:12px">
       <div class="card-row" style="align-items:baseline">
         <div class="card-title" style="margin:0">工作台列表（${visible.length}）</div>
@@ -7664,10 +7714,11 @@ function syncDetailBodyHtml(d, items) {
       <div class="pc-row pc-head">
         <span></span><span>设备名称</span><span>状态</span><span>远程 IP</span><span>局域网 IP</span><span></span>
       </div>
-      ${pcRows || '<div class="muted">还没有设备。同一 WiFi 下打开软件会自动发现并配对；远程在上方填一次虚拟 IP。</div>'}
-      <div class="muted" style="margin-top:6px">本机端口 ${d.port || 17878}。只显示当前实际连上的地址，没连上的路径显示「无」；同一台电脑的远程/局域网地址合并为一行。</div>
-    </div>
-
+      ${pcRows || '<div class="muted">还没有设备。同一 WiFi 下打开软件会自动发现并配对；远程在下方填一次虚拟 IP。</div>'}
+      <div class="muted" style="margin-top:6px">只显示当前实际连上的地址，没连上的路径显示「无」；同一台电脑的远程/局域网地址合并为一行。</div>
+    </div>`;
+  if (part === 'list') return listHtml;
+  return `
     <div class="card" style="margin-top:12px">
       <div class="card-title">当前状态</div>
       ${stateHtml}
@@ -7688,14 +7739,21 @@ async function refreshSyncDetail() {
   // 弹窗关了 / 又发起了新一次刷新：丢弃这次结果，避免旧数据覆盖新数据。
   if (seq !== _syncDetailSeq) return;
   const body = $('#syncDetailBody');
-  if (!body) { stopSyncDetailTimer(); return; }
+  const listBox = $('#syncDeviceList');
+  if (!body || !listBox) { stopSyncDetailTimer(); return; }
   const d = s.ok ? (s.data || {}) : {};
   renderSyncCenterChrome(d);
   const items = hist.ok && Array.isArray(hist.data) ? hist.data.slice(0, 30) : [];
+  // 工作台列表单独放在静态表单上方；TABLE 内容不变就不重绘，避免闪烁。
+  const nextListHtml = syncDetailBodyHtml(d, items, 'list');
+  if (listBox.dataset.rendered !== nextListHtml) {
+    listBox.innerHTML = nextListHtml;
+    listBox.dataset.rendered = nextListHtml;
+  }
   // 同步记录补充设备名和 IP：后端历史只存相对路径，这里结合设备列表生成“设备名称（IP）”。
   // 内容没变化就完全不重绘：定时刷新时用户多半正在翻同步记录，
   // 整块 innerHTML 重建会让滚动位置跳回顶部、还会闪一下。
-  const nextHtml = syncDetailBodyHtml(d, items);
+  const nextHtml = syncDetailBodyHtml(d, items, 'body');
   if (body.dataset.rendered === nextHtml) return;
   // 确实有变化：记住用户当前看到的滚动位置，重绘后恢复，不打断阅读。
   const scroller = body.closest('.modal') || document.scrollingElement;
@@ -7704,7 +7762,7 @@ async function refreshSyncDetail() {
   body.dataset.rendered = nextHtml;
   if (scroller) scroller.scrollTop = keep;
   // 离线电脑可以单独移除：一台设备可能同时有远程和局域网两个地址，一起删掉。
-  body.querySelectorAll('.peer-del-btn').forEach((btn) => {
+  listBox.querySelectorAll('.peer-del-btn').forEach((btn) => {
     btn.onclick = async () => {
       const addrs = String(btn.dataset.addrs || '').split(/\s+/).filter(Boolean);
       if (!addrs.length) return;
@@ -7721,6 +7779,7 @@ async function refreshSyncDetail() {
       }
       toast('已移除');
       body.dataset.rendered = '';
+      listBox.dataset.rendered = '';
       refreshSyncDetail();
     };
   });
@@ -7741,29 +7800,24 @@ async function showSyncDetail() {
         <div class="muted" style="margin-top:4px">同一 WiFi 内自动发现、自动配对、自动同步；远程填一次虚拟 IP。这里和左下角是同一份状态。</div>
       </div>
     </div>
-    <div class="sync-summary" id="sdSummary">正在读取…</div>
+    <div id="syncDeviceList"><div class="muted" style="margin-top:12px">正在读取设备…</div></div>
 
-    <details class="sync-fold" ${addrs ? 'open' : ''}>
-      <summary>远程连接（填对方电脑的虚拟 IP，可一次填多个）</summary>
-      <div class="sd-remote-row" style="margin-top:8px">
-        <input id="sdAddrs" class="inp grow" style="min-width:0" placeholder="每台虚拟 IP 用空格或逗号分隔，端口不用写；本机会自动跳过" value="${esc(addrs)}">
+    <div class="card sync-connect-card" style="margin-top:12px">
+      <div class="card-title">远程连接与同步设置</div>
+      <div class="muted" style="margin:6px 0 8px">同一 WiFi 内打开软件会自动发现并配对；异地在这里填一次对方虚拟 IP（可多个，本机自动跳过）。</div>
+      <div class="sd-remote-row">
+        <input id="sdAddrs" class="inp grow" style="min-width:0" placeholder="每台虚拟 IP 用空格或逗号分隔，端口不用写" value="${esc(addrs)}">
         <button class="btn primary" id="sdConnect">连接这些电脑</button>
       </div>
       <div id="sdAddrResults" style="margin-top:8px"></div>
-      <div class="muted" style="margin-top:6px">局域网内打开软件会自动配对；远程填一次所有虚拟 IP（含本机），连上就记住，以后可逐台增补。</div>
-    </details>
-
-    <details class="sync-fold">
-      <summary>同步设置</summary>
       <div class="card-row" style="gap:14px;margin-top:10px;flex-wrap:wrap">
         <label class="check-item"><input type="checkbox" id="sdEnabled" ${d.enabled ? 'checked' : ''}><span>启用自动同步</span></label>
         <button class="btn sm" id="sdSaveCfg">保存设置</button>
       </div>
-      <div class="muted" id="sdLocal" style="margin-top:8px">正在读取本机地址…</div>
-      <div class="muted" style="margin-top:4px">端口、密钥、已配对电脑都由程序自动管理。</div>
-    </details>
+      <div class="muted" style="margin-top:6px">端口、密钥、已配对电脑都由程序自动管理。</div>
+    </div>
 
-    <div id="syncDetailBody"><div class="muted" style="margin-top:16px">正在读取同步状态…</div></div>
+    <div id="syncDetailBody"><div class="muted" style="margin-top:12px">正在读取同步状态…</div></div>
 
     <div class="toolbar" style="margin-top:12px">
       <button class="btn" id="sdSync">立即同步</button>

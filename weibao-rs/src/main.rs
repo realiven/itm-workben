@@ -15,6 +15,7 @@ mod auth;
 #[cfg(windows)]
 mod browser;
 mod docgen;
+mod filedlg;
 #[cfg(windows)]
 mod instance;
 mod ledger;
