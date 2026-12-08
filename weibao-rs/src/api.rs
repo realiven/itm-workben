@@ -15,8 +15,7 @@ fn export_task_id(body_json: &Option<Value>) -> Option<&str> {
         .filter(|s| {
             !s.is_empty()
                 && s.len() <= 64
-                && s
-                    .chars()
+                && s.chars()
                     .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
         })
 }
@@ -49,7 +48,11 @@ pub fn dispatch(
             None => ApiResult::err("缺少 name"),
         },
 
-        "/api/project/save" => match body_json.as_ref().and_then(|b| b.get("name")).and_then(|v| v.as_str()) {
+        "/api/project/save" => match body_json
+            .as_ref()
+            .and_then(|b| b.get("name"))
+            .and_then(|v| v.as_str())
+        {
             Some(name) => match body_json.as_ref().and_then(|b| b.get("data")) {
                 Some(data) if data.is_object() => {
                     if let Some(pn) = data.get("项目名称").and_then(|v| v.as_str()) {
@@ -64,7 +67,10 @@ pub fn dispatch(
                     let new_names = building_names(Some(&out));
                     // 忽略名单只由「忽略/恢复」接口维护。保存基础信息时以磁盘上的
                     // 最新名单为准，避免基础信息页拿着旧快照把刚做的忽略覆盖掉。
-                    if let Some(disk) = old.as_ref().and_then(|p| p.get(crate::store::IGNORE_BUILDINGS)) {
+                    if let Some(disk) = old
+                        .as_ref()
+                        .and_then(|p| p.get(crate::store::IGNORE_BUILDINGS))
+                    {
                         out[crate::store::IGNORE_BUILDINGS] = disk.clone();
                     }
                     crate::store::retain_ignored(
@@ -169,7 +175,11 @@ pub fn dispatch(
             ApiResult::data(json!(staff))
         }
 
-        "/api/project/create" => match body_json.as_ref().and_then(|b| b.get("name")).and_then(|v| v.as_str()) {
+        "/api/project/create" => match body_json
+            .as_ref()
+            .and_then(|b| b.get("name"))
+            .and_then(|v| v.as_str())
+        {
             Some(name) => {
                 let name_clean = clean_controls(name, false);
                 let name = name_clean.trim();
@@ -199,8 +209,14 @@ pub fn dispatch(
         },
 
         "/api/project/rename" => {
-            let old = body_json.as_ref().and_then(|b| b.get("old")).and_then(|v| v.as_str());
-            let new = body_json.as_ref().and_then(|b| b.get("new")).and_then(|v| v.as_str());
+            let old = body_json
+                .as_ref()
+                .and_then(|b| b.get("old"))
+                .and_then(|v| v.as_str());
+            let new = body_json
+                .as_ref()
+                .and_then(|b| b.get("new"))
+                .and_then(|v| v.as_str());
             match (old, new) {
                 (Some(o), Some(n)) => {
                     let _guard = st.lock_writes();
@@ -216,7 +232,11 @@ pub fn dispatch(
             }
         }
 
-        "/api/project/delete" => match body_json.as_ref().and_then(|b| b.get("name")).and_then(|v| v.as_str()) {
+        "/api/project/delete" => match body_json
+            .as_ref()
+            .and_then(|b| b.get("name"))
+            .and_then(|v| v.as_str())
+        {
             Some(name) => {
                 let _guard = st.lock_writes();
                 let _export_guard = st.lock_exports();
@@ -312,7 +332,10 @@ pub fn dispatch(
                 let exists = base
                     .get("承租单位")
                     .and_then(|v| v.as_array())
-                    .map(|arr| arr.iter().any(|x| x.as_str().map(str::trim) == Some(name.as_str())))
+                    .map(|arr| {
+                        arr.iter()
+                            .any(|x| x.as_str().map(str::trim) == Some(name.as_str()))
+                    })
                     .unwrap_or(false);
                 if !exists {
                     return fail("承租单位不存在（可能已从基础信息中删除）");
@@ -336,7 +359,11 @@ pub fn dispatch(
                 st,
                 &format!(
                     "{}：{project} / {month} / {kind} / {name}",
-                    if ignored { "忽略统计项" } else { "恢复统计项" }
+                    if ignored {
+                        "忽略统计项"
+                    } else {
+                        "恢复统计项"
+                    }
                 ),
             );
             ApiResult::data(json!({ "ignored": list }))
@@ -345,12 +372,18 @@ pub fn dispatch(
         // ---------- 每月记录 ----------
         "/api/months" => match q.get("project") {
             // 只暴露合法的 YYYY-MM：历史误写入的非法月份一旦被前端选中就无法导出。
-            Some(p) => ApiResult::data(json!(
-                st.record_months(p)
-                    .into_iter()
-                    .filter(|m| crate::docgen::valid_month(m))
-                    .collect::<Vec<_>>()
-            )),
+            Some(p) => ApiResult::data(json!(st
+                .record_months(p)
+                .into_iter()
+                .filter(|m| crate::docgen::valid_month(m))
+                .collect::<Vec<_>>())),
+            None => ApiResult::err("缺少 project"),
+        },
+
+        // 有照片的月份：导出中心的月份下拉要把它和记录月份合并，
+        // 否则“只传了照片、没保存记录”的月份在界面上根本选不到。
+        "/api/photo/months" => match q.get("project") {
+            Some(p) => ApiResult::data(json!(st.photo_months(p))),
             None => ApiResult::err("缺少 project"),
         },
 
@@ -373,9 +406,18 @@ pub fn dispatch(
         }
 
         "/api/record/save" => {
-            let p = body_json.as_ref().and_then(|b| b.get("project")).and_then(|v| v.as_str());
-            let m = body_json.as_ref().and_then(|b| b.get("month")).and_then(|v| v.as_str());
-            let building = body_json.as_ref().and_then(|b| b.get("building")).and_then(|v| v.as_str());
+            let p = body_json
+                .as_ref()
+                .and_then(|b| b.get("project"))
+                .and_then(|v| v.as_str());
+            let m = body_json
+                .as_ref()
+                .and_then(|b| b.get("month"))
+                .and_then(|v| v.as_str());
+            let building = body_json
+                .as_ref()
+                .and_then(|b| b.get("building"))
+                .and_then(|v| v.as_str());
             let rec = body_json.as_ref().and_then(|b| b.get("record"));
             let create_only = body_json
                 .as_ref()
@@ -409,13 +451,18 @@ pub fn dispatch(
                         let mut cleaned: Vec<Value> = Vec::new();
                         if let Some(arr) = extras.as_array() {
                             for d in arr {
-                                let s = d.as_str().map(|x| clean_controls(x, false)).unwrap_or_default();
+                                let s = d
+                                    .as_str()
+                                    .map(|x| clean_controls(x, false))
+                                    .unwrap_or_default();
                                 let s = s.trim();
                                 if s.is_empty() {
                                     continue;
                                 }
                                 if !valid_date(s) {
-                                    return fail(format!("补测日期 {s} 格式不正确（应为 YYYY-MM-DD）"));
+                                    return fail(format!(
+                                        "补测日期 {s} 格式不正确（应为 YYYY-MM-DD）"
+                                    ));
                                 }
                                 if s == main_date || cleaned.iter().any(|x| x.as_str() == Some(s)) {
                                     continue;
@@ -470,10 +517,7 @@ pub fn dispatch(
                             if let Err(e) = crate::ledger::sync_fire_saved(st, p, m, b, r) {
                                 log(st, &format!("同步隐患台账失败（{p}/{m}/{b}）：{e}"));
                             }
-                            let date = r
-                                .get("日期")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("—");
+                            let date = r.get("日期").and_then(|v| v.as_str()).unwrap_or("—");
                             log_op(st, &format!("保存楼栋实测：{p} / {m} / {b}，日期 {date}"));
                             ApiResult::ok()
                         }
@@ -485,9 +529,18 @@ pub fn dispatch(
         }
 
         "/api/record/delete" => {
-            let p = body_json.as_ref().and_then(|b| b.get("project")).and_then(|v| v.as_str());
-            let m = body_json.as_ref().and_then(|b| b.get("month")).and_then(|v| v.as_str());
-            let b = body_json.as_ref().and_then(|b| b.get("building")).and_then(|v| v.as_str());
+            let p = body_json
+                .as_ref()
+                .and_then(|b| b.get("project"))
+                .and_then(|v| v.as_str());
+            let m = body_json
+                .as_ref()
+                .and_then(|b| b.get("month"))
+                .and_then(|v| v.as_str());
+            let b = body_json
+                .as_ref()
+                .and_then(|b| b.get("building"))
+                .and_then(|v| v.as_str());
             match (p, m, b) {
                 (Some(p), Some(m), Some(b)) => {
                     if !crate::docgen::valid_month(m) {
@@ -524,10 +577,22 @@ pub fn dispatch(
         }
 
         "/api/photo/upload" => {
-            let p = body_json.as_ref().and_then(|b| b.get("project")).and_then(|v| v.as_str());
-            let m = body_json.as_ref().and_then(|b| b.get("month")).and_then(|v| v.as_str());
-            let bld = body_json.as_ref().and_then(|b| b.get("building")).and_then(|v| v.as_str());
-            let files = body_json.as_ref().and_then(|b| b.get("files")).and_then(|v| v.as_array());
+            let p = body_json
+                .as_ref()
+                .and_then(|b| b.get("project"))
+                .and_then(|v| v.as_str());
+            let m = body_json
+                .as_ref()
+                .and_then(|b| b.get("month"))
+                .and_then(|v| v.as_str());
+            let bld = body_json
+                .as_ref()
+                .and_then(|b| b.get("building"))
+                .and_then(|v| v.as_str());
+            let files = body_json
+                .as_ref()
+                .and_then(|b| b.get("files"))
+                .and_then(|v| v.as_array());
             match (p, m, bld, files) {
                 (Some(p), Some(m), Some(bld), Some(files)) => {
                     if !crate::docgen::valid_month(m) {
@@ -539,7 +604,10 @@ pub fn dispatch(
                     let mut n = 0;
                     let mut errs = Vec::new();
                     for f in files {
-                        let name = f.get("name").and_then(|v| v.as_str()).unwrap_or("photo.jpg");
+                        let name = f
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("photo.jpg");
                         let name = clean_controls(name, false);
                         let name = name.trim();
                         let b64 = f.get("data").and_then(|v| v.as_str()).unwrap_or("");
@@ -580,10 +648,22 @@ pub fn dispatch(
         }
 
         "/api/photo/delete" => {
-            let p = body_json.as_ref().and_then(|b| b.get("project")).and_then(|v| v.as_str());
-            let m = body_json.as_ref().and_then(|b| b.get("month")).and_then(|v| v.as_str());
-            let bld = body_json.as_ref().and_then(|b| b.get("building")).and_then(|v| v.as_str());
-            let f = body_json.as_ref().and_then(|b| b.get("filename")).and_then(|v| v.as_str());
+            let p = body_json
+                .as_ref()
+                .and_then(|b| b.get("project"))
+                .and_then(|v| v.as_str());
+            let m = body_json
+                .as_ref()
+                .and_then(|b| b.get("month"))
+                .and_then(|v| v.as_str());
+            let bld = body_json
+                .as_ref()
+                .and_then(|b| b.get("building"))
+                .and_then(|v| v.as_str());
+            let f = body_json
+                .as_ref()
+                .and_then(|b| b.get("filename"))
+                .and_then(|v| v.as_str());
             match (p, m, bld, f) {
                 (Some(p), Some(m), Some(bld), Some(f)) => {
                     if !crate::docgen::valid_month(m) {
@@ -606,9 +686,18 @@ pub fn dispatch(
         // 一键清空某楼栋某月的全部照片（选错楼栋时用，免得一张张点）。
         // 范围严格限定在 项目/月份/楼栋 三个参数确定的那个目录内。
         "/api/photo/clear" => {
-            let p = body_json.as_ref().and_then(|b| b.get("project")).and_then(|v| v.as_str());
-            let m = body_json.as_ref().and_then(|b| b.get("month")).and_then(|v| v.as_str());
-            let bld = body_json.as_ref().and_then(|b| b.get("building")).and_then(|v| v.as_str());
+            let p = body_json
+                .as_ref()
+                .and_then(|b| b.get("project"))
+                .and_then(|v| v.as_str());
+            let m = body_json
+                .as_ref()
+                .and_then(|b| b.get("month"))
+                .and_then(|v| v.as_str());
+            let bld = body_json
+                .as_ref()
+                .and_then(|b| b.get("building"))
+                .and_then(|v| v.as_str());
             match (p, m, bld) {
                 (Some(p), Some(m), Some(bld)) => {
                     if !crate::docgen::valid_month(m) {
@@ -824,9 +913,7 @@ pub fn dispatch(
         }
 
         // ---------- 备注快捷常用语库（隐患台账备注用，全局共用） ----------
-        "/api/note/library" => {
-            ApiResult::data(json!(crate::tenant_docgen::load_note_library(st)))
-        }
+        "/api/note/library" => ApiResult::data(json!(crate::tenant_docgen::load_note_library(st))),
 
         "/api/note/library/save" => {
             let value = match body_json.as_ref() {
@@ -866,23 +953,18 @@ pub fn dispatch(
                             for m in st.tenant_record_months(p) {
                                 if let Ok(recs) = st.load_tenant_record(p, &m) {
                                     if let Some(rec) = recs.get(&name) {
-                                        if let Err(e) = crate::ledger::sync_tenant_saved(
-                                            st, p, &m, &name, rec,
-                                        ) {
+                                        if let Err(e) =
+                                            crate::ledger::sync_tenant_saved(st, p, &m, &name, rec)
+                                        {
                                             log(
                                                 st,
-                                                &format!(
-                                                    "同步隐患台账失败（{p}/{m}/{name}）：{e}"
-                                                ),
+                                                &format!("同步隐患台账失败（{p}/{m}/{name}）：{e}"),
                                             );
                                         }
                                     }
                                 }
                             }
-                            log_op(
-                                st,
-                                &format!("重命名承租单位：{p}，{old_clean} → {name}"),
-                            );
+                            log_op(st, &format!("重命名承租单位：{p}，{old_clean} → {name}"));
                             ApiResult::data(json!(name))
                         }
                         Err(e) => ApiResult::err(e),
@@ -893,12 +975,11 @@ pub fn dispatch(
         }
 
         "/api/tenant/months" => match q.get("project") {
-            Some(p) => ApiResult::data(json!(
-                st.tenant_record_months(p)
-                    .into_iter()
-                    .filter(|m| crate::docgen::valid_month(m))
-                    .collect::<Vec<_>>()
-            )),
+            Some(p) => ApiResult::data(json!(st
+                .tenant_record_months(p)
+                .into_iter()
+                .filter(|m| crate::docgen::valid_month(m))
+                .collect::<Vec<_>>())),
             None => ApiResult::err("缺少 project"),
         },
 
@@ -991,15 +1072,13 @@ pub fn dispatch(
                         if !rec.is_object() {
                             return fail(format!("「{name}」的记录格式不正确"));
                         }
-                        let status = match rec
-                            .get("状态")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("未检查")
-                        {
-                            "异常" | "有问题" => "异常",
-                            "正常" => "正常",
-                            _ => "未检查",
-                        };
+                        let status =
+                            match rec.get("状态").and_then(|v| v.as_str()).unwrap_or("未检查")
+                            {
+                                "异常" | "有问题" => "异常",
+                                "正常" => "正常",
+                                _ => "未检查",
+                            };
                         let raw_problems = rec
                             .get("问题项")
                             .and_then(|v| v.as_array())
@@ -1011,9 +1090,7 @@ pub fn dispatch(
                         for item in &raw_problems {
                             if let Some(s) = item.as_str() {
                                 if clean_controls(s, false).trim().chars().count() > 300 {
-                                    return fail(format!(
-                                        "「{name}」的问题项过长（最多 300 字）"
-                                    ));
+                                    return fail(format!("「{name}」的问题项过长（最多 300 字）"));
                                 }
                             }
                         }
@@ -1076,9 +1153,7 @@ pub fn dispatch(
                             rec_date.to_string()
                         };
                         let advice = clean_controls(
-                            rec.get("整改建议")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or(""),
+                            rec.get("整改建议").and_then(|v| v.as_str()).unwrap_or(""),
                             true,
                         )
                         .trim()
@@ -1098,13 +1173,13 @@ pub fn dispatch(
                             "manual" => "manual",
                             "auto" => "auto",
                             _ => {
-                                if advice.is_empty() {
-                                    "auto"
-                                } else if advice.contains("监督管理部门")
+                                if advice.is_empty()
+                                    || advice.contains("监督管理部门")
                                     || advice.contains("建议限期整改")
                                     || advice.lines().all(|l| {
                                         let t = l.trim();
-                                        t.is_empty() || t.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)
+                                        t.is_empty()
+                                            || t.chars().next().is_some_and(|c| c.is_ascii_digit())
                                     })
                                 {
                                     "auto"
@@ -1372,10 +1447,7 @@ pub fn dispatch(
                         return fail("月份格式不正确（应为 YYYY-MM）");
                     }
                     st.delete_tenant_photo(p, m, tenant, f);
-                    log_op(
-                        st,
-                        &format!("删除承租单位照片：{p} / {m} / {tenant} / {f}"),
-                    );
+                    log_op(st, &format!("删除承租单位照片：{p} / {m} / {tenant} / {f}"));
                     ApiResult::data(json!(st.list_tenant_photos(p, m, tenant)))
                 }
                 _ => ApiResult::err("缺少参数"),
@@ -1411,10 +1483,7 @@ pub fn dispatch(
                 let pick = |key: &str, max_len: usize, multiline: bool| -> Value {
                     match b.get(key) {
                         Some(v) => json!(text_of(Some(v), max_len, multiline)),
-                        None => json!(existing
-                            .get(key)
-                            .and_then(|x| x.as_str())
-                            .unwrap_or("")),
+                        None => json!(existing.get(key).and_then(|x| x.as_str()).unwrap_or("")),
                     }
                 };
                 let photos = match b.get("附现场照片").and_then(|v| v.as_bool()) {
@@ -1506,10 +1575,7 @@ pub fn dispatch(
                         }
                         Err(e) => {
                             st.export_task_finish(task, false, &e);
-                            log_warn(
-                                st,
-                                &format!("导出隐患整改台账 Excel 失败：{p} / {m}：{e}"),
-                            );
+                            log_warn(st, &format!("导出隐患整改台账 Excel 失败：{p} / {m}：{e}"));
                             ApiResult::err(e)
                         }
                     }
@@ -1683,10 +1749,7 @@ pub fn dispatch(
                     // Excel 导入只落台账；旧前端的 push_source 参数忽略。
                     match crate::ledger::import_rows(st, p, &rows) {
                         Ok(v) => {
-                            log_op(
-                                st,
-                                &format!("导入隐患台账：{p}，提交 {} 条", rows.len()),
-                            );
+                            log_op(st, &format!("导入隐患台账：{p}，提交 {} 条", rows.len()));
                             ApiResult::data(v)
                         }
                         Err(e) => ApiResult::err(e),
@@ -1747,10 +1810,7 @@ pub fn dispatch(
                     match crate::ledger::export_xlsx(st, p, &ids, task) {
                         Ok(v) => {
                             st.export_task_finish(task, true, "");
-                            log_op(
-                                st,
-                                &format!("导出隐患台账 Excel：{p}，{} 条", ids.len()),
-                            );
+                            log_op(st, &format!("导出隐患台账 Excel：{p}，{} 条", ids.len()));
                             ApiResult::data(v)
                         }
                         Err(e) => {
@@ -1794,7 +1854,11 @@ pub fn dispatch(
             Ok(v) => ApiResult::data(json!(v)),
             Err(e) => ApiResult::err(e),
         },
-        "/api/phrases/save" => match body_json.as_ref().and_then(|b| b.get("phrases")).and_then(|v| v.as_array()) {
+        "/api/phrases/save" => match body_json
+            .as_ref()
+            .and_then(|b| b.get("phrases"))
+            .and_then(|v| v.as_array())
+        {
             Some(arr) => {
                 let p = st.data_dir().join("abnormal_phrases.json");
                 let value = Value::Array(arr.clone());
@@ -1833,13 +1897,86 @@ pub fn dispatch(
                 Ok(v) => ApiResult::data(v),
                 Err(e) => ApiResult::err(e),
             }
-        },
+        }
+
+        // ---------- 照片打包导出 ----------
+        // 按月份 + 类型（全部/实测/承租）打包成 zip；
+        // 目录结构：月份 -> 类型 -> 楼栋或承租单位，后续新增照片类型在这里扩展。
+        "/api/export/photos" => {
+            let p = body_json
+                .as_ref()
+                .and_then(|b| b.get("project"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let m = body_json
+                .as_ref()
+                .and_then(|b| b.get("month"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let kind = body_json
+                .as_ref()
+                .and_then(|b| b.get("kind"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("all")
+                .trim();
+            if p.is_empty() {
+                return fail("请选择项目");
+            }
+            if !crate::docgen::valid_month(m) {
+                return fail("月份格式不正确（应为 YYYY-MM）");
+            }
+            if kind.is_empty() || !matches!(kind, "all" | "fire" | "tenant") {
+                return fail("照片类型不正确");
+            }
+            let task = export_task_id(&body_json);
+            st.export_task_begin(task);
+            let _export_guard = st.lock_exports();
+            let result = crate::photos::export_zip(st, p, m, kind, task);
+            match result {
+                Ok(r) => {
+                    st.export_task_finish(task, true, "");
+                    log_op(
+                        st,
+                        &format!("导出照片：{p} / {m}，{}，共 {} 张", r.kind_label, r.photos),
+                    );
+                    ApiResult::data(json!({
+                        "filename": r.filename,
+                        "path": r.path.to_string_lossy(),
+                        "download_url": r.download_url,
+                        "size": r.size,
+                        "photos": r.photos,
+                        "skipped": r.skipped,
+                        "notice": if r.skipped > 0 {
+                            format!("有 {} 个文件已损坏或不是图片，已跳过", r.skipped)
+                        } else {
+                            String::new()
+                        },
+                        "groups": r.groups,
+                    }))
+                }
+                Err(e) => {
+                    st.export_task_finish(task, false, &e);
+                    ApiResult::err(e)
+                }
+            }
+        }
 
         // ---------- 导出 ----------
         "/api/export/word" => {
-            let p = body_json.as_ref().and_then(|b| b.get("project")).and_then(|v| v.as_str());
-            let m = body_json.as_ref().and_then(|b| b.get("month")).and_then(|v| v.as_str());
-            let sections = body_json.as_ref().and_then(|b| b.get("sections")).and_then(|v| v.as_array());
+            let p = body_json
+                .as_ref()
+                .and_then(|b| b.get("project"))
+                .and_then(|v| v.as_str());
+            let m = body_json
+                .as_ref()
+                .and_then(|b| b.get("month"))
+                .and_then(|v| v.as_str());
+            let sections = body_json
+                .as_ref()
+                .and_then(|b| b.get("sections"))
+                .and_then(|v| v.as_array());
             match (p, m) {
                 (Some(p), Some(m)) => {
                     let task = export_task_id(&body_json);
@@ -1910,7 +2047,11 @@ pub fn dispatch(
             // 查不到线上版本（网络/限流）时不能谎称“已是最新”——单独标记出来，
             // 前端据此提示“检查失败/无法获取”，而不是误导用户。
             // 没发起检查时该字段为 null，前端不能拿它下结论。
-            let reachable = if want_check { json!(latest_real.is_some()) } else { Value::Null };
+            let reachable = if want_check {
+                json!(latest_real.is_some())
+            } else {
+                Value::Null
+            };
             let latest = latest_real.unwrap_or_else(|| current.clone());
             ApiResult::data(json!({
                 "current": current,
@@ -1939,11 +2080,15 @@ pub fn dispatch(
                     // 旧进程不退，exe 文件始终被占用，更新脚本无法覆盖它。
                     if latest != cur {
                         log_op(st, &format!("更新程序：{cur} → {latest}"));
-                        ApiResult::data(json!({ "current": cur, "latest": latest, "restarting": true }))
+                        ApiResult::data(
+                            json!({ "current": cur, "latest": latest, "restarting": true }),
+                        )
                     } else {
                         // 已是最新、不重启：立刻把同步恢复，不能一直停着。
                         crate::sync2::pause(false);
-                        ApiResult::data(json!({ "current": cur, "latest": latest, "restarting": false }))
+                        ApiResult::data(
+                            json!({ "current": cur, "latest": latest, "restarting": false }),
+                        )
                     }
                 }
                 Err(e) => {
@@ -1952,7 +2097,7 @@ pub fn dispatch(
                     ApiResult::err(e)
                 }
             }
-        },
+        }
 
         // ---------- 登录 / 会话 ----------
         "/api/auth/status" => {
@@ -1992,8 +2137,16 @@ pub fn dispatch(
             }
         }
         "/api/auth/login" => {
-            let u = body_json.as_ref().and_then(|b| b.get("username")).and_then(|v| v.as_str()).unwrap_or("");
-            let p = body_json.as_ref().and_then(|b| b.get("password")).and_then(|v| v.as_str()).unwrap_or("");
+            let u = body_json
+                .as_ref()
+                .and_then(|b| b.get("username"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let p = body_json
+                .as_ref()
+                .and_then(|b| b.get("password"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             let remember = body_json
                 .as_ref()
                 .and_then(|b| b.get("remember"))
@@ -2064,9 +2217,18 @@ pub fn dispatch(
         }
 
         "/api/merge" => {
-            let p = body_json.as_ref().and_then(|b| b.get("project")).and_then(|v| v.as_str());
-            let src = body_json.as_ref().and_then(|b| b.get("src")).and_then(|v| v.as_str());
-            let dst = body_json.as_ref().and_then(|b| b.get("dst")).and_then(|v| v.as_str());
+            let p = body_json
+                .as_ref()
+                .and_then(|b| b.get("project"))
+                .and_then(|v| v.as_str());
+            let src = body_json
+                .as_ref()
+                .and_then(|b| b.get("src"))
+                .and_then(|v| v.as_str());
+            let dst = body_json
+                .as_ref()
+                .and_then(|b| b.get("dst"))
+                .and_then(|v| v.as_str());
             // months：只合并这些月份的记录和照片；不传或传空数组 = 全部月份（兼容旧调用）。
             // 传了月份就必须每个都合法：以前会把非法项过滤掉，过滤空了再当“全部月份”，
             // 用户少填一个字符就可能误触发整栋楼的大合并。
@@ -2096,10 +2258,7 @@ pub fn dispatch(
                     // 合并会移动照片文件；必须等正在进行的导出结束，
                     // 否则导出可能读到“照片已搬走、记录还没更新”的半套数据。
                     let _export_guard = st.lock_exports();
-                    let scope = months
-                        .as_ref()
-                        .map(|v| v.as_slice())
-                        .filter(|v| !v.is_empty());
+                    let scope = months.as_deref().filter(|v| !v.is_empty());
                     match merge_buildings(st, p, src, dst, scope) {
                         Ok(n) => {
                             log_op(
@@ -2123,7 +2282,11 @@ pub fn dispatch(
         }
 
         "/api/log" => {
-            let msg = body_json.as_ref().and_then(|b| b.get("msg")).and_then(|v| v.as_str()).unwrap_or("");
+            let msg = body_json
+                .as_ref()
+                .and_then(|b| b.get("msg"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             crate::api::log(st, msg);
             ApiResult::ok()
         }
@@ -2192,13 +2355,9 @@ pub fn dispatch(
             {
                 cfg.enabled = v;
             }
-            if let Some(v) = body_json
-                .as_ref()
-                .and_then(|b| b.get("sync_photos"))
-                .and_then(|v| v.as_bool())
-            {
-                cfg.sync_photos = v;
-            }
+            // 照片同步已改为始终开启（界面上不再提供开关）。
+            // 老配置里的 sync_photos=false 由 load_config 统一迁回 true；
+            // 这里不再接受该字段，避免留下一个用户看不见的关闭入口。
             if let Some(v) = body_json.as_ref().and_then(|b| b.get("port")) {
                 let p = v.as_u64().unwrap_or(0);
                 if !(1024..=65535).contains(&p) {
@@ -2216,9 +2375,7 @@ pub fn dispatch(
                     if let Some(s) = item.as_str() {
                         let s = clean_controls(s, false);
                         let s = s.trim();
-                        if !s.is_empty()
-                            && s.chars().count() <= 200
-                            && !list.iter().any(|x| x == s)
+                        if !s.is_empty() && s.chars().count() <= 200 && !list.iter().any(|x| x == s)
                         {
                             list.push(s.to_string());
                         }
@@ -2270,7 +2427,11 @@ pub fn dispatch(
                             if cfg.enabled { "启用" } else { "停用" },
                             cfg.port,
                             crate::sync2::peer_list(&cfg).len(),
-                            if cfg.sync_photos { "同步" } else { "不同步" }
+                            if cfg.sync_photos {
+                                "同步"
+                            } else {
+                                "不同步"
+                            }
                         ),
                     );
                     crate::sync2::kick();
@@ -2331,7 +2492,14 @@ pub fn dispatch(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
             crate::sync2::pause(paused);
-            log_op(st, if paused { "自动同步已暂停（更新程序）" } else { "自动同步已恢复" });
+            log_op(
+                st,
+                if paused {
+                    "自动同步已暂停（更新程序）"
+                } else {
+                    "自动同步已恢复"
+                },
+            );
             ApiResult::data(crate::sync2::status_json(&st.root))
         }
 
@@ -2382,9 +2550,7 @@ pub fn dispatch(
             ApiResult::data(r)
         }
 
-        "/api/sync2/history" => {
-            ApiResult::data(json!(crate::sync2::read_history(&st.root, 100)))
-        }
+        "/api/sync2/history" => ApiResult::data(json!(crate::sync2::read_history(&st.root, 100))),
 
         "/api/log/tail" => {
             let date = q.get("date").map(|s| s.as_str()).unwrap_or("");
@@ -2513,10 +2679,14 @@ pub fn dispatch(
                         .and_then(|x| x.to_str())
                         .unwrap_or("")
                         .to_ascii_lowercase();
-                    if !matches!(ext.as_str(), "docx" | "xlsx" | "pdf") {
+                    // 照片包也是导出产物，必须出现在「最近导出」里；
+                    // 只列 docx/xlsx/pdf 会让刚生成的 zip 看不到，反而显示几条旧文档。
+                    if !matches!(ext.as_str(), "docx" | "xlsx" | "pdf" | "zip") {
                         continue;
                     }
-                    let Ok(meta) = std::fs::metadata(&p) else { continue };
+                    let Ok(meta) = std::fs::metadata(&p) else {
+                        continue;
+                    };
                     let modified = meta
                         .modified()
                         .ok()
@@ -2533,7 +2703,7 @@ pub fn dispatch(
                     ));
                 }
             }
-            items.sort_by(|a, b| b.0.cmp(&a.0));
+            items.sort_by_key(|a| std::cmp::Reverse(a.0));
             ApiResult::data(Value::Array(
                 items.into_iter().take(20).map(|x| x.1).collect(),
             ))
@@ -2591,7 +2761,10 @@ pub fn dispatch(
             ),
         );
     }
-    (code, serde_json::to_string(&result).unwrap_or_else(|_| "{\"ok\":false}".to_string()))
+    (
+        code,
+        serde_json::to_string(&result).unwrap_or_else(|_| "{\"ok\":false}".to_string()),
+    )
 }
 
 fn is_quiet_path(path: &str) -> bool {
@@ -2751,7 +2924,7 @@ fn valid_date(s: &str) -> bool {
     if y == 0 || !(1..=12).contains(&m) {
         return false;
     }
-    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let leap = (y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400);
     let days = match m {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
@@ -2850,7 +3023,11 @@ fn merge_buildings(
             .and_then(|v| v.as_array_mut())
             .ok_or("目标楼栋数据异常")?;
         for s in src_systems {
-            let sname = s.get("名称").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let sname = s
+                .get("名称")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             if !dst_systems
                 .iter()
                 .any(|x| x.get("名称").and_then(|v| v.as_str()) == Some(sname.as_str()))
@@ -2882,11 +3059,19 @@ fn merge_buildings(
         }
         let mut nr = recs.clone();
         let srec = nr.remove(src).unwrap_or_else(|| json!({}));
-        let tgt = nr.entry(dst.to_string()).or_insert_with(|| json!({
-            "日期": "", "照片": [], "系统": [], "处理情况": ""
-        }));
+        let tgt = nr.entry(dst.to_string()).or_insert_with(|| {
+            json!({
+                "日期": "", "照片": [], "系统": [], "处理情况": ""
+            })
+        });
         // 日期：目标为空时沿用源记录
-        if tgt.get("日期").and_then(|v| v.as_str()).unwrap_or("").trim().is_empty() {
+        if tgt
+            .get("日期")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .is_empty()
+        {
             if let Some(d) = srec.get("日期").and_then(|v| v.as_str()) {
                 if !d.trim().is_empty() {
                     tgt["日期"] = json!(d);
@@ -2952,10 +3137,7 @@ fn merge_buildings(
     // 指定了月份范围时，只看范围内的（照片目录名就是月份）。
     let mut photo_months: Vec<String> = Vec::new();
     {
-        let photos_root = st
-            .data_dir()
-            .join("photos")
-            .join(AppState::safe(project));
+        let photos_root = st.data_dir().join("photos").join(AppState::safe(project));
         let mut candidates: Vec<String> = all_months.clone();
         if let Ok(rd) = std::fs::read_dir(&photos_root) {
             for e in rd.filter_map(|e| e.ok()) {
@@ -3087,8 +3269,8 @@ fn rollback_photos(moved: &[(PathBuf, PathBuf)]) {
 fn load_standard(st: &AppState) -> Result<Value, String> {
     let custom = st.data_dir().join("standard_systems.json");
     if custom.exists() {
-        let text = std::fs::read_to_string(&custom)
-            .map_err(|e| format!("读取标准系统库失败：{e}"))?;
+        let text =
+            std::fs::read_to_string(&custom).map_err(|e| format!("读取标准系统库失败：{e}"))?;
         return serde_json::from_str(&text)
             .map_err(|e| format!("标准系统库数据损坏（{}）：{e}", custom.display()));
     }
@@ -3100,8 +3282,7 @@ fn load_standard(st: &AppState) -> Result<Value, String> {
 fn load_phrases(st: &AppState) -> Result<Vec<String>, String> {
     let p = st.data_dir().join("abnormal_phrases.json");
     if p.exists() {
-        let text = std::fs::read_to_string(&p)
-            .map_err(|e| format!("读取常用短语失败：{e}"))?;
+        let text = std::fs::read_to_string(&p).map_err(|e| format!("读取常用短语失败：{e}"))?;
         return serde_json::from_str(&text)
             .map_err(|e| format!("常用短语数据损坏（{}）：{e}", p.display()));
     }
@@ -3120,8 +3301,7 @@ fn load_phrases(st: &AppState) -> Result<Vec<String>, String> {
 fn load_anomaly_types(st: &AppState) -> Result<Value, String> {
     let p = st.data_dir().join("anomaly_types.json");
     if p.exists() {
-        let text = std::fs::read_to_string(&p)
-            .map_err(|e| format!("读取异常类型库失败：{e}"))?;
+        let text = std::fs::read_to_string(&p).map_err(|e| format!("读取异常类型库失败：{e}"))?;
         let v: Value = serde_json::from_str(&text)
             .map_err(|e| format!("异常类型库数据损坏（{}）：{e}", p.display()))?;
         return Ok(normalize_anomaly_types(&v));
@@ -3132,8 +3312,8 @@ fn load_anomaly_types(st: &AppState) -> Result<Value, String> {
     // 旧版「常用短语」只对用户自定义过的（文件存在）迁移；内置那 14 条已被新库覆盖，不要重复。
     let old = st.data_dir().join("abnormal_phrases.json");
     if old.exists() {
-        let builtin: Vec<String> = serde_json::from_str(include_str!("../assets/phrases.json"))
-            .unwrap_or_default();
+        let builtin: Vec<String> =
+            serde_json::from_str(include_str!("../assets/phrases.json")).unwrap_or_default();
         if let Some(phrases) = std::fs::read_to_string(&old)
             .ok()
             .and_then(|t| serde_json::from_str::<Vec<String>>(&t).ok())
@@ -3143,10 +3323,15 @@ fn load_anomaly_types(st: &AppState) -> Result<Value, String> {
                 .ok_or("内置异常类型库格式错误")?
                 .entry("其他".to_string())
                 .or_insert_with(|| json!([]));
-            let arr = other.as_array_mut().ok_or("内置异常类型库「其他」格式错误")?;
+            let arr = other
+                .as_array_mut()
+                .ok_or("内置异常类型库「其他」格式错误")?;
             for ph in phrases {
                 let ph = ph.trim();
-                if !ph.is_empty() && !builtin.iter().any(|b| b == ph) && !arr.iter().any(|x| x == ph) {
+                if !ph.is_empty()
+                    && !builtin.iter().any(|b| b == ph)
+                    && !arr.iter().any(|x| x == ph)
+                {
                     arr.push(json!(ph));
                 }
             }
@@ -3232,7 +3417,11 @@ fn write_log(st: &AppState, level: &str, msg: &str) {
     let _guard = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let is_new_day = !p.exists();
     let line = format!("{now} [{level}] {msg}\n");
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&p)
+    {
         use std::io::Write;
         let _ = f.write_all(line.as_bytes());
     }
@@ -3244,7 +3433,9 @@ fn write_log(st: &AppState, level: &str, msg: &str) {
 /// 只保留最近 N 天的按天日志，避免常年使用后占满磁盘。
 /// 只删严格符合 `YYYY-MM-DD.log` 的文件，`运行日志.log` 等旧文件不动。
 fn prune_logs(dir: &Path, keep: usize) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
     let mut files: Vec<PathBuf> = rd
         .flatten()
         .map(|e| e.path())
@@ -3252,16 +3443,13 @@ fn prune_logs(dir: &Path, keep: usize) {
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
             name.len() == 14
                 && name.ends_with(".log")
-                && name.as_bytes()[..10]
-                    .iter()
-                    .enumerate()
-                    .all(|(i, b)| {
-                        if i == 4 || i == 7 {
-                            *b == b'-'
-                        } else {
-                            b.is_ascii_digit()
-                        }
-                    })
+                && name.as_bytes()[..10].iter().enumerate().all(|(i, b)| {
+                    if i == 4 || i == 7 {
+                        *b == b'-'
+                    } else {
+                        b.is_ascii_digit()
+                    }
+                })
         })
         .collect();
     files.sort();
@@ -3304,7 +3492,9 @@ fn log_tail(st: &AppState, date: &str, limit: usize) -> Value {
         if collected.len() >= limit {
             break;
         }
-        let Ok(text) = std::fs::read_to_string(p) else { continue };
+        let Ok(text) = std::fs::read_to_string(p) else {
+            continue;
+        };
         let all: Vec<&str> = text.lines().collect();
         let need = limit - collected.len();
         let start = all.len().saturating_sub(need);
@@ -3316,7 +3506,10 @@ fn log_tail(st: &AppState, date: &str, limit: usize) -> Value {
     // 单次返回给前端的内容留个上限，避免几个月日志一次塞爆页面。
     const MAX_CHARS: usize = 800_000;
     if text.chars().count() > MAX_CHARS {
-        text = text.chars().skip(text.chars().count() - MAX_CHARS).collect();
+        text = text
+            .chars()
+            .skip(text.chars().count() - MAX_CHARS)
+            .collect();
     }
     json!({ "dates": dates, "date": date, "text": text })
 }
@@ -3358,7 +3551,8 @@ fn downloads_dir() -> PathBuf {
         unsafe {
             let mut p: *mut u16 = std::ptr::null_mut();
             if SHGetKnownFolderPath(&FOLDERID_Downloads, 0, std::ptr::null_mut(), &mut p) >= 0
-                && !p.is_null() {
+                && !p.is_null()
+            {
                 let mut len = 0usize;
                 while *p.add(len) != 0 {
                     len += 1;
@@ -3475,8 +3669,14 @@ fn record_download(root: &Path, filename: &str, path: &Path, size: u64) {
 
 fn unique_download_target(dir: &Path, filename: &str) -> PathBuf {
     let p = Path::new(filename);
-    let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-    let ext = p.extension().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let stem = p
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let ext = p
+        .extension()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
     for n in 2..1000 {
         let name = if ext.is_empty() {
             format!("{stem} ({n})")
@@ -3493,7 +3693,11 @@ fn unique_download_target(dir: &Path, filename: &str) -> PathBuf {
 
 /// 复制成品到系统下载文件夹：同名已存在就覆盖；被占用（比如 Word 正开着）
 /// 则自动改用「文件名 (2)」，绝不因为一个锁文件让下载失败。
-fn copy_to_downloads(root: &Path, filename: &str, src: &Path) -> Result<(String, PathBuf, u64), String> {
+fn copy_to_downloads(
+    root: &Path,
+    filename: &str,
+    src: &Path,
+) -> Result<(String, PathBuf, u64), String> {
     let dir = downloads_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建下载文件夹失败：{e}"))?;
     let mut target = dir.join(filename);
@@ -3576,7 +3780,10 @@ mod tests {
         }
         assert_eq!(merged["内置库新增"], json!(builtin - 1));
         // 幂等：再合并一次不新增
-        assert_eq!(merge_builtin_problems(&merged, &lib)["内置库新增"], json!(0));
+        assert_eq!(
+            merge_builtin_problems(&merged, &lib)["内置库新增"],
+            json!(0)
+        );
         // 原始数据不被改动（只读合并）
         assert_eq!(stored["检查问题项"].as_array().unwrap().len(), 2);
     }
@@ -3606,7 +3813,10 @@ mod tests {
         assert_eq!(clean_controls("甲\n乙", true), "甲\n乙");
         assert_eq!(clean_controls("甲\n乙", false), "甲乙");
         assert_eq!(text_of(Some(&json!("  标题\u{1}  ")), 10, false), "标题");
-        assert_eq!(text_of(Some(&json!("说明\n第二行")), 20, true), "说明\n第二行");
+        assert_eq!(
+            text_of(Some(&json!("说明\n第二行")), 20, true),
+            "说明\n第二行"
+        );
     }
 
     fn temp_state(tag: &str) -> (AppState, PathBuf) {
@@ -3614,7 +3824,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("wb_api_{tag}_{}_{}", std::process::id(), stamp));
+        let dir =
+            std::env::temp_dir().join(format!("wb_api_{tag}_{}_{}", std::process::id(), stamp));
         let _ = std::fs::remove_dir_all(&dir);
         (AppState::new(dir.clone()), dir)
     }
@@ -3637,15 +3848,16 @@ mod tests {
             }),
         )
         .unwrap();
-        let rec = |date: &str, sys: &str| {
-            json!({"日期": date, "照片": [], "系统": [{"名称": sys, "状态": "正常", "异常": []}], "处理情况": ""})
-        };
+        let rec = |date: &str, sys: &str| json!({"日期": date, "照片": [], "系统": [{"名称": sys, "状态": "正常", "异常": []}], "处理情况": ""});
         let mut oct = BTreeMap::new();
         oct.insert("消防水泵房".to_string(), rec("2026-10-09", "消火栓系统"));
         st.save_record("P", "2026-10", &oct).unwrap();
         let mut nov = BTreeMap::new();
         nov.insert("消防水泵房".to_string(), rec("2026-11-09", "消火栓系统"));
-        nov.insert("报警阀组间".to_string(), rec("2026-11-10", "自动喷水灭火系统"));
+        nov.insert(
+            "报警阀组间".to_string(),
+            rec("2026-11-10", "自动喷水灭火系统"),
+        );
         st.save_record("P", "2026-11", &nov).unwrap();
         put_photo(st, "P", "2026-10", "消防水泵房", "oct.jpg");
         put_photo(st, "P", "2026-11", "消防水泵房", "nov.jpg");
@@ -3678,14 +3890,19 @@ mod tests {
         let tgt = &nov["报警阀组间"];
         assert_eq!(tgt["系统"].as_array().unwrap().len(), 2);
         assert_eq!(tgt["照片"], json!(["nov.jpg"]));
-        assert!(st.list_photos("P", "2026-11", "报警阀组间").contains(&"nov.jpg".to_string()));
+        assert!(st
+            .list_photos("P", "2026-11", "报警阀组间")
+            .contains(&"nov.jpg".to_string()));
         assert!(st.list_photos("P", "2026-11", "消防水泵房").is_empty());
 
         // 10 月：记录和照片完全不动
         let oct = st.load_record("P", "2026-10").unwrap();
         assert!(oct.contains_key("消防水泵房"));
         assert!(!oct.contains_key("报警阀组间"));
-        assert_eq!(st.list_photos("P", "2026-10", "消防水泵房"), vec!["oct.jpg".to_string()]);
+        assert_eq!(
+            st.list_photos("P", "2026-10", "消防水泵房"),
+            vec!["oct.jpg".to_string()]
+        );
     }
 
     /// 不传月份 = 全部月份合并（旧行为）：源楼栋被删除，所有月份记录都并入。
@@ -3709,8 +3926,14 @@ mod tests {
             assert!(!recs.contains_key("消防水泵房"), "{m} 源记录应已并入");
             assert!(recs.contains_key("报警阀组间"), "{m} 目标应有记录");
         }
-        assert_eq!(st.list_photos("P", "2026-10", "报警阀组间"), vec!["oct.jpg".to_string()]);
-        assert_eq!(st.list_photos("P", "2026-11", "报警阀组间"), vec!["nov.jpg".to_string()]);
+        assert_eq!(
+            st.list_photos("P", "2026-10", "报警阀组间"),
+            vec!["oct.jpg".to_string()]
+        );
+        assert_eq!(
+            st.list_photos("P", "2026-11", "报警阀组间"),
+            vec!["nov.jpg".to_string()]
+        );
     }
 
     #[test]
@@ -3734,12 +3957,21 @@ mod tests {
         assert!(alarm.contains(&"x"));
         assert!(n.get("").is_none());
         // 内置库非空，且为「系统 → 类型」扁平结构；「其他」分类存在（灭火器等非系统隐患挂这里）
-        let st_dir = std::env::temp_dir().join(format!("wb_at_{}_{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()));
+        let st_dir = std::env::temp_dir().join(format!(
+            "wb_at_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
         let st = AppState::new(st_dir.clone());
         let lib = load_anomaly_types(&st).unwrap();
         let obj = lib.as_object().unwrap();
         assert!(obj.len() >= 10);
-        assert!(obj.iter().all(|(_, v)| v.as_array().map(|a| !a.is_empty()).unwrap_or(false)));
+        assert!(obj
+            .iter()
+            .all(|(_, v)| v.as_array().map(|a| !a.is_empty()).unwrap_or(false)));
         assert!(obj.contains_key("其他"));
         let fds = lib["火灾自动报警系统"].as_array().unwrap();
         assert!(fds.iter().any(|t| t == "探测器故障或误报"));

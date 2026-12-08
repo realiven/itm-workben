@@ -2,13 +2,14 @@
 
 比“渲染成图片肉眼看”更精确：能逐项对比列宽、跨列、对齐、底纹、序号等硬指标。
 
-当前模板（2026-11-29 定稿）：
-- 汇总表是单层六列主表（不是嵌套表，Word 对嵌套表格敏感）
-- 标题行三格各跨 2 列：日期 | 名称 | 结论；日期左对齐并与正文标签同起点，
+当前模板（v1.2.1 起）：
+- 汇总表是单层 12 列主表（不是嵌套表，Word 对嵌套表格敏感）
+- 标题行三格各跨 4 列：日期 | 名称 | 结论；日期左对齐并与正文标签同起点，
   名称/结论在各自栏内居中
-- 正文每节：左侧标签格跨 1 列 + 右侧内容格跨 5 列
-- 处理情况：单独一节，同为「标签 1 列 + 内容 5 列」
+- 正文每节：左侧标签格跨 2 列 + 右侧内容格跨 10 列
 - 全表白底，仅外框 + 横向浅灰分隔线
+
+同时兼容旧版 6 列模板（标题行 2+2+2、正文 1+5），历史报告也能核验。
 
 用法：python scripts/check_docx_summary.py <实测记录.docx> <承租报告.docx>
 """
@@ -56,20 +57,34 @@ def table_props(tbl):
     return cols, rows
 
 
-def is_summary_table(cols, rows):
-    """汇总表指纹：6 个等宽列，首行 3 格、每格跨 2 列且居中。"""
-    if len(cols) != 6 or not rows:
-        return False
-    if len(set(cols)) != 1:
-        return False
+def summary_kind(cols, rows):
+    """汇总表指纹：6 列旧模板或 12 列新模板；首行 3 格且居中规则一致。"""
+    if not rows or not cols or len(set(cols)) != 1:
+        return None
     r0 = rows[0]
-    return (
-        len(r0) == 3
+    if (
+        len(cols) == 12
+        and len(r0) == 3
+        and all(c["span"] == 4 for c in r0)
+        and r0[0]["jc"] == "left"
+        and r0[1]["jc"] == "center"
+        and r0[2]["jc"] == "center"
+    ):
+        return 12
+    if (
+        len(cols) == 6
+        and len(r0) == 3
         and all(c["span"] == 2 for c in r0)
         and r0[0]["jc"] == "left"
         and r0[1]["jc"] == "center"
         and r0[2]["jc"] == "center"
-    )
+    ):
+        return 6
+    return None
+
+
+def is_summary_table(cols, rows):
+    return summary_kind(cols, rows) is not None
 
 
 def find_table(tables, predicate):
@@ -113,12 +128,13 @@ def describe(label, path):
     print(f"表格总数: {len(tables)}")
     idx, cols, rows, _ = find_table(tables, is_summary_table)
     if idx is None:
-        print("未找到六列主表结构的汇总表 [FAIL]")
+        print("未找到 6/12 列主表结构的汇总表 [FAIL]")
         for i, tbl in enumerate(tables[:8]):
             c, r = table_props(tbl)
             print(f"  表{i+1}: 列宽={c} 行数={len(r)}")
         return xml, tables, None, None, None
-    print(f"汇总表: 第 {idx+1} 张 | 列宽={cols} | 行数={len(rows)}")
+    kind = summary_kind(cols, rows)
+    print(f"汇总表（{kind} 列）: 第 {idx+1} 张 | 列宽={cols} | 行数={len(rows)}")
     for ri, cells in enumerate(rows[:4]):
         desc = " | ".join(
             f"[{c['w'] or '-'}{'span' + str(c['span']) if c['span'] > 1 else ''}"
@@ -131,14 +147,24 @@ def describe(label, path):
 
 
 def check_template(label, cols, rows):
-    """逐行校验汇总表是否符合定稿模板。"""
-    allowed = {(2, 2, 2), (1, 5), (6,), (3, 3)}
-    expected_align = {
-        (2, 2, 2): {"left", "center"},
-        (1, 5): {"left"},
-        (6,): {"left"},
-        (3, 3): {"left"},
-    }
+    """逐行校验汇总表是否符合定稿模板（12 列新模板 / 6 列旧模板）。"""
+    if len(cols) == 12:
+        allowed = {(4, 4, 4), (2, 10), (12,)}
+        expected_align = {
+            (4, 4, 4): {"left", "center"},
+            (2, 10): {"left"},
+            (12,): {"left"},
+        }
+        header_pat = (4, 4, 4)
+    else:
+        allowed = {(2, 2, 2), (1, 5), (6,), (3, 3)}
+        expected_align = {
+            (2, 2, 2): {"left", "center"},
+            (1, 5): {"left"},
+            (6,): {"left"},
+            (3, 3): {"left"},
+        }
+        header_pat = (2, 2, 2)
     bad_patterns = []
     bad_aligns = []
     for ri, r in enumerate(rows):
@@ -149,8 +175,8 @@ def check_template(label, cols, rows):
         jcs = {c["jc"] for c in r}
         if not jcs <= expected_align[pat]:
             bad_aligns.append((ri + 1, pat, sorted(jcs)))
-    header_rows = [r for r in rows if tuple(c["span"] for c in r) == (2, 2, 2)]
-    other_rows = [r for r in rows if tuple(c["span"] for c in r) != (2, 2, 2)]
+    header_rows = [r for r in rows if tuple(c["span"] for c in r) == header_pat]
+    other_rows = [r for r in rows if tuple(c["span"] for c in r) != header_pat]
     header_fills = fill_values(header_rows)
     other_fills = fill_values(other_rows)
     print(f"  {label} 汇总表行型合法: {'OK' if not bad_patterns else 'FAIL'} "
@@ -164,7 +190,7 @@ def check_template(label, cols, rows):
     bad_header = [
         (ri + 1, [c["jc"] for c in r])
         for ri, r in enumerate(rows)
-        if tuple(c["span"] for c in r) == (2, 2, 2)
+        if tuple(c["span"] for c in r) == header_pat
         and (r[0]["jc"] != "left" or r[1]["jc"] != "center" or r[2]["jc"] != "center")
     ]
     print(f"  {label} 标题行日期左对齐/名称结论居中: {'OK' if not bad_header else 'FAIL'}")
@@ -176,8 +202,9 @@ def check_template(label, cols, rows):
             and all(f == 'E8EEF6' for f in header_fills) and not other_fills)
 
 
-def check_date_first(label, rows):
-    headers = [r for r in rows if tuple(c["span"] for c in r) == (2, 2, 2)]
+def check_date_first(label, cols, rows):
+    header_pat = (4, 4, 4) if len(cols) == 12 else (2, 2, 2)
+    headers = [r for r in rows if tuple(c["span"] for c in r) == header_pat]
     ok = headers and all(
         r[0]["text"].startswith(("检查日期：", "实测日期：", "—"))
         for r in headers
@@ -246,8 +273,8 @@ def main():
 
     ok &= check_template("实测记录", cols_a, rows_a)
     ok &= check_template("承租报告", cols_b, rows_b)
-    ok &= check_date_first("实测记录", rows_a)
-    ok &= check_date_first("承租报告", rows_b)
+    ok &= check_date_first("实测记录", cols_a, rows_a)
+    ok &= check_date_first("承租报告", cols_b, rows_b)
 
     # 序号检查：承租报告汇总表不该有 01/02/03 这类独立序号
     summary_b = find_table(tables_b, is_summary_table)[3]

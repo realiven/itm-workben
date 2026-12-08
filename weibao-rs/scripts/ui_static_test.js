@@ -220,12 +220,37 @@ check('sync progress shows bytes and speed', /function s2ProgressMeta/.test(appJ
 check('offline peer can be removed', /\/api\/sync2\/peer\/remove/.test(appJs) && /peer-del-btn/.test(appJs));
 check('no manual sync fields', !/id="s2Relay"/.test(appJs) && !/id="s2Key"/.test(appJs) &&
   !/id="s2Port"/.test(appJs) && !/id="s2PeerInput"/.test(appJs) && !/id="s2PeerList"/.test(appJs));
-check('sync settings live in sync dialog', /id="sdEnabled"/.test(appJs) && /id="sdPhotos"/.test(appJs) &&
+check('sync settings live in sync dialog', /id="sdEnabled"/.test(appJs) &&
+  !/id="sdPhotos"/.test(appJs) &&
   /端口、密钥、已配对电脑都由程序自动管理/.test(appJs));
 check('remote sync takes a list of virtual IPs', /id="sdAddrs"/.test(appJs) &&
   /\/api\/sync2\/direct\/connect-addrs/.test(appJs) && /连接这些电脑/.test(appJs));
 check('sync dialog close button in bottom toolbar', /id="sdClose">关闭</.test(appJs) &&
   /class="toolbar"[\s\S]{0,700}id="sdClose"/.test(appJs));
+check('remote connection is single row', /<summary>远程连接/.test(appJs) &&
+  /sd-remote-row/.test(appJs) && !/<textarea id="sdAddrs"/.test(appJs));
+check('workbench device list merged and renamed', /工作台列表/.test(appJs) &&
+  /设备名称/.test(appJs) && !appJs.includes('<span>电脑</span>'));
+check('photo export endpoint wired', /\/api\/export\/photos/.test(appJs) && /ecPhotoExport/.test(appJs));
+check('export center exists in sidebar and router', /data-page="export"/.test(indexHtml) &&
+  /S\.page === 'export'/.test(appJs) && /renderExportCenter/.test(appJs));
+check('export center is the single export entry', !/id="exportBtn"/.test(appJs) &&
+  !/id="tenantExportBtn"/.test(appJs) && !/id="tenantLedgerBtn"/.test(appJs) &&
+  !/id="tenantLedgerXlsxBtn"/.test(appJs) && !/id="ledgerExport"/.test(appJs) &&
+  !/id="backupBtn"/.test(appJs) && !/id="dataBackupBtn"/.test(appJs));
+check('export center calls export APIs directly', /function openFireWordExport/.test(appJs) &&
+  /function openTenantWordExport/.test(appJs) && /function openLedgerExcelExport/.test(appJs) &&
+  !/await go\('fire'\)/.test(appJs));
+check('photo-only months reach export center', /\/api\/photo\/months/.test(appJs) &&
+  /function exportMonthsFor/.test(appJs));
+check('sync dialog template has no stray fragment', !appJs.includes(").join(' '))}"));
+check('offline LAN history hidden, remote kept', /c\.isSelf \|\| c\.online \|\| c\.remoteAddr/.test(appJs));
+check('device IPs show only connected paths', /remoteOnline \? c\.remoteAddr : ''/.test(appJs) &&
+  /lanOnline \? c\.lanAddr : ''/.test(appJs));
+check('merged device status follows live path', /c\.lanOnline \? '局域' : '远程'/.test(appJs));
+check('sync history shows peer device and IP', /it\.peer/.test(appJs) && /sync-hist-peer/.test(appJs));
+check('merged device removal covers all addresses', /data-addrs=/.test(appJs) &&
+  /const addrs = String\(btn\.dataset\.addrs/.test(appJs));
 check('sync pause wired for update', /\/api\/sync2\/pause/.test(appJs) && /pauseSyncForUpdate/.test(appJs));
 
 // 台账排序：漏斗里的排序必须原地写回列表状态，不能整体替换临时对象
@@ -243,9 +268,12 @@ check('status bar shows offline count', /台离线/.test(appJs));
 check('old manual pull removed', !/\/api\/sync\/discover/.test(appJs) && !/id="syncTabPull"/.test(appJs));
 
 // 14) 隐患排查整改台账：Word / Excel 两个版本都走统一导出弹窗
-check('tenant ledger export button exists', /id="tenantLedgerBtn"/.test(appJs));
+// 原承租页不再保留导出按钮，统一从「导出中心」进入。
+check('tenant ledger export moved to export center', !/id="tenantLedgerBtn"/.test(appJs) &&
+  /ecTenantLedgerWord/.test(appJs));
 check('tenant ledger export endpoint wired', /\/api\/tenant\/export\/ledger/.test(appJs));
-check('tenant xlsx ledger button exists', /id="tenantLedgerXlsxBtn"/.test(appJs));
+check('tenant xlsx ledger moved to export center', !/id="tenantLedgerXlsxBtn"/.test(appJs) &&
+  /ecTenantLedgerXlsx/.test(appJs));
 check('tenant xlsx ledger endpoint wired', /\/api\/tenant\/export\/ledger-xlsx/.test(appJs));
 check('tenant ledger dialogs share component', /function openTenantLedgerDialog\(/.test(appJs) &&
   /openTenantLedgerDialog\('xlsx'/.test(appJs));
@@ -280,10 +308,11 @@ check('search updates only table body', /search\.oninput[\s\S]{0,260}renderLedge
 check('excel-like filter operators exist', /LEDGER_FILTER_OPS/.test(appJs) && /function ledgerMatchText\(/.test(appJs));
 check('filter value list searchable', /id="lfValueSearch"/.test(appJs));
 check('filter supports date presets', /data-lfpreset/.test(appJs));
-check('export scope is selectable', /name="expScope"/.test(appJs) && /function doLedgerExport\(/.test(appJs));
+check('export center hosts ledger xlsx directly', /function openLedgerExcelExport\(/.test(appJs) &&
+  /ecLedgerXlsx/.test(appJs) && !/id="ledgerExport"/.test(appJs));
 check('ledger filter icon uses svg', /ledger-filter-btn[\s\S]{0,200}<svg/.test(appJs));
 check('ledger ui redesigned', /\.ledger-stats\s*\{/.test(styleCss) && /\.ledger-panel\s*\{/.test(styleCss)
-  && /\.ledger-searchbox\s*\{/.test(styleCss) && /\.export-scope\s*\{/.test(styleCss));
+  && /\.ledger-searchbox\s*\{/.test(styleCss));
 
 console.log(`\n${'='.repeat(46)}`);
 console.log(`TOTAL PASS ${pass}  FAIL ${fail}`);

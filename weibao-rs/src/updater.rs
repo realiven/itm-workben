@@ -9,11 +9,11 @@
 
 use serde_json::Value;
 use std::io::Read;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -77,15 +77,7 @@ fn system_proxy() -> Option<String> {
     };
     let sub = crate::instance::wide(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
     let mut hkey: HKEY = std::ptr::null_mut();
-    let rc = unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            sub.as_ptr(),
-            0,
-            KEY_READ,
-            &mut hkey,
-        )
-    };
+    let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_READ, &mut hkey) };
     if rc != 0 {
         return None;
     }
@@ -122,7 +114,9 @@ fn system_proxy() -> Option<String> {
             return None;
         }
         let u16s: Vec<u16> = buf
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .take_while(|&c| c != 0)
             .collect();
@@ -156,15 +150,12 @@ fn system_proxy() -> Option<String> {
     let mut s = server?;
     // 有些配置写成 `http=host:port;https=host:port`
     if s.contains('=') {
-        let for_https = s
-            .split(';')
-            .find(|p| p.trim_start().to_ascii_lowercase().starts_with("https="))
-            .map(|p| p.splitn(2, '=').nth(1).unwrap_or("").trim().to_string())
-            .or_else(|| {
-                s.split(';')
-                    .find(|p| p.trim_start().to_ascii_lowercase().starts_with("http="))
-                    .map(|p| p.splitn(2, '=').nth(1).unwrap_or("").trim().to_string())
-            });
+        let lower = s.to_ascii_lowercase();
+        let for_https = if let Some(v) = lower.strip_prefix("https=") {
+            Some(v.trim().to_string())
+        } else {
+            lower.strip_prefix("http=").map(|v| v.trim().to_string())
+        };
         s = for_https?;
     }
     if s.is_empty() {
@@ -253,9 +244,7 @@ struct UpdateStatus {
 static UPDATE_STATUS: Mutex<Option<UpdateStatus>> = Mutex::new(None);
 
 fn status_lock() -> std::sync::MutexGuard<'static, Option<UpdateStatus>> {
-    UPDATE_STATUS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    UPDATE_STATUS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// 开始一次更新，清空上一轮状态。
@@ -394,7 +383,11 @@ fn latest_via_redirect() -> Option<String> {
         "--max-time".into(),
         "12".into(),
         "-o".into(),
-        if cfg!(windows) { "NUL".into() } else { "/dev/null".into() },
+        if cfg!(windows) {
+            "NUL".into()
+        } else {
+            "/dev/null".into()
+        },
         "-w".into(),
         "%{url_effective}".into(),
         "-L".into(),
@@ -412,7 +405,13 @@ fn latest_via_redirect() -> Option<String> {
     let final_url = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let tag = final_url.rsplit('/').find(|s| !s.is_empty())?;
     let v = tag.trim_start_matches('v');
-    if v.is_empty() || !v.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+    if v.is_empty()
+        || !v
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_digit())
+            .unwrap_or(false)
+    {
         return None;
     }
     Some(v.to_string())
@@ -420,7 +419,9 @@ fn latest_via_redirect() -> Option<String> {
 
 /// 版本号按段比较，支持任意段数（1.0.16.1 这种补丁号也会被识别）。
 fn ver_parts(s: &str) -> Vec<u64> {
-    s.split('.').map(|x| x.trim().parse::<u64>().unwrap_or(0)).collect()
+    s.split('.')
+        .map(|x| x.trim().parse::<u64>().unwrap_or(0))
+        .collect()
 }
 
 pub fn is_newer(latest: &str, current: &str) -> bool {
@@ -651,7 +652,11 @@ fn probe_source(src: &DownloadSource, http1: bool) -> Option<f64> {
     let mut args: Vec<String> = vec![
         "-sSL".into(),
         "-o".into(),
-        if cfg!(windows) { "NUL".into() } else { "/dev/null".into() },
+        if cfg!(windows) {
+            "NUL".into()
+        } else {
+            "/dev/null".into()
+        },
         "-r".into(),
         "0-65535".into(),
         "--connect-timeout".into(),
@@ -806,8 +811,7 @@ fn download_from_source(src: &DownloadSource, dest: &Path, attempts: u32) -> Res
                 match out {
                     Some(o) if o.status.success() => {
                         if valid_package(dest) {
-                            let mb = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0)
-                                as f64
+                            let mb = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0) as f64
                                 / 1_048_576.0;
                             status_set(
                                 "更新包下载完成",
@@ -1058,9 +1062,17 @@ pub fn apply(root: &Path) -> Result<(String, String), String> {
         Ok((cur, latest)) => {
             if latest != cur {
                 // 真正的升级：脚本已排好，马上会退出重启。
-                status_set("正在重启并替换程序", 95, Some("✓ 更新包就绪，正在重启程序".into()));
+                status_set(
+                    "正在重启并替换程序",
+                    95,
+                    Some("✓ 更新包就绪，正在重启程序".into()),
+                );
             } else {
-                status_set("已是最新版本", 100, Some(format!("✓ 当前已是最新版本 v{cur}")));
+                status_set(
+                    "已是最新版本",
+                    100,
+                    Some(format!("✓ 当前已是最新版本 v{cur}")),
+                );
                 status_ok(latest);
             }
         }
@@ -1120,7 +1132,11 @@ fn apply_inner(root: &Path) -> Result<(String, String), String> {
         Some("正在安排解压与替换（只换程序与文档，data 数据原样保留）".into()),
     );
     schedule_apply(root, &zip)?;
-    status_set("替换脚本已就绪", 88, Some("✓ 替换脚本已就绪，即将重启".into()));
+    status_set(
+        "替换脚本已就绪",
+        88,
+        Some("✓ 替换脚本已就绪，即将重启".into()),
+    );
     Ok((current, latest))
 }
 
@@ -1146,7 +1162,10 @@ mod tests {
         );
 
         let with = build_sources(url, true);
-        let mirrors: Vec<_> = with.iter().filter(|s| s.label.starts_with("镜像")).collect();
+        let mirrors: Vec<_> = with
+            .iter()
+            .filter(|s| s.label.starts_with("镜像"))
+            .collect();
         assert_eq!(mirrors.len(), MIRRORS.len());
         for m in &mirrors {
             assert!(m.url.ends_with(url), "镜像地址应拼在原地址前：{}", m.url);
@@ -1250,7 +1269,12 @@ mod tests {
         assert_eq!(s["percent"], 100);
         assert_eq!(s["error"], "下载更新包失败");
         let details = s["details"].as_array().unwrap();
-        assert!(details.iter().any(|d| d.as_str().unwrap_or("").starts_with('✗')), "{s}");
+        assert!(
+            details
+                .iter()
+                .any(|d| d.as_str().unwrap_or("").starts_with('✗')),
+            "{s}"
+        );
     }
 
     #[test]
@@ -1261,7 +1285,11 @@ mod tests {
             status_set("下载中", 30, Some(format!("分块 {i}")));
         }
         let s = status_snapshot();
-        assert_eq!(s["details"].as_array().unwrap().len(), 60, "明细应只保留最近 60 条");
+        assert_eq!(
+            s["details"].as_array().unwrap().len(),
+            60,
+            "明细应只保留最近 60 条"
+        );
     }
 
     #[test]

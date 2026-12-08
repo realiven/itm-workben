@@ -38,8 +38,14 @@ pub(crate) const ITEM_TS: &str = "_同步时间";
 /// 保存时只给真正变了的字段记时间，同步合并按字段比较：
 /// 只有一边改过就取那一边（清空也算改），两边都改才取较晚的一次。
 pub(crate) const FIELD_TS: &str = "_字段时间";
-pub(crate) const LEDGER_FIELDS: [&str; 6] =
-    ["发现日期", "楼宇名称", "问题描述", "销号日期", "维修人员", "备注"];
+pub(crate) const LEDGER_FIELDS: [&str; 6] = [
+    "发现日期",
+    "楼宇名称",
+    "问题描述",
+    "销号日期",
+    "维修人员",
+    "备注",
+];
 /// 旧版本（1.4.0 测试构建）用过的同步标记，合并时顺手清掉。
 pub(crate) const LEGACY_SYNCED: &str = "_同步版本";
 
@@ -227,6 +233,10 @@ pub fn load_config(root: &Path) -> Config {
                 c.key = random_hex(20);
                 let _ = save_config(root, &c);
             }
+            // 现场照片始终参与同步。界面从 v1.4.6 起移除了「同步现场照片」开关，
+            // 老配置里的 false 必须迁回 true，否则升级后照片会静默停止同步，
+            // 而用户已经没有任何地方能把它打开。
+            c.sync_photos = true;
             c
         }
         None => {
@@ -473,6 +483,10 @@ struct HistItem {
     kind: String,
     path: String,
     note: String,
+    /// 这一轮是跟哪台电脑同步的（对端清单里的机器名）。
+    /// 旧记录没有这个字段，读取时按空字符串兼容。
+    #[serde(default)]
+    peer: String,
     /// 具体同步了哪些条目（楼栋 / 单位 / 隐患内容等）。
     /// 旧记录没有这个字段，读取时按空数组兼容。
     #[serde(default)]
@@ -488,11 +502,18 @@ fn history_lock() -> &'static Mutex<()> {
     L.get_or_init(|| Mutex::new(()))
 }
 
-fn add_history(root: &Path, kind: &str, path: &str, note: &str) {
-    add_history_items(root, kind, path, note, Vec::new());
+fn add_history(root: &Path, kind: &str, path: &str, note: &str, peer: &str) {
+    add_history_items(root, kind, path, note, peer, Vec::new());
 }
 
-fn add_history_items(root: &Path, kind: &str, path: &str, note: &str, items: Vec<String>) {
+fn add_history_items(
+    root: &Path,
+    kind: &str,
+    path: &str,
+    note: &str,
+    peer: &str,
+    items: Vec<String>,
+) {
     let _g = history_lock().lock().unwrap_or_else(|e| e.into_inner());
     let _ = fs::create_dir_all(sync_dir(root));
     let p = history_path(root);
@@ -511,6 +532,7 @@ fn add_history_items(root: &Path, kind: &str, path: &str, note: &str, items: Vec
         kind: kind.to_string(),
         path: path.to_string(),
         note: note.to_string(),
+        peer: peer.to_string(),
         items,
     })
     .unwrap_or_default();
@@ -537,6 +559,7 @@ pub fn read_history(root: &Path, limit: usize) -> Vec<Value> {
                 "kind": v.get("kind").and_then(|x| x.as_str()).unwrap_or(""),
                 "path": v.get("path").and_then(|x| x.as_str()).unwrap_or(""),
                 "note": v.get("note").and_then(|x| x.as_str()).unwrap_or(""),
+                "peer": v.get("peer").and_then(|x| x.as_str()).unwrap_or(""),
                 "items": v.get("items").and_then(|x| x.as_array()).cloned().unwrap_or_default(),
             })
         })
@@ -679,20 +702,19 @@ fn fingerprint(path: &Path, size: u64, mtime: u64) -> String {
         .unwrap_or_else(|_| format!("u{size}-{mtime}"))
 }
 
-fn walk(
-    dir: &Path,
-    data: &Path,
-    out: &mut Vec<(String, u64, u64)>,
-    sync_photos: bool,
-) {
+fn walk(dir: &Path, data: &Path, out: &mut Vec<(String, u64, u64)>, sync_photos: bool) {
     let Ok(rd) = fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         let p = e.path();
-        let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue };
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
         if is_local_only_name(name) {
             continue;
         }
-        let Ok(rel) = p.strip_prefix(data) else { continue };
+        let Ok(rel) = p.strip_prefix(data) else {
+            continue;
+        };
         let rel = rel.to_string_lossy().replace('\\', "/");
         if p.is_dir() {
             if is_skip_dir(name) {
@@ -767,10 +789,12 @@ fn build_manifest(root: &Path, sync_photos: bool) -> Manifest {
     let mut tombs = load_tombs(root);
     let mut new_tombs: Vec<(String, String)> = Vec::new();
     for old_path in old_index.keys() {
-        if sync_photos || !is_photo_path(old_path) {
-            if !entries.contains_key(old_path) && !tombs.contains_key(old_path) {
-                new_tombs.push((old_path.clone(), "文件已不在本机".to_string()));
-            }
+        if sync_photos
+            || !is_photo_path(old_path)
+                && !entries.contains_key(old_path)
+                && !tombs.contains_key(old_path)
+        {
+            new_tombs.push((old_path.clone(), "文件已不在本机".to_string()));
         }
     }
     if !new_tombs.is_empty() {
@@ -832,8 +856,7 @@ enum Action {
 }
 
 fn is_map_file(path: &str) -> bool {
-    (path.starts_with("records/") || path.starts_with("tenant_records/"))
-        && path.ends_with(".json")
+    (path.starts_with("records/") || path.starts_with("tenant_records/")) && path.ends_with(".json")
 }
 
 fn is_merge_file(path: &str) -> bool {
@@ -1016,15 +1039,15 @@ fn merge_value(l: &Value, r: &Value, key: &str, remote_newer: bool) -> (Value, u
         let ls = l.as_str().unwrap_or("");
         let rs = r.as_str().unwrap_or("");
         let v = if key == "更新时间" {
-            if rs > ls { rs } else { ls }
-        } else if ls.is_empty() {
-            rs
-        } else if rs.is_empty() {
-            ls
+            if rs > ls {
+                rs
+            } else {
+                ls
+            }
         } else if ls < rs {
-            ls
-        } else {
             rs
+        } else {
+            ls
         };
         return (json!(v), 0);
     }
@@ -1082,8 +1105,16 @@ fn merge_value(l: &Value, r: &Value, key: &str, remote_newer: bool) -> (Value, u
 /// 把隐患漏掉。
 fn merge_system(l: &Value, r: &Value, remote_newer: bool) -> (Value, usize) {
     let mut out = l.clone();
-    let la = l.get("异常").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-    let ra = r.get("异常").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let la = l
+        .get("异常")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let ra = r
+        .get("异常")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
     let mut arr: Vec<Value> = la;
     let mut c = 0;
     for rv in ra {
@@ -1099,10 +1130,7 @@ fn merge_system(l: &Value, r: &Value, remote_newer: bool) -> (Value, usize) {
     let has = !arr.is_empty();
     if let Some(o) = out.as_object_mut() {
         o.insert("异常".into(), Value::Array(arr));
-        o.insert(
-            "状态".into(),
-            json!(if has { "部分异常" } else { "正常" }),
-        );
+        o.insert("状态".into(), json!(if has { "部分异常" } else { "正常" }));
     }
     (out, c)
 }
@@ -1112,9 +1140,10 @@ fn merge_systems(l: &Value, r: &Value, remote_newer: bool) -> (Value, usize) {
     let mut c = 0;
     for rv in r.as_array().cloned().unwrap_or_default() {
         let name = rv.get("名称").and_then(|x| x.as_str()).unwrap_or("");
-        if let Some(pos) = out.iter().position(|x| {
-            x.get("名称").and_then(|n| n.as_str()).unwrap_or("") == name
-        }) {
+        if let Some(pos) = out
+            .iter()
+            .position(|x| x.get("名称").and_then(|n| n.as_str()).unwrap_or("") == name)
+        {
             let (v, n) = merge_system(&out[pos], &rv, remote_newer);
             out[pos] = v;
             c += n;
@@ -1142,10 +1171,13 @@ fn merge_fire_record(l: &Value, r: &Value, remote_newer: bool) -> (Value, usize)
         }
         match k.as_str() {
             "日期" => {
-                out.insert(k.clone(), json!(later_date(
-                    lv.as_str().unwrap_or(""),
-                    rv.as_str().unwrap_or("")
-                )));
+                out.insert(
+                    k.clone(),
+                    json!(later_date(
+                        lv.as_str().unwrap_or(""),
+                        rv.as_str().unwrap_or("")
+                    )),
+                );
                 c += 1;
             }
             "照片" | "补测日期" => {
@@ -1171,28 +1203,48 @@ fn merge_problem_pairs(l: &Value, r: &Value) -> (Vec<Value>, Vec<Value>) {
     let lp: Vec<String> = l
         .get("问题项")
         .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect()
+        })
         .unwrap_or_default();
     let li: Vec<String> = l
         .get("问题项ID")
         .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect()
+        })
         .unwrap_or_default();
     let rp: Vec<String> = r
         .get("问题项")
         .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect()
+        })
         .unwrap_or_default();
     let ri: Vec<String> = r
         .get("问题项ID")
         .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect()
+        })
         .unwrap_or_default();
 
     let mut texts: Vec<String> = Vec::new();
     let mut ids: Vec<String> = Vec::new();
     let mut used_ids: Vec<String> = Vec::new();
-    let push = |text: &str, id: &str, texts: &mut Vec<String>, ids: &mut Vec<String>, used: &mut Vec<String>| {
+    let push = |text: &str,
+                id: &str,
+                texts: &mut Vec<String>,
+                ids: &mut Vec<String>,
+                used: &mut Vec<String>| {
         let t = text.trim();
         if t.is_empty() || texts.iter().any(|x| x == t) {
             return;
@@ -1209,18 +1261,18 @@ fn merge_problem_pairs(l: &Value, r: &Value) -> (Vec<Value>, Vec<Value>) {
         texts.push(t.to_string());
         ids.push(final_id);
     };
-    for i in 0..lp.len() {
+    for (i, t) in lp.iter().enumerate() {
         push(
-            &lp[i],
+            t,
             li.get(i).map(|s| s.as_str()).unwrap_or(""),
             &mut texts,
             &mut ids,
             &mut used_ids,
         );
     }
-    for i in 0..rp.len() {
+    for (i, t) in rp.iter().enumerate() {
         push(
-            &rp[i],
+            t,
             ri.get(i).map(|s| s.as_str()).unwrap_or(""),
             &mut texts,
             &mut ids,
@@ -1240,8 +1292,16 @@ fn merge_tenant_record(l: &Value, r: &Value, remote_newer: bool) -> (Value, usiz
     let mut out = lo.clone();
     let mut c = 0;
     let (texts, ids) = merge_problem_pairs(l, r);
-    let local_problems = lo.get("问题项").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
-    let remote_problems = ro.get("问题项").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+    let local_problems = lo
+        .get("问题项")
+        .and_then(|v| v.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+    let remote_problems = ro
+        .get("问题项")
+        .and_then(|v| v.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
     out.insert("问题项".into(), Value::Array(texts));
     out.insert("问题项ID".into(), Value::Array(ids));
     if local_problems != remote_problems {
@@ -1259,17 +1319,23 @@ fn merge_tenant_record(l: &Value, r: &Value, remote_newer: bool) -> (Value, usiz
         match k.as_str() {
             "问题项" | "问题项ID" => {} // 上面已单独处理
             "日期" => {
-                out.insert(k.clone(), json!(later_date(
-                    lv.as_str().unwrap_or(""),
-                    rv.as_str().unwrap_or("")
-                )));
+                out.insert(
+                    k.clone(),
+                    json!(later_date(
+                        lv.as_str().unwrap_or(""),
+                        rv.as_str().unwrap_or("")
+                    )),
+                );
                 c += 1;
             }
             "状态" => {
-                out.insert(k.clone(), json!(worse_status(
-                    lv.as_str().unwrap_or(""),
-                    rv.as_str().unwrap_or("")
-                )));
+                out.insert(
+                    k.clone(),
+                    json!(worse_status(
+                        lv.as_str().unwrap_or(""),
+                        rv.as_str().unwrap_or("")
+                    )),
+                );
                 c += 1;
             }
             "照片" => {
@@ -1493,7 +1559,11 @@ fn merge_ledger_records(
     let mut conflicts = 0usize;
     let mut items: Vec<String> = Vec::new();
     for re in r.as_array().cloned().unwrap_or_default() {
-        let rid = re.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let rid = re
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
         let Some(pos) = out.iter().position(|x| {
             x.get("id").and_then(|v| v.as_str()) == Some(rid.as_str()) && !rid.is_empty()
         }) else {
@@ -1504,8 +1574,16 @@ fn merge_ledger_records(
             continue;
         };
         let le = out[pos].clone();
-        let ld = le.get("问题描述").and_then(|v| v.as_str()).unwrap_or("").trim();
-        let rd = re.get("问题描述").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let ld = le
+            .get("问题描述")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let rd = re
+            .get("问题描述")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
         if !ld.is_empty() && !rd.is_empty() && ld != rd {
             let lc = le.get("创建时间").and_then(|v| v.as_str()).unwrap_or("");
             let rc = re.get("创建时间").and_then(|v| v.as_str()).unwrap_or("");
@@ -1522,7 +1600,11 @@ fn merge_ledger_records(
                 }
                 let mut extra = re.clone();
                 extra["id"] = json!(nid);
-                items.push(format!("保留两条：{} / {}", ledger_brief(&le), ledger_brief(&extra)));
+                items.push(format!(
+                    "保留两条：{} / {}",
+                    ledger_brief(&le),
+                    ledger_brief(&extra)
+                ));
                 out.push(extra);
                 conflicts += 1;
                 continue;
@@ -1541,7 +1623,10 @@ fn merge_ledger_records(
                     chosen[k] = json!(alt);
                 }
             }
-            items.push(format!("问题描述两边不同，已取较新版本：{}", ledger_brief(&chosen)));
+            items.push(format!(
+                "问题描述两边不同，已取较新版本：{}",
+                ledger_brief(&chosen)
+            ));
             conflicts += 1;
             out[pos] = chosen;
             continue;
@@ -1588,13 +1673,11 @@ fn merge_ledger_records(
             continue;
         };
         let mut merged_ts: BTreeMap<String, u64> = BTreeMap::new();
-        for src in [l_fts.get(&id), r_fts.get(&id)] {
-            if let Some(m) = src {
-                for (k, ts) in m {
-                    let cur = merged_ts.entry(k.clone()).or_insert(0);
-                    if *ts > *cur {
-                        *cur = *ts;
-                    }
+        for m in [l_fts.get(&id), r_fts.get(&id)].into_iter().flatten() {
+            for (k, ts) in m {
+                let cur = merged_ts.entry(k.clone()).or_insert(0);
+                if *ts > *cur {
+                    *cur = *ts;
                 }
             }
         }
@@ -1665,7 +1748,10 @@ fn merge_ledger_record_fields(le: &Value, re: &Value, remote_newer: bool) -> (Va
     }
 
     // 内部时间字段由本函数统一整理，不参与 merge_value 的冲突计数。
-    for o in [l2.as_object_mut(), r2.as_object_mut()].into_iter().flatten() {
+    for o in [l2.as_object_mut(), r2.as_object_mut()]
+        .into_iter()
+        .flatten()
+    {
         o.remove(FIELD_TS);
         o.remove(LEGACY_SYNCED);
     }
@@ -1767,9 +1853,7 @@ fn filter_tombstoned(
                                             .and_then(|x| x.as_u64())
                                     })
                                     .unwrap_or(remote_mtime)
-                            } else if let Some(le) =
-                                l_arr.iter().find(|x| item_key_text(x) == k)
-                            {
+                            } else if let Some(le) = l_arr.iter().find(|x| item_key_text(x) == k) {
                                 le.get(ITEM_TS)
                                     .and_then(|x| x.as_u64())
                                     .or_else(|| {
@@ -1844,11 +1928,7 @@ fn flush_missing_tombs(root: &Path, sync_photos: bool) {
 }
 
 fn plan(remote: &Manifest, local: &Manifest, sync_photos: bool) -> Vec<Action> {
-    let lm: BTreeMap<&str, &Entry> = local
-        .entries
-        .iter()
-        .map(|e| (e.path.as_str(), e))
-        .collect();
+    let lm: BTreeMap<&str, &Entry> = local.entries.iter().map(|e| (e.path.as_str(), e)).collect();
     let mut out = Vec::new();
     for r in &remote.entries {
         if !sync_photos && is_photo_path(&r.path) {
@@ -1920,9 +2000,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let tmp = path.with_file_name(format!(
         ".sync-tmp-{}-{}",
         std::process::id(),
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("file")
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("file")
     ));
     fs::write(&tmp, bytes).map_err(|e| format!("写入失败：{e}"))?;
     if path.exists() {
@@ -1956,7 +2034,11 @@ fn backup_sync_deleted(root: &Path, rel: &Path) -> bool {
         return true;
     }
     let stamp = fmt_time(now_secs()).replace([':', ' '], "-");
-    let dst = root.join("backups").join("sync_deleted").join(stamp).join(rel);
+    let dst = root
+        .join("backups")
+        .join("sync_deleted")
+        .join(stamp)
+        .join(rel);
     if let Some(parent) = dst.parent() {
         if fs::create_dir_all(parent).is_err() {
             return false;
@@ -1982,24 +2064,16 @@ fn describe_path(path: &str) -> String {
     match parts.as_slice() {
         ["projects", f] => format!("项目基础信息「{}」", f.trim_end_matches(".json")),
         ["records", name, f] => format!("{} 的 {} 月实测记录", name, f.trim_end_matches(".json")),
-        ["photos", name, month, building, f] => format!(
-            "{} {} {} 的现场照片 {}",
-            name,
-            month,
-            building,
-            f
-        ),
+        ["photos", name, month, building, f] => {
+            format!("{} {} {} 的现场照片 {}", name, month, building, f)
+        }
         ["tenant_base", f] => format!("承租单位基础信息「{}」", f.trim_end_matches(".json")),
         ["tenant_records", name, f] => {
             format!("{} 的 {} 月承租检查记录", name, f.trim_end_matches(".json"))
         }
-        ["tenant_photos", name, month, tenant, f] => format!(
-            "{} {} {} 的问题照片 {}",
-            name,
-            month,
-            tenant,
-            f
-        ),
+        ["tenant_photos", name, month, tenant, f] => {
+            format!("{} {} {} 的问题照片 {}", name, month, tenant, f)
+        }
         ["ledger", f] => format!("隐患台账「{}」", f.trim_end_matches(".json")),
         _ => path.to_string(),
     }
@@ -2068,9 +2142,7 @@ fn connect_any(host: &str, port: u16) -> Result<TcpStream, String> {
             Err(e) => last = e.to_string(),
         }
     }
-    Err(format!(
-        "连接对端失败：{last}（检查地址、端口和防火墙）"
-    ))
+    Err(format!("连接对端失败：{last}（检查地址、端口和防火墙）"))
 }
 
 /// 读 HTTP 响应体时的缓冲读取器：把「已经随响应头一起读进来的字节」和
@@ -2164,10 +2236,7 @@ impl<'a> RespReader<'a> {
 /// 读一个完整的 HTTP 响应：状态行 + 头 + body。
 /// 支持 Content-Length、Transfer-Encoding: chunked（tiny_http 对超过 32KB
 /// 的响应会自动改用 chunked）、以及无长度信息时读到连接关闭。
-fn read_http_response(
-    stream: &mut TcpStream,
-    mut buf: Vec<u8>,
-) -> Result<(u16, Vec<u8>), String> {
+fn read_http_response(stream: &mut TcpStream, mut buf: Vec<u8>) -> Result<(u16, Vec<u8>), String> {
     let mut tmp = [0u8; 16384];
     let header_end = loop {
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -2202,7 +2271,7 @@ fn read_http_response(
             .map(|v| v.to_ascii_lowercase().contains("chunked"))
             .unwrap_or(false)
     });
-    if content_length.map_or(false, |n| n > MAX_FILE_BYTES) {
+    if content_length.is_some_and(|n| n > MAX_FILE_BYTES) {
         return Err("对端文件过大".into());
     }
 
@@ -2283,12 +2352,7 @@ fn http_get(
     read_http_response(&mut stream, Vec::with_capacity(8192))
 }
 
-fn get_file(
-    cfg: &Config,
-    peer: &str,
-    path: &str,
-    timeout: Duration,
-) -> Result<Vec<u8>, String> {
+fn get_file(cfg: &Config, peer: &str, path: &str, timeout: Duration) -> Result<Vec<u8>, String> {
     let (host, port) = split_peer(peer, cfg.port)?;
     let encoded = url_encode(path);
     let (status, body) = http_get(
@@ -2301,7 +2365,10 @@ fn get_file(
     if status != 200 {
         return Err(format!(
             "对端返回 {status}：{}",
-            String::from_utf8_lossy(&body).chars().take(120).collect::<String>()
+            String::from_utf8_lossy(&body)
+                .chars()
+                .take(120)
+                .collect::<String>()
         ));
     }
     Ok(body)
@@ -2419,9 +2486,7 @@ fn status_slot() -> &'static Mutex<Status> {
 }
 
 fn with_status<F: FnOnce(&mut Status)>(f: F) {
-    let mut s = status_slot()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut s = status_slot().lock().unwrap_or_else(|e| e.into_inner());
     f(&mut s);
 }
 
@@ -2498,15 +2563,15 @@ pub fn status_json(root: &Path) -> Value {
         });
         list.push((online, has_remote, name, item));
     }
-    list.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then(b.1.cmp(&a.1))
-            .then(a.2.cmp(&b.2))
-    });
+    list.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
     for (_, _, _, item) in list {
         comps.push(item);
     }
-    let connected_count = comps.iter().skip(1).filter(|v| v.get("online").and_then(|x| x.as_bool()).unwrap_or(false)).count();
+    let connected_count = comps
+        .iter()
+        .skip(1)
+        .filter(|v| v.get("online").and_then(|x| x.as_bool()).unwrap_or(false))
+        .count();
     let offline_count = comps.len().saturating_sub(1 + connected_count);
     json!({
         "enabled": cfg.enabled,
@@ -2650,19 +2715,17 @@ fn test_peer_timeout(
         }
     }
     match split_peer(&peer, cfg.port) {
-        Ok((host, port)) => {
-            match http_get(&host, port, "/sync2/ping", &cfg.key, timeout) {
-                Ok((200, body)) => match serde_json::from_slice::<Value>(&body) {
-                    Ok(v) => json!({"ok": true, "data": v}),
-                    Err(_) => json!({"ok": false, "error": "对端返回的不是同步数据，端口可能填错了"}),
-                },
-                Ok((code, body)) => json!({
-                    "ok": false,
-                    "error": if code == 401 { "密钥不正确".to_string() } else { format!("对端返回 {code}：{}", String::from_utf8_lossy(&body).chars().take(100).collect::<String>()) }
-                }),
-                Err(e) => json!({"ok": false, "error": e}),
-            }
-        }
+        Ok((host, port)) => match http_get(&host, port, "/sync2/ping", &cfg.key, timeout) {
+            Ok((200, body)) => match serde_json::from_slice::<Value>(&body) {
+                Ok(v) => json!({"ok": true, "data": v}),
+                Err(_) => json!({"ok": false, "error": "对端返回的不是同步数据，端口可能填错了"}),
+            },
+            Ok((code, body)) => json!({
+                "ok": false,
+                "error": if code == 401 { "密钥不正确".to_string() } else { format!("对端返回 {code}：{}", String::from_utf8_lossy(&body).chars().take(100).collect::<String>()) }
+            }),
+            Err(e) => json!({"ok": false, "error": e}),
+        },
         Err(e) => json!({"ok": false, "error": e}),
     }
 }
@@ -2684,11 +2747,10 @@ pub fn probe_peers(root: &Path) -> Value {
                         .ok()
                         .and_then(|mut it| it.next())
                     {
-                        Some(sa) => std::net::TcpStream::connect_timeout(
-                            &sa,
-                            Duration::from_millis(400),
-                        )
-                        .is_ok(),
+                        Some(sa) => {
+                            std::net::TcpStream::connect_timeout(&sa, Duration::from_millis(400))
+                                .is_ok()
+                        }
                         None => false,
                     }
                 }
@@ -2937,6 +2999,7 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
                                     "失败",
                                     &r.path,
                                     "删除前备份失败，已保留本机文件，下一轮再试",
+                                    &remote.name,
                                 );
                                 continue;
                             }
@@ -2958,6 +3021,7 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
                         "删除",
                         &r.path,
                         &format!("对方删除：{}", describe_path(&r.path)),
+                        &remote.name,
                     );
                     crate::api::log_op(
                         st,
@@ -2974,7 +3038,13 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
                     let bytes = match get_file(cfg, peer, &entry.path, Duration::from_secs(300)) {
                         Ok(b) => b,
                         Err(e) => {
-                            add_history(root, "失败", &entry.path, &format!("下载失败：{e}"));
+                            add_history(
+                                root,
+                                "失败",
+                                &entry.path,
+                                &format!("下载失败：{e}"),
+                                &remote.name,
+                            );
                             continue;
                         }
                     };
@@ -3019,6 +3089,7 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
                                         "失败",
                                         &entry.path,
                                         &format!("顺序对齐写入失败：{e}"),
+                                        &remote.name,
                                     );
                                 } else {
                                     let mtime = fs::metadata(&local_path)
@@ -3094,6 +3165,7 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
                                     "失败",
                                     &entry.path,
                                     &format!("写入合并结果失败：{e}"),
+                                    &remote.name,
                                 );
                                 continue;
                             }
@@ -3106,10 +3178,7 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
                                 .map(|d| d.as_secs())
                                 .unwrap_or(local_mtime);
                             let hash = fingerprint(&local_path, size, mtime);
-                            idx.insert(
-                                entry.path.clone(),
-                                CacheEntry { size, mtime, hash },
-                            );
+                            idx.insert(entry.path.clone(), CacheEntry { size, mtime, hash });
                             pulled += 1;
                             changed_files.push(describe_path(&entry.path));
                         }
@@ -3130,9 +3199,7 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
                                 notes = details
                                     .iter()
                                     .map(|d| {
-                                        if let Some(s) =
-                                            d.get("说明").and_then(|v| v.as_str())
-                                        {
+                                        if let Some(s) = d.get("说明").and_then(|v| v.as_str()) {
                                             return s.to_string();
                                         }
                                         d.get("key")
@@ -3148,13 +3215,21 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
                             }
                             let mut hist_items = notes.clone();
                             hist_items.truncate(60);
-                            add_history_items(root, "合并", &entry.path, &note, hist_items);
+                            add_history_items(
+                                root,
+                                "合并",
+                                &entry.path,
+                                &note,
+                                &remote.name,
+                                hist_items,
+                            );
                         } else if wrote {
                             add_history_items(
                                 root,
                                 "合并",
                                 &entry.path,
                                 "已按修改时间合并对方的更新",
+                                &remote.name,
                                 notes,
                             );
                         }
@@ -3166,6 +3241,7 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
                                 "冲突",
                                 &entry.path,
                                 &format!("文件无法解析，保留旧副本 {name}，采用对方较新版本"),
+                                &remote.name,
                             );
                             conflicts += 1;
                         }
@@ -3184,7 +3260,13 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
                     let bytes = match get_file(cfg, peer, &entry.path, Duration::from_secs(300)) {
                         Ok(b) => b,
                         Err(e) => {
-                            add_history(root, "失败", &entry.path, &format!("下载失败：{e}"));
+                            add_history(
+                                root,
+                                "失败",
+                                &entry.path,
+                                &format!("下载失败：{e}"),
+                                &remote.name,
+                            );
                             continue;
                         }
                     };
@@ -3196,12 +3278,19 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
                                 "冲突",
                                 &entry.path,
                                 &format!("两边都改过，保留旧副本 {name}，采用对方较新版本"),
+                                &remote.name,
                             );
                             conflicts += 1;
                         }
                     }
                     if let Err(e) = write_atomic(&data_dir(root).join(&rel), &bytes) {
-                        add_history(root, "失败", &entry.path, &format!("写入失败：{e}"));
+                        add_history(
+                            root,
+                            "失败",
+                            &entry.path,
+                            &format!("写入失败：{e}"),
+                            &remote.name,
+                        );
                         continue;
                     }
                     with_status(|s| s.bytes_done += bytes.len() as u64);
@@ -3281,6 +3370,7 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
                     },
                     elapsed_secs
                 ),
+                &remote.name,
                 items,
             );
         }
@@ -3334,9 +3424,7 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
         // 对端离线时每 20 秒重试一次；错误没变化就不重复写日志，
         // 否则一晚上能刷出几千条“连接失败”，把真正的操作记录埋掉。
         let changed = {
-            let s = status_slot()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let s = status_slot().lock().unwrap_or_else(|e| e.into_inner());
             s.last_error != msg
         };
         with_peer_stat(peer, |p| {
@@ -3356,7 +3444,8 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
     result
 }
 
-fn with_peer_stat(addr: &str, f: impl FnOnce(&mut PeerStat)) {    with_status(|s| {
+fn with_peer_stat(addr: &str, f: impl FnOnce(&mut PeerStat)) {
+    with_status(|s| {
         if let Some(p) = s.peers.iter_mut().find(|p| p.addr == addr) {
             f(p);
             return;
@@ -3449,9 +3538,21 @@ fn pair_request(
     if their_key.chars().count() < 6 {
         return Err("对方没有返回密钥".into());
     }
-    let their_name = v.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
-    let their_lan = v.get("lan").and_then(|x| x.as_str()).unwrap_or("").to_string();
-    let their_remote = v.get("remote").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let their_name = v
+        .get("name")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let their_lan = v
+        .get("lan")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let their_remote = v
+        .get("remote")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
     let mut cfg = load_config(root);
     let addr = peer_socket(host, port);
     {
@@ -3559,10 +3660,7 @@ fn serve(st: Arc<AppState>, port: u16) {
                 crate::api::log(&st, &format!("自动同步服务已监听 [::]:{port}"));
                 serve_on(st, s);
             }
-            Err(e) => crate::api::log_warn(
-                &st,
-                &format!("自动同步端口 {port}（IPv6）未启用：{e}"),
-            ),
+            Err(e) => crate::api::log_warn(&st, &format!("自动同步端口 {port}（IPv6）未启用：{e}")),
         }
     });
 }
@@ -3625,13 +3723,21 @@ fn serve_on(st: Arc<AppState>, server: tiny_http::Server) {
             // 同一台电脑上的另一个实例（开发版/测试实例）不允许配对，
             // 否则测试数据会通过自动同步混进真实数据。
             if is_self_ip(&remote.ip()) {
-                respond_json(req, 403, json!({"ok": false, "error": "同一台电脑上的不同实例不会互相同步"}));
+                respond_json(
+                    req,
+                    403,
+                    json!({"ok": false, "error": "同一台电脑上的不同实例不会互相同步"}),
+                );
                 continue;
             }
             let mut cfg = load_config(&st.root);
             // 只接受来自私网地址的配对：同一局域网，或蒲公英这类虚拟内网。
             if !cfg.auto_discover || !is_private_ip(remote.ip()) {
-                respond_json(req, 403, json!({"ok": false, "error": "只支持同一局域网或虚拟内网的电脑"}));
+                respond_json(
+                    req,
+                    403,
+                    json!({"ok": false, "error": "只支持同一局域网或虚拟内网的电脑"}),
+                );
                 continue;
             }
             // 用对端地址的“源 IP + 对方端口”登记。对方端口与本机不同时，
@@ -3703,8 +3809,8 @@ fn serve_on(st: Arc<AppState>, server: tiny_http::Server) {
         let key = sync_key_header(&req)
             .or_else(|| query_param(query, "key"))
             .unwrap_or_default();
-        let authed = constant_eq(&key, &cfg.key)
-            || cfg.trusted.iter().any(|k| constant_eq(k, &key));
+        let authed =
+            constant_eq(&key, &cfg.key) || cfg.trusted.iter().any(|k| constant_eq(k, &key));
         if !authed {
             respond_json(req, 401, json!({"ok": false, "error": "密钥不正确"}));
             continue;
@@ -3745,9 +3851,12 @@ fn serve_on(st: Arc<AppState>, server: tiny_http::Server) {
                 match fs::File::open(&p) {
                     Ok(f) => {
                         let mut resp = tiny_http::Response::from_file(f);
-                        let _ = resp.add_header(
-                            tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/octet-stream"[..])
-                                .unwrap(),
+                        resp.add_header(
+                            tiny_http::Header::from_bytes(
+                                b"Content-Type",
+                                b"application/octet-stream",
+                            )
+                            .unwrap(),
                         );
                         let _ = req.respond(resp);
                     }
@@ -3806,7 +3915,11 @@ pub fn start(st: Arc<AppState>) {
         &st,
         &format!(
             "自动同步{}：端口 {port}，已配对 {} 台{}",
-            if cfg.enabled { "已启用" } else { "未启用" },
+            if cfg.enabled {
+                "已启用"
+            } else {
+                "未启用"
+            },
             peers.len(),
             if peers.is_empty() {
                 String::new()
@@ -3833,14 +3946,11 @@ pub fn start(st: Arc<AppState>) {
         let peers = peer_list(&cfg);
         if cfg.enabled && !peers.is_empty() {
             let due = {
-                let s = status_slot()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                let s = status_slot().lock().unwrap_or_else(|e| e.into_inner());
                 // 对端在线时 20 秒一轮，保存后立即触发；对端离线时降到 60 秒，
                 // 避免一整天没人开机时每 20 秒无意义地连一次。
                 let interval = if s.peer_online { 20 } else { 60 };
-                s.last_attempt == 0
-                    || now_secs().saturating_sub(s.last_attempt) >= interval
+                s.last_attempt == 0 || now_secs().saturating_sub(s.last_attempt) >= interval
             };
             if kicked || due {
                 let _ = run_once(&st);
@@ -3855,12 +3965,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hist_item_reads_old_records_without_peer() {
+        // v1.4.6 之前的记录没有 peer 字段，必须按空字符串兼容，不能整行读不出来。
+        let old: HistItem =
+            serde_json::from_str(r#"{"ts":1,"kind":"更新","path":"a.json","note":"x"}"#).unwrap();
+        assert_eq!(old.peer, "");
+        let new: HistItem = serde_json::from_str(
+            r#"{"ts":1,"kind":"更新","path":"a.json","note":"x","peer":"DESKTOP-1"}"#,
+        )
+        .unwrap();
+        assert_eq!(new.peer, "DESKTOP-1");
+    }
+
+    #[test]
     fn split_peer_supports_ipv6_and_ipv4() {
-        assert_eq!(split_peer("[2408:8207::1]:17878", 1).unwrap(), ("2408:8207::1".to_string(), 17878));
-        assert_eq!(split_peer("[2408:8207::1]", 17878).unwrap(), ("2408:8207::1".to_string(), 17878));
-        assert_eq!(split_peer("2408:8207::1", 17878).unwrap(), ("2408:8207::1".to_string(), 17878));
-        assert_eq!(split_peer("192.168.1.5:17879", 1).unwrap(), ("192.168.1.5".to_string(), 17879));
-        assert_eq!(split_peer("192.168.1.5", 17878).unwrap(), ("192.168.1.5".to_string(), 17878));
+        assert_eq!(
+            split_peer("[2408:8207::1]:17878", 1).unwrap(),
+            ("2408:8207::1".to_string(), 17878)
+        );
+        assert_eq!(
+            split_peer("[2408:8207::1]", 17878).unwrap(),
+            ("2408:8207::1".to_string(), 17878)
+        );
+        assert_eq!(
+            split_peer("2408:8207::1", 17878).unwrap(),
+            ("2408:8207::1".to_string(), 17878)
+        );
+        assert_eq!(
+            split_peer("192.168.1.5:17879", 1).unwrap(),
+            ("192.168.1.5".to_string(), 17879)
+        );
+        assert_eq!(
+            split_peer("192.168.1.5", 17878).unwrap(),
+            ("192.168.1.5".to_string(), 17878)
+        );
         assert!(split_peer("  ", 1).is_err());
     }
 
@@ -3939,7 +4077,10 @@ mod tests {
         let remote = manifest(vec![entry("ledger/p.json", "h", 2000, 0)]);
         let local = manifest(vec![entry("ledger/p.json", "h", 100, 1000)]);
         let actions = plan(&remote, &local, true);
-        assert!(matches!(actions.as_slice(), [Action::Pull(_)]), "{actions:?}");
+        assert!(
+            matches!(actions.as_slice(), [Action::Pull(_)]),
+            "{actions:?}"
+        );
     }
 
     /// P0：同步删除前先把文件挪进 backups/sync_deleted，不直接永久删除。
@@ -3949,11 +4090,8 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "wb_sync_deleted_{}_{}",
-            std::process::id(),
-            stamp
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("wb_sync_deleted_{}_{}", std::process::id(), stamp));
         let data = dir.join("data");
         fs::create_dir_all(data.join("ledger")).unwrap();
         fs::write(data.join("ledger/p.json"), b"{}").unwrap();
@@ -3979,11 +4117,8 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "wb_walk_photos_{}_{}",
-            std::process::id(),
-            stamp
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("wb_walk_photos_{}_{}", std::process::id(), stamp));
         let data = dir.join("data");
         fs::create_dir_all(data.join("photos/p/2026-12/b")).unwrap();
         fs::create_dir_all(data.join("tenant_photos/p/2026-12")).unwrap();
@@ -4098,10 +4233,7 @@ mod tests {
             200,
         );
         assert_eq!(m["1号楼"]["系统"][0]["状态"], "部分异常");
-        assert_eq!(
-            m["1号楼"]["系统"][0]["异常"].as_array().unwrap().len(),
-            1
-        );
+        assert_eq!(m["1号楼"]["系统"][0]["异常"].as_array().unwrap().len(), 1);
     }
 
     #[test]
@@ -4182,15 +4314,7 @@ mod tests {
             {"id": "a", "销号日期": "", "维修人员": "张三", "备注": "已整改"},
             {"id": "b", "销号日期": ""}
         ]});
-        let (m, _, _) = merge_doc_file(
-            file,
-            &l,
-            &r,
-            true,
-            &ItemTombs::new(),
-            100,
-            200,
-        );
+        let (m, _, _) = merge_doc_file(file, &l, &r, true, &ItemTombs::new(), 100, 200);
         let rows = m["记录"].as_array().unwrap();
         let a = rows.iter().find(|x| x["id"] == "a").unwrap();
         assert_eq!(a["销号日期"], "2026-12-01");
@@ -4230,12 +4354,12 @@ mod tests {
             "id": "lg_same", "创建时间": "20261204_084203",
             "楼宇名称": "活动中心", "楼层": "5F", "问题描述": "5F东南角应急灯脱落"
         }]});
-        let (m, c, items) = merge_ledger_file(
-            file, &l, &r, true, &ItemTombs::new(), 100, 200,
-        );
+        let (m, c, items) = merge_ledger_file(file, &l, &r, true, &ItemTombs::new(), 100, 200);
         let rows = m["记录"].as_array().unwrap();
         assert_eq!(rows.len(), 2);
-        assert!(rows.iter().all(|x| !x["问题描述"].as_str().unwrap().contains('；')));
+        assert!(rows
+            .iter()
+            .all(|x| !x["问题描述"].as_str().unwrap().contains('；')));
         assert_eq!(c, 1);
         assert!(items.iter().any(|s| s.contains("保留两条")));
     }
@@ -4251,9 +4375,7 @@ mod tests {
             "id": "a", "创建时间": "20261201_100000", "_同步时间": 200,
             "问题描述": "5F东南角应急灯脱落", "销号日期": "2026-12-02"
         }]});
-        let (m, c, _) = merge_ledger_file(
-            file, &l, &r, true, &ItemTombs::new(), 100, 200,
-        );
+        let (m, c, _) = merge_ledger_file(file, &l, &r, true, &ItemTombs::new(), 100, 200);
         let rows = m["记录"].as_array().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["问题描述"], "5F东南角应急灯脱落");
@@ -4270,9 +4392,7 @@ mod tests {
         let r = json!({"记录": [{
             "id": "a", "问题描述": "灭火器过期", "_同步时间": 200
         }]});
-        let (m, c, _) = merge_ledger_file(
-            file, &l, &r, false, &ItemTombs::new(), 100, 200,
-        );
+        let (m, c, _) = merge_ledger_file(file, &l, &r, false, &ItemTombs::new(), 100, 200);
         assert_eq!(c, 0);
         assert_eq!(m["记录"][0]["_同步时间"], 200);
     }
@@ -4292,9 +4412,8 @@ mod tests {
                 "id": "a", "创建时间": "20261201_100000",
                 "问题描述": "灭火器过期", "备注": "v1", "_同步时间": 100
             }]});
-            let (m, c, _) = merge_ledger_file(
-                file, &l, &r, remote_newer, &ItemTombs::new(), 200, 100,
-            );
+            let (m, c, _) =
+                merge_ledger_file(file, &l, &r, remote_newer, &ItemTombs::new(), 200, 100);
             assert_eq!(m["记录"][0]["备注"], "v2", "remote_newer={remote_newer}");
             assert_eq!(c, 0, "只有一边改过，不算冲突");
             assert_eq!(m["记录"][0][FIELD_TS]["备注"], 200);
@@ -4309,9 +4428,7 @@ mod tests {
             "问题描述": "灭火器过期", "备注": "v2", "_同步时间": 200,
             "_字段时间": {"备注": 200}
         }]});
-        let (m, _, _) = merge_ledger_file(
-            file, &l, &r, false, &ItemTombs::new(), 100, 200,
-        );
+        let (m, _, _) = merge_ledger_file(file, &l, &r, false, &ItemTombs::new(), 100, 200);
         assert_eq!(m["记录"][0]["备注"], "v2");
     }
 
@@ -4365,9 +4482,7 @@ mod tests {
             "问题描述": "灭火器过期", "备注": "v3", "_同步时间": 300,
             "_字段时间": {"备注": 300}
         }]});
-        let (m, c, _) = merge_ledger_file(
-            file, &l, &r, false, &ItemTombs::new(), 200, 300,
-        );
+        let (m, c, _) = merge_ledger_file(file, &l, &r, false, &ItemTombs::new(), 200, 300);
         assert_eq!(m["记录"][0]["备注"], "v3");
         assert_eq!(c, 1, "两边都改了同一字段，记一次冲突");
     }

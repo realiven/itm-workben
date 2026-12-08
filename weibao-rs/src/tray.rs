@@ -10,12 +10,12 @@ use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-    DestroyIcon, GetCursorPos, GetMessageW, LoadCursorW, LoadImageW, PostMessageW, PostQuitMessage,
-    RegisterClassW, SetForegroundWindow, TrackPopupMenu, TranslateMessage, IDC_ARROW,
-    IMAGE_ICON, LR_DEFAULTSIZE, LR_LOADFROMFILE, MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
-    MSG, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_DESTROY,
-    WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
+    DispatchMessageW, GetCursorPos, GetMessageW, LoadCursorW, LoadImageW, PostMessageW,
+    PostQuitMessage, RegisterClassW, SetForegroundWindow, TrackPopupMenu, TranslateMessage,
+    IDC_ARROW, IMAGE_ICON, LR_DEFAULTSIZE, LR_LOADFROMFILE, MF_DISABLED, MF_GRAYED, MF_SEPARATOR,
+    MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND,
+    WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
 };
 
 static TRAY_URL: OnceLock<String> = OnceLock::new();
@@ -37,7 +37,10 @@ unsafe fn load_app_icon() -> windows_sys::Win32::UI::WindowsAndMessaging::HICON 
         if !h.is_null() {
             return h as windows_sys::Win32::UI::WindowsAndMessaging::HICON;
         }
-        log(&format!("托盘：自定义图标加载失败（{}），改用系统图标", p.display()));
+        log(&format!(
+            "托盘：自定义图标加载失败（{}），改用系统图标",
+            p.display()
+        ));
     }
     windows_sys::Win32::UI::WindowsAndMessaging::LoadIconW(
         std::ptr::null_mut(),
@@ -146,12 +149,7 @@ unsafe fn show_menu(hwnd: windows_sys::Win32::Foundation::HWND) {
     }
     // 顶部先放一行禁用的程序名当标题，再分隔开操作项。
     let title = wide("联齐消防工作台");
-    AppendMenuW(
-        menu,
-        MF_STRING | MF_DISABLED | MF_GRAYED,
-        0,
-        title.as_ptr(),
-    );
+    AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, title.as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
     let open = wide("打开");
     let restart = wide("重启");
@@ -184,7 +182,7 @@ unsafe fn remove_icon(hwnd: windows_sys::Win32::Foundation::HWND) {
     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = hwnd;
     nid.uID = 1;
-    Shell_NotifyIconW(NIM_DELETE, &mut nid);
+    Shell_NotifyIconW(NIM_DELETE, &nid);
     TRAY_ICON_OK.store(false, Ordering::Relaxed);
 }
 
@@ -258,7 +256,7 @@ unsafe fn run_message_loop() {
     nid.uCallbackMessage = WM_TRAY;
     nid.hIcon = app_icon;
     copy_wide(&mut nid.szTip, "联齐消防工作台");
-    let ok = Shell_NotifyIconW(NIM_ADD, &mut nid) != 0;
+    let ok = Shell_NotifyIconW(NIM_ADD, &nid) != 0;
     TRAY_ICON_OK.store(ok, Ordering::Relaxed);
     if ok {
         log("托盘：图标已创建");

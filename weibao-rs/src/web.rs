@@ -26,9 +26,7 @@ pub fn serve(listener: std::net::TcpListener, state: Arc<AppState>) {
         handles.push(std::thread::spawn(move || {
             for req in srv.incoming_requests() {
                 // 单个请求的 panic 只断开该请求，不让整个工作台进程退出
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    handle(req, &st)
-                }));
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(req, &st)));
             }
         }));
     }
@@ -58,7 +56,13 @@ fn origin_allowed(req: &Request) -> bool {
     let Some(rest) = origin.strip_prefix("http://") else {
         return false;
     };
-    let host = rest.split('/').next().unwrap_or("").split(':').next().unwrap_or("");
+    let host = rest
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("");
     host == "127.0.0.1" || host == "localhost"
 }
 
@@ -101,7 +105,11 @@ fn handle(mut req: Request, st: &Arc<AppState>) {
             return;
         }
         "/pinyin.js" => {
-            reply_html(req, "application/javascript; charset=utf-8", assets::PINYIN_JS);
+            reply_html(
+                req,
+                "application/javascript; charset=utf-8",
+                assets::PINYIN_JS,
+            );
             return;
         }
         "/style.css" => {
@@ -113,9 +121,7 @@ fn handle(mut req: Request, st: &Arc<AppState>) {
             resp.add_header(
                 Header::from_bytes(&b"Content-Type"[..], &b"image/x-icon"[..]).unwrap(),
             );
-            resp.add_header(
-                Header::from_bytes(&b"Cache-Control"[..], &b"no-cache"[..]).unwrap(),
-            );
+            resp.add_header(Header::from_bytes(&b"Cache-Control"[..], &b"no-cache"[..]).unwrap());
             for h in security_headers() {
                 resp.add_header(h);
             }
@@ -126,12 +132,8 @@ fn handle(mut req: Request, st: &Arc<AppState>) {
         // 用 PNG 而不是 ICO：浏览器对 ICO 的尺寸挑挑拣拣，PNG 表现稳定。
         "/app-192.png" | "/logo.png" => {
             let mut resp = Response::from_data(assets::APP_LOGO_PNG);
-            resp.add_header(
-                Header::from_bytes(&b"Content-Type"[..], &b"image/png"[..]).unwrap(),
-            );
-            resp.add_header(
-                Header::from_bytes(&b"Cache-Control"[..], &b"no-cache"[..]).unwrap(),
-            );
+            resp.add_header(Header::from_bytes(&b"Content-Type"[..], &b"image/png"[..]).unwrap());
+            resp.add_header(Header::from_bytes(&b"Cache-Control"[..], &b"no-cache"[..]).unwrap());
             for h in security_headers() {
                 resp.add_header(h);
             }
@@ -141,12 +143,8 @@ fn handle(mut req: Request, st: &Arc<AppState>) {
         // 亳州学院消防安全场所码（仅该项目的侧边栏展示用）。
         "/project-qr.png" => {
             let mut resp = Response::from_data(assets::PROJECT_QR_PNG);
-            resp.add_header(
-                Header::from_bytes(&b"Content-Type"[..], &b"image/png"[..]).unwrap(),
-            );
-            resp.add_header(
-                Header::from_bytes(&b"Cache-Control"[..], &b"no-cache"[..]).unwrap(),
-            );
+            resp.add_header(Header::from_bytes(&b"Content-Type"[..], &b"image/png"[..]).unwrap());
+            resp.add_header(Header::from_bytes(&b"Cache-Control"[..], &b"no-cache"[..]).unwrap());
             for h in security_headers() {
                 resp.add_header(h);
             }
@@ -255,10 +253,7 @@ fn handle(mut req: Request, st: &Arc<AppState>) {
         // 不需要登录的接口：登录/本机自动登录、账号状态、版本号、健康检查
         let open_api = matches!(
             path.as_str(),
-            "/api/auth/login"
-                | "/api/auth/auto"
-                | "/api/auth/status"
-                | "/api/version"
+            "/api/auth/login" | "/api/auth/auto" | "/api/auth/status" | "/api/version"
         );
         // 会话令牌在鉴权阶段已经取出来了，直接传给 dispatch：
         // 「改密码」这类接口必须知道当前登录的是谁，不能靠前端自报用户名。
@@ -274,14 +269,16 @@ fn handle(mut req: Request, st: &Arc<AppState>) {
                 return;
             }
         }
-        let (code, payload) =
-            api::dispatch(&path, &query, &method, &body, token.as_deref(), st);
+        let (code, payload) = api::dispatch(&path, &query, &method, &body, token.as_deref(), st);
         // 先判断再移动 payload（Response::from_string 会把它消费掉）
         let will_restart = path == "/api/update/apply" && payload.contains("\"restarting\":true");
         let mut resp = Response::from_string(payload).with_status_code(code);
         resp.add_header(
-            Header::from_bytes(&b"Content-Type"[..], &b"application/json; charset=utf-8"[..])
-                .unwrap(),
+            Header::from_bytes(
+                &b"Content-Type"[..],
+                &b"application/json; charset=utf-8"[..],
+            )
+            .unwrap(),
         );
         for h in security_headers() {
             resp.add_header(h);
@@ -345,9 +342,7 @@ fn reply_html(req: Request, ctype: &str, body: &'static str) {
     let mut resp = Response::from_string(body);
     resp.add_header(Header::from_bytes("Content-Type", ctype).unwrap());
     // 本地应用禁用缓存，改完刷新即生效
-    resp.add_header(
-        Header::from_bytes(&b"Cache-Control"[..], &b"no-cache"[..]).unwrap(),
-    );
+    resp.add_header(Header::from_bytes(&b"Cache-Control"[..], &b"no-cache"[..]).unwrap());
     for h in security_headers() {
         resp.add_header(h);
     }
@@ -440,22 +435,21 @@ pub(crate) fn build_backup_zip(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let tmp = st
-        .root
-        .join(format!(".backup_{stamp}_{}_{unique}.zip", std::process::id()));
+    let tmp = st.root.join(format!(
+        ".backup_{stamp}_{}_{unique}.zip",
+        std::process::id()
+    ));
     let total = count_backup_files(&data_dir);
     let write_result = (|| -> Result<(), String> {
         // 备份要拿到一致的快照：与保存记录/上传删除照片串行，
         // 避免把正在写的 JSON 或传了一半的照片打进包里。
         let _guard = st.lock_writes();
         st.export_task_report(task, 8, "正在收集数据文件");
-        let file = std::fs::File::create(&tmp)
-            .map_err(|e| format!("创建备份临时文件失败：{e}"))?;
+        let file = std::fs::File::create(&tmp).map_err(|e| format!("创建备份临时文件失败：{e}"))?;
         let mut zip = zip::ZipWriter::new(file);
         let mut entries = 0usize;
         zip_add_dir(&mut zip, &data_dir, &st.root, &mut entries, st, task, total)?;
-        zip.finish()
-            .map_err(|e| format!("生成备份失败：{e}"))?;
+        zip.finish().map_err(|e| format!("生成备份失败：{e}"))?;
         if entries == 0 {
             return Err("数据目录里没有可备份的文件".into());
         }
@@ -500,9 +494,7 @@ fn serve_backup(req: Request, st: &AppState, query: &str) {
         }
     };
     let mut resp = Response::from_file(file);
-    resp.add_header(
-        Header::from_bytes(&b"Content-Type"[..], &b"application/zip"[..]).unwrap(),
-    );
+    resp.add_header(Header::from_bytes(&b"Content-Type"[..], &b"application/zip"[..]).unwrap());
     for h in security_headers() {
         resp.add_header(h);
     }
@@ -561,9 +553,10 @@ fn serve_restore(mut req: Request, st: &AppState) {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let tmp = st
-        .root
-        .join(format!(".restore_upload_{stamp}_{}_{unique}.zip", std::process::id()));
+    let tmp = st.root.join(format!(
+        ".restore_upload_{stamp}_{}_{unique}.zip",
+        std::process::id()
+    ));
     let mut out = match std::fs::File::create(&tmp) {
         Ok(f) => f,
         Err(e) => {
@@ -624,16 +617,8 @@ fn serve_restore(mut req: Request, st: &AppState) {
     let result = st.restore_backup_from_zip(&tmp);
     let _ = std::fs::remove_file(&tmp);
     match result {
-        Ok(msg) => respond_json(
-            req,
-            200,
-            serde_json::json!({"ok": true, "data": msg}),
-        ),
-        Err(e) => respond_json(
-            req,
-            400,
-            serde_json::json!({"ok": false, "error": e}),
-        ),
+        Ok(msg) => respond_json(req, 200, serde_json::json!({"ok": true, "data": msg})),
+        Err(e) => respond_json(req, 400, serde_json::json!({"ok": false, "error": e})),
     }
 }
 
@@ -642,7 +627,11 @@ fn respond_json(req: Request, status: u16, value: serde_json::Value) {
         .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"serialize error\"}".to_string());
     let mut resp = Response::from_string(payload).with_status_code(status);
     resp.add_header(
-        Header::from_bytes(&b"Content-Type"[..], &b"application/json; charset=utf-8"[..]).unwrap(),
+        Header::from_bytes(
+            &b"Content-Type"[..],
+            &b"application/json; charset=utf-8"[..],
+        )
+        .unwrap(),
     );
     for h in security_headers() {
         resp.add_header(h);
@@ -663,7 +652,8 @@ fn zip_add_dir<W: std::io::Write + std::io::Seek>(
     let opts = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
     // 读不到目录必须报错：否则备份会静默缺一整块，用户还以为备份成功。
-    let rd = std::fs::read_dir(dir).map_err(|e| format!("读取目录失败（{}）：{e}", dir.display()))?;
+    let rd =
+        std::fs::read_dir(dir).map_err(|e| format!("读取目录失败（{}）：{e}", dir.display()))?;
     for e in rd {
         let e = e.map_err(|e| format!("读取目录项失败（{}）：{e}", dir.display()))?;
         let p = e.path();
@@ -693,13 +683,13 @@ fn zip_add_dir<W: std::io::Write + std::io::Seek>(
             let name = rel.to_string_lossy().replace('\\', "/");
             zip.start_file(name, opts)
                 .map_err(|e| format!("写入备份条目失败（{}）：{e}", p.display()))?;
-            let bytes = std::fs::read(&p)
-                .map_err(|e| format!("读取文件失败（{}）：{e}", p.display()))?;
+            let bytes =
+                std::fs::read(&p).map_err(|e| format!("读取文件失败（{}）：{e}", p.display()))?;
             use std::io::Write;
             zip.write_all(&bytes)
                 .map_err(|e| format!("写入备份内容失败（{}）：{e}", p.display()))?;
             *entries += 1;
-            if *entries % 20 == 0 || *entries == total {
+            if (*entries).is_multiple_of(20) || *entries == total {
                 let pct = 10 + (*entries * 78 / total) as u8;
                 st.export_task_report(
                     task,

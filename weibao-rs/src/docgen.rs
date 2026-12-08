@@ -17,7 +17,7 @@
 //!   - 明细：照片与明细在同一张表内（标题行跨页重复），4 张/行，3:4
 //!   - 仅导出照片（API 自定义 sections）时：每页 3 个楼栋标题 + 4 行照片
 
-use crate::store::{AppState, ApiResult};
+use crate::store::{ApiResult, AppState};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::PathBuf;
@@ -26,12 +26,12 @@ use zip::write::SimpleFileOptions;
 // A4 尺寸（单位：twips，1cm = 566.93）
 const PAGE_W: u32 = 11906;
 const PAGE_H: u32 = 16838;
-const MARGIN_TOP: u32 = 1134;      // 2.0cm（再加大与页眉的间距）
-const MARGIN_BOTTOM: u32 = 1020;   // 1.8cm
-const MARGIN_LEFT: u32 = 850;     // 1.5cm
+const MARGIN_TOP: u32 = 1134; // 2.0cm（再加大与页眉的间距）
+const MARGIN_BOTTOM: u32 = 1020; // 1.8cm
+const MARGIN_LEFT: u32 = 850; // 1.5cm
 const MARGIN_RIGHT: u32 = 850;
 const CONTENT_W: u32 = PAGE_W - MARGIN_LEFT - MARGIN_RIGHT; // 10206
-pub(crate) const TBL_IND: u32 = 285;        // 表格左右缩进 0.5cm（不顶格）
+pub(crate) const TBL_IND: u32 = 285; // 表格左右缩进 0.5cm（不顶格）
 pub(crate) const TABLE_W: u32 = CONTENT_W - TBL_IND * 2; // 9636（表格实际宽度）
 
 // ---------- 页面版式（默认竖版；隐患排查整改台账用横版） ----------
@@ -99,9 +99,9 @@ pub(crate) const EMBED_THUMB_WIDTH: u32 = 450;
 pub(crate) const EMBED_CACHE_SUFFIX: &str = "_w450c34v4";
 
 // ---------- 版式令牌（两份报告共用，保证视觉一致） ----------
-pub(crate) const INK: &str = "1F2328";       // 正文主色
-pub(crate) const RULE: &str = "D6DCE4";      // 常规边框
-pub(crate) const ACCENT: &str = "A8322D";    // 强调红
+pub(crate) const INK: &str = "1F2328"; // 正文主色
+pub(crate) const RULE: &str = "D6DCE4"; // 常规边框
+pub(crate) const ACCENT: &str = "A8322D"; // 强调红
 
 // ---------- 统一汇总表：实测记录与承租单位共用 ----------
 //
@@ -158,7 +158,11 @@ pub fn export_word(
         .and_then(|v| v.as_array())
         .map(|arr| {
             arr.iter()
-                .filter_map(|b| b.get("名称").and_then(|n| n.as_str()).map(|s| s.to_string()))
+                .filter_map(|b| {
+                    b.get("名称")
+                        .and_then(|n| n.as_str())
+                        .map(|s| s.to_string())
+                })
                 .filter(|n| !ignored.iter().any(|x| x == n))
                 .collect()
         })
@@ -293,7 +297,12 @@ pub fn export_word(
 /// 补测日期与主日期同年时省略年份（栏窄、更整齐），跨年时保留年份避免歧义。
 /// 老记录没有「补测日期」字段，返回 (主日期, "")。
 pub(crate) fn record_date_parts(rec: &Value) -> (String, String) {
-    let main = rec.get("日期").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let main = rec
+        .get("日期")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
     let mut extras: Vec<String> = Vec::new();
     if let Some(arr) = rec.get("补测日期").and_then(|v| v.as_array()) {
         for d in arr {
@@ -318,7 +327,11 @@ pub(crate) fn record_date_parts(rec: &Value) -> (String, String) {
                 && d.as_bytes()[4] == b'-'
                 && d.get(0..4) == Some(main_year)
                 && d.is_ascii();
-            if same { d[5..].to_string() } else { d.clone() }
+            if same {
+                d[5..].to_string()
+            } else {
+                d.clone()
+            }
         })
         .collect();
     (main, format!("补测：{}", shown.join("、")))
@@ -330,9 +343,8 @@ pub(crate) fn sections_suffix(secs: &[String]) -> &'static str {
     let full = ["summary", "overview", "detail", "photos"]
         .iter()
         .all(|s| secs.iter().any(|x| x == s));
-    let only = |allowed: &[&str]| {
-        !secs.is_empty() && secs.iter().all(|s| allowed.contains(&s.as_str()))
-    };
+    let only =
+        |allowed: &[&str]| !secs.is_empty() && secs.iter().all(|s| allowed.contains(&s.as_str()));
     if full {
         ""
     } else if only(&["summary", "overview"]) {
@@ -408,7 +420,7 @@ pub(crate) fn esc(s: &str) -> String {
     }
     out
 }
-
+#[allow(clippy::too_many_arguments)]
 /// 段落
 pub(crate) fn para(
     doc: &mut DocBuilder,
@@ -447,6 +459,8 @@ pub(crate) fn para(
 }
 
 /// 带首行缩进的段落（中文正文习惯：首行空两格）
+/// 带首行缩进的段落（中文正文习惯：首行空两格）
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn para_first_line(
     doc: &mut DocBuilder,
     text: &str,
@@ -473,10 +487,6 @@ pub(crate) fn para_first_line(
         ));
     }
 }
-
-/// 分页：用 pageBreakBefore 段落属性（段落高度≈0，表格紧跟其后）
-/// ⚠️ 不能用 br type=page：那个段落本身有高度，表格填满页面时会被挤到下一页，
-///    再叠加 Word 自动补的"表格后占位段落"，就会产生整页空白
 pub(crate) fn page_break(doc: &mut DocBuilder) {
     doc.body.push_str(
         r#"<w:p><w:pPr><w:pageBreakBefore/><w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/><w:rPr><w:sz w:val="2"/><w:szCs w:val="2"/></w:rPr></w:pPr></w:p>"#,
@@ -489,20 +499,23 @@ pub(crate) fn page_break(doc: &mut DocBuilder) {
 pub(crate) fn table_start(doc: &mut DocBuilder, widths: &[u32], borders: bool) {
     let total: u32 = widths.iter().sum();
     doc.body.push_str("<w:tbl><w:tblPr>");
-    doc.body.push_str(&format!("<w:tblW w:w=\"{total}\" w:type=\"dxa\"/>"));
+    doc.body
+        .push_str(&format!("<w:tblW w:w=\"{total}\" w:type=\"dxa\"/>"));
     // 显式居中（jc 必须在 tblInd 之前）；表格宽度比内容区窄 2×TBL_IND，
     // 居中后左右留白相等，不再靠左缩进模拟居中。
     doc.body.push_str("<w:jc w:val=\"center\"/>");
     doc.body.push_str("<w:tblInd w:w=\"0\" w:type=\"dxa\"/>");
     if borders {
-        doc.body.push_str(r#"<w:tblBorders>
+        doc.body.push_str(
+            r#"<w:tblBorders>
 <w:top w:val="single" w:sz="4" w:space="0" w:color="D6DCE4"/>
 <w:left w:val="single" w:sz="4" w:space="0" w:color="D6DCE4"/>
 <w:bottom w:val="single" w:sz="4" w:space="0" w:color="D6DCE4"/>
 <w:right w:val="single" w:sz="4" w:space="0" w:color="D6DCE4"/>
 <w:insideH w:val="single" w:sz="4" w:space="0" w:color="D6DCE4"/>
 <w:insideV w:val="single" w:sz="4" w:space="0" w:color="D6DCE4"/>
-</w:tblBorders>"#);
+</w:tblBorders>"#,
+        );
     } else {
         doc.body.push_str("<w:tblBorders>");
         for side in ["top", "left", "bottom", "right", "insideH", "insideV"] {
@@ -536,7 +549,12 @@ pub(crate) fn row_start(doc: &mut DocBuilder, height_twips: u32, header: bool) {
 /// 行开始；keep_next 仅为兼容旧调用保留。
 /// ⚠️ w:keepNext 不是 w:trPr 的合法子元素，写在 trPr 里 Word 会直接忽略；
 ///    需要“标题行跟下一行同页”时，应在单元格段落里写 <w:keepNext/>。
-pub(crate) fn row_start_keep(doc: &mut DocBuilder, height_twips: u32, header: bool, _keep_next: bool) {
+pub(crate) fn row_start_keep(
+    doc: &mut DocBuilder,
+    height_twips: u32,
+    header: bool,
+    _keep_next: bool,
+) {
     doc.body.push_str("<w:tr><w:trPr>");
     // CT_TrPr 子元素顺序：cantSplit → trHeight → tblHeader
     doc.body.push_str(&format!(
@@ -567,7 +585,9 @@ pub(crate) fn cell(doc: &mut DocBuilder, width: u32, text: &str, opts: CellOpts)
         "<w:tc><w:tcPr><w:tcW w:w=\"{width}\" w:type=\"dxa\"/>"
     ));
     if let Some(bg) = opts.bg {
-        doc.body.push_str(&format!("<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"{bg}\"/>"));
+        doc.body.push_str(&format!(
+            "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"{bg}\"/>"
+        ));
     }
     if opts.vcenter {
         doc.body.push_str("<w:vAlign w:val=\"center\"/>");
@@ -705,7 +725,8 @@ pub(crate) fn cover_shell(
     for side in ["top", "left", "bottom", "right", "insideH", "insideV"] {
         doc.body.push_str(&format!("<w:{side} w:val=\"nil\"/>"));
     }
-    doc.body.push_str("</w:tblBorders><w:tblLayout w:type=\"fixed\"/></w:tblPr>");
+    doc.body
+        .push_str("</w:tblBorders><w:tblLayout w:type=\"fixed\"/></w:tblPr>");
     doc.body.push_str(&format!(
         "<w:tblGrid><w:gridCol w:w=\"{label_w}\"/><w:gridCol w:w=\"{value_w}\"/></w:tblGrid>"
     ));
@@ -735,7 +756,10 @@ fn build_cover(doc: &mut DocBuilder, proj: &Value, month_label: &str, st: &AppSt
     let comp = proj.get("维保单位").and_then(|v| v.as_str()).unwrap_or("");
     let staff = proj.get("维保人员").and_then(|v| v.as_str()).unwrap_or("");
     // 数据键沿用旧名「技术负责人」，界面与报告统一显示为「项目负责人」
-    let leader = proj.get("技术负责人").and_then(|v| v.as_str()).unwrap_or("");
+    let leader = proj
+        .get("技术负责人")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
     cover_shell(
         doc,
         "消 防 设 施 维 保 实 测 记 录",
@@ -749,7 +773,12 @@ fn build_cover(doc: &mut DocBuilder, proj: &Value, month_label: &str, st: &AppSt
         ],
     );
 }
-fn build_summary(doc: &mut DocBuilder, buildings: &[(String, Value)], proj: &Value, month_label: &str) {
+fn build_summary(
+    doc: &mut DocBuilder,
+    buildings: &[(String, Value)],
+    proj: &Value,
+    month_label: &str,
+) {
     // 统计
     let mut total_abn = 0usize;
     // 被标成“部分异常”的系统数：可能一条描述都没填，
@@ -767,8 +796,16 @@ fn build_summary(doc: &mut DocBuilder, buildings: &[(String, Value)], proj: &Val
                 if let Some(abn) = s.get("异常").and_then(|v| v.as_array()) {
                     for a in abn {
                         // 新条目必有「类型」；旧条目只有「描述」。两者有其一就算一条异常。
-                        let has_type = a.get("类型").and_then(|v| v.as_str()).map(|x| !x.trim().is_empty()).unwrap_or(false);
-                        let has_desc = a.get("描述").and_then(|v| v.as_str()).map(|x| !x.trim().is_empty()).unwrap_or(false);
+                        let has_type = a
+                            .get("类型")
+                            .and_then(|v| v.as_str())
+                            .map(|x| !x.trim().is_empty())
+                            .unwrap_or(false);
+                        let has_desc = a
+                            .get("描述")
+                            .and_then(|v| v.as_str())
+                            .map(|x| !x.trim().is_empty())
+                            .unwrap_or(false);
                         if has_type || has_desc {
                             total_abn += 1;
                             has = true;
@@ -785,8 +822,13 @@ fn build_summary(doc: &mut DocBuilder, buildings: &[(String, Value)], proj: &Val
     }
     let pname = proj.get("项目名称").and_then(|v| v.as_str()).unwrap_or("");
     let mut sorted: Vec<_> = top.into_iter().collect();
-    sorted.sort_by(|a, b| b.1.cmp(&a.1));
-    let top_str = sorted.iter().take(3).map(|(k, _)| k.as_str()).collect::<Vec<_>>().join("、");
+    sorted.sort_by_key(|a| std::cmp::Reverse(a.1));
+    let top_str = sorted
+        .iter()
+        .take(3)
+        .map(|(k, _)| k.as_str())
+        .collect::<Vec<_>>()
+        .join("、");
 
     page_break(doc);
     section_title(doc, "实测记录异常汇总");
@@ -835,7 +877,11 @@ fn build_summary(doc: &mut DocBuilder, buildings: &[(String, Value)], proj: &Val
             continue;
         }
 
-        let handle = rec.get("处理情况").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let handle = rec
+            .get("处理情况")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
 
         // 结论栏：有条目写「异常 N 项」，否则写「部分异常」（标了异常但没填描述）
         let count_txt = if items.is_empty() {
@@ -875,7 +921,16 @@ fn build_summary(doc: &mut DocBuilder, buildings: &[(String, Value)], proj: &Val
 fn build_overview(doc: &mut DocBuilder, buildings: &[(String, Value)], order: &[String]) {
     section_title(doc, "全楼状态总览");
     // 图例放在表格上方：表格填满页面时不会把图例单独挤到下一页形成空白页
-    para_first_line(doc, "图例：✓ 正常    ▲ 部分异常    — 未检测", 18, "left", FONT, 285, 0, 100);
+    para_first_line(
+        doc,
+        "图例：✓ 正常    ▲ 部分异常    — 未检测",
+        18,
+        "left",
+        FONT,
+        285,
+        0,
+        100,
+    );
     // 系统列
     let mut systems: Vec<String> = Vec::new();
     for (_, rec) in buildings {
@@ -889,7 +944,17 @@ fn build_overview(doc: &mut DocBuilder, buildings: &[(String, Value)], order: &[
         }
     }
     if systems.is_empty() {
-        para(doc, "（本月无系统数据）", 21, false, "center", FONT, "", 100, 100);
+        para(
+            doc,
+            "（本月无系统数据）",
+            21,
+            false,
+            "center",
+            FONT,
+            "",
+            100,
+            100,
+        );
         return;
     }
 
@@ -904,7 +969,7 @@ fn build_overview(doc: &mut DocBuilder, buildings: &[(String, Value)], order: &[
         1000
     };
     let mut widths = vec![first_w];
-    widths.extend(std::iter::repeat(sys_w).take(n_sys));
+    widths.extend(std::iter::repeat_n(sys_w, n_sys));
 
     table_start(doc, &widths, true);
     // 行高随楼栋数自适应：少楼栋保持宽松，楼栋多时自动收紧，
@@ -913,11 +978,13 @@ fn build_overview(doc: &mut DocBuilder, buildings: &[(String, Value)], order: &[
     // 预留标题/图例/表头的空间，行高随楼栋数收紧；实测 30 栋可一页放下
     let row_h = (11800u32 / n_bld).clamp(320, 440);
     row_start(doc, 440, true);
-    let mut o = CellOpts::default();
-    o.bold = true;
-    o.align = "center".into();
-    o.bg = Some(HEAD_BG.into());
-    o.size = 21;
+    let o = CellOpts {
+        bold: true,
+        align: "center".into(),
+        bg: Some(HEAD_BG.into()),
+        size: 21,
+        ..Default::default()
+    };
     cell(doc, first_w, "楼栋", o.clone());
     for s in &systems {
         cell(doc, sys_w, s, o.clone());
@@ -927,10 +994,12 @@ fn build_overview(doc: &mut DocBuilder, buildings: &[(String, Value)], order: &[
     let _ = order;
     for (bname, rec) in buildings {
         row_start(doc, row_h, false);
-        let mut o = CellOpts::default();
-        o.size = 21;
-        o.align = "center".into();
-        cell(doc, first_w, bname, o.clone());
+        let o = CellOpts {
+            size: 21,
+            align: "center".into(),
+            ..Default::default()
+        };
+        cell(doc, first_w, bname, o);
         for sname in &systems {
             let mut found = None;
             if let Some(sys) = rec.get("系统").and_then(|v| v.as_array()) {
@@ -947,10 +1016,12 @@ fn build_overview(doc: &mut DocBuilder, buildings: &[(String, Value)], order: &[
                 Some(false) => ("▲", "FF0000"),
                 None => ("—", "6B7280"),
             };
-            let mut o = CellOpts::default();
-            o.size = 21;
-            o.align = "center".into();
-            o.color = color.into();
+            let o = CellOpts {
+                size: 21,
+                align: "center".into(),
+                color: color.into(),
+                ..Default::default()
+            };
             cell(doc, sys_w, txt, o);
         }
         row_end(doc);
@@ -1133,13 +1204,20 @@ fn card_block(
                 if !row.name_note.is_empty() {
                     name_xml.push_str(&run_xml_with_size(&row.name_note, 21, false, "6B7280"));
                 }
-                format!(r#"<w:p><w:pPr><w:keepNext/><w:spacing w:before="40" w:after="40" w:line="240" w:lineRule="auto"/><w:jc w:val="center"/></w:pPr>{name_xml}</w:p>"#)
+                format!(
+                    r#"<w:p><w:pPr><w:keepNext/><w:spacing w:before="40" w:after="40" w:line="240" w:lineRule="auto"/><w:jc w:val="center"/></w:pPr>{name_xml}</w:p>"#
+                )
             }
             _ => {
                 let icon = if row.verdict_icon.is_empty() {
                     String::new()
                 } else {
-                    run_xml_with_size(&format!("{} ", row.verdict_icon), 21, true, row.verdict_icon_color)
+                    run_xml_with_size(
+                        &format!("{} ", row.verdict_icon),
+                        21,
+                        true,
+                        row.verdict_icon_color,
+                    )
                 };
                 format!(
                     r#"<w:p><w:pPr><w:keepNext/><w:spacing w:before="40" w:after="40" w:line="240" w:lineRule="auto"/><w:jc w:val="center"/></w:pPr>{icon}{text}</w:p>"#,
@@ -1340,7 +1418,11 @@ fn build_detail(
             card_gap(doc);
         }
         let (date, date_note) = record_date_parts(rec);
-        let handle = rec.get("处理情况").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let handle = rec
+            .get("处理情况")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
 
         // 系统状态（保持配置顺序）+ 异常明细（按系统归并）
         let mut statuses: Vec<(String, bool)> = Vec::new();
@@ -1387,7 +1469,7 @@ fn build_detail(
             problems_label: "",
             handle: handle.to_string(),
         };
-        let sections = detail_sections(&statuses, &anomalies, &handle);
+        let sections = detail_sections(&statuses, &anomalies, handle);
         let photos = if include_photos {
             Some(CardPhotos {
                 st,
@@ -1527,8 +1609,8 @@ fn build_photos(
     section_title(doc, "现场影像资料");
 
     const PER_ROW: usize = 4;
-    const PAGE_TITLES: usize = 3;   // 每页最多 3 个楼栋标题
-    const PAGE_ROWS: usize = 4;     // 每页最多 4 行照片
+    const PAGE_TITLES: usize = 3; // 每页最多 3 个楼栋标题
+    const PAGE_ROWS: usize = 4; // 每页最多 4 行照片
     let cell_w = TABLE_W / PER_ROW as u32;
 
     // 1) 楼栋级行切片：每楼分出若干"行组"（每行最多 4 张）
@@ -1574,7 +1656,7 @@ fn build_photos(
     // - 同一楼栋（末页首项是它的续页）：直接续在首项里；
     // - 不同楼栋：在末页最前面新建一个“（续）”标题项；
     // 不改变总页数，尽量让最后一页排满。
-    fn balance_last_page(pages: &mut Vec<Vec<PageItem>>) {
+    fn balance_last_page(pages: &mut [Vec<PageItem>]) {
         loop {
             if pages.len() < 2 {
                 return;
@@ -1669,7 +1751,11 @@ fn build_photos(
         let mut si = 0;
         while si < g.rows.len() {
             // 本页是否已有该楼栋？（有则复用标题，不占标题名额）
-            let mut need_t = if cur.iter().any(|it| it.b == g.b) { 0 } else { 1 };
+            let mut need_t = if cur.iter().any(|it| it.b == g.b) {
+                0
+            } else {
+                1
+            };
             let mut limit = photo_rows_limit(cur_t + need_t);
             if cur_t + need_t > PAGE_TITLES || cur_r + 1 > limit {
                 // 本页放不下 → 收页，开新页
@@ -1685,8 +1771,8 @@ fn build_photos(
             let take = (limit - cur_r).min(g.rows.len() - si);
             match cur.iter().position(|it| it.b == g.b) {
                 Some(idx) => {
-                    for k in si..si + take {
-                        cur[idx].rows.push(g.rows[k].clone());
+                    for row in g.rows.iter().skip(si).take(take) {
+                        cur[idx].rows.push(row.clone());
                     }
                 }
                 None => {
@@ -1797,10 +1883,14 @@ fn prepare_thumbnails(
                 for (src, thumb) in part {
                     let _ = make_thumb_file(src, thumb, EMBED_THUMB_WIDTH);
                     let n = done_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                    if n % 10 == 0 || n == total {
+                    if n.is_multiple_of(10) || n == total {
                         // 缩略图阶段占 32% → 65%，按已完成张数推进。
                         let pct = 32 + (n * 33 / total.max(1)) as u8;
-                        st.export_task_report(task, pct, &format!("正在生成照片缩略图 {n}/{total}"));
+                        st.export_task_report(
+                            task,
+                            pct,
+                            &format!("正在生成照片缩略图 {n}/{total}"),
+                        );
                     }
                 }
             });
@@ -1810,11 +1900,7 @@ fn prepare_thumbnails(
 }
 
 /// 生成 3:4 裁剪缩略图文件（宽 = width*2，高 = 宽*4/3）
-fn make_thumb_file(
-    src: &std::path::Path,
-    out: &std::path::Path,
-    width: u32,
-) -> Option<()> {
+fn make_thumb_file(src: &std::path::Path, out: &std::path::Path, width: u32) -> Option<()> {
     let img = AppState::portrait(AppState::open_oriented(src)?);
     let tw = width * 2;
     let th = (tw as f64 * 4.0 / 3.0) as u32;
@@ -1884,14 +1970,7 @@ pub(crate) fn write_package(
     header: &str,
     footer: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    write_package_with_layout(
-        out_path,
-        doc,
-        media,
-        header,
-        footer,
-        PageLayout::portrait(),
-    )
+    write_package_with_layout(out_path, doc, media, header, footer, PageLayout::portrait())
 }
 
 /// 同 write_package，但页面尺寸/方向/页边距可指定（横版台账专用）。
@@ -1903,15 +1982,7 @@ pub(crate) fn write_package_with_layout(
     footer: &str,
     layout: PageLayout,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    write_package_with_styles(
-        out_path,
-        doc,
-        media,
-        header,
-        footer,
-        layout,
-        &styles_xml(),
-    )
+    write_package_with_styles(out_path, doc, media, header, footer, layout, &styles_xml())
 }
 
 /// 同 write_package_with_layout，但可指定 styles.xml（例如整篇换默认字体）。
@@ -1936,7 +2007,8 @@ pub(crate) fn write_package_with_styles(
                 .map(|i| i + cell_start)
                 .ok_or("未闭合的表格单元格")?;
             let cell = &body[cell_start..cell_end];
-            let has_para = cell.contains("<w:p>") || cell.contains("<w:p ") || cell.contains("<w:p/>");
+            let has_para =
+                cell.contains("<w:p>") || cell.contains("<w:p ") || cell.contains("<w:p/>");
             if !has_para {
                 // 按字符边界截断，避免恰好切在多字节字符中间 panic
                 let mut cut = cell.len().min(400);
@@ -1944,7 +2016,10 @@ pub(crate) fn write_package_with_styles(
                     cut -= 1;
                 }
                 let snippet = &cell[..cut];
-                return Err(format!("生成失败：表格单元格缺少段落（Word 会判定文件损坏）\n{snippet}").into());
+                return Err(format!(
+                    "生成失败：表格单元格缺少段落（Word 会判定文件损坏）\n{snippet}"
+                )
+                .into());
             }
             pos = cell_end + "</w:tc>".len();
         }
@@ -2177,17 +2252,27 @@ mod tests {
     #[test]
     fn record_date_parts_put_extra_dates_on_their_own_line() {
         // 老记录：只有主日期，没有补测说明
-        assert_eq!(record_date_parts(&json!({"日期": "2026-11-03"})), ("2026-11-03".to_string(), String::new()));
+        assert_eq!(
+            record_date_parts(&json!({"日期": "2026-11-03"})),
+            ("2026-11-03".to_string(), String::new())
+        );
         // 没填日期
-        assert_eq!(record_date_parts(&json!({})), (String::new(), String::new()));
+        assert_eq!(
+            record_date_parts(&json!({})),
+            (String::new(), String::new())
+        );
         // 有补测日期：主日期一行，补测另起一行；同年省略年份
         assert_eq!(
-            record_date_parts(&json!({"日期": "2026-11-03", "补测日期": ["2026-11-07", "2026-11-12"]})),
+            record_date_parts(
+                &json!({"日期": "2026-11-03", "补测日期": ["2026-11-07", "2026-11-12"]})
+            ),
             ("2026-11-03".to_string(), "补测：11-07、11-12".to_string())
         );
         // 补测与主日期相同 / 重复：不重复显示
         assert_eq!(
-            record_date_parts(&json!({"日期": "2026-11-03", "补测日期": ["2026-11-03", "2026-11-07"]})),
+            record_date_parts(
+                &json!({"日期": "2026-11-03", "补测日期": ["2026-11-03", "2026-11-07"]})
+            ),
             ("2026-11-03".to_string(), "补测：11-07".to_string())
         );
         // 跨年补测保留年份，避免歧义
@@ -2196,7 +2281,10 @@ mod tests {
             ("2026-12-30".to_string(), "补测：2027-01-02".to_string())
         );
         // 补测数组为空 / 脏数据：忽略
-        assert_eq!(record_date_parts(&json!({"日期": "2026-11-03", "补测日期": []})), ("2026-11-03".to_string(), String::new()));
+        assert_eq!(
+            record_date_parts(&json!({"日期": "2026-11-03", "补测日期": []})),
+            ("2026-11-03".to_string(), String::new())
+        );
         assert_eq!(
             record_date_parts(&json!({"日期": "2026-11-03", "补测日期": ["", "  "]})),
             ("2026-11-03".to_string(), String::new())
@@ -2206,11 +2294,9 @@ mod tests {
     #[test]
     fn anomaly_label_supports_typed_and_legacy_entries() {
         // 新条目：类型 + 补充描述（旧记录里的楼层/位置不再显示）
-        let a = json!({"类型": "栓口水压不足", "描述": "测压 0.12MPa", "楼层": "B1", "位置": "泵房"});
-        assert_eq!(
-            anomaly_label(&a).unwrap(),
-            "栓口水压不足（测压 0.12MPa）"
-        );
+        let a =
+            json!({"类型": "栓口水压不足", "描述": "测压 0.12MPa", "楼层": "B1", "位置": "泵房"});
+        assert_eq!(anomaly_label(&a).unwrap(), "栓口水压不足（测压 0.12MPa）");
         // 补充为空：只输出类型
         let a = json!({"类型": "栓口水压不足", "描述": ""});
         assert_eq!(anomaly_label(&a).unwrap(), "栓口水压不足");
@@ -2244,13 +2330,16 @@ mod tests {
     #[test]
     fn partial_sections_do_not_overwrite_full_report() {
         let full: Vec<String> = ["summary", "overview", "detail", "photos"]
-            .iter().map(|s| s.to_string()).collect();
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         assert_eq!(sections_suffix(&full), "", "完整导出必须沿用原文件名");
         let summary: Vec<String> = ["summary", "overview"]
-            .iter().map(|s| s.to_string()).collect();
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         assert_eq!(sections_suffix(&summary), "汇总");
-        let detail: Vec<String> = ["detail", "photos"]
-            .iter().map(|s| s.to_string()).collect();
+        let detail: Vec<String> = ["detail", "photos"].iter().map(|s| s.to_string()).collect();
         assert_eq!(sections_suffix(&detail), "明细影像");
         // 任何部分章节都不能返回空串，否则会静默覆盖完整报告
         // 只有 summary 时也必须有后缀（老版本会覆盖完整报告）
@@ -2318,11 +2407,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "wb_docgen_photo_{}_{}",
-            std::process::id(),
-            stamp
-        ));
+        let root =
+            std::env::temp_dir().join(format!("wb_docgen_photo_{}_{}", std::process::id(), stamp));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let st = AppState::new(root.clone());
@@ -2347,10 +2433,23 @@ mod tests {
             1,
             "照片必须和明细在同一张表里"
         );
-        assert!(d.body.contains("<w:tblHeader/>"), "标题行要作为跨页重复表头");
-        assert_eq!(d.body.matches("<w:gridCol ").count(), 12, "明细卡片应为 12 列网格");
-        assert!(d.body.contains(r#"<w:gridSpan w:val="3"/>"#), "每张照片跨 3 列");
-        assert!(d.body.contains("<w:jc w:val=\"center\"/>"), "表格应显式居中");
+        assert!(
+            d.body.contains("<w:tblHeader/>"),
+            "标题行要作为跨页重复表头"
+        );
+        assert_eq!(
+            d.body.matches("<w:gridCol ").count(),
+            12,
+            "明细卡片应为 12 列网格"
+        );
+        assert!(
+            d.body.contains(r#"<w:gridSpan w:val="3"/>"#),
+            "每张照片跨 3 列"
+        );
+        assert!(
+            d.body.contains("<w:jc w:val=\"center\"/>"),
+            "表格应显式居中"
+        );
         assert_eq!(media.len(), 1, "一张照片应嵌入一次");
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -2395,8 +2494,14 @@ mod tests {
             "应保留「无」：{xml}"
         );
         // 圆点只出现一次，且不能被错误地加到标签上
-        assert_eq!(xml.matches(r#"<w:t xml:space="preserve">· </w:t>"#).count(), 1);
-        assert!(!xml.contains("<w:tab"), "正文已改为两格排版，不应再用制表位");
+        assert_eq!(
+            xml.matches(r#"<w:t xml:space="preserve">· </w:t>"#).count(),
+            1
+        );
+        assert!(
+            !xml.contains("<w:tab"),
+            "正文已改为两格排版，不应再用制表位"
+        );
         assert!(xml.contains(r#"w:left="200" w:hanging="200""#));
     }
 

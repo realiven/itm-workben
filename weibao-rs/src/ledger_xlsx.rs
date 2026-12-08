@@ -119,7 +119,11 @@ pub fn export(
                 String::new(),
             ];
             for (j, text) in values.iter().enumerate() {
-                let fmt = if j == 4 || j == 6 { &left_fmt } else { &center_fmt };
+                let fmt = if j == 4 || j == 6 {
+                    &left_fmt
+                } else {
+                    &center_fmt
+                };
                 ws.write_string_with_format(r, j as u16, text, fmt)
                     .map_err(xe)?;
             }
@@ -134,7 +138,8 @@ pub fn export(
             }
         }
         ws.set_freeze_panes(1, 0).map_err(xe)?;
-        ws.autofilter(0, 0, data.rows.len() as u32, 11).map_err(xe)?;
+        ws.autofilter(0, 0, data.rows.len() as u32, 11)
+            .map_err(xe)?;
         let _ = ws.set_repeat_rows(0, 0);
     }
 
@@ -213,7 +218,8 @@ pub fn export(
     let out_path = out_dir.join(format!("{file_base}校园安全隐患排查整改台账{mm}.xlsx"));
 
     st.export_task_report(task, 94, "正在保存 Excel 文件");
-    wb.save(&out_path).map_err(|e| format!("保存 Excel 失败：{e}"))?;
+    wb.save(&out_path)
+        .map_err(|e| format!("保存 Excel 失败：{e}"))?;
 
     Ok(json!({
         "filename": out_path.file_name().map(|n| n.to_string_lossy().to_string()),

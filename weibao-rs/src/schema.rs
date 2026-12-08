@@ -89,9 +89,7 @@ pub fn ensure_current(root: &Path) -> MigrationReport {
     // 若保留 0 会让启动日志误报「从 v0 升级」。
     if original == 0 && !has_business_data(root) {
         if let Err(e) = write_version(root, CURRENT_DATA_VERSION, "首次初始化") {
-            report
-                .warnings
-                .push(format!("写入数据版本失败：{e}"));
+            report.warnings.push(format!("写入数据版本失败：{e}"));
         }
         report.original = CURRENT_DATA_VERSION;
         report.current = CURRENT_DATA_VERSION;
@@ -168,7 +166,11 @@ fn migrate_v3_to_v4(root: &Path) -> Result<String, String> {
             None => skipped.push(path.display().to_string()),
         }
     }
-    Ok(note_text(changed, skipped, "隐患台账楼层列已并入问题描述并移除"))
+    Ok(note_text(
+        changed,
+        skipped,
+        "隐患台账楼层列已并入问题描述并移除",
+    ))
 }
 
 fn note_text(changed: usize, skipped: Vec<String>, what: &str) -> String {
@@ -425,12 +427,7 @@ fn read_json(path: &Path) -> Option<Value> {
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
 }
 
-fn write_migrated(
-    path: &Path,
-    v: &Value,
-    changed: &mut usize,
-    skipped: &mut Vec<String>,
-) {
+fn write_migrated(path: &Path, v: &Value, changed: &mut usize, skipped: &mut Vec<String>) {
     match crate::store::AppState::write_json_atomic(path, v) {
         Ok(_) => *changed += 1,
         Err(e) => skipped.push(format!("{}（{e}）", path.display())),
@@ -452,11 +449,8 @@ fn ensure_staff_library(v: &mut Value) -> bool {
         .get("人员库")
         .and_then(|x| x.as_array())
         .map(|a| {
-            a.iter().any(|x| {
-                x.as_str()
-                    .map(|s| !s.trim().is_empty())
-                    .unwrap_or(false)
-            })
+            a.iter()
+                .any(|x| x.as_str().map(|s| !s.trim().is_empty()).unwrap_or(false))
         })
         .unwrap_or(false);
     if has {
@@ -504,10 +498,7 @@ fn ensure_fire_anomaly_ids(v: &mut Value) -> bool {
                                 continue;
                             }
                             let desc = a.get("描述").and_then(|x| x.as_str()).unwrap_or("");
-                            let date = a
-                                .get("日期")
-                                .and_then(|x| x.as_str())
-                                .unwrap_or(&rec_date);
+                            let date = a.get("日期").and_then(|x| x.as_str()).unwrap_or(&rec_date);
                             a["id"] = json!(stable_source_id("fire", &sys_name, date, desc));
                             dirty = true;
                         }
@@ -670,11 +661,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "wb_schema_{tag}_{}_{}",
-            std::process::id(),
-            stamp
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("wb_schema_{tag}_{}_{}", std::process::id(), stamp));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir

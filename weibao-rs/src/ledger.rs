@@ -31,11 +31,8 @@ pub const FIELDS: [&str; 6] = [
 ];
 
 const OTHER_SYSTEM: &str = "其他";
-const TENANT_META_PREFIXES: [&str; 3] = [
-    "上月检查的异常项未整改",
-    "上月检查未整改",
-    "上次检查未整改",
-];
+const TENANT_META_PREFIXES: [&str; 3] =
+    ["上月检查的异常项未整改", "上月检查未整改", "上次检查未整改"];
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -75,7 +72,11 @@ pub fn load(st: &AppState, project: &str) -> Result<Value, String> {
     if let Some(arr) = v.get_mut("记录").and_then(|x| x.as_array_mut()) {
         let mut out: Vec<Value> = Vec::new();
         for mut e in std::mem::take(arr) {
-            if e.get("id").and_then(|x| x.as_str()).unwrap_or("").is_empty() {
+            if e.get("id")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .is_empty()
+            {
                 e["id"] = json!(new_id());
                 repaired = true;
             }
@@ -91,7 +92,11 @@ pub fn load(st: &AppState, project: &str) -> Result<Value, String> {
                 {
                     if let Some(prefix) = {
                         let p = display_floor(&floor);
-                        if p.is_empty() { None } else { Some(p) }
+                        if p.is_empty() {
+                            None
+                        } else {
+                            Some(p)
+                        }
                     } {
                         e["问题描述"] = json!(format!("{prefix}{desc}"));
                     }
@@ -100,7 +105,11 @@ pub fn load(st: &AppState, project: &str) -> Result<Value, String> {
                 repaired = true;
             }
             if let Some(parts) = split_manual_merged(&e) {
-                let old_id = e.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                let old_id = e
+                    .get("id")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
                 if !old_id.is_empty() {
                     removed_ids.push(old_id);
                 }
@@ -145,7 +154,11 @@ fn split_manual_merged(e: &Value) -> Option<Vec<String>> {
     {
         return None;
     }
-    let desc = e.get("问题描述").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let desc = e
+        .get("问题描述")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
     if !desc.contains('；') && !desc.contains(';') && !desc.contains('\n') {
         return None;
     }
@@ -157,7 +170,11 @@ fn split_manual_merged(e: &Value) -> Option<Vec<String>> {
     if parts.len() < 2 {
         return None;
     }
-    let floors: Vec<String> = parts.iter().map(|s| extract_floor(s)).filter(|s| !s.is_empty()).collect();
+    let floors: Vec<String> = parts
+        .iter()
+        .map(|s| extract_floor(s))
+        .filter(|s| !s.is_empty())
+        .collect();
     let unique: HashSet<&str> = floors.iter().map(|s| s.as_str()).collect();
     if floors.len() < 2 || unique.len() < 2 {
         return None;
@@ -176,11 +193,7 @@ pub fn save(st: &AppState, project: &str, value: &Value) -> Result<(), String> {
             .and_then(|x| x.as_array())
             .map(|a| {
                 a.iter()
-                    .filter_map(|e| {
-                        e.get("id")
-                            .and_then(|x| x.as_str())
-                            .map(|s| s.to_string())
-                    })
+                    .filter_map(|e| e.get("id").and_then(|x| x.as_str()).map(|s| s.to_string()))
                     .collect()
             })
             .unwrap_or_default()
@@ -302,7 +315,6 @@ fn is_deleted(e: &Value) -> bool {
     e.get("已删除").and_then(|v| v.as_bool()).unwrap_or(false)
 }
 
-
 // ==================== 文本与日期工具 ====================
 
 fn now_stamp() -> String {
@@ -367,7 +379,9 @@ fn date_diff(a: &str, b: &str) -> i64 {
 }
 
 pub fn new_id() -> String {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
     let ms = now.as_millis();
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
     // 两台电脑在同一毫秒各自新增时，只用「毫秒 + 序号」会生成相同 id，
@@ -416,7 +430,11 @@ fn cn_num(s: &str) -> Option<u32> {
     }
     if let Some((a, b)) = s.split_once('十') {
         let a = d(a.chars().next()?)?;
-        let b = if b.is_empty() { 0 } else { d(b.chars().next()?)? };
+        let b = if b.is_empty() {
+            0
+        } else {
+            d(b.chars().next()?)?
+        };
         return Some(a * 10 + b);
     }
     d(s.chars().next()?)
@@ -438,15 +456,19 @@ fn normalize_floor_words(s: &str) -> String {
                 return "1F".to_string();
             }
             if let Some(n) = cap.get(1) {
-                return cn_num(n.as_str()).map(|x| format!("B{x}")).unwrap_or_default();
+                return cn_num(n.as_str())
+                    .map(|x| format!("B{x}"))
+                    .unwrap_or_default();
             }
             if let Some(n) = cap.get(2) {
-                return cn_num(n.as_str()).map(|x| format!("{x}F")).unwrap_or_default();
+                return cn_num(n.as_str())
+                    .map(|x| format!("{x}F"))
+                    .unwrap_or_default();
             }
             cap.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
         })
         .to_string();
-    out.replace("楼顶", "楼顶").replace("顶楼", "楼顶")
+    out.replace("顶楼", "楼顶")
 }
 
 fn cn_paren_re() -> &'static regex::Regex {
@@ -464,7 +486,9 @@ fn punct_re() -> &'static regex::Regex {
 
 /// 匹配用文本：去括号、空白、标点，统一楼层写法，去掉完成词，统一同义词。
 pub fn norm_text(s: &str) -> String {
-    let mut t = cn_paren_re().replace_all(&s.replace('\u{3000}', " "), "").to_string();
+    let mut t = cn_paren_re()
+        .replace_all(&s.replace('\u{3000}', " "), "")
+        .to_string();
     t = t.chars().filter(|c| !c.is_whitespace()).collect();
     t = normalize_floor_words(&t);
     t = punct_re().replace_all(&t, "").to_string();
@@ -570,9 +594,36 @@ fn similarity(a: &str, b: &str) -> f64 {
 }
 
 const HAZARD_NOUNS: [&str; 30] = [
-    "灭火器", "消火栓", "消防栓", "水带", "水枪", "手报", "消报", "报警", "疏散", "应急",
-    "出口", "防火门", "闭门器", "顺序器", "卷帘", "探测器", "烟感", "广播", "风机", "排烟",
-    "送风", "电梯", "水泵", "水箱", "水池", "稳压", "电源", "电气", "线路", "燃气",
+    "灭火器",
+    "消火栓",
+    "消防栓",
+    "水带",
+    "水枪",
+    "手报",
+    "消报",
+    "报警",
+    "疏散",
+    "应急",
+    "出口",
+    "防火门",
+    "闭门器",
+    "顺序器",
+    "卷帘",
+    "探测器",
+    "烟感",
+    "广播",
+    "风机",
+    "排烟",
+    "送风",
+    "电梯",
+    "水泵",
+    "水箱",
+    "水池",
+    "稳压",
+    "电源",
+    "电气",
+    "线路",
+    "燃气",
 ];
 
 fn share_hazard_noun(a: &str, b: &str) -> bool {
@@ -616,14 +667,19 @@ fn set_subset(a: &HashSet<String>, b: &HashSet<String>) -> bool {
 
 fn section_tokens(s: &str) -> HashSet<String> {
     // A栋 / B栋 / C区 / B西楼梯 / C东防火门 等“栋段”信息
-    let re = regex::Regex::new(r"([A-Za-z])\d*\s*(?:栋|幢|区|座|楼|西|东|南|北|侧|门|连廊|楼梯|走道)").unwrap();
+    let re =
+        regex::Regex::new(r"([A-Za-z])\d*\s*(?:栋|幢|区|座|楼|西|东|南|北|侧|门|连廊|楼梯|走道)")
+            .unwrap();
     re.captures_iter(s)
         .filter_map(|c| c.get(1).map(|m| m.as_str().to_uppercase()))
         .collect()
 }
 
 fn position_tokens(s: &str) -> HashSet<String> {
-    let re = regex::Regex::new(r"(南墙|北墙|东墙|西墙|门口|窗口|旁边|对面|上方|下方|左侧|右侧|中间|转角|内|外)").unwrap();
+    let re = regex::Regex::new(
+        r"(南墙|北墙|东墙|西墙|门口|窗口|旁边|对面|上方|下方|左侧|右侧|中间|转角|内|外)",
+    )
+    .unwrap();
     re.find_iter(s).map(|m| m.as_str().to_string()).collect()
 }
 
@@ -633,7 +689,8 @@ fn location_conflict(a: &str, b: &str) -> bool {
     // 楼层列已删除：从描述文本开头提取楼层记号比较，3F 与 2F 不合并。
     let fa = extract_floor(a);
     let fb = extract_floor(b);
-    if !fa.is_empty() && !fb.is_empty() && fa != fb && !fa.contains("全楼") && !fb.contains("全楼") {
+    if !fa.is_empty() && !fb.is_empty() && fa != fb && !fa.contains("全楼") && !fb.contains("全楼")
+    {
         return true;
     }
     let da = direction_tokens(a);
@@ -673,10 +730,7 @@ fn location_conflict(a: &str, b: &str) -> bool {
         // 2F2027室 vs 2027房间 这类同一房间的不同写法，视为兼容。
         let compatible = ra.iter().any(|x| {
             rb.iter().any(|y| {
-                x == y
-                    || x.contains(y.as_str())
-                    || y.contains(x.as_str())
-                    || share_digit_run(x, y)
+                x == y || x.contains(y.as_str()) || y.contains(x.as_str()) || share_digit_run(x, y)
             })
         });
         if !compatible {
@@ -685,12 +739,8 @@ fn location_conflict(a: &str, b: &str) -> bool {
     }
     let qa = quantity_tokens(a);
     let qb = quantity_tokens(b);
-    if !qa.is_empty() && !qb.is_empty() && qa != qb {
-        return true;
-    }
-    false
+    !qa.is_empty() && !qb.is_empty() && qa != qb
 }
-
 
 pub(crate) fn extract_floor(text: &str) -> String {
     let re = regex::Regex::new(r"^\s*(B\d+|\d+\s*F|\d+\s*[-~—–至]\s*\d+\s*层|第?\d+层|第?[一二三四五六七八九十两]+层|楼顶|顶楼|各层|全楼|设备层|地下室)")
@@ -710,7 +760,8 @@ pub(crate) fn display_floor(s: &str) -> String {
     }
     // 已经是楼层写法（含“层”、楼顶/各层/全楼）就原样保留，
     // 避免“5-9层”被 normalize_floor_words 拆成“5-9F”。
-    if t.ends_with('层') || matches!(t, "楼顶" | "顶楼" | "各层" | "全楼" | "设备层" | "地下室") {
+    if t.ends_with('层') || matches!(t, "楼顶" | "顶楼" | "各层" | "全楼" | "设备层" | "地下室")
+    {
         return t.to_string();
     }
     if t.chars().all(|c| c.is_ascii_digit()) {
@@ -737,7 +788,16 @@ pub fn normalize_entry(input: &Value, is_import: bool) -> Result<Value, String> 
         input
             .get(k)
             .and_then(|v| v.as_str())
-            .map(|s| clean_text(s, if k == "问题描述" || k == "备注" { 1000 } else { 120 }))
+            .map(|s| {
+                clean_text(
+                    s,
+                    if k == "问题描述" || k == "备注" {
+                        1000
+                    } else {
+                        120
+                    },
+                )
+            })
             .unwrap_or_default()
     };
     let mut e = json!({
@@ -764,9 +824,7 @@ pub fn normalize_entry(input: &Value, is_import: bool) -> Result<Value, String> 
     if !close.is_empty() && !valid_date(&close) {
         return Err("销号日期格式不正确（应为 YYYY-MM-DD）".into());
     }
-    if !close.is_empty()
-        && !is_import
-        && close.as_str() < e["发现日期"].as_str().unwrap_or("")
+    if !close.is_empty() && !is_import && close.as_str() < e["发现日期"].as_str().unwrap_or("")
     {
         return Err("销号日期不能早于发现日期".into());
     }
@@ -775,17 +833,37 @@ pub fn normalize_entry(input: &Value, is_import: bool) -> Result<Value, String> 
         e["维修人员"] = json!("");
     }
     for k in [
-        "id", "来源", "来源ID", "来源键", "来源月份", "来源系统", "来源记录", "原始数据",
-        "已删除", "源已删除", "手工修改", "创建时间", "更新时间", "删除时间",
+        "id",
+        "来源",
+        "来源ID",
+        "来源键",
+        "来源月份",
+        "来源系统",
+        "来源记录",
+        "原始数据",
+        "已删除",
+        "源已删除",
+        "手工修改",
+        "创建时间",
+        "更新时间",
+        "删除时间",
     ] {
         if let Some(v) = input.get(k) {
             e[k] = v.clone();
         }
     }
-    if e.get("id").and_then(|v| v.as_str()).unwrap_or("").is_empty() {
+    if e.get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .is_empty()
+    {
         e["id"] = json!(new_id());
     }
-    if e.get("来源").and_then(|v| v.as_str()).unwrap_or("").is_empty() {
+    if e.get("来源")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .is_empty()
+    {
         e["来源"] = json!("手工");
     }
     if e.get("创建时间").is_none() {
@@ -796,7 +874,12 @@ pub fn normalize_entry(input: &Value, is_import: bool) -> Result<Value, String> 
 }
 
 fn merge_entry(mut existing: Value, incoming: &Value) -> Value {
-    if existing.get("id").and_then(|v| v.as_str()).unwrap_or("").is_empty() {
+    if existing
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .is_empty()
+    {
         existing["id"] = json!(new_id());
     }
     let old_date = existing["发现日期"].as_str().unwrap_or("");
@@ -805,13 +888,19 @@ fn merge_entry(mut existing: Value, incoming: &Value) -> Value {
         existing["发现日期"] = json!(new_date);
     }
     if existing["销号日期"].as_str().unwrap_or("").is_empty() {
-        if let Some(v) = incoming.get("销号日期").filter(|v| !v.as_str().unwrap_or("").is_empty()) {
+        if let Some(v) = incoming
+            .get("销号日期")
+            .filter(|v| !v.as_str().unwrap_or("").is_empty())
+        {
             existing["销号日期"] = v.clone();
         }
     }
     let staff = existing["维修人员"].as_str().unwrap_or("");
     if staff.is_empty() || staff == "/" {
-        if let Some(v) = incoming.get("维修人员").filter(|v| !v.as_str().unwrap_or("").is_empty()) {
+        if let Some(v) = incoming
+            .get("维修人员")
+            .filter(|v| !v.as_str().unwrap_or("").is_empty())
+        {
             existing["维修人员"] = v.clone();
         }
     }
@@ -829,12 +918,22 @@ fn merge_entry(mut existing: Value, incoming: &Value) -> Value {
     let inc_src = incoming["来源"].as_str().unwrap_or("");
     let has_key = !existing["来源键"].as_str().unwrap_or("").is_empty();
     if !has_key && !incoming["来源键"].as_str().unwrap_or("").is_empty() {
-        for k in ["来源", "来源ID", "来源键", "来源月份", "来源系统", "来源记录"] {
+        for k in [
+            "来源",
+            "来源ID",
+            "来源键",
+            "来源月份",
+            "来源系统",
+            "来源记录",
+        ] {
             if let Some(v) = incoming.get(k) {
                 existing[k] = v.clone();
             }
         }
-    } else if (src.is_empty() || src == "Excel导入") && !inc_src.is_empty() && inc_src != "Excel导入" {
+    } else if (src.is_empty() || src == "Excel导入")
+        && !inc_src.is_empty()
+        && inc_src != "Excel导入"
+    {
         existing["来源"] = json!(inc_src);
     }
     if existing.get("原始数据").is_none() {
@@ -897,9 +996,7 @@ fn find_duplicate(entries: &[Value], incoming: &Value) -> Option<usize> {
         if location_conflict(&e_desc_raw, &inc_desc_raw) {
             continue;
         }
-        let ok = exact
-            || contain
-            || (sim >= 0.55 && share_hazard_noun(&e_desc, &inc_desc));
+        let ok = exact || contain || (sim >= 0.55 && share_hazard_noun(&e_desc, &inc_desc));
         if !ok {
             continue;
         }
@@ -1341,7 +1438,11 @@ fn project_buildings(st: &AppState, project: &str) -> Vec<String> {
         .and_then(|p| p.get("楼栋").and_then(|v| v.as_array()).cloned())
         .map(|arr| {
             arr.iter()
-                .filter_map(|b| b.get("名称").and_then(|v| v.as_str()).map(|s| s.to_string()))
+                .filter_map(|b| {
+                    b.get("名称")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                })
                 .collect()
         })
         .unwrap_or_default()
@@ -1360,7 +1461,6 @@ fn project_tenant_units(st: &AppState, project: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-
 // ==================== 对外操作 ====================
 
 /// 是否来自检查记录（这类条目的问题事实只读）。
@@ -1374,15 +1474,19 @@ fn is_source_kind(src: &str) -> bool {
 /// 旧值，只允许修改「销号日期 / 维修人员 / 备注」——台账永远不会改写检查时的原始
 /// 记录。手工 / Excel 条目没有源记录，字段仍可自由编辑。
 pub fn save_entry(st: &AppState, project: &str, input: &Value) -> Result<Value, String> {
-    if let Err(e) = st.load_project(project) {
-        return Err(e);
-    }
+    st.load_project(project)?;
     let mut ledger = load(st, project)?;
-    let id = input.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let id = input
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     let old = if id.is_empty() {
         None
     } else {
-        entries(&ledger).into_iter().find(|e| e["id"].as_str() == Some(id.as_str()))
+        entries(&ledger)
+            .into_iter()
+            .find(|e| e["id"].as_str() == Some(id.as_str()))
     };
     let mut entry = normalize_entry(input, false)?;
     if let Some(o) = &old {
@@ -1416,7 +1520,14 @@ pub fn save_entry(st: &AppState, project: &str, input: &Value) -> Result<Value, 
         if is_source_kind(entry["来源"].as_str().unwrap_or("")) {
             entry["来源"] = json!("手工");
         }
-        for k in ["来源ID", "来源键", "来源月份", "来源系统", "来源记录", "原始数据"] {
+        for k in [
+            "来源ID",
+            "来源键",
+            "来源月份",
+            "来源系统",
+            "来源记录",
+            "原始数据",
+        ] {
             entry[k] = json!("");
         }
         entry["源已删除"] = json!(false);
@@ -1487,18 +1598,24 @@ pub fn batch_patch(
 }
 
 pub fn import_rows(st: &AppState, project: &str, rows: &[Value]) -> Result<Value, String> {
-    if let Err(e) = st.load_project(project) {
-        return Err(e);
-    }
+    st.load_project(project)?;
     let mut ledger = load(st, project)?;
     let mut added = 0;
     let mut merged = 0;
     let mut skipped = 0;
     let mut errors: Vec<String> = Vec::new();
     for (i, raw) in rows.iter().enumerate() {
-        let row_no = raw.get("_行号").and_then(|v| v.as_u64()).unwrap_or((i + 1) as u64);
+        let row_no = raw
+            .get("_行号")
+            .and_then(|v| v.as_u64())
+            .unwrap_or((i + 1) as u64);
         let mut input = raw.clone();
-        if input.get("来源").and_then(|v| v.as_str()).unwrap_or("").is_empty() {
+        if input
+            .get("来源")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .is_empty()
+        {
             input["来源"] = json!("Excel导入");
         }
         if input.get("原始数据").is_none() {
@@ -1555,7 +1672,6 @@ pub fn import_rows(st: &AppState, project: &str, rows: &[Value]) -> Result<Value
     }))
 }
 
-
 pub fn mark_fire_source_deleted(
     st: &AppState,
     project: &str,
@@ -1568,12 +1684,13 @@ pub fn mark_fire_source_deleted(
         if is_deleted(e) || e["来源"].as_str() != Some("楼栋实测") {
             continue;
         }
-        if e["来源月份"].as_str() == Some(month) && e["楼宇名称"].as_str() == Some(building) {
-            if e["源已删除"].as_bool() != Some(true) {
-                e["源已删除"] = json!(true);
-                e["更新时间"] = json!(now_stamp());
-                n += 1;
-            }
+        if e["来源月份"].as_str() == Some(month)
+            && e["楼宇名称"].as_str() == Some(building)
+            && e["源已删除"].as_bool() != Some(true)
+        {
+            e["源已删除"] = json!(true);
+            e["更新时间"] = json!(now_stamp());
+            n += 1;
         }
     }
     save(st, project, &ledger)?;
@@ -1592,12 +1709,13 @@ pub fn mark_tenant_source_deleted(
         if is_deleted(e) || e["来源"].as_str() != Some("承租单位") {
             continue;
         }
-        if e["来源月份"].as_str() == Some(month) && e["楼宇名称"].as_str() == Some(tenant) {
-            if e["源已删除"].as_bool() != Some(true) {
-                e["源已删除"] = json!(true);
-                e["更新时间"] = json!(now_stamp());
-                n += 1;
-            }
+        if e["来源月份"].as_str() == Some(month)
+            && e["楼宇名称"].as_str() == Some(tenant)
+            && e["源已删除"].as_bool() != Some(true)
+        {
+            e["源已删除"] = json!(true);
+            e["更新时间"] = json!(now_stamp());
+            n += 1;
         }
     }
     save(st, project, &ledger)?;
@@ -1637,11 +1755,7 @@ pub fn export_xlsx(
     }))
 }
 
-pub fn export_rows(
-    st: &AppState,
-    project: &str,
-    ids: &[String],
-) -> Result<Vec<Value>, String> {
+pub fn export_rows(st: &AppState, project: &str, ids: &[String]) -> Result<Vec<Value>, String> {
     let ledger = load(st, project)?;
     let all = entries(&ledger);
     let map: HashMap<&str, &Value> = all
@@ -1716,12 +1830,23 @@ pub fn payload(st: &AppState, project: &str) -> Result<Value, String> {
     let rows = entries(&ledger);
     let meta = meta(st, project, &ledger);
     let total = rows.len();
-    let closed = rows.iter().filter(|e| !e["销号日期"].as_str().unwrap_or("").is_empty()).count();
-    let source_deleted = rows.iter().filter(|e| e["源已删除"].as_bool() == Some(true)).count();
+    let closed = rows
+        .iter()
+        .filter(|e| !e["销号日期"].as_str().unwrap_or("").is_empty())
+        .count();
+    let source_deleted = rows
+        .iter()
+        .filter(|e| e["源已删除"].as_bool() == Some(true))
+        .count();
     let month = month_of(&today());
     let this_month = rows
         .iter()
-        .filter(|e| e["发现日期"].as_str().map(|d| d.starts_with(&month)).unwrap_or(false))
+        .filter(|e| {
+            e["发现日期"]
+                .as_str()
+                .map(|d| d.starts_with(&month))
+                .unwrap_or(false)
+        })
         .count();
     Ok(json!({
         "记录": rows,
@@ -1750,11 +1875,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "wb_ledger_mark_{}_{}",
-            std::process::id(),
-            stamp
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("wb_ledger_mark_{}_{}", std::process::id(), stamp));
         let _ = std::fs::remove_dir_all(&dir);
         let st = crate::store::AppState::new(dir.clone());
         let project = "字段时间测试";
@@ -1811,7 +1933,10 @@ mod tests {
 
     #[test]
     fn floor_and_similarity_helpers() {
-        assert_eq!(norm_text("一层西门安全出口灯具故障"), "西门安全出口灯具故障");
+        assert_eq!(
+            norm_text("一层西门安全出口灯具故障"),
+            "西门安全出口灯具故障"
+        );
         assert_eq!(norm_text("地下一层阀组间"), "b1阀组间");
         assert!(similarity("试验消火栓静水压力不足", "试验消火栓静水压力不足") > 0.99);
         assert_eq!(extract_floor("1F西门安全出口灯具脱落"), "1F");
@@ -1892,7 +2017,7 @@ mod tests {
             "发现日期":"2026-11-27","楼宇名称":"新食堂",
             "问题描述":"1F西门安全出口灯具脱落","来源":"承租单位"
         });
-        assert!(find_duplicate(&[base.clone()], &incoming).is_none());
+        assert!(find_duplicate(&[base], &incoming).is_none());
 
         let base2 = json!({
             "id":"b","发现日期":"2026-11-27","楼宇名称":"新食堂",
@@ -2062,18 +2187,12 @@ mod tests {
 
         // 3) 台账编辑绝未写回源记录
         let recs2 = st.load_record("测试项目", "2026-12").unwrap();
-        assert_eq!(
-            recs2["1#楼"]["系统"][0]["异常"][0]["描述"],
-            "2F灭火器过期"
-        );
+        assert_eq!(recs2["1#楼"]["系统"][0]["异常"][0]["描述"], "2F灭火器过期");
 
         // 4) 源里改描述（同 id）→ 台账同一行更新，销号信息保留
         let mut recs3 = recs2.clone();
-        recs3
-            .get_mut("1#楼")
-            .unwrap()
-            .get_mut("系统")
-            .unwrap()[0]["异常"][0]["描述"] = json!("2F灭火器过期已收走");
+        recs3.get_mut("1#楼").unwrap().get_mut("系统").unwrap()[0]["异常"][0]["描述"] =
+            json!("2F灭火器过期已收走");
         st.save_record("测试项目", "2026-12", &recs3).unwrap();
         sync_fire_saved(&st, "测试项目", "2026-12", "1#楼", &recs3["1#楼"]).unwrap();
         let rows = entries(&load(&st, "测试项目").unwrap());
@@ -2091,7 +2210,7 @@ mod tests {
         );
 
         // 5) 删除台账条目 → 源记录原样保留
-        delete_entries(&st, "测试项目", &[row_id.clone()]).unwrap();
+        delete_entries(&st, "测试项目", std::slice::from_ref(&row_id)).unwrap();
         let recs4 = st.load_record("测试项目", "2026-12").unwrap();
         assert_eq!(
             recs4["1#楼"]["系统"][0]["异常"][0]["描述"],

@@ -1,0 +1,21 @@
+# 统一换行符：源码和文档在仓库与工作区都使用 LF。
+# 之前 Windows 下 CRLF/LF 混用，改一个文件会显示几千行“全变”，没法审查。
+* text=auto eol=lf
+
+# PowerShell / 批处理保留 Windows 换行，避免旧版 PowerShell 解析异常
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# 二进制文件不做换行转换
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.bmp binary
+*.ico binary
+*.exe binary
+*.dll binary
+*.zip binary
+*.docx binary
+*.xlsx binary
+*.pdf binary

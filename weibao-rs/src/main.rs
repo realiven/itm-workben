@@ -22,16 +22,17 @@ mod ledger_docgen;
 mod ledger_xlsx;
 mod netdirect;
 mod pdf;
+mod photos;
 mod schema;
 mod store;
 mod sync2;
 mod tenant_docgen;
-mod updater;
 #[cfg(windows)]
 mod tray;
+mod updater;
+mod web;
 #[cfg(windows)]
 mod window;
-mod web;
 mod xlsx;
 
 use std::net::{Ipv4Addr, TcpListener};

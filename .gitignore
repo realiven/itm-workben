@@ -11,6 +11,11 @@ backups/
 # 结果在新位置新建一套空数据。只通过 Releases 的便携包分发。
 itm-workben.exe
 itm-workben.ico
+# 快捷方式用的版本化图标，运行时按 exe 版本生成
+/itm-workben-*.ico
+# 测试脚本导出的报告文件名（运行产物）
+/weibao-rs/e2e-report.txt
+/weibao-rs/scripts/e2e-report.txt
 # 根目录的 WebView2Loader.dll 只是本地运行时副本；真正入库的源文件在 weibao-rs/assets/
 /WebView2Loader.dll
 .instance.json
@@ -44,6 +49,8 @@ __pycache__/
 *.pyc
 .DS_Store
 Thumbs.db
+# 本地工具状态（非程序数据）
+/.local/
 
 # ===== 敏感信息 =====
 .env

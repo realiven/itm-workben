@@ -16,6 +16,8 @@ use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+type AddrList = Vec<(String, String)>;
+
 const DISCOVERY_PORT: u16 = 17879;
 const APP_TAG: &str = "itm-workben";
 
@@ -67,7 +69,7 @@ fn lan_ipv4() -> String {
 /// `255.255.255.255` 广播不会从它发出去，所以在虚拟网里发现不到对方。
 /// 这里逐块网卡算定向广播，虚拟网能转发广播时就能自动发现。
 pub fn local_v4_nets() -> Vec<(String, String)> {
-    static CACHE: OnceLock<Mutex<(u64, Vec<(String, String)>)>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<(u64, AddrList)>> = OnceLock::new();
     let slot = CACHE.get_or_init(|| Mutex::new((0, Vec::new())));
     let now = now_secs();
     if let Ok(c) = slot.lock() {
@@ -145,7 +147,11 @@ fn first_quad(line: &str) -> Option<String> {
         }
         let token = &line[start..i];
         let parts: Vec<&str> = token.split('.').collect();
-        if parts.len() == 4 && parts.iter().all(|p| !p.is_empty() && p.parse::<u8>().is_ok()) {
+        if parts.len() == 4
+            && parts
+                .iter()
+                .all(|p| !p.is_empty() && p.parse::<u8>().is_ok())
+        {
             return Some(token.to_string());
         }
     }
@@ -164,7 +170,13 @@ fn ipv4_u32(s: &str) -> Option<u32> {
 }
 
 fn u32_ipv4(v: u32) -> String {
-    format!("{}.{}.{}.{}", (v >> 24) & 255, (v >> 16) & 255, (v >> 8) & 255, v & 255)
+    format!(
+        "{}.{}.{}.{}",
+        (v >> 24) & 255,
+        (v >> 16) & 255,
+        (v >> 8) & 255,
+        v & 255
+    )
 }
 
 /// 是否是合法子网掩码（连续的 1 后接连续的 0）。
@@ -186,8 +198,17 @@ fn broadcast_of(ip: &str, mask: &str) -> Option<String> {
 fn is_overlay_adapter(name: &str) -> bool {
     let n = name.to_lowercase();
     [
-        "oray", "pgy", "蒲公英", "zerotier", "easytier", "tailscale", "netbird",
-        "wireguard", "openvpn", "tap-windows", "tun",
+        "oray",
+        "pgy",
+        "蒲公英",
+        "zerotier",
+        "easytier",
+        "tailscale",
+        "netbird",
+        "wireguard",
+        "openvpn",
+        "tap-windows",
+        "tun",
     ]
     .iter()
     .any(|k| n.contains(k))
@@ -196,14 +217,13 @@ fn is_overlay_adapter(name: &str) -> bool {
 /// 通用虚拟网卡：只有没认出品牌时才兜底，且排除 Hyper-V 默认交换机。
 fn is_generic_virtual(name: &str) -> bool {
     let n = name.to_lowercase();
-    (n.contains("virtual") || n.contains("虚拟") || n.contains("vpn"))
-        && !n.contains("hyper-v")
+    (n.contains("virtual") || n.contains("虚拟") || n.contains("vpn")) && !n.contains("hyper-v")
 }
 
 /// 本机 IP 及所属网卡名（ipconfig 的“适配器 xxx”标题），缓存 60 秒。
 #[cfg(windows)]
 fn adapter_desc_map() -> Vec<(String, String)> {
-    static CACHE: OnceLock<Mutex<(u64, Vec<(String, String)>)>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<(u64, AddrList)>> = OnceLock::new();
     let slot = CACHE.get_or_init(|| Mutex::new((0, Vec::new())));
     let now = now_secs();
     if let Ok(c) = slot.lock() {
@@ -286,9 +306,16 @@ pub fn self_lan_remote() -> (String, String) {
 
 /// 来源 IP 是否和本机某块网卡在同一个 /24（用来判断对方是局域网还是远程）。
 pub fn is_same_lan(ip: &str) -> bool {
-    let prefix = |s: &str| s.rsplit_once('.').map(|(p, _)| p.to_string()).unwrap_or_default();
+    let prefix = |s: &str| {
+        s.rsplit_once('.')
+            .map(|(p, _)| p.to_string())
+            .unwrap_or_default()
+    };
     let src = prefix(ip);
-    !src.is_empty() && local_addrs_with_adapter().iter().any(|(x, _)| prefix(x) == src)
+    !src.is_empty()
+        && local_addrs_with_adapter()
+            .iter()
+            .any(|(x, _)| prefix(x) == src)
 }
 
 /// 手动填多个地址（IP 或 IP:端口），逐个配对。
@@ -496,9 +523,8 @@ pub fn start(st: std::sync::Arc<AppState>) {
                 send_beacon(&sock, &st);
                 last_send = Instant::now();
             }
-            match sock.recv_from(&mut buf) {
-                Ok((n, from)) => handle_beacon(&st, &buf[..n], from),
-                Err(_) => {}
+            if let Ok((n, from)) = sock.recv_from(&mut buf) {
+                handle_beacon(&st, &buf[..n], from);
             }
         }
     });
@@ -551,10 +577,19 @@ mod tests {
 
     #[test]
     fn broadcast_from_mask() {
-        assert_eq!(broadcast_of("192.168.110.43", "255.255.255.0").unwrap(), "192.168.110.255");
+        assert_eq!(
+            broadcast_of("192.168.110.43", "255.255.255.0").unwrap(),
+            "192.168.110.255"
+        );
         // 蒲公英常见的 /24 虚拟网段，同样能算出来。
-        assert_eq!(broadcast_of("10.168.1.7", "255.255.255.0").unwrap(), "10.168.1.255");
-        assert_eq!(broadcast_of("172.20.5.9", "255.255.0.0").unwrap(), "172.20.255.255");
+        assert_eq!(
+            broadcast_of("10.168.1.7", "255.255.255.0").unwrap(),
+            "10.168.1.255"
+        );
+        assert_eq!(
+            broadcast_of("172.20.5.9", "255.255.0.0").unwrap(),
+            "172.20.255.255"
+        );
         // 掩码为 0 或地址不合法时不能瞎发广播。
         assert!(broadcast_of("192.168.1.5", "0.0.0.0").is_none());
         assert!(broadcast_of("192.168.1.500", "255.255.255.0").is_none());
@@ -562,7 +597,12 @@ mod tests {
 
     #[test]
     fn netmask_detection() {
-        for m in ["255.255.255.0", "255.255.0.0", "255.255.255.255", "255.255.255.252"] {
+        for m in [
+            "255.255.255.0",
+            "255.255.0.0",
+            "255.255.255.255",
+            "255.255.255.252",
+        ] {
             assert!(is_netmask(ipv4_u32(m).unwrap()), "{m} 应是掩码");
         }
         for m in ["0.0.0.0", "172.0.0.1", "255.0.255.0", "255.255.255.1"] {
@@ -573,9 +613,18 @@ mod tests {
     #[test]
     fn quad_parsing_keeps_mask() {
         // ipconfig 中文/英文两种输出都要能取到地址和掩码。
-        assert_eq!(first_quad("   IPv4 地址 . . . . . . . . . . . . : 192.168.110.43").unwrap(), "192.168.110.43");
-        assert_eq!(first_quad("   子网掩码  . . . . . . . . . . . . : 255.255.255.0").unwrap(), "255.255.255.0");
-        assert_eq!(first_quad("   Subnet Mask . . . . . . . . . . . : 255.255.0.0").unwrap(), "255.255.0.0");
+        assert_eq!(
+            first_quad("   IPv4 地址 . . . . . . . . . . . . : 192.168.110.43").unwrap(),
+            "192.168.110.43"
+        );
+        assert_eq!(
+            first_quad("   子网掩码  . . . . . . . . . . . . : 255.255.255.0").unwrap(),
+            "255.255.255.0"
+        );
+        assert_eq!(
+            first_quad("   Subnet Mask . . . . . . . . . . . : 255.255.0.0").unwrap(),
+            "255.255.0.0"
+        );
         assert!(first_quad("   IPv4 Address. . . . . . . . . . . : 10.168.1.6").is_some());
     }
 }

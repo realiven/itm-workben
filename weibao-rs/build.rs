@@ -13,7 +13,7 @@
 //!     python scripts/make_icon_res.py
 //! 或者直接 `cargo build`（build.rs 会检测 app.ico 的时间戳并自动重建）。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
@@ -40,10 +40,7 @@ fn main() {
     };
 
     if need_build {
-        let out = Command::new(python())
-            .arg("-I")
-            .arg(&script)
-            .output();
+        let out = Command::new(python()).arg("-I").arg(&script).output();
         match out {
             Ok(o) if o.status.success() => {}
             Ok(o) => {
@@ -71,7 +68,7 @@ fn main() {
 ///
 /// OUT_DIR 形如 `target/<profile>/build/<pkg>/<hash>/out`，往上数四层
 /// 就是 `<profile>` 目录，也就是最终 exe 的位置。
-fn copy_webview_loader(manifest: &PathBuf) {
+fn copy_webview_loader(manifest: &Path) {
     let src = manifest.join("assets").join("WebView2Loader.dll");
     if !src.exists() {
         return;
@@ -98,7 +95,7 @@ fn copy_webview_loader(manifest: &PathBuf) {
     }
 }
 
-fn fs_meta(p: &PathBuf) -> Option<std::time::SystemTime> {
+fn fs_meta(p: &Path) -> Option<std::time::SystemTime> {
     std::fs::metadata(p).ok().and_then(|m| m.modified().ok())
 }
 

@@ -179,10 +179,8 @@ fn geometry(event_loop: &EventLoop<()>, root: &Path) -> Geometry {
     let mut maximized = ww < MIN_W + 80.0 || wh < MIN_H + 100.0;
 
     if let Some(s) = saved {
-        let size_ok = s.w >= min_w - 0.5
-            && s.w <= ww + 0.5
-            && s.h >= min_h - 0.5
-            && s.h <= wh + 0.5;
+        let size_ok =
+            s.w >= min_w - 0.5 && s.w <= ww + 0.5 && s.h >= min_h - 0.5 && s.h <= wh + 0.5;
         // 至少要有 120×80 落在当前工作区里才采用，防止上次在副屏/已拔掉的
         // 显示器上，这次窗口跑到看不见的地方。
         let overlap_x = (s.x + s.w).min(wx + ww) - s.x.max(wx);
@@ -352,14 +350,12 @@ pub fn run(url: &str, icon: Option<Icon>, keep_in_tray: bool, root: PathBuf) -> 
             Event::WindowEvent {
                 event: WindowEvent::Moved(pos),
                 ..
-            } => {
-                if !window.is_maximized() {
-                    last.x = pos.x as f64 / scale;
-                    last.y = pos.y as f64 / scale;
-                    if last_save.elapsed() >= Duration::from_millis(700) {
-                        save_window_state(&root, &last);
-                        last_save = Instant::now();
-                    }
+            } if !window.is_maximized() => {
+                last.x = pos.x as f64 / scale;
+                last.y = pos.y as f64 / scale;
+                if last_save.elapsed() >= Duration::from_millis(700) {
+                    save_window_state(&root, &last);
+                    last_save = Instant::now();
                 }
             }
             _ => {}

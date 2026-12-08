@@ -212,11 +212,13 @@ pub fn remove_ignored(v: &mut Value, field: &str, name: &str) -> usize {
 
 /// 写入某个月的忽略数组；空数组时删掉该月键，保持文件干净。
 fn write_ignored_month(v: &mut Value, field: &str, month: &str, names: &[String]) {
-    let Some(root) = v.as_object_mut() else { return };
-    let entry = root
-        .entry(field.to_string())
-        .or_insert_with(|| json!({}));
-    let Some(map) = entry.as_object_mut() else { return };
+    let Some(root) = v.as_object_mut() else {
+        return;
+    };
+    let entry = root.entry(field.to_string()).or_insert_with(|| json!({}));
+    let Some(map) = entry.as_object_mut() else {
+        return;
+    };
     if names.is_empty() {
         map.remove(month);
         return;
@@ -254,7 +256,9 @@ impl AppState {
 
     /// 登记一个新导出任务；顺手清掉 5 分钟没有更新过的旧任务。
     pub fn export_task_begin(&self, task: Option<&str>) {
-        let Some(task) = task.filter(|t| !t.is_empty()) else { return };
+        let Some(task) = task.filter(|t| !t.is_empty()) else {
+            return;
+        };
         let now = export_now_secs();
         let mut m = self.export_tasks.lock().unwrap_or_else(|e| e.into_inner());
         m.retain(|_, t| now.saturating_sub(t.updated) < 300);
@@ -274,7 +278,9 @@ impl AppState {
 
     /// 上报阶段与百分比。百分比只增不减，避免照片循环里出现回退。
     pub fn export_task_report(&self, task: Option<&str>, percent: u8, phase: &str) {
-        let Some(task) = task.filter(|t| !t.is_empty()) else { return };
+        let Some(task) = task.filter(|t| !t.is_empty()) else {
+            return;
+        };
         let mut m = self.export_tasks.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(t) = m.get_mut(task) {
             t.percent = t.percent.max(percent.min(99));
@@ -285,7 +291,9 @@ impl AppState {
 
     /// 追加一行阶段明细（照片逐张推进等）。
     pub fn export_task_detail(&self, task: Option<&str>, detail: &str) {
-        let Some(task) = task.filter(|t| !t.is_empty()) else { return };
+        let Some(task) = task.filter(|t| !t.is_empty()) else {
+            return;
+        };
         let mut m = self.export_tasks.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(t) = m.get_mut(task) {
             t.detail.push(detail.to_string());
@@ -299,7 +307,9 @@ impl AppState {
 
     /// 导出结束：成功补到 100%，失败保留真实停下的阶段并记录原因。
     pub fn export_task_finish(&self, task: Option<&str>, ok: bool, err: &str) {
-        let Some(task) = task.filter(|t| !t.is_empty()) else { return };
+        let Some(task) = task.filter(|t| !t.is_empty()) else {
+            return;
+        };
         let mut m = self.export_tasks.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(t) = m.get_mut(task) {
             if ok {
@@ -379,10 +389,7 @@ impl AppState {
                 }
             } else if p.is_file() {
                 if let Ok(rel) = p.strip_prefix(data) {
-                    out.push((
-                        rel.to_string_lossy().replace('\\', "/"),
-                        note.to_string(),
-                    ));
+                    out.push((rel.to_string_lossy().replace('\\', "/"), note.to_string()));
                 }
             }
         }
@@ -489,8 +496,7 @@ impl AppState {
         let mut out = String::new();
         for ch in name.chars() {
             // Windows 文件名非法字符 + 控制字符
-            if ch.is_control()
-                || matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            if ch.is_control() || matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
             {
                 out.push('_');
             } else {
@@ -527,10 +533,7 @@ impl AppState {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let tmp = path.with_file_name(format!(
-            ".{fname}.tmp-{}-{stamp}",
-            std::process::id()
-        ));
+        let tmp = path.with_file_name(format!(".{fname}.tmp-{}-{stamp}", std::process::id()));
         let write_result = (|| -> std::io::Result<()> {
             let mut f = fs::OpenOptions::new()
                 .write(true)
@@ -563,7 +566,7 @@ impl AppState {
         let file = fs::File::open(zip_path).map_err(|e| format!("打开备份失败：{e}"))?;
         let mut archive =
             zip::ZipArchive::new(file).map_err(|e| format!("备份不是有效的 zip：{e}"))?;
-        if archive.len() == 0 {
+        if archive.is_empty() {
             return Err("备份文件为空".into());
         }
 
@@ -622,12 +625,10 @@ impl AppState {
                 }
                 let target = staging_data.join(rest);
                 if entry.is_dir() {
-                    fs::create_dir_all(&target)
-                        .map_err(|e| format!("创建目录失败：{e}"))?;
+                    fs::create_dir_all(&target).map_err(|e| format!("创建目录失败：{e}"))?;
                 } else {
                     if let Some(parent) = target.parent() {
-                        fs::create_dir_all(parent)
-                            .map_err(|e| format!("创建目录失败：{e}"))?;
+                        fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{e}"))?;
                     }
                     let mut out =
                         fs::File::create(&target).map_err(|e| format!("写入文件失败：{e}"))?;
@@ -722,9 +723,7 @@ impl AppState {
         let p = self.project_path(name);
         let text = match fs::read_to_string(&p) {
             Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err("项目不存在".into())
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err("项目不存在".into()),
             Err(e) => return Err(format!("读取项目失败：{e}")),
         };
         let mut v: Value = serde_json::from_str(&text)
@@ -775,18 +774,29 @@ impl AppState {
 
         let items: Vec<(PathBuf, &str)> = vec![
             (project_json.clone(), "project.json"),
-            (self.data_dir().join("records").join(Self::safe(name)), "records"),
-            (self.data_dir().join("photos").join(Self::safe(name)), "photos"),
+            (
+                self.data_dir().join("records").join(Self::safe(name)),
+                "records",
+            ),
+            (
+                self.data_dir().join("photos").join(Self::safe(name)),
+                "photos",
+            ),
             (self.tenant_base_path(name), "tenant_base.json"),
             (
-                self.data_dir().join("tenant_records").join(Self::safe(name)),
+                self.data_dir()
+                    .join("tenant_records")
+                    .join(Self::safe(name)),
                 "tenant_records",
             ),
             (
                 self.data_dir().join("tenant_photos").join(Self::safe(name)),
                 "tenant_photos",
             ),
-            (self.tenant_template_path(name), "tenant_report_template.json"),
+            (
+                self.tenant_template_path(name),
+                "tenant_report_template.json",
+            ),
             (
                 self.data_dir()
                     .join("ledger")
@@ -800,17 +810,19 @@ impl AppState {
         let display_name = std::fs::read_to_string(&project_json)
             .ok()
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .and_then(|v| v.get("项目名称").and_then(|x| x.as_str()).map(|x| x.to_string()))
+            .and_then(|v| {
+                v.get("项目名称")
+                    .and_then(|x| x.as_str())
+                    .map(|x| x.to_string())
+            })
             .unwrap_or_else(|| name.to_string());
         let mut prefixes = vec![Self::safe(name)];
         let p2 = Self::safe(&display_name);
         if !prefixes.contains(&p2) {
             prefixes.push(p2);
         }
-        let mut items: Vec<(PathBuf, String)> = items
-            .into_iter()
-            .map(|(p, l)| (p, l.to_string()))
-            .collect();
+        let mut items: Vec<(PathBuf, String)> =
+            items.into_iter().map(|(p, l)| (p, l.to_string())).collect();
         if let Ok(rd) = fs::read_dir(self.outputs_dir()) {
             for e in rd.flatten() {
                 let fname = e.file_name().to_string_lossy().to_string();
@@ -839,9 +851,8 @@ impl AppState {
                 continue;
             }
             if src.starts_with(self.data_dir()) {
-                deleted_rels.extend(
-                    self.collect_rel_under(&src, &format!("删除项目「{name}」：{label}")),
-                );
+                deleted_rels
+                    .extend(self.collect_rel_under(&src, &format!("删除项目「{name}」：{label}")));
             }
             let dst = trash.join(&label);
             if let Some(parent) = dst.parent() {
@@ -858,10 +869,7 @@ impl AppState {
             moved.push((src, dst));
         }
         crate::sync2::mark_deleted(&self.root, &deleted_rels);
-        Ok(format!(
-            "项目已删除，数据已移入回收站：{}",
-            trash.display()
-        ))
+        Ok(format!("项目已删除，数据已移入回收站：{}", trash.display()))
     }
 
     // ---------- 回收站 ----------
@@ -934,10 +942,9 @@ impl AppState {
             return Err("条目不存在".into());
         }
         // 再确认一次：必须是 trash 目录的直接子项，不能通过符号链接逃出去
-        let canon_parent = fs::canonicalize(&target)
-            .map_err(|e| format!("解析路径失败：{e}"))?;
-        let canon_trash = fs::canonicalize(self.trash_dir())
-            .map_err(|e| format!("解析回收站目录失败：{e}"))?;
+        let canon_parent = fs::canonicalize(&target).map_err(|e| format!("解析路径失败：{e}"))?;
+        let canon_trash =
+            fs::canonicalize(self.trash_dir()).map_err(|e| format!("解析回收站目录失败：{e}"))?;
         if canon_parent.parent() != Some(canon_trash.as_path()) {
             return Err("拒绝删除回收站之外的数据".into());
         }
@@ -959,8 +966,8 @@ impl AppState {
         }
         // 必须是回收站目录的直接子项，不能通过符号链接逃出去
         let canon_src = fs::canonicalize(&src).map_err(|e| format!("解析路径失败：{e}"))?;
-        let canon_trash = fs::canonicalize(self.trash_dir())
-            .map_err(|e| format!("解析回收站目录失败：{e}"))?;
+        let canon_trash =
+            fs::canonicalize(self.trash_dir()).map_err(|e| format!("解析回收站目录失败：{e}"))?;
         if canon_src.parent() != Some(canon_trash.as_path()) {
             return Err("拒绝恢复回收站之外的数据".into());
         }
@@ -980,9 +987,18 @@ impl AppState {
             (src.join("project.json"), self.project_path(&proj_name)),
             (src.join("records"), data.join("records").join(&safe)),
             (src.join("photos"), data.join("photos").join(&safe)),
-            (src.join("tenant_base.json"), self.tenant_base_path(&proj_name)),
-            (src.join("tenant_records"), data.join("tenant_records").join(&safe)),
-            (src.join("tenant_photos"), data.join("tenant_photos").join(&safe)),
+            (
+                src.join("tenant_base.json"),
+                self.tenant_base_path(&proj_name),
+            ),
+            (
+                src.join("tenant_records"),
+                data.join("tenant_records").join(&safe),
+            ),
+            (
+                src.join("tenant_photos"),
+                data.join("tenant_photos").join(&safe),
+            ),
             (
                 src.join("tenant_report_template.json"),
                 self.tenant_template_path(&proj_name),
@@ -1122,11 +1138,7 @@ impl AppState {
             old_v = Some(v);
         }
         let mut out = data.clone();
-        Self::stamp_list_times(
-            old_v.as_ref(),
-            &mut out,
-            &["承租单位", "检查问题项"],
-        );
+        Self::stamp_list_times(old_v.as_ref(), &mut out, &["承租单位", "检查问题项"]);
         Self::write_json_atomic(&p, &out)
     }
 
@@ -1171,9 +1183,7 @@ impl AppState {
         let p = self.tenant_record_path(project, month);
         let text = match fs::read_to_string(&p) {
             Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(BTreeMap::new())
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
             Err(e) => return Err(format!("读取承租单位检查记录失败：{e}")),
         };
         serde_json::from_str(&text)
@@ -1200,8 +1210,8 @@ impl AppState {
         }
         let mut out = data.clone();
         Self::stamp_record_map(old_v.as_ref(), &mut out);
-        let text = serde_json::to_string_pretty(&out)
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let text =
+            serde_json::to_string_pretty(&out).map_err(|e| std::io::Error::other(e.to_string()))?;
         Self::write_text_atomic(&p, &text)
     }
 
@@ -1296,13 +1306,7 @@ impl AppState {
         Ok(target)
     }
 
-    pub fn delete_tenant_photo(
-        &self,
-        project: &str,
-        month: &str,
-        tenant: &str,
-        filename: &str,
-    ) {
+    pub fn delete_tenant_photo(&self, project: &str, month: &str, tenant: &str, filename: &str) {
         let src = self.tenant_photo_abs_path(project, month, tenant, filename);
         if let (Some(parent), Some(stem)) = (
             src.parent(),
@@ -1371,9 +1375,7 @@ impl AppState {
         for u in &units {
             if let Some(s) = u.as_str() {
                 if s != old && Self::safe(s) == new_safe {
-                    return Err(format!(
-                        "「{s}」与新名称会映射到同一照片目录，请换一个名称"
-                    ));
+                    return Err(format!("「{s}」与新名称会映射到同一照片目录，请换一个名称"));
                 }
             }
         }
@@ -1420,10 +1422,7 @@ impl AppState {
                 let to = photo_root.join(Self::safe(m)).join(&new_safe);
                 if from.exists() {
                     if to.exists() {
-                        return Err(format!(
-                            "{m} 的目标照片目录已存在：{}",
-                            to.display()
-                        ));
+                        return Err(format!("{m} 的目标照片目录已存在：{}", to.display()));
                     }
                     photo_moves.push((from, to));
                 }
@@ -1480,9 +1479,8 @@ impl AppState {
         // 否则另一台电脑会一直留着旧单位的照片目录。
         let mut renamed_rels: Vec<(String, String)> = Vec::new();
         for (from, _) in &photo_moves {
-            renamed_rels.extend(
-                self.collect_rel_under(from, &format!("承租单位重命名：{old} → {new}")),
-            );
+            renamed_rels
+                .extend(self.collect_rel_under(from, &format!("承租单位重命名：{old} → {new}")));
         }
         crate::sync2::mark_deleted(&self.root, &renamed_rels);
         Ok(new.to_string())
@@ -1521,15 +1519,9 @@ impl AppState {
             .data_dir()
             .join("tenant_base")
             .join(format!("{}.json", new));
-        let tr_old = self
-            .data_dir()
-            .join("tenant_records")
-            .join(Self::safe(old));
+        let tr_old = self.data_dir().join("tenant_records").join(Self::safe(old));
         let tr_new = self.data_dir().join("tenant_records").join(&new);
-        let tp_old = self
-            .data_dir()
-            .join("tenant_photos")
-            .join(Self::safe(old));
+        let tp_old = self.data_dir().join("tenant_photos").join(Self::safe(old));
         let tp_new = self.data_dir().join("tenant_photos").join(&new);
         let tt_old = self.tenant_template_path(old);
         let tt_new = self.tenant_template_path(&new);
@@ -1537,10 +1529,7 @@ impl AppState {
             .data_dir()
             .join("ledger")
             .join(format!("{}.json", Self::safe(old)));
-        let lg_new = self
-            .data_dir()
-            .join("ledger")
-            .join(format!("{}.json", &new));
+        let lg_new = self.data_dir().join("ledger").join(format!("{}.json", new));
         if rec_new.exists()
             || ph_new.exists()
             || tb_new.exists()
@@ -1574,9 +1563,8 @@ impl AppState {
             renamed_rels.push((rel, format!("项目重命名：{old} → {new}")));
         }
         for (from, _) in &moves {
-            renamed_rels.extend(
-                self.collect_rel_under(from, &format!("项目重命名：{old} → {new}")),
-            );
+            renamed_rels
+                .extend(self.collect_rel_under(from, &format!("项目重命名：{old} → {new}")));
         }
         for (from, to) in moves {
             if !from.exists() {
@@ -1648,13 +1636,10 @@ impl AppState {
         let p = self.record_path(project, month);
         let text = match fs::read_to_string(&p) {
             Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(BTreeMap::new())
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
             Err(e) => return Err(format!("读取记录失败：{e}")),
         };
-        serde_json::from_str(&text)
-            .map_err(|e| format!("记录数据损坏（{}）：{e}", p.display()))
+        serde_json::from_str(&text).map_err(|e| format!("记录数据损坏（{}）：{e}", p.display()))
     }
 
     pub fn save_record(
@@ -1676,8 +1661,8 @@ impl AppState {
         }
         let mut out = data.clone();
         Self::stamp_record_map(old_v.as_ref(), &mut out);
-        let text = serde_json::to_string_pretty(&out)
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let text =
+            serde_json::to_string_pretty(&out).map_err(|e| std::io::Error::other(e.to_string()))?;
         Self::write_text_atomic(&p, &text)
     }
 
@@ -1715,6 +1700,29 @@ impl AppState {
         files
     }
 
+    /// 有照片的月份（实测 + 承租）。导出中心的月份下拉不能只看记录文件：
+    /// 用户可能只传了照片、还没保存记录，或者记录被清空但照片还在。
+    pub fn photo_months(&self, project: &str) -> Vec<String> {
+        let mut months: Vec<String> = Vec::new();
+        for base in ["photos", "tenant_photos"] {
+            let dir = self.data_dir().join(base).join(Self::safe(project));
+            if let Ok(rd) = fs::read_dir(&dir) {
+                for e in rd.filter_map(|e| e.ok()) {
+                    if !e.path().is_dir() {
+                        continue;
+                    }
+                    let m = e.file_name().to_string_lossy().to_string();
+                    if crate::docgen::valid_month(&m) {
+                        months.push(m);
+                    }
+                }
+            }
+        }
+        months.sort_by(|a, b| natural_cmp(a, b));
+        months.dedup();
+        months
+    }
+
     pub fn photo_abs_path(
         &self,
         project: &str,
@@ -1722,7 +1730,8 @@ impl AppState {
         building: &str,
         filename: &str,
     ) -> PathBuf {
-        self.photo_dir(project, month, building).join(Self::safe(filename))
+        self.photo_dir(project, month, building)
+            .join(Self::safe(filename))
     }
 
     pub fn save_photo_bytes(
@@ -1737,8 +1746,14 @@ impl AppState {
         fs::create_dir_all(&dir)?;
         // 同名自动加序号
         let base = Path::new(filename);
-        let stem = base.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-        let ext = base.extension().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let stem = base
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let ext = base
+            .extension()
+            .map(|s| s.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
         // 文件名同样走 safe()：避免 a:b.jpg 在 NTFS 上写成备用数据流、列表里看不到
         let stem = Self::safe(&stem);
         let mut target = dir.join(format!("{stem}.{ext}"));
@@ -1766,7 +1781,12 @@ impl AppState {
 
     /// 清空某楼栋某月的全部照片（含 .thumbs 缩略图缓存），返回删除的张数。
     /// 只删照片目录本身，目录外的任何东西都不碰；目录不存在就当 0 张。
-    pub fn clear_photos(&self, project: &str, month: &str, building: &str) -> Result<usize, String> {
+    pub fn clear_photos(
+        &self,
+        project: &str,
+        month: &str,
+        building: &str,
+    ) -> Result<usize, String> {
         let files = self.list_photos(project, month, building);
         if files.is_empty() {
             return Ok(0);
@@ -1794,13 +1814,21 @@ impl AppState {
         if failed > 0 {
             // 文件被预览程序/杀软占用时会删不掉，不能假装成功，
             // 否则记录里的「照片」字段被清空、文件却还躺在目录里。
-            return Err(format!("有 {failed} 张照片删除失败（可能正被其他程序打开），请关闭预览后重试"));
+            return Err(format!(
+                "有 {failed} 张照片删除失败（可能正被其他程序打开），请关闭预览后重试"
+            ));
         }
         let _ = fs::remove_dir_all(dir.join(".thumbs"));
         Ok(files.len())
     }
 
-    pub fn delete_photo(&self, project: &str, month: &str, building: &str, filename: &str) -> Result<(), String> {
+    pub fn delete_photo(
+        &self,
+        project: &str,
+        month: &str,
+        building: &str,
+        filename: &str,
+    ) -> Result<(), String> {
         let src = self.photo_abs_path(project, month, building, filename);
         // 同步清理缩略图缓存，避免删图后重新上传同名文件时继续用旧缩略图。
         if let (Some(parent), Some(stem)) = (
@@ -1811,7 +1839,9 @@ impl AppState {
             if let Ok(rd) = fs::read_dir(&cache_dir) {
                 for e in rd.filter_map(|e| e.ok()) {
                     let name = e.file_name().to_string_lossy().to_string();
-                    if name.starts_with(&format!("{stem}_w")) && (name.ends_with("c34.jpg") || name.ends_with("c34v2.jpg")) {
+                    if name.starts_with(&format!("{stem}_w"))
+                        && (name.ends_with("c34.jpg") || name.ends_with("c34v2.jpg"))
+                    {
                         let _ = fs::remove_file(e.path());
                     }
                 }
@@ -1943,13 +1973,18 @@ impl AppState {
             .as_nanos();
         let tmp = out.with_file_name(format!(".thumb-{}-{stamp}.jpg", std::process::id()));
         // 质量 86：这些图会嵌进 Word/PDF 用于举证。默认 75 在打印尺寸下发糊，
-// 90 又让整份报告偏大（266 张会到 89MB），86 在清晰度和体积间更均衡。
+        // 90 又让整份报告偏大（266 张会到 89MB），86 在清晰度和体积间更均衡。
         let rgb = img.to_rgb8();
         let write_ok = (|| -> Result<(), String> {
             let mut f = fs::File::create(&tmp).map_err(|e| e.to_string())?;
             let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut f, 86);
-            enc.encode(&rgb, rgb.width(), rgb.height(), image::ExtendedColorType::Rgb8)
-                .map_err(|e| e.to_string())
+            enc.encode(
+                &rgb,
+                rgb.width(),
+                rgb.height(),
+                image::ExtendedColorType::Rgb8,
+            )
+            .map_err(|e| e.to_string())
         })()
         .is_ok();
         if !write_ok {
@@ -2064,7 +2099,7 @@ pub fn name_cmp(a: &str, b: &str) -> std::cmp::Ordering {
             .chain(std::iter::once(0))
             .collect();
         let r = unsafe { windows_sys::Win32::UI::Shell::StrCmpLogicalW(wa.as_ptr(), wb.as_ptr()) };
-        return r.cmp(&0);
+        r.cmp(&0)
     }
     #[cfg(not(windows))]
     natural_cmp(a, b)
@@ -2154,13 +2189,25 @@ pub struct ApiResult {
 
 impl ApiResult {
     pub fn ok() -> Self {
-        Self { ok: true, error: None, data: None }
+        Self {
+            ok: true,
+            error: None,
+            data: None,
+        }
     }
     pub fn data(v: Value) -> Self {
-        Self { ok: true, error: None, data: Some(v) }
+        Self {
+            ok: true,
+            error: None,
+            data: Some(v),
+        }
     }
     pub fn err(msg: impl Into<String>) -> Self {
-        Self { ok: false, error: Some(msg.into()), data: None }
+        Self {
+            ok: false,
+            error: Some(msg.into()),
+            data: None,
+        }
     }
 }
 
@@ -2170,7 +2217,10 @@ mod tests {
 
     #[test]
     fn safe_replaces_windows_invalid_chars() {
-        assert_eq!(AppState::safe("a/b\\c:d*e?f\"g<h>i|j"), "a_b_c_d_e_f_g_h_i_j");
+        assert_eq!(
+            AppState::safe("a/b\\c:d*e?f\"g<h>i|j"),
+            "a_b_c_d_e_f_g_h_i_j"
+        );
         assert_eq!(AppState::safe("a\tb"), "a_b");
     }
 
@@ -2254,10 +2304,19 @@ mod tests {
     fn put_photo(st: &AppState, p: &str, m: &str, b: &str, name: &str) -> PathBuf {
         let dir = st.photo_dir(p, m, b);
         fs::create_dir_all(dir.join(".thumbs")).unwrap();
-        fs::write(dir.join(".thumbs").join(format!("{name}_w450c34v2.jpg")), b"thumb").unwrap();
-        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(4, 4, image::Rgb([1, 2, 3])));
+        fs::write(
+            dir.join(".thumbs").join(format!("{name}_w450c34v2.jpg")),
+            b"thumb",
+        )
+        .unwrap();
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            4,
+            4,
+            image::Rgb([1, 2, 3]),
+        ));
         let path = dir.join(name);
-        img.save_with_format(&path, image::ImageFormat::Jpeg).unwrap();
+        img.save_with_format(&path, image::ImageFormat::Jpeg)
+            .unwrap();
         path
     }
 
@@ -2273,8 +2332,14 @@ mod tests {
         // 缩略图缓存也要一起清掉，否则重新上传同名文件会继续用旧缩略图
         assert!(!st.photo_dir("P", "2026-11", "A栋").join(".thumbs").exists());
         // 其他楼栋、其他月份不受影响
-        assert_eq!(st.list_photos("P", "2026-11", "B栋"), vec!["keep1.jpg".to_string()]);
-        assert_eq!(st.list_photos("P", "2026-10", "A栋"), vec!["keep2.jpg".to_string()]);
+        assert_eq!(
+            st.list_photos("P", "2026-11", "B栋"),
+            vec!["keep1.jpg".to_string()]
+        );
+        assert_eq!(
+            st.list_photos("P", "2026-10", "A栋"),
+            vec!["keep2.jpg".to_string()]
+        );
         // 目录不存在时返回 0 而不是报错
         assert_eq!(st.clear_photos("P", "2026-11", "不存在的楼栋"), Ok(0));
     }
@@ -2284,11 +2349,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "wb_store_{tag}_{}_{}",
-            std::process::id(),
-            stamp
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("wb_store_{tag}_{}_{}", std::process::id(), stamp));
         let _ = fs::remove_dir_all(&dir);
         (AppState::new(dir.clone()), dir)
     }
@@ -2297,11 +2359,8 @@ mod tests {
     fn rename_tenant_migrates_records_and_photos() {
         let (st, dir) = temp_state("rename");
         let project = "项目";
-        st.save_project(
-            project,
-            &json!({"项目名称": project, "楼栋": []}),
-        )
-        .unwrap();
+        st.save_project(project, &json!({"项目名称": project, "楼栋": []}))
+            .unwrap();
         st.save_tenant_base(
             project,
             &json!({"承租单位": ["A/B", "C"], "检查问题项": []}),
@@ -2348,16 +2407,10 @@ mod tests {
     fn delete_project_moves_tenant_data_to_trash() {
         let (st, dir) = temp_state("delete");
         let project = "待删除项目";
-        st.save_project(
-            project,
-            &json!({"项目名称": "对外名称", "楼栋": []}),
-        )
-        .unwrap();
-        st.save_tenant_base(
-            project,
-            &json!({"承租单位": ["旧单位"], "检查问题项": []}),
-        )
-        .unwrap();
+        st.save_project(project, &json!({"项目名称": "对外名称", "楼栋": []}))
+            .unwrap();
+        st.save_tenant_base(project, &json!({"承租单位": ["旧单位"], "检查问题项": []}))
+            .unwrap();
         let mut recs = BTreeMap::new();
         recs.insert("旧单位".to_string(), json!({"状态": "正常"}));
         st.save_tenant_record(project, "2026-11", &recs).unwrap();
@@ -2368,9 +2421,7 @@ mod tests {
         // 已导出的报告（含现场照片）也必须随项目一起进回收站，不能留在 outputs/
         fs::create_dir_all(st.outputs_dir()).unwrap();
         // 文件名用的是「项目名称」而非文件夹名
-        let export = st
-            .outputs_dir()
-            .join("对外名称承租单位月检查报告2611.docx");
+        let export = st.outputs_dir().join("对外名称承租单位月检查报告2611.docx");
         fs::write(&export, b"PK").unwrap();
         // 其它项目的报告不能被误删
         let other = st.outputs_dir().join("别的项目实测记录2610.docx");
@@ -2385,16 +2436,21 @@ mod tests {
         assert!(!export.exists(), "导出报告应随项目归档，不能留在 outputs/");
         assert!(other.exists(), "不能误删其它项目的导出报告");
         let trash_root = dir.join("backups").join("deleted_projects");
-        let trash_entry = fs::read_dir(&trash_root).unwrap().next().unwrap().unwrap().path();
-        assert!(trash_entry.join("输出件").is_dir(), "导出报告应在回收站 输出件/ 下");
+        let trash_entry = fs::read_dir(&trash_root)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert!(
+            trash_entry.join("输出件").is_dir(),
+            "导出报告应在回收站 输出件/ 下"
+        );
         assert!(fs::read_dir(&trash_root).unwrap().next().is_some());
 
         // 重建同名项目不会复活旧承租数据
-        st.save_project(
-            project,
-            &json!({"项目名称": project, "楼栋": []}),
-        )
-        .unwrap();
+        st.save_project(project, &json!({"项目名称": project, "楼栋": []}))
+            .unwrap();
         let base = st.load_tenant_base(project).unwrap();
         assert_eq!(base["承租单位"].as_array().unwrap().len(), 0);
         let _ = fs::remove_dir_all(&dir);
@@ -2413,7 +2469,10 @@ mod tests {
         let it = &items[0];
         assert_eq!(it["name"].as_str().unwrap(), project);
         assert!(it["bytes"].as_u64().unwrap() > 0, "应统计出占用体积");
-        assert!(!it["deleted_at"].as_str().unwrap().is_empty(), "应有删除时间");
+        assert!(
+            !it["deleted_at"].as_str().unwrap().is_empty(),
+            "应有删除时间"
+        );
         let entry = it["entry"].as_str().unwrap().to_string();
 
         // 路径穿越必须拒绝
@@ -2424,7 +2483,11 @@ mod tests {
         // 正常删除
         assert!(st.purge_trash_entry(&entry).is_ok());
         assert!(st.list_trash().is_empty(), "删除后回收站应为空");
-        assert!(!dir.join("backups").join("deleted_projects").join(&entry).exists());
+        assert!(!dir
+            .join("backups")
+            .join("deleted_projects")
+            .join(&entry)
+            .exists());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2435,11 +2498,8 @@ mod tests {
         let project = "恢复项目";
         st.save_project(project, &json!({"项目名称": project, "楼栋": []}))
             .unwrap();
-        st.save_tenant_base(
-            project,
-            &json!({"承租单位": ["甲"], "检查问题项": []}),
-        )
-        .unwrap();
+        st.save_tenant_base(project, &json!({"承租单位": ["甲"], "检查问题项": []}))
+            .unwrap();
         let mut recs = BTreeMap::new();
         recs.insert("甲".to_string(), json!({"状态": "正常"}));
         st.save_tenant_record(project, "2026-11", &recs).unwrap();

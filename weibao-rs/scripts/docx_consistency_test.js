@@ -12,17 +12,16 @@
 // - 处理情况单独一节，同为「标签 1 列 + 内容 5 列」；全表白底，仅外框 + 横向浅灰分隔线
 // - ▲ 只允许出现在「全楼状态总览」的表与图例里
 //
-// 用法：node scripts/docx_consistency_test.js [port] [outputsDir]
+// 用法：node scripts/docx_consistency_test.js [port] [outputsDir] [project]
 // 传入 outputsDir 可用于隔离验证（例如临时数据目录），默认取运行目录 outputs/。
-// 注意：运行目录就是本仓库目录 itm-workben/（源码在它的 weibao-rs/ 下），
-// ROOT 已经是 `..\..`，不要再拼一层 itm-workben，否则会变成 itm-workben/itm-workben。
+// 项目默认「示例项目」；换数据集时用第 4 个参数指定（如「亳州学院南湖校区」）。
 const path = require('path');
 const fs = require('fs');
 const zlib = require('zlib');
 
 const PORT = process.argv[2] || '8530';
 const BASE = `http://127.0.0.1:${PORT}`;
-const PROJ = '示例项目';
+const PROJ = process.argv[4] || '示例项目';
 const ROOT = path.join(__dirname, '..', '..');
 const OUT_DIR = process.argv[3]
   ? path.resolve(process.argv[3])

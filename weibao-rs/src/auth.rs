@@ -55,8 +55,9 @@ pub fn now_text() -> String {
 fn load_raw(root: &Path) -> Result<Vec<Account>, String> {
     let p = accounts_path(root);
     match std::fs::read_to_string(&p) {
-        Ok(t) => serde_json::from_str(&t)
-            .map_err(|e| format!("账号文件损坏（{}）：{e}", p.display())),
+        Ok(t) => {
+            serde_json::from_str(&t).map_err(|e| format!("账号文件损坏（{}）：{e}", p.display()))
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(format!("读取账号文件失败：{e}")),
     }
@@ -173,7 +174,9 @@ impl Sessions {
 
     fn evict_if_full(m: &mut BTreeMap<String, String>) {
         while m.len() >= Self::MAX_SESSIONS {
-            let Some(first) = m.keys().next().cloned() else { break };
+            let Some(first) = m.keys().next().cloned() else {
+                break;
+            };
             m.remove(&first);
         }
     }

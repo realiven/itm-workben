@@ -340,6 +340,8 @@ table.tbl tbody tr:hover td { background: #fbfbfc; }
   white-space: nowrap;
 }
 .pill-ok { background: var(--ok-soft, #edf7ee); color: var(--ok-text, #15803d); }
+.pill-ok, .pill-bad, .pill-warn, .pill-muted { min-width: 44px; justify-content: center; }
+.pc-row .pill { min-width: 48px; justify-content: center; }
 .pill-warn { background: var(--warn-soft); color: var(--warn); }
 .pill-muted { background: #f3f4f6; color: var(--muted); }
 .pill-danger { background: var(--danger-soft); color: var(--danger); }
@@ -1191,6 +1193,14 @@ textarea.ledger-inline-input { min-height: 60px; resize: vertical; }
 .progress-detail .progress-ok { color: #1d4ed8; }
 .progress-detail .progress-bad { color: #b91c1c; }
 
+/* ==================== 导出中心 ==================== */
+.export-center-head { margin-bottom: 4px; }
+.export-center-card { margin-top: 14px; }
+.export-center-opts { grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); }
+.export-center-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px; margin-top: 4px;
+}
 /* ==================== 隐患台账：2026-12 视觉重做 ==================== */
 .ledger-head { align-items: flex-start; gap: 16px; }
 .ledger-head .page-title { margin: 0; }
@@ -1313,17 +1323,7 @@ table.ledger-tbl tbody td:last-child { border-right: none; }
   margin-top: 6px; padding: 10px 0 8px; border-top: 1px solid var(--border); background: #fff;
 }
 
-/* 导出范围选择 */
-.export-scope { display: flex; flex-direction: column; gap: 10px; margin: 14px 0 4px; }
-.scope-item {
-  display: flex; align-items: flex-start; gap: 10px; padding: 12px 14px;
-  border: 1px solid var(--border); border-radius: 10px; cursor: pointer; transition: all .12s;
-}
-.scope-item:hover { border-color: #bfdbfe; background: #f8fbff; }
-.scope-item:has(input:checked) { border-color: #3b82f6; background: #eff6ff; box-shadow: 0 0 0 3px rgba(59, 130, 246, .1); }
-.scope-item input { margin-top: 3px; }
-.scope-item b { display: block; font-size: 14px; color: var(--text); }
-.scope-item span { display: block; margin-top: 3px; font-size: 12px; color: var(--muted); }
+/* 导出范围选择已随台账筛选导出一起移除（统一从导出中心导出全部） */
 
 @media (max-width: 1100px) {
   .ledger-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
@@ -1922,6 +1922,7 @@ table.ledger-tbl thead th { background: #f2ebdd; border-bottom: 1px solid var(--
 .sync-hist-time { white-space: nowrap; font-size: 12px; }
 .sync-hist-pills { display: flex; flex-direction: column; gap: 3px; flex: none; }
 .sync-hist-main { flex: 1; min-width: 0; line-height: 1.65; }
+.sync-hist-peer { font-size: 12px; color: var(--text-3); }
 .sync-hist-detail {
   margin: 6px 0 0 16px;
   font-size: 12.5px;
@@ -1936,7 +1937,12 @@ table.ledger-tbl thead th { background: #f2ebdd; border-bottom: 1px solid var(--
 .sync-peer-row:last-child { border-bottom: none; }
 .sync-peer-side { display: flex; align-items: center; gap: 8px; flex: none; }
 
-/* 同步详情：电脑列表（序号徽标 + 状态 + 远程/局域网 IP） */
+/* 远程连接一行布局：输入框占满剩余宽度，按钮不换行 */
+.sd-remote-row { display: flex; align-items: center; gap: 8px; flex-wrap: nowrap; }
+.sd-remote-row .inp { min-width: 0; flex: 1 1 220px; }
+.sd-remote-row .btn { flex: 0 0 auto; white-space: nowrap; }
+
+/* 同步详情：工作台列表（序号徽标 + 状态 + 远程/局域网 IP） */
 .pc-row {
   display: grid;
   grid-template-columns: 26px minmax(80px, 1.3fr) 62px minmax(80px, 1fr) minmax(80px, 1fr) 22px;
@@ -2044,8 +2050,6 @@ table.ledger-tbl thead th { background: #f2ebdd; border-bottom: 1px solid var(--
 .export-result .er-path { color: var(--primary); }
 .progress-detail .progress-ok { color: #41603f; }
 .update-progress i { background: var(--primary); }
-.scope-item:hover { border-color: #e2c4b7; background: #fbf6ee; }
-.scope-item:has(input:checked) { border-color: var(--primary); background: var(--primary-soft); box-shadow: 0 0 0 3px rgba(30, 64, 175, .1); }
 .sync-dot.ok { background: #4d6e4a; }
 .sync-dot.syncing { background: var(--primary); }
 .sync-dot.wait { background: #b07a2a; }

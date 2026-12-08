@@ -1124,7 +1124,8 @@ async function render() {
   });
   main.innerHTML = '<div class="loading">加载中……</div>';
   try {
-    if (S.page === 'home') await renderHome(main);
+    if (S.page === 'export') await renderExportCenter(main);
+    else if (S.page === 'home') await renderHome(main);
     else if (S.page === 'fire') await renderFire(main);
     else if (S.page === 'tenant') await renderTenant(main);
     else if (S.page === 'ledger') await renderLedger(main);
@@ -1251,7 +1252,7 @@ async function renderHome(main) {
             <div class="ring" style="--p:${pct * 3.6}deg"><div class="ring-in"><b>${pct}%</b></div></div>
             <div class="ring-side">
               ${done === total
-                ? `<div class="alert ok" style="margin:0">✅ 全部 ${total} 栋楼都已录入，可以导出文档了。</div>`
+                ? `<div class="alert ok" style="margin:0">✅ 全部 ${total} 栋楼都已录入，可以到「导出中心」生成报告了。</div>`
                 : (() => {
                     const left = latest.active.filter(n => !latest.recs[n]);
                     return `<div class="alert warn" style="margin:0">⚠️ 还有 ${left.length} 栋未录入：${left.map(esc).join('、')}</div>`;
@@ -1271,13 +1272,13 @@ async function renderHome(main) {
             <span class="quick-ico">📝</span>
             <span><b>新增楼栋实测</b><small>选择楼栋，录入日期、照片和系统状态</small></span>
           </button>
-          <button class="quick-item" data-go="fire" data-export="1">
-            <span class="quick-ico">📄</span>
-            <span><b>导出 Word</b><small>生成汇总、总览、明细和现场影像</small></span>
+          <button class="quick-item" data-go="export">
+            <span class="quick-ico">📤</span>
+            <span><b>导出中心</b><small>生成报告、台账、照片包和全量备份</small></span>
           </button>
           <button class="quick-item" data-go="tenant">
             <span class="quick-ico">🏬</span>
-            <span><b>承租单位月检查</b><small>逐户勾选正常/问题，导出 Word 汇总报告</small></span>
+            <span><b>承租单位月检查</b><small>逐户勾选正常/问题，再到导出中心生成报告</small></span>
           </button>
           <button class="quick-item" data-go="baseinfo">
             <span class="quick-ico">🗂️</span>
@@ -1297,16 +1298,7 @@ async function renderHome(main) {
   `;
   $('#goFire').onclick = () => go('fire');
   document.querySelectorAll('[data-go]').forEach(el => {
-    el.onclick = async () => {
-      await go(el.dataset.go);
-      if (!el.dataset.export) return;
-      // render() 是异步的：等消防页的导出按钮真正出现、且本月有记录再打开弹窗。
-      for (let i = 0; i < 30; i++) {
-        const b = $('#exportBtn');
-        if (b) { if (!b.disabled) doExport(); return; }
-        await new Promise((r) => setTimeout(r, 100));
-      }
-    };
+    el.onclick = () => go(el.dataset.go);
   });
 }
 
@@ -1406,16 +1398,7 @@ async function renderFire(main) {
             ${opts.map(m => `<option value="${esc(m)}" ${m === S.month ? 'selected' : ''}>${esc(m)}</option>`).join('')}
           </select>
         </div>
-        <div class="field-inline">
-          <span class="muted">内容</span>
-          <select class="inp" id="secSel" style="width:150px">
-            <option value="all">全套</option>
-            <option value="summary">仅汇总</option>
-            <option value="detail">仅明细</option>
-          </select>
-        </div>
-        <button class="btn primary" id="exportBtn" ${recNames.length ? '' : 'disabled'}>📄 导出 Word</button>
-        <button class="btn" id="addBld">➕ 新增楼栋实测</button>
+        <button class="btn primary" id="addBld">➕ 新增楼栋实测</button>
       </div>
     </div>
 
@@ -1560,7 +1543,6 @@ async function renderFire(main) {
       if (r.ok) { flash('已删除'); render(); } else toast(r.error, true);
     };
   });
-  $('#exportBtn').onclick = () => doExport();
 }
 
 function bldRow(name, rec, orphan = false) {
@@ -1653,27 +1635,27 @@ function openFireRecordView(name) {
   };
 }
 
-async function doExport() {
+/// 导出中心与消防页共用：不再依赖页面上的下拉框，直接按传入的项目/月份生成。
+function openFireWordExport(project, month, months) {
   const secMap = { all: null, summary: ['summary', 'overview'], detail: ['detail', 'photos'] };
   const secLabel = { all: '全套（汇总 + 总览 + 明细 + 照片）', summary: '仅汇总', detail: '仅明细（含照片）' };
-  const monthOptions = Array.from($('#monthSel').options).map((o) => o.value);
-  const secOptions = Array.from($('#secSel').options).map((o) => [o.value, o.textContent]);
+  const opts = (months && months.length ? months : [month]).filter(Boolean);
   openExportDialog({
     icon: '📄',
     title: '导出消防维保 Word 报告',
-    summary: `项目：${esc(S.project || '')}`,
+    summary: `项目：${esc(project || '')}`,
     kind: 'docx',
     pdf: true,
     optionsHtml: `<div class="export-opts">
       <label class="field">月份
-        <select class="inp" id="expMonth">${monthOptions.map((m) => `<option value="${esc(m)}" ${m === S.month ? 'selected' : ''}>${esc(m)}</option>`).join('')}</select>
+        <select class="inp" id="expMonth">${opts.map((m) => `<option value="${esc(m)}" ${m === month ? 'selected' : ''}>${esc(m)}</option>`).join('')}</select>
       </label>
       <label class="field">内容
-        <select class="inp" id="expSec">${secOptions.map(([v, t]) => `<option value="${esc(v)}" ${v === $('#secSel').value ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select>
+        <select class="inp" id="expSec">${Object.entries(secLabel).map(([v, t]) => `<option value="${v}">${esc(t)}</option>`).join('')}</select>
       </label>
     </div>`,
     prepare: () => ({ month: $('#expMonth').value, sections: secMap[$('#expSec').value] }),
-    run: (task, p) => api('/api/export/word', { project: S.project, month: p.month, sections: p.sections, task }),
+    run: (task, p) => api('/api/export/word', { project, month: p.month, sections: p.sections, task }),
   });
 }
 
@@ -2708,11 +2690,6 @@ async function renderTenant(main) {
             ${TENANT_SORT_OPTIONS.map(([v, label]) => `<option value="${v}" ${S.tenantSort === v ? 'selected' : ''}>${label}</option>`).join('')}
           </select>
         </div>
-        <div class="export-group">
-          <button class="btn primary" id="tenantExportBtn">📄 导出报告</button>
-          <button class="btn" id="tenantLedgerBtn" title="横版仿宋 12 列表格 + 隐患清单与现场照片">📋 导出 Word 版台账</button>
-          <button class="btn" id="tenantLedgerXlsxBtn" title="与 Word 版台账内容一致，可直接在 Excel 中编辑">📊 导出 Excel 版台账</button>
-        </div>
       </div>
     </div>
 
@@ -2820,16 +2797,6 @@ async function renderTenant(main) {
     S.tenantSort = val;
     saveState();
     render();
-  };
-  document.querySelector('#tenantExportBtn').onclick = () => doTenantExport();
-  document.querySelector('#tenantLedgerBtn').onclick = () => doTenantLedgerExport();
-  document.querySelector('#tenantLedgerXlsxBtn').onclick = () => {
-    if (!T) return;
-    if (!T.rows.some((r) => !r.ignored && r.rec.状态 === '异常')) {
-      toast('本月没有异常承租单位，暂无可导出的隐患台账', true);
-      return;
-    }
-    openTenantLedgerDialog('xlsx', T.project, T.month);
   };
 
   document.querySelector('#tenantSave').onclick = () => saveTenantRecords(true);
@@ -3044,7 +3011,7 @@ async function deleteTenantPhoto(rowIdx, filename) {
 }
 
 function setTenantPageBusy(busy) {
-  ['#tenantSave', '#tenantExportBtn', '#tenantLedgerBtn', '#tenantLedgerXlsxBtn', '#tMonthSel'].forEach((sel) => {
+  ['#tenantSave', '#tMonthSel'].forEach((sel) => {
     const el = document.querySelector(sel);
     if (el) el.disabled = busy;
   });
@@ -3087,12 +3054,12 @@ async function saveTenantRecords(showToast) {
     btn.disabled = false;
   }
   setTenantPageBusy(false);
-  // 保存期间如果切换了项目/月份，数据已写入原月份，但不要更新新页面
-  if (!T || T.project !== project || T.month !== month) return true;
   if (!res.ok) {
     toast(res.error || '保存失败', true);
     return false;
   }
+  // 保存期间如果切换了项目/月份，数据已写入原月份，但不要更新新页面
+  if (!T || T.project !== project || T.month !== month) return true;
   const normalized = (res.data && res.data.records) || null;
   for (const r of T.rows) {
     if (r.ignored && !r.saved) continue;
@@ -3110,8 +3077,6 @@ async function saveTenantRecords(showToast) {
   T.dirty = false;
   T.rows.forEach((_, i) => updateTenantRow(i));
   updateTenantStats();
-  const exp = document.querySelector('#tenantExportBtn');
-  if (exp) exp.disabled = false;
   if (showToast) {
     // 从台账跳过来改的：保存后回到台账原位置。
     if (await returnToLedgerIfNeeded()) return true;
@@ -3120,18 +3085,18 @@ async function saveTenantRecords(showToast) {
   return true;
 }
 
-async function doTenantExport() {
-  if (!T) return;
-  const project = T.project;
-  const month = T.month;
-  const unchecked = T.rows.filter((r) => !r.ignored && r.rec.状态 === '未检查').length;
-  if (unchecked > 0 && !(await askConfirm(`还有 ${unchecked} 户未检查，报告会如实标记为“未检查”。确定继续导出？`, { okText: '继续导出' }))) return;
-  if (T.dirty) {
-    const ok = await saveTenantRecords(false);
-    if (!ok) return;
+/// 导出中心与承租页共用：传入项目/月份，不依赖页面上的下拉框。
+async function openTenantWordExport(project, month, months) {
+  // 承租页有同项目、同月份的未保存修改时先落盘，避免导出上次保存的旧数据。
+  if (T && T.project === project && T.month === month) {
+    if (T.dirty) {
+      const ok = await saveTenantRecords(false);
+      if (!ok) return;
+    }
+    const unchecked = T.rows.filter((r) => !r.ignored && r.rec.状态 === '未检查').length;
+    if (unchecked > 0 && !(await askConfirm(`还有 ${unchecked} 户未检查，报告会如实标记为“未检查”。确定继续导出？`, { okText: '继续导出' }))) return;
   }
-  if (!T || T.project !== project || T.month !== month) return;
-  const monthOptions = Array.from(document.querySelectorAll('#tMonthSel option')).map((o) => o.value);
+  const opts = (months && months.length ? months : [month]).filter(Boolean);
   openExportDialog({
     icon: '📄',
     title: '导出承租单位检查报告',
@@ -3140,7 +3105,7 @@ async function doTenantExport() {
     pdf: true,
     optionsHtml: `<div class="export-opts">
       <label class="field">月份
-        <select class="inp" id="expMonth">${monthOptions.map((m) => `<option value="${esc(m)}" ${m === month ? 'selected' : ''}>${esc(m)}</option>`).join('')}</select>
+        <select class="inp" id="expMonth">${opts.map((m) => `<option value="${esc(m)}" ${m === month ? 'selected' : ''}>${esc(m)}</option>`).join('')}</select>
       </label>
     </div>`,
     prepare: () => ({ month: $('#expMonth').value }),
@@ -3148,25 +3113,13 @@ async function doTenantExport() {
   });
 }
 
-async function doTenantLedgerExport() {
-  if (!T) return;
-  const project = T.project;
-  const month = T.month;
-  const hazards = T.rows.filter((r) => !r.ignored && r.rec.状态 === '异常').length;
-  if (!hazards) {
-    toast('本月没有异常承租单位，暂无可导出的隐患台账', true);
-    return;
-  }
-  if (T.dirty) {
+/// 承租单位隐患台账（Word / Excel）共用弹窗，只换标题和接口。
+async function openTenantLedgerDialog(kind, project, month) {
+  // 承租页有同项目、同月份的未保存修改时先落盘，避免台账按旧数据生成。
+  if (T && T.project === project && T.month === month && T.dirty) {
     const ok = await saveTenantRecords(false);
     if (!ok) return;
   }
-  if (!T || T.project !== project || T.month !== month) return;
-  openTenantLedgerDialog('word', project, month);
-}
-
-/// 承租单位页的「导出 word 版台账 / Excel 版台账」共用一个弹窗，只换标题和接口。
-function openTenantLedgerDialog(kind, project, month) {
   const isXlsx = kind === 'xlsx';
   openExportDialog({
     icon: isXlsx ? '📊' : '📋',
@@ -4105,7 +4058,6 @@ function ledgerHtml() {
     </div>
     <div class="page-actions">
       <button type="button" class="btn primary" id="ledgerAdd">＋ 新增隐患</button>
-      <button type="button" class="btn" id="ledgerExport">⬇️ 导出 Excel</button>
       <button type="button" class="btn" id="ledgerImport">📥 导入 Excel</button>
     </div>
   </div>
@@ -4892,40 +4844,142 @@ function openLedgerImport() {
   renderPreview();
 }
 
-function ledgerHasActiveFilter() {
-  if (L.search) return true;
-  return Object.keys(L.filters).some((k) => ledgerFilterActive(L.filters[k]));
+/// 可导出月份 = 实测记录月份 + 承租记录月份 + 实际有照片的月份。
+/// 不能只看记录文件：只传了照片、还没保存记录的月份也必须能选到。
+async function exportMonthsFor(project) {
+  const q = `project=${encodeURIComponent(project)}`;
+  const [a, b, c] = await Promise.all([
+    api(`/api/months?${q}`),
+    api(`/api/tenant/months?${q}`),
+    api(`/api/photo/months?${q}`),
+  ]);
+  const set = new Set();
+  for (const r of [a, b, c]) {
+    if (r.ok && Array.isArray(r.data)) r.data.forEach((m) => set.add(m));
+  }
+  return Array.from(set)
+    .filter((m) => /^\d{4}-(0[1-9]|1[0-2])$/.test(m))
+    .sort()
+    .reverse();
 }
 
-async function doLedgerExport() {
-  const filtered = ledgerFilteredRows();
-  const total = L.rows.length;
-  const active = ledgerHasActiveFilter();
-  if (!filtered.length && !total) { toast('台账还是空的，没有可导出的数据', true); return; }
-  // 点击后马上给反馈，避免窄窗口下弹框渲染慢半拍被当成「没反应」而重复点击。
-  const btn = $('#ledgerExport');
-  if (btn) { btn.disabled = true; btn.textContent = '打开导出选项…'; }
-  await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 0)));
-  if (btn) { btn.disabled = false; btn.textContent = '⬇️ 导出 Excel'; }
+function exportCenterOptionsHtml(opts, selected) {
+  return opts.map((m) => `<option value="${esc(m)}" ${m === selected ? 'selected' : ''}>${esc(m)}</option>`).join('');
+}
+
+/// 导出中心：侧边栏统一入口，所有导出都收在这里。
+async function renderExportCenter(main) {
+  if (!S.projects.length) {
+    main.innerHTML = `<h1 class="page-title">📤 导出中心</h1><div class="alert info">还没有项目。请先到「🗂️ 基础信息管理」创建项目。</div>`;
+    return;
+  }
+  if (!S.project || !S.projects.includes(S.project)) S.project = S.projects[0];
+  main.innerHTML = '<div class="loading">加载中……</div>';
+  const months = await exportMonthsFor(S.project);
+  const selected = months.includes(S.month) ? S.month : months[0] || '';
+  main.innerHTML = `
+    <div class="page-head export-center-head">
+      <div>
+        <h1 class="page-title">📤 导出中心</h1>
+        <div class="page-desc">项目、月份、报告、台账、照片包和全量备份都在这里生成；其他页面不再提供导出按钮。</div>
+      </div>
+    </div>
+    ${statsBarHtml([
+      { k: '当前项目', v: esc(S.project || '未选择') },
+      { k: '可导出月份', v: months.length },
+    ])}
+    <div class="card export-center-card">
+      <div class="card-title">照片导出</div>
+      <div class="export-opts export-center-opts">
+        <label class="field">月份
+          <select class="inp" id="ecPhotoMonth">${exportCenterOptionsHtml(months, selected)}</select>
+        </label>
+        <label class="field">照片类型
+          <select class="inp" id="ecPhotoKind">
+            <option value="all">全部照片</option>
+            <option value="fire">实测记录照片</option>
+            <option value="tenant">租赁单位检查照片</option>
+          </select>
+        </label>
+      </div>
+      <div class="toolbar" style="margin-top:12px">
+        <button class="btn primary" id="ecPhotoExport">📷 导出照片包</button>
+        <span class="muted">按“月份 → 照片类型 → 楼栋或承租单位”分目录打包。</span>
+      </div>
+    </div>
+    <div class="card export-center-card">
+      <div class="card-title">文档导出</div>
+      <div class="export-center-grid">
+        <button class="btn block" id="ecFireExport">📄 消防维保实测 Word</button>
+        <button class="btn block" id="ecTenantExport">📄 承租单位月检查 Word</button>
+        <button class="btn block" id="ecTenantLedgerWord">📋 承租隐患 Word 台账</button>
+        <button class="btn block" id="ecTenantLedgerXlsx">📊 承租隐患 Excel 台账</button>
+        <button class="btn block" id="ecLedgerXlsx">📒 隐患台账 Excel</button>
+        <button class="btn block" id="ecBackup">📦 全量数据备份</button>
+      </div>
+      <div class="muted" style="margin-top:10px">导出结果仍走统一导出弹窗，可打开位置、下载副本或转 PDF。</div>
+    </div>
+  `;
+  const monthSel = $('#ecPhotoMonth');
+  const kindSel = $('#ecPhotoKind');
+  const pickMonth = () => (monthSel ? monthSel.value : selected);
+  const needMonth = () => {
+    const m = pickMonth();
+    if (!m) toast('还没有可导出的月份：先录入记录或上传照片', true);
+    return m;
+  };
+  $('#ecPhotoExport').onclick = () => {
+    const month = needMonth();
+    if (!month) return;
+    const kind = kindSel ? kindSel.value : 'all';
+    const kindText = kind === 'all' ? '全部照片' : kind === 'fire' ? '实测记录照片' : '租赁单位检查照片';
+    openExportDialog({
+      icon: '📷',
+      title: '导出照片包',
+      summary: `项目：${esc(S.project || '')} · 月份：${esc(month)} · 类型：${esc(kindText)}`,
+      kind: 'zip',
+      pdf: false,
+      optionsHtml: '<div class="alert info">按「月份 → 照片类型 → 楼栋或承租单位」分目录打包；同名文件自动加序号。</div>',
+      prepare: () => ({ month, kind }),
+      run: (task, p) => api('/api/export/photos', { project: S.project, month: p.month, kind: p.kind, task }),
+    });
+  };
+  $('#ecFireExport').onclick = () => {
+    const month = needMonth();
+    if (month) openFireWordExport(S.project, month, months);
+  };
+  $('#ecTenantExport').onclick = async () => {
+    const month = needMonth();
+    if (month) await openTenantWordExport(S.project, month, months);
+  };
+  $('#ecTenantLedgerWord').onclick = async () => {
+    const month = needMonth();
+    if (month) await openTenantLedgerDialog('word', S.project, month);
+  };
+  $('#ecTenantLedgerXlsx').onclick = async () => {
+    const month = needMonth();
+    if (month) await openTenantLedgerDialog('xlsx', S.project, month);
+  };
+  $('#ecLedgerXlsx').onclick = () => openLedgerExcelExport(S.project);
+  $('#ecBackup').onclick = () => doBackup($('#ecBackup'));
+}
+
+/// 隐患台账 Excel：导出中心直接导出该项目全部台账，不依赖台账页的筛选状态。
+async function openLedgerExcelExport(project) {
+  const r = await api(`/api/ledger?project=${encodeURIComponent(project)}`);
+  if (!r.ok) { toast(r.error || '读取台账失败', true); return; }
+  const rows = r.data && Array.isArray(r.data['记录']) ? r.data['记录'] : [];
+  if (!rows.length) { toast('台账还是空的，没有可导出的数据', true); return; }
+  const ids = rows.map((x) => x.id).filter(Boolean);
   openExportDialog({
     icon: '📊',
     title: '导出隐患台账 Excel',
-    summary: '6 列与导入模板一致：发现日期、楼宇名称、问题描述、销号日期、整改人、备注。',
+    summary: `项目：${esc(project)} · 全部台账 ${ids.length} 条`,
     kind: 'xlsx',
     pdf: false,
-    optionsHtml: `<div class="export-scope">
-      <label class="scope-item"><input type="radio" name="expScope" value="filtered" ${active ? 'checked' : ''} ${filtered.length ? '' : 'disabled'}>
-        <div><b>当前筛选结果</b><span>${filtered.length} 条${active ? '（已应用搜索/筛选）' : '（当前没有筛选，等同全部）'}</span></div></label>
-      <label class="scope-item"><input type="radio" name="expScope" value="all" ${active ? '' : 'checked'}>
-        <div><b>全部台账</b><span>${total} 条</span></div></label>
-    </div>`,
-    prepare: () => {
-      const scope = (document.querySelector('input[name="expScope"]:checked') || {}).value || 'all';
-      const rows = scope === 'filtered' ? filtered : L.rows.slice();
-      if (!rows.length) { toast('所选范围没有数据', true); return false; }
-      return { ids: rows.map((r) => r.id), scopeLabel: scope === 'filtered' ? '当前筛选' : '全部台账', count: rows.length };
-    },
-    run: (task, p) => api('/api/ledger/export', { project: S.project, ids: p.ids, task }),
+    optionsHtml: `<div class="alert info">6 列与导入模板一致：发现日期、楼宇名称、问题描述、销号日期、整改人、备注。<br>导出范围：该项目全部 ${ids.length} 条台账。</div>`,
+    prepare: () => ({ ids }),
+    run: (task, p) => api('/api/ledger/export', { project, ids: p.ids, task }),
   });
 }
 
@@ -4971,8 +5025,6 @@ function bindLedgerShellEvents(main) {
   if (add) add.onclick = () => openLedgerEditor(null);
   const imp = main.querySelector('#ledgerImport');
   if (imp) imp.onclick = openLedgerImport;
-  const exp = main.querySelector('#ledgerExport');
-  if (exp) exp.onclick = doLedgerExport;
 }
 
 /// 表格区域里的事件：每次重绘表格后重新绑定。
@@ -5536,11 +5588,6 @@ async function renderBaseinfo(main) {
     <h2 class="section">数据工具</h2>
     <div class="grid2">
       <div class="card tool-card">
-        <div class="card-title">📦 一键备份</div>
-        <div class="muted" style="margin:6px 0 12px">把所有项目数据打包下载，防止误删。</div>
-        <button class="btn block" id="backupBtn">📦 生成备份文件</button>
-      </div>
-      <div class="card tool-card">
         <div class="card-title">📜 运行日志</div>
         <div class="muted" style="margin:6px 0 12px">查看最近的操作记录和错误。</div>
         <button class="btn block" id="logBtn">📜 查看日志</button>
@@ -5805,9 +5852,7 @@ async function renderBaseinfo(main) {
     if (r.ok) { toast('已添加'); render(); } else toast(r.error, true);
   };
 
-  // 数据工具
-  // 备份/恢复逻辑抽成共用函数，供本页和独立的「备份与恢复」页复用。
-  $('#backupBtn').onclick = () => doBackup($('#backupBtn'));
+  // 数据工具（备份文件统一在导出中心生成，这一页保留日志、合并、恢复等）
   $('#logBtn').onclick = () => showLog();
   const trashBtn = $('#trashBtn');
   if (trashBtn) trashBtn.onclick = () => showTrash();
@@ -5917,15 +5962,10 @@ async function doRestore(input, btn) {
 async function renderDataPage(main) {
   main.innerHTML = `
     <h1 class="page-title">💾 备份与恢复</h1>
-    <div class="page-desc">数据只保存在本机。这一页管两件事：<b>备份文件</b>（打包保存）、<b>恢复</b>（用备份文件找回数据）。自动同步统一放在左下角「同步」弹窗里。</div>
+    <div class="page-desc">数据只保存在本机。生成备份文件统一在「📤 导出中心 → 全量数据备份」；这一页负责<b>恢复</b>、运行日志和回收站。自动同步放在左下角「同步」弹窗里。</div>
 
-    <div class="data-page-section"><div class="data-page-section-title">① 打包备份文件</div></div>
+    <div class="data-page-section"><div class="data-page-section-title">① 从备份文件恢复</div></div>
     <div class="grid2">
-      <div class="card tool-card">
-        <div class="card-title">📦 生成备份文件</div>
-        <div class="muted" style="margin:6px 0 12px">把全部项目数据（含照片）打包成一个 zip 下载到系统下载文件夹。<br>建议每次检查完随手备份一份，防止误删。</div>
-        <button class="btn block" id="dataBackupBtn">📦 生成备份文件</button>
-      </div>
       <div class="card tool-card">
         <div class="card-title">♻️ 从备份文件恢复</div>
         <div class="muted" style="margin:6px 0 10px">三步：选择 zip → 确认 → 自动恢复。恢复会<b>覆盖当前全部数据</b>；当前数据会先自动留底到 backups 目录，恢复错了还能再找回。</div>
@@ -5945,7 +5985,6 @@ async function renderDataPage(main) {
     </div>
 
   `;
-  $('#dataBackupBtn').onclick = () => doBackup($('#dataBackupBtn'));
   $('#dataRestoreBtn').onclick = () => doRestore($('#dataRestoreFile'), $('#dataRestoreBtn'));
   $('#dataLogBtn').onclick = () => showLog();
   $('#dataTrashBtn').onclick = () => showTrash();
@@ -6009,7 +6048,7 @@ function renderSyncCenterChrome(d) {
   }
 }
 
-// 异网连接：一次填多个虚拟 IP，逐个配对，结果逐条显示。
+// 远程连接：一次填多个虚拟 IP，逐个配对，结果逐条显示。
 async function connectAddrsInDialog() {
   const box = $('#sdAddrs');
   const text = ((box && box.value) || '').trim();
@@ -6065,13 +6104,11 @@ async function discoverDevicesInDialog() {
   refreshSyncDetail();
 }
 
-// 保存两个开关；端口、密钥、已配对电脑由后端自动管理，不再手填。
+// 保存自动同步开关；端口、密钥、已配对电脑由后端自动管理，不再手填。
 async function saveSyncCfgInDialog(silent) {
   const enabled = $('#sdEnabled');
-  const photos = $('#sdPhotos');
   const r = await api('/api/sync2/config/save', {
     enabled: enabled ? enabled.checked : true,
-    sync_photos: photos ? photos.checked : true,
   });
   if (!r.ok) {
     toast(r.error || '保存失败', true);
@@ -6324,12 +6361,14 @@ function showExportResult(cfg, data, sec) {
   const isDownload = cfg.kind === 'download';
   const filename = data.filename || '';
   const canPdf = !isDownload && cfg.pdf !== false && /\.docx$/i.test(filename);
+  const erIcon = isDownload ? '📦' : (cfg.kind === 'zip' ? '🗜️' : '📄');
   showModal(`${exportHeadHtml(cfg, '✅', cfg.resultTitle)}
     <div class="export-result">
-      <div class="er-icon">${isDownload ? '📦' : '📄'}</div>
+      <div class="er-icon">${erIcon}</div>
       <div class="er-info">
         <div class="er-name">${esc(filename)}</div>
         <div class="er-meta">${exportFmtSize(data.size)} · 用时 ${sec} 秒</div>
+        ${data.notice ? `<div class="alert warn" style="margin:8px 0 0">${esc(data.notice)}</div>` : ''}
         <div class="er-path">${isDownload ? '已保存到系统的「下载」文件夹' : '保存位置：程序目录下的 outputs 文件夹；可下载副本到系统「下载」文件夹'}</div>
       </div>
     </div>
@@ -6967,7 +7006,7 @@ async function boot() {
   // 支持 ?page=home/fire/baseinfo 直接打开指定页（便于刷新/收藏/自动化检查）
   const qp = new URLSearchParams(location.search);
   const qpPage = qp.get('page');
-  if (['home', 'fire', 'tenant', 'ledger', 'baseinfo'].includes(qpPage)) S.page = qpPage;
+  if (['home', 'fire', 'tenant', 'ledger', 'baseinfo', 'export'].includes(qpPage)) S.page = qpPage;
   document.querySelectorAll('.nav-item').forEach(el => {
     el.onclick = () => go(el.dataset.page);
   });
@@ -7448,27 +7487,45 @@ async function probePeers() {
       if (x && x.addr) map[x.addr] = !!x.online;
     });
     _s2ProbeOnline = map;
-    refreshSyncDetail();
+    await refreshSyncDetail();
   } catch (e) { /* 页面关闭时忽略 */ }
 }
 
-function syncHistHtml(items) {
+function syncHistHtml(items, status = {}) {
   if (!items.length) return '<div class="muted">还没有同步记录。</div>';
-  // 一轮同步会写「合并」「更新」「删除」多条记录；按同一时间戳合成一组，
-  // 用户看到的是一轮同步发生了什么，而不是一堆零散条目。
+  const deviceList = Array.isArray(status.computers) ? status.computers : [];
+  // 历史记录里现在会存对端机器名（peer），这里补上它当前的 IP；
+  // 设备已移除时只显示名字，至少不会是一条看不懂的空记录。
+  const deviceLabel = (name) => {
+    const list = deviceList.filter((c) => (c.name || '') === name);
+    if (!list.length) return name;
+    const c = list[0];
+    const ip = c.remote || c.lan || String(c.addr || '').split(':')[0];
+    return ip ? `${name}（${ip}）` : name;
+  };
   const groups = [];
   for (const it of items) {
     const key = String(it.ts || it.time || '');
     let g = groups.find((x) => x.key === key);
     if (!g) {
-      g = { key, time: it.time || '', kinds: [], notes: [], items: [] };
+      g = { key, time: it.time || '', kinds: [], peers: [], notes: [], items: [] };
       groups.push(g);
     }
     if (it.kind && !g.kinds.includes(it.kind)) g.kinds.push(it.kind);
+    if (it.peer && !g.peers.includes(it.peer)) g.peers.push(it.peer);
     const note = it.note || it.path || '';
     if (note && !g.notes.includes(note)) g.notes.push(note);
-    for (const d of (Array.isArray(it.items) ? it.items : [])) {
-      if (d && !g.items.includes(d)) g.items.push(d);
+    for (const raw of (Array.isArray(it.items) ? it.items : [])) {
+      if (!raw) continue;
+      let d = String(raw);
+      for (const c of deviceList) {
+        const n = c.name || '';
+        if (!n || !d.includes(n)) continue;
+        const ip = c.remote || c.lan || String(c.addr || '').split(':')[0];
+        d = ip ? d.replace(n, `${n}（${ip}）`) : d;
+        break;
+      }
+      if (!g.items.includes(d)) g.items.push(d);
     }
   }
   return groups.map((g) => {
@@ -7481,7 +7538,9 @@ function syncHistHtml(items) {
       <div class="sync-hist-pills">${pills}</div>
       <span class="muted sync-hist-time">${esc(g.time)}</span>
       <div class="sync-hist-main">
+        ${g.peers.map((p) => `<div class="sync-hist-peer">↔ ${esc(deviceLabel(p))}</div>`).join('')}
         ${g.notes.map((n) => `<div>${esc(n)}</div>`).join('')}
+        ${!g.peers.length && !g.notes.length ? '<div class="muted">（记录内容为空）</div>' : ''}
         ${detail}
       </div>
     </div>`;
@@ -7490,28 +7549,95 @@ function syncHistHtml(items) {
 
 function syncDetailBodyHtml(d, items) {
   const computers = Array.isArray(d.computers) ? d.computers : [];
-  const kindText = { self: '本机', lan: '局域', remote: '远程' };
-  const pcRows = computers.map((c, i) => {
+
+  // 同一台电脑可能同时有远程地址和局域网地址：只在“同设备名 + 同端口，
+  // 且恰好一条局域网 + 一条远程”时合并，避免把两台同名电脑误合成一行。
+  // 关键：两个地址是两条独立连接，必须分别看探测结果；不能因为名字对上
+  // 就把两个 IP 都当成已连接。没连上的那一路显示「无」。
+  const hostOf = (addr) => String(addr || '').split(':')[0];
+  const buckets = new Map();
+  for (const c of computers) {
     const isSelf = c.kind === 'self';
     const online = isSelf ? true : (_s2ProbeOnline[c.addr] !== undefined ? _s2ProbeOnline[c.addr] : !!c.online);
-    const tag = online ? (kindText[c.kind] || '局域') : '离线';
-    const tagCls = online ? 'pill-ok' : 'pill-bad';
-    const remote = c.remote ? esc(c.remote) : '<span class="pc-none">无</span>';
-    const lan = c.lan ? esc(c.lan) : '<span class="pc-none">无</span>';
-    const del = !isSelf && !online
-      ? `<button class="peer-del-btn" type="button" data-addr="${esc(c.addr)}" title="移除这台离线电脑">✕</button>`
+    const name = c.name || c.addr;
+    const key = name + '|' + String(c.port || (c.addr || '').split(':').pop() || '');
+    const item = {
+      ...c,
+      online,
+      isSelf,
+      name,
+      lanAddr: '',
+      remoteAddr: '',
+      lanOnline: false,
+      remoteOnline: false,
+    };
+    if (isSelf) {
+      // 本机两个地址都是自己的网卡地址，不是“连接”，有就显示。
+      item.lanAddr = c.lan || '';
+      item.remoteAddr = c.remote || '';
+      item.lanOnline = true;
+      item.remoteOnline = true;
+    } else if (c.kind === 'remote') {
+      item.remoteAddr = c.remote || hostOf(c.addr);
+      item.remoteOnline = online;
+    } else {
+      // 没有 kind 的历史数据按局域网处理（后端默认也是 lan）
+      item.kind = 'lan';
+      item.lanAddr = c.lan || hostOf(c.addr);
+      item.lanOnline = online;
+    }
+    if (!buckets.has(key)) buckets.set(key, []);
+    buckets.get(key).push(item);
+  }
+  const merged = [];
+  for (const list of buckets.values()) {
+    const self = list.find((x) => x.isSelf);
+    if (self) { merged.push(self); continue; }
+    const lan = list.filter((x) => x.kind === 'lan');
+    const remote = list.filter((x) => x.kind === 'remote');
+    if (lan.length === 1 && remote.length === 1) {
+      const l = lan[0];
+      const r = remote[0];
+      merged.push({
+        ...l,
+        online: l.online || r.online,
+        lanOnline: l.online,
+        remoteOnline: r.online,
+        lanAddr: l.lanAddr,
+        remoteAddr: r.remoteAddr,
+        kind: l.online ? 'lan' : (r.online ? 'remote' : 'lan'),
+        extraAddrs: [r.addr],
+      });
+    } else {
+      list.forEach((x) => merged.push(x));
+    }
+  }
+  // 纯局域网且离线的设备是自动发现留下的历史，局域网里再出现会自动配上，不再展示；
+  // 有远程地址的离线设备保留，方便用户手动移除失效的异地电脑。
+  const visible = merged.filter((c) => c.isSelf || c.online || c.remoteAddr);
+  const pcRows = visible.map((c, i) => {
+    const tag = c.isSelf ? '本机' : (c.online ? (c.lanOnline ? '局域' : '远程') : '离线');
+    const tagCls = c.online ? 'pill-ok' : 'pill-bad';
+    // 只显示实际连上的那一路地址；没连上的路径留空显示「无」。
+    const remote = c.isSelf ? c.remoteAddr : (c.remoteOnline ? c.remoteAddr : '');
+    const lan = c.isSelf ? c.lanAddr : (c.lanOnline ? c.lanAddr : '');
+    const remoteHtml = remote ? esc(remote) : '<span class="pc-none">无</span>';
+    const lanHtml = lan ? esc(lan) : '<span class="pc-none">无</span>';
+    const addrs = [c.addr, ...(c.extraAddrs || [])].filter(Boolean);
+    const del = !c.isSelf && !c.online
+      ? `<button class="peer-del-btn" type="button" data-addrs="${esc(addrs.join(' '))}" title="移除这台离线电脑">✕</button>`
       : '';
     return `<div class="pc-row">
-      <span class="pc-no${online ? '' : ' is-off'}">${i + 1}</span>
+      <span class="pc-no${c.online ? '' : ' is-off'}">${i + 1}</span>
       <span class="pc-name" title="${esc(c.name || c.addr)}">${esc(c.name || c.addr)}</span>
-      <span class="pill ${tagCls}" title="在线＝本机刚连上它；对方能否连回本机，取决于对方的防火墙和端口">${tag}</span>
-      <span class="pc-ip">${remote}</span>
-      <span class="pc-ip">${lan}</span>
+      <span class="pill ${tagCls}" title="在线＝本机刚连上它；状态按实际连上的路径显示，没连上的 IP 不显示">${tag}</span>
+      <span class="pc-ip">${remoteHtml}</span>
+      <span class="pc-ip">${lanHtml}</span>
       <span class="pc-act">${del}</span>
     </div>`;
   }).join('');
-  const connected = Number(d.connected_count) || 0;
-  const offline = Number(d.offline_count) || 0;
+  const connected = visible.filter((c) => !c.isSelf && c.online).length;
+  const offline = visible.filter((c) => !c.isSelf && !c.online).length;
   const summary = `已连接 ${connected} 台${offline ? ` · ${offline} 台离线` : ''}`;
   const pct = d.total ? Math.round((d.done * 100) / d.total) : 0;
   let stateHtml;
@@ -7531,15 +7657,15 @@ function syncDetailBodyHtml(d, items) {
   return `
     <div class="card" style="margin-top:12px">
       <div class="card-row" style="align-items:baseline">
-        <div class="card-title" style="margin:0">电脑（${computers.length}）</div>
+        <div class="card-title" style="margin:0">工作台列表（${visible.length}）</div>
         <div class="spacer"></div>
         <div class="muted">${summary}</div>
       </div>
       <div class="pc-row pc-head">
-        <span></span><span>电脑</span><span>状态</span><span>远程 IP</span><span>局域网 IP</span><span></span>
+        <span></span><span>设备名称</span><span>状态</span><span>远程 IP</span><span>局域网 IP</span><span></span>
       </div>
-      ${pcRows || '<div class="muted">还没有电脑。同一 WiFi 下打开软件会自动发现并配对；异地在上方填一次虚拟 IP。</div>'}
-      <div class="muted" style="margin-top:6px">本机端口 ${d.port || 17878}。在线＝本机刚连上它；两边状态可能不同，是网络可达性差异。</div>
+      ${pcRows || '<div class="muted">还没有设备。同一 WiFi 下打开软件会自动发现并配对；远程在上方填一次虚拟 IP。</div>'}
+      <div class="muted" style="margin-top:6px">本机端口 ${d.port || 17878}。只显示当前实际连上的地址，没连上的路径显示「无」；同一台电脑的远程/局域网地址合并为一行。</div>
     </div>
 
     <div class="card" style="margin-top:12px">
@@ -7549,7 +7675,7 @@ function syncDetailBodyHtml(d, items) {
 
     <div class="card" style="margin-top:12px">
       <div class="card-title">最近同步记录</div>
-      <div class="sync-hist-list">${syncHistHtml(items)}</div>
+      <div class="sync-hist-list">${syncHistHtml(items, d)}</div>
     </div>`;
 }
 
@@ -7566,6 +7692,7 @@ async function refreshSyncDetail() {
   const d = s.ok ? (s.data || {}) : {};
   renderSyncCenterChrome(d);
   const items = hist.ok && Array.isArray(hist.data) ? hist.data.slice(0, 30) : [];
+  // 同步记录补充设备名和 IP：后端历史只存相对路径，这里结合设备列表生成“设备名称（IP）”。
   // 内容没变化就完全不重绘：定时刷新时用户多半正在翻同步记录，
   // 整块 innerHTML 重建会让滚动位置跳回顶部、还会闪一下。
   const nextHtml = syncDetailBodyHtml(d, items);
@@ -7576,15 +7703,20 @@ async function refreshSyncDetail() {
   body.innerHTML = nextHtml;
   body.dataset.rendered = nextHtml;
   if (scroller) scroller.scrollTop = keep;
-  // 离线电脑可以单独移除：只删地址，避免失效的测试机/旧电脑一直重试。
+  // 离线电脑可以单独移除：一台设备可能同时有远程和局域网两个地址，一起删掉。
   body.querySelectorAll('.peer-del-btn').forEach((btn) => {
     btn.onclick = async () => {
-      const addr = btn.dataset.addr || '';
-      const ok = await askConfirm(`这台电脑已离线：${addr}\n\n确定从已配对列表里移除？局域网里再遇到会自动重新配对；异地需要重新填一次虚拟 IP。`);
+      const addrs = String(btn.dataset.addrs || '').split(/\s+/).filter(Boolean);
+      if (!addrs.length) return;
+      const ok = await askConfirm(`这台电脑已离线：${addrs.join(' / ')}\n\n确定从已配对列表里移除？局域网里再遇到会自动重新配对；异地需要重新填一次虚拟 IP。`);
       if (!ok) return;
-      const r = await api('/api/sync2/peer/remove', { addr });
-      if (!r.ok) {
-        toast(r.error || '移除失败', true);
+      let err = '';
+      for (const addr of addrs) {
+        const r = await api('/api/sync2/peer/remove', { addr });
+        if (!r.ok) err = r.error || '移除失败';
+      }
+      if (err) {
+        toast(err, true);
         return;
       }
       toast('已移除');
@@ -7596,36 +7728,35 @@ async function refreshSyncDetail() {
 
 async function showSyncDetail() {
   stopSyncDetailTimer();
-  // 先读一次状态把表单（虚拟 IP、两个开关）填好。
+  // 先读一次状态把远程连接输入框和开关填好。
   // 静态表单只渲染这一次；之后轮询只重绘下半的动态区，
   // 用户填到一半的 IP 不会被定时刷新清掉。
   const s = await api('/api/sync2/status');
   const d = s.ok ? (s.data || {}) : {};
-  const addrs = Array.isArray(d.manual_peers) ? d.manual_peers.join('\n') : '';
+  const addrs = Array.isArray(d.manual_peers) ? d.manual_peers.join(' ') : '';
   showModal(`
     <div class="card-row" style="align-items:flex-start">
       <div>
         <h3 style="margin:0">🔄 同步</h3>
-        <div class="muted" style="margin-top:4px">同一 WiFi 内自动发现、自动配对、自动同步；异地填一次虚拟 IP。这里和左下角是同一份状态。</div>
+        <div class="muted" style="margin-top:4px">同一 WiFi 内自动发现、自动配对、自动同步；远程填一次虚拟 IP。这里和左下角是同一份状态。</div>
       </div>
     </div>
     <div class="sync-summary" id="sdSummary">正在读取…</div>
 
     <details class="sync-fold" ${addrs ? 'open' : ''}>
-      <summary>异地连接（填对方电脑的虚拟 IP，可一次填多个）</summary>
-      <textarea id="sdAddrs" class="inp" style="height:72px;margin-top:8px" placeholder="把每台的虚拟 IP 都填进来，包括本机，例如：&#10;172.16.0.95&#10;172.16.1.187&#10;端口不用写；本机会自动跳过">${esc(addrs)}</textarea>
-      <div class="card-row" style="gap:8px;margin-top:8px">
+      <summary>远程连接（填对方电脑的虚拟 IP，可一次填多个）</summary>
+      <div class="sd-remote-row" style="margin-top:8px">
+        <input id="sdAddrs" class="inp grow" style="min-width:0" placeholder="每台虚拟 IP 用空格或逗号分隔，端口不用写；本机会自动跳过" value="${esc(addrs)}">
         <button class="btn primary" id="sdConnect">连接这些电脑</button>
-        <span class="muted">局域网内打开软件会自动配对；异地填一次所有虚拟 IP（含本机），连上就记住，以后可逐台增补。</span>
       </div>
       <div id="sdAddrResults" style="margin-top:8px"></div>
+      <div class="muted" style="margin-top:6px">局域网内打开软件会自动配对；远程填一次所有虚拟 IP（含本机），连上就记住，以后可逐台增补。</div>
     </details>
 
     <details class="sync-fold">
       <summary>同步设置</summary>
       <div class="card-row" style="gap:14px;margin-top:10px;flex-wrap:wrap">
         <label class="check-item"><input type="checkbox" id="sdEnabled" ${d.enabled ? 'checked' : ''}><span>启用自动同步</span></label>
-        <label class="check-item"><input type="checkbox" id="sdPhotos" ${d.sync_photos !== false ? 'checked' : ''}><span>同步现场照片</span></label>
         <button class="btn sm" id="sdSaveCfg">保存设置</button>
       </div>
       <div class="muted" id="sdLocal" style="margin-top:8px">正在读取本机地址…</div>
@@ -7654,10 +7785,13 @@ async function showSyncDetail() {
   if (syncBtn) syncBtn.onclick = runSyncFromDialog;
 
   renderSyncCenterChrome(d);
-  await refreshSyncDetail();
+  // 先探测每一条远程/局域网路径，再画设备列表：
+  // 避免拿后端“上次同步成功”的历史状态，把现在已经没连上的 IP 先显示出来。
+  await probePeers();
+  // 探测期间用户可能已经关掉弹窗：不要再把定时器装回去。
+  if (!$('#syncDetailBody')) return;
   // 对方连上、同步开始/结束时，弹窗自己更新，不用关掉再点左下角。
   _syncDetailTimer = setInterval(refreshSyncDetail, 1500);
-  probePeers();
   _s2ProbeTimer = setInterval(probePeers, 3000);
 }
 

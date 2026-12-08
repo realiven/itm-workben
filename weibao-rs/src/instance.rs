@@ -207,8 +207,7 @@ pub fn write_info(root: &Path, port: u16, token: &str, url: &str) -> std::io::Re
         token: token.to_string(),
         url: url.to_string(),
     };
-    let value = serde_json::to_value(&info)
-        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    let value = serde_json::to_value(&info).map_err(|e| std::io::Error::other(e.to_string()))?;
     crate::store::AppState::write_json_atomic(&info_path(root), &value)
 }
 
@@ -301,7 +300,13 @@ fn desktop_dir() -> Option<PathBuf> {
     use windows_sys::Win32::UI::Shell::{SHGetFolderPathW, CSIDL_DESKTOPDIRECTORY};
     let mut buf = [0u16; 260];
     unsafe {
-        let hr = SHGetFolderPathW(std::ptr::null_mut(), CSIDL_DESKTOPDIRECTORY as i32, std::ptr::null_mut(), 0, buf.as_mut_ptr());
+        let hr = SHGetFolderPathW(
+            std::ptr::null_mut(),
+            CSIDL_DESKTOPDIRECTORY as i32,
+            std::ptr::null_mut(),
+            0,
+            buf.as_mut_ptr(),
+        );
         if hr < 0 {
             return None;
         }
@@ -319,7 +324,9 @@ pub fn ensure_desktop_shortcut(root: &Path, icon: Option<&Path>, version: &str) 
     use windows_sys::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
     };
-    let Some(lnk) = shortcut_path(root) else { return };
+    let Some(lnk) = shortcut_path(root) else {
+        return;
+    };
     let exe = match std::env::current_exe() {
         Ok(p) => p,
         Err(_) => return,
@@ -421,15 +428,12 @@ unsafe fn QueryInterface(
 #[allow(non_snake_case)]
 unsafe fn Release(obj: *mut core::ffi::c_void) {
     let vtbl = *(obj as *mut *const usize);
-    let f: extern "system" fn(*mut core::ffi::c_void) -> u32 =
-        std::mem::transmute(*vtbl.add(2));
+    let f: extern "system" fn(*mut core::ffi::c_void) -> u32 = std::mem::transmute(*vtbl.add(2));
     f(obj);
 }
 
 pub fn message_box(text: &str) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        MessageBoxW, MB_ICONERROR, MB_OK,
-    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
     let title = wide("联齐消防工作台");
     let body = wide(text);
     unsafe {

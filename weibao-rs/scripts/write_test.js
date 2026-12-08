@@ -200,8 +200,8 @@ async function call(p, body) {
   const tempExport = r.json.data?.filename;
 
   // 删除项目必须连带把这份导出件归档进回收站（客户照片不能留在 outputs/）
-  const exportPath = tempExport ? path.join(DATA_ROOT, 'outputs', tempExport) : null;
-  check('temp export exists before delete', !!exportPath && fs.existsSync(exportPath), { tempExport });
+  const exportPath = tempExport ? path.resolve(DATA_ROOT, 'outputs', tempExport) : null;
+    check('temp export exists before delete', !!exportPath && fs.existsSync(exportPath), { tempExport });
 
   // 9) 删除项目 → 进回收站
   r = await call('/api/project/delete', { name: PROJ });

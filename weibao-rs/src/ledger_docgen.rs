@@ -32,8 +32,7 @@ const CONTENT_W: u32 = 14570;
 /// 12 列宽度。固定列按用户要求留白；剩余宽度由
 /// 「存在的安全隐患」和「整改措施」平分。
 fn column_widths() -> [u32; 12] {
-    const FIXED: u32 =
-        700 + 1300 + 1300 + 1200 + 660 + 1300 + 940 + 940 + 1300 + 700;
+    const FIXED: u32 = 700 + 1300 + 1300 + 1200 + 660 + 1300 + 940 + 940 + 1300 + 700;
     let main = (CONTENT_W - FIXED) / 2;
     [
         700,  // 序号：够 2 位数
@@ -109,11 +108,20 @@ fn level_rules() -> &'static [ClassRule] {
 const LEVEL_RULES: &[(&str, &str)] = &[
     // 高风险
     (r"安全出口.*(锁闭|封堵|数量不足|无法开启)", "高"),
-    (r"疏散(通道|楼梯|楼梯间|走道).*(堆放|堵塞|占用|锁闭|封闭)", "高"),
+    (
+        r"疏散(通道|楼梯|楼梯间|走道).*(堆放|堵塞|占用|锁闭|封闭)",
+        "高",
+    ),
     (r"(消火栓|消防栓).*(无水|压力不足)", "高"),
-    (r"(消防水泵|稳压|消防水池|消防水箱|水泵接合器|消防电源).*(故障|失效|不足|未处于自动|不能)", "高"),
+    (
+        r"(消防水泵|稳压|消防水池|消防水箱|水泵接合器|消防电源).*(故障|失效|不足|未处于自动|不能)",
+        "高",
+    ),
     (r"防火卷帘.*(不能正常工作|故障|损坏)", "高"),
-    (r"(手报|消报|手动报警|声光报警|火灾探测器).*(不能正常工作|故障|失效|误报)", "高"),
+    (
+        r"(手报|消报|手动报警|声光报警|火灾探测器).*(不能正常工作|故障|失效|误报)",
+        "高",
+    ),
     (r"防火封堵|未封堵|孔洞.*(未|没有)", "高"),
     (r"(防盗窗|广告牌).*(逃生口|逃生窗|遮挡)", "高"),
     (r"违规住人|夹层住人", "高"),
@@ -126,12 +134,18 @@ const LEVEL_RULES: &[(&str, &str)] = &[
     (r"消防车通道.*(占用|堵塞|被占用)", "高"),
     (r"上月检查.*未整改", "高"),
     // 低风险：记录、状态卡、制度类（必须排在中风险之前）
-    (r"状态卡|检查卡|检查记录|巡查记录|维保记录|台账|制度|责任人|记录", "低"),
+    (
+        r"状态卡|检查卡|检查记录|巡查记录|维保记录|台账|制度|责任人|记录",
+        "低",
+    ),
     // 中风险
     (r"灭火器", "中"),
     (r"安全出口灯具|疏散指示|应急照明", "中"),
     (r"防火门|闭门器|顺序器", "中"),
-    (r"(消火栓|消防栓).*(缺少|缺失|丢失|损坏|柜门|箱门|遮挡|堵塞|堆放|灭火器)", "中"),
+    (
+        r"(消火栓|消防栓).*(缺少|缺失|丢失|损坏|柜门|箱门|遮挡|堵塞|堆放|灭火器)",
+        "中",
+    ),
     (r"水带|水枪|连接头", "中"),
     (r"电气|电线|插座|配电箱|大功率|线路", "中"),
     (r"培训|演练", "中"),
@@ -159,21 +173,36 @@ fn deadline_rules() -> &'static [ClassRule] {
 const DEADLINE_RULES: &[(&str, &str)] = &[
     // 30日：大修大改
     (r"(消火栓|消防栓).*(无水|压力不足)", "30日"),
-    (r"消防水泵|稳压|消防水池|消防水箱|水泵接合器|消防电源", "30日"),
+    (
+        r"消防水泵|稳压|消防水池|消防水箱|水泵接合器|消防电源",
+        "30日",
+    ),
     (r"防火卷帘", "30日"),
     (r"防火封堵|未封堵|孔洞|防火分隔|管道井", "30日"),
     (r"安全出口.*(数量不足|不足)", "30日"),
     (r"疏散门.*(开启方向|方向错误)", "30日"),
     (r"防盗窗|逃生口|逃生窗", "30日"),
-    (r"电气线路|私拉乱接|线缆杂乱|未穿管|线路老化|老化.*线路", "30日"),
+    (
+        r"电气线路|私拉乱接|线缆杂乱|未穿管|线路老化|老化.*线路",
+        "30日",
+    ),
     (r"装修材料|阻燃|保温材料", "30日"),
     (r"仓库.*(未分隔|分隔)|冷库", "30日"),
     (r"消防设施.*(停用|擅自停用)", "30日"),
     // 7日：需采购、更换、专业维修或组织培训
-    (r"灭火器.*(过期|压力不足|失压|收走|未配置|数量不足|失效)", "7日"),
+    (
+        r"灭火器.*(过期|压力不足|失压|收走|未配置|数量不足|失效)",
+        "7日",
+    ),
     (r"更换|充装|补配|补齐", "7日"),
-    (r"(水带|水枪|连接头|灯具|闭门器|顺序器|探测器|手报|消报|声光|广播|箱门|柜门).*(缺少|缺失|丢失|损坏|脱落|故障|不亮|不能)", "7日"),
-    (r"(缺少|缺失|丢失).*(水带|水枪|连接头|灯具|闭门器|顺序器|探测器|手报|消报|声光|广播|箱门|柜门)", "7日"),
+    (
+        r"(水带|水枪|连接头|灯具|闭门器|顺序器|探测器|手报|消报|声光|广播|箱门|柜门).*(缺少|缺失|丢失|损坏|脱落|故障|不亮|不能)",
+        "7日",
+    ),
+    (
+        r"(缺少|缺失|丢失).*(水带|水枪|连接头|灯具|闭门器|顺序器|探测器|手报|消报|声光|广播|箱门|柜门)",
+        "7日",
+    ),
     (r"培训|演练", "7日"),
     (r"油烟|厨房", "7日"),
     (r"燃气|软管|灶具", "7日"),
@@ -182,8 +211,14 @@ const DEADLINE_RULES: &[(&str, &str)] = &[
     (r"未整改", "7日"),
     // 1日：可立即整改
     (r"消火栓.*(内|柜门|箱门).*(灭火器|堵塞|遮挡)", "1日"),
-    (r"清理|移开|移除|归位|关闭|开启|解除|拆除|劝离|停止|搬离|恢复|禁止", "1日"),
-    (r"遮挡|堵塞|堆放|占用|锁闭|封堵|常开|挪用|超负荷|违规住人|违规动火|燃气泄漏", "1日"),
+    (
+        r"清理|移开|移除|归位|关闭|开启|解除|拆除|劝离|停止|搬离|恢复|禁止",
+        "1日",
+    ),
+    (
+        r"遮挡|堵塞|堆放|占用|锁闭|封堵|常开|挪用|超负荷|违规住人|违规动火|燃气泄漏",
+        "1日",
+    ),
     (r"记录|台账|状态卡|检查卡|制度|责任人|巡查", "1日"),
 ];
 
@@ -255,7 +290,12 @@ pub(crate) fn collect_sheet_data(
     // 该月已忽略的单位不列入台账（与工作台、月检查报告保持同一口径）。
     let ignored = crate::store::ignored_names(&base, crate::store::IGNORE_TENANTS, month);
     tenants.retain(|n| !ignored.iter().any(|x| x == n));
-    sort_tenants(&mut tenants, &configured, &recs, parse_tenant_sort(sort_key));
+    sort_tenants(
+        &mut tenants,
+        &configured,
+        &recs,
+        parse_tenant_sort(sort_key),
+    );
 
     let library = load_problem_library(st);
     let mut rows: Vec<HazardRow> = Vec::new();
@@ -350,15 +390,7 @@ pub fn export_word(
     st.export_task_report(task, 66, "正在写入 12 列台账表格");
     build_table(&mut doc, rows);
     st.export_task_report(task, 74, "正在排版隐患内容与照片");
-    build_hazard_pages(
-        &mut doc,
-        st,
-        project,
-        pname,
-        month,
-        rows,
-        &mut media,
-    );
+    build_hazard_pages(&mut doc, st, project, pname, month, rows, &mut media);
 
     let out_dir = st.outputs_dir();
     let mm = docgen::month_compact(month);
@@ -641,12 +673,13 @@ fn photo_widths(n: usize) -> Vec<u32> {
 fn photo_table_start(doc: &mut DocBuilder, widths: &[u32]) {
     let total: u32 = widths.iter().sum();
     doc.body.push_str("<w:tbl><w:tblPr>");
-    doc.body.push_str(&format!("<w:tblW w:w=\"{total}\" w:type=\"dxa\"/>"));
-    doc.body.push_str("<w:jc w:val=\"center\"/><w:tblInd w:w=\"0\" w:type=\"dxa\"/>");
+    doc.body
+        .push_str(&format!("<w:tblW w:w=\"{total}\" w:type=\"dxa\"/>"));
+    doc.body
+        .push_str("<w:jc w:val=\"center\"/><w:tblInd w:w=\"0\" w:type=\"dxa\"/>");
     doc.body.push_str("<w:tblBorders>");
     for side in ["top", "left", "bottom", "right", "insideH", "insideV"] {
-        doc.body
-            .push_str(&format!("<w:{side} w:val=\"nil\"/>"));
+        doc.body.push_str(&format!("<w:{side} w:val=\"nil\"/>"));
     }
     doc.body.push_str("</w:tblBorders><w:tblLayout w:type=\"fixed\"/><w:tblCellMar><w:top w:w=\"0\" w:type=\"dxa\"/><w:left w:w=\"0\" w:type=\"dxa\"/><w:bottom w:w=\"0\" w:type=\"dxa\"/><w:right w:w=\"0\" w:type=\"dxa\"/></w:tblCellMar></w:tblPr><w:tblGrid>");
     for w in widths {
@@ -658,12 +691,7 @@ fn photo_table_start(doc: &mut DocBuilder, widths: &[u32]) {
 /// 单条隐患的整改措施：
 ///   - 手填建议按行与问题一一对应；只有一行时视为本单位总体要求，应用到每条隐患；
 ///   - 否则沿用系统规则按单条问题重新生成，保证“对应建议”不会串到别的隐患上。
-fn hazard_advice(
-    rec: &Value,
-    problem: &str,
-    index: usize,
-    library: &[(String, String)],
-) -> String {
+fn hazard_advice(rec: &Value, problem: &str, index: usize, library: &[(String, String)]) -> String {
     let manual = rec
         .get("整改建议")
         .and_then(|v| v.as_str())
@@ -696,7 +724,11 @@ fn hazard_advice(
         .filter(|l| !l.is_empty())
         .collect::<Vec<_>>()
         .join("；");
-    let auto = if auto.is_empty() { auto } else { format!("{auto}。") };
+    let auto = if auto.is_empty() {
+        auto
+    } else {
+        format!("{auto}。")
+    };
     if auto.is_empty() {
         ADVICE_FALLBACK.to_string()
     } else {
@@ -773,9 +805,13 @@ pub(crate) fn prepare_thumbnails(
                 for (tenant, fname) in part {
                     let _ = st.tenant_fit_thumb(project, month, tenant, fname, 2400);
                     let n = done_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                    if n % 5 == 0 || n == total {
+                    if n.is_multiple_of(5) || n == total {
                         let pct = 22 + (n * 38 / total.max(1)) as u8;
-                        st.export_task_report(task, pct, &format!("正在生成照片缩略图 {n}/{total}"));
+                        st.export_task_report(
+                            task,
+                            pct,
+                            &format!("正在生成照片缩略图 {n}/{total}"),
+                        );
                     }
                 }
             });
@@ -863,14 +899,8 @@ mod tests {
             "整改建议": "1. 立即更换灭火器\n2. 清理疏散通道",
             "整改建议来源": "manual",
         });
-        assert_eq!(
-            hazard_advice(&rec, "灭火器过期", 0, &lib),
-            "立即更换灭火器"
-        );
-        assert_eq!(
-            hazard_advice(&rec, "通道堆物", 1, &lib),
-            "清理疏散通道"
-        );
+        assert_eq!(hazard_advice(&rec, "灭火器过期", 0, &lib), "立即更换灭火器");
+        assert_eq!(hazard_advice(&rec, "通道堆物", 1, &lib), "清理疏散通道");
         // 超出手填行数时回落到单条问题自动建议
         let auto = hazard_advice(&rec, "灭火器过期", 2, &lib);
         assert!(auto.contains("灭火器"), "{auto}");
@@ -943,11 +973,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "wb_ledger_{}_{}",
-            std::process::id(),
-            stamp
-        ));
+        let dir = std::env::temp_dir().join(format!("wb_ledger_{}_{}", std::process::id(), stamp));
         let _ = std::fs::remove_dir_all(&dir);
         let data = dir.join("data");
         std::fs::create_dir_all(data.join("projects")).unwrap();
@@ -1006,9 +1032,9 @@ mod tests {
 
         // 横版 A4、四边 2cm
         assert!(xml.contains(r#"<w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/>"#));
-        assert!(xml.contains(
-            r#"<w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134""#
-        ));
+        assert!(
+            xml.contains(r#"<w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134""#)
+        );
         // 全文仿宋，标题三号加粗（包括文档默认字体，后续编辑不会回落宋体）
         assert!(xml.contains(r#"w:eastAsia="仿宋""#));
         assert!(!xml.contains("宋体"));
@@ -1045,7 +1071,8 @@ mod tests {
         // 表后分页，照片页重复首页标题，按单位列序号
         assert!(xml.contains("<w:pageBreakBefore/>"));
         assert_eq!(
-            xml.matches("亳州学院南湖校区校园安全隐患排查整改台账").count(),
+            xml.matches("亳州学院南湖校区校园安全隐患排查整改台账")
+                .count(),
             2,
             "首页和照片页各应有一个标题"
         );

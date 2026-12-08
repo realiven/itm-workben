@@ -19,7 +19,11 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// 把 outputs 目录下的 `docx_name` 转成同名 pdf。
 /// 返回 (pdf 文件名, 字节数)。
-pub fn convert(st: &AppState, docx_name: &str, task: Option<&str>) -> Result<(String, u64), String> {
+pub fn convert(
+    st: &AppState,
+    docx_name: &str,
+    task: Option<&str>,
+) -> Result<(String, u64), String> {
     st.export_task_report(task, 10, "正在准备转换");
     let name = docx_name.trim();
     if name.is_empty()

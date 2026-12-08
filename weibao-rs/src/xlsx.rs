@@ -26,7 +26,11 @@ const HEADERS: [&str; 6] = [
 /// 界面/表头显示名 -> 内部数据字段名。
 /// 「整改人」是新叫法，旧数据和同步仍用「维修人员」，导入两种表头都认。
 fn field_key(header: &str) -> &str {
-    if header == "整改人" { "维修人员" } else { header }
+    if header == "整改人" {
+        "维修人员"
+    } else {
+        header
+    }
 }
 
 // 列宽必须与 HEADERS 一一对应（v1.3.0 删掉「楼层」列后这里没同步收缩，
@@ -74,8 +78,10 @@ pub fn write_ledger(path: &Path, rows: &[Value]) -> Result<(), String> {
 fn sheet_xml(rows: &[Value]) -> String {
     let last_row = rows.len() + 1;
     let mut out = String::with_capacity(rows.len() * 320 + 4096);
-    out.push_str(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#);
+    out.push_str(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#,
+    );
     out.push_str(&format!(
         r#"<dimension ref="A1:F{last_row}"/><sheetViews><sheetView tabSelected="1" workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/><selection pane="bottomLeft" activeCell="A2" sqref="A2"/></sheetView></sheetViews><sheetFormatPr defaultRowHeight="18"/>"#
     ));
@@ -110,9 +116,7 @@ fn sheet_xml(rows: &[Value]) -> String {
             let cell_ref = format!("{col}{r}");
             if (key == "发现日期" || key == "销号日期") && !text.is_empty() {
                 if let Some(serial) = date_serial(text) {
-                    out.push_str(&format!(
-                        r#"<c r="{cell_ref}" s="1"><v>{serial}</v></c>"#
-                    ));
+                    out.push_str(&format!(r#"<c r="{cell_ref}" s="1"><v>{serial}</v></c>"#));
                     continue;
                 }
             }
@@ -120,7 +124,11 @@ fn sheet_xml(rows: &[Value]) -> String {
                 out.push_str(&format!(r#"<c r="{cell_ref}" s="3"/>"#));
                 continue;
             }
-            let style = if key == "问题描述" || key == "备注" { 4 } else { 3 };
+            let style = if key == "问题描述" || key == "备注" {
+                4
+            } else {
+                3
+            };
             out.push_str(&format!(
                 r#"<c r="{cell_ref}" s="{style}" t="inlineStr"><is><t xml:space="preserve">{v}</t></is></c>"#,
                 v = xml_escape(text)
@@ -169,8 +177,8 @@ fn col_index(s: &str) -> Option<usize> {
 
 /// 解析 .xlsx 字节，返回 7 列对象数组（含 `_行号`）。
 pub fn parse_ledger(bytes: &[u8]) -> Result<Vec<Value>, String> {
-    let mut archive = ZipArchive::new(Cursor::new(bytes))
-        .map_err(|e| format!("这不是有效的 Excel 文件：{e}"))?;
+    let mut archive =
+        ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("这不是有效的 Excel 文件：{e}"))?;
 
     let workbook = read_zip_text(&mut archive, "xl/workbook.xml")
         .ok_or_else(|| "Excel 里没有 xl/workbook.xml，文件可能已损坏".to_string())?;
@@ -182,7 +190,8 @@ pub fn parse_ledger(bytes: &[u8]) -> Result<Vec<Value>, String> {
         .map(|s| parse_date_styles(&s))
         .unwrap_or_default();
 
-    let sheet_path = pick_sheet(&workbook, &rels).unwrap_or_else(|| "xl/worksheets/sheet1.xml".into());
+    let sheet_path =
+        pick_sheet(&workbook, &rels).unwrap_or_else(|| "xl/worksheets/sheet1.xml".into());
     let sheet = read_zip_text(&mut archive, &sheet_path)
         .ok_or_else(|| format!("Excel 里找不到工作表：{sheet_path}"))?;
 
@@ -273,11 +282,19 @@ fn parse_shared_strings(xml: &str) -> Vec<String> {
 
 /// 返回「日期样式下标」集合：这些样式对应的数字按 Excel 日期序列号解释。
 fn parse_date_styles(xml: &str) -> Vec<bool> {
-    let numfmts = regex::Regex::new(r#"(?s)<numFmt\b[^>]*numFmtId="(\d+)"[^>]*formatCode="([^"]*)""#).unwrap();
+    let numfmts =
+        regex::Regex::new(r#"(?s)<numFmt\b[^>]*numFmtId="(\d+)"[^>]*formatCode="([^"]*)""#)
+            .unwrap();
     let mut custom_date: HashMap<u32, bool> = HashMap::new();
     for cap in numfmts.captures_iter(xml) {
-        let id = cap.get(1).and_then(|m| m.as_str().parse::<u32>().ok()).unwrap_or(0);
-        let code = cap.get(2).map(|m| m.as_str().to_ascii_lowercase()).unwrap_or_default();
+        let id = cap
+            .get(1)
+            .and_then(|m| m.as_str().parse::<u32>().ok())
+            .unwrap_or(0);
+        let code = cap
+            .get(2)
+            .map(|m| m.as_str().to_ascii_lowercase())
+            .unwrap_or_default();
         let is_date = code.contains('y') || code.contains('d');
         custom_date.insert(id, is_date);
     }
@@ -323,7 +340,9 @@ fn parse_rows(sheet: &str, shared: &[String], date_styles: &[bool]) -> Result<Ve
         for cell_cap in cell_re.captures_iter(inner) {
             let attrs = cell_cap.get(1).map(|m| m.as_str()).unwrap_or("");
             let body = cell_cap.get(2).map(|m| m.as_str()).unwrap_or("");
-            let Some(rm) = r_re.captures(attrs) else { continue };
+            let Some(rm) = r_re.captures(attrs) else {
+                continue;
+            };
             let col = rm.get(1).and_then(|m| col_index(m.as_str()));
             let Some(col) = col else { continue };
             let typ = t_re
@@ -341,7 +360,8 @@ fn parse_rows(sheet: &str, shared: &[String], date_styles: &[bool]) -> Result<Ve
                     .captures(body)
                     .map(|c| {
                         let mut text = String::new();
-                        for t in t_text_re.captures_iter(c.get(1).map(|m| m.as_str()).unwrap_or("")) {
+                        for t in t_text_re.captures_iter(c.get(1).map(|m| m.as_str()).unwrap_or(""))
+                        {
                             if let Some(m) = t.get(1) {
                                 text.push_str(&xml_unescape(m.as_str()));
                             }
@@ -350,8 +370,7 @@ fn parse_rows(sheet: &str, shared: &[String], date_styles: &[bool]) -> Result<Ve
                     })
                     .unwrap_or_default()
             } else {
-                v_re
-                    .captures(body)
+                v_re.captures(body)
                     .and_then(|c| c.get(1))
                     .map(|m| xml_unescape(m.as_str()))
                     .unwrap_or_default()
@@ -362,7 +381,11 @@ fn parse_rows(sheet: &str, shared: &[String], date_styles: &[bool]) -> Result<Ve
                     .and_then(|i| shared.get(i).cloned())
                     .unwrap_or_default()
             } else if typ == "b" {
-                if raw == "1" { "是".to_string() } else { "否".to_string() }
+                if raw == "1" {
+                    "是".to_string()
+                } else {
+                    "否".to_string()
+                }
             } else if raw.is_empty() {
                 String::new()
             } else if date_styles.get(style).copied().unwrap_or(false) {
@@ -450,8 +473,16 @@ fn parse_rows(sheet: &str, shared: &[String], date_styles: &[bool]) -> Result<Ve
                 }
             }
         }
-        if record.get("问题描述").and_then(|v| v.as_str()).unwrap_or("").is_empty()
-            && record.get("楼宇名称").and_then(|v| v.as_str()).unwrap_or("").is_empty()
+        if record
+            .get("问题描述")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .is_empty()
+            && record
+                .get("楼宇名称")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .is_empty()
         {
             continue;
         }
@@ -480,12 +511,7 @@ fn normalize_date_text(s: &str) -> String {
         return s.to_string();
     }
     // 2026/8/1、2026.8.1、2026年8月1日
-    let cleaned = s
-        .replace('年', "-")
-        .replace('月', "-")
-        .replace('日', "")
-        .replace('/', "-")
-        .replace('.', "-");
+    let cleaned = s.replace(['年', '月', '/', '.'], "-").replace('日', "");
     let parts: Vec<&str> = cleaned.split('-').filter(|x| !x.is_empty()).collect();
     if parts.len() == 3 {
         if let (Ok(y), Ok(m), Ok(d)) = (
@@ -543,7 +569,11 @@ impl SimpleDate {
         let y = self.y as i64 - if self.m <= 2 { 1 } else { 0 };
         let era = if y >= 0 { y } else { y - 399 } / 400;
         let yoe = y - era * 400;
-        let mp = if self.m > 2 { self.m as i64 - 3 } else { self.m as i64 + 9 };
+        let mp = if self.m > 2 {
+            self.m as i64 - 3
+        } else {
+            self.m as i64 + 9
+        };
         let doy = (153 * mp + 2) / 5 + self.d as i64 - 1;
         let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
         era * 146097 + doe - 719468
@@ -565,10 +595,7 @@ fn civil_from_days(z: i64) -> (i32, u32, u32) {
 
 /// 前端把文件读成 base64 后提交，这里解码。只用于导入 Excel，不做通用大文件处理。
 pub fn decode_base64(s: &str) -> Result<Vec<u8>, String> {
-    let clean: Vec<u8> = s
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
+    let clean: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     let mut out = Vec::with_capacity(clean.len() * 3 / 4 + 3);
     let mut buf: u32 = 0;
     let mut bits = 0u32;
@@ -625,7 +652,9 @@ fn xml_unescape(s: &str) -> String {
             } else {
                 raw.parse::<u32>().ok()
             };
-            code.and_then(char::from_u32).map(|c| c.to_string()).unwrap_or_default()
+            code.and_then(char::from_u32)
+                .map(|c| c.to_string())
+                .unwrap_or_default()
         })
         .to_string();
     out
@@ -657,7 +686,8 @@ mod tests {
             json!({"发现日期":"2026-08-01","楼宇名称":"图书馆","问题描述":"1F测试","销号日期":"2026-08-02","维修人员":"张三","备注":"已修复"}),
             json!({"发现日期":"2026-08-03","楼宇名称":"博学楼","问题描述":"另一个问题","销号日期":"","维修人员":"","备注":""}),
         ];
-        let path = std::env::temp_dir().join(format!("itm_ledger_test_{}.xlsx", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("itm_ledger_test_{}.xlsx", std::process::id()));
         write_ledger(&path, &rows).unwrap();
         let bytes = std::fs::read(&path).unwrap();
         let parsed = parse_ledger(&bytes).unwrap();

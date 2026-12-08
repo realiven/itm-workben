@@ -128,23 +128,18 @@ pub fn save_template(st: &AppState, project: &str, value: &Value) -> Result<Valu
     };
     // 已损坏的模板不能被一次保存静默覆盖，否则用户无法排查。
     if p.exists() {
-        let old = std::fs::read_to_string(&p)
-            .map_err(|e| format!("读取现有报告模板失败：{e}"))?;
+        let old = std::fs::read_to_string(&p).map_err(|e| format!("读取现有报告模板失败：{e}"))?;
         serde_json::from_str::<Value>(&old)
             .map_err(|e| format!("现有报告模板已损坏，拒绝覆盖：{e}"))?;
     }
-    AppState::write_json_atomic(&p, &value)
-        .map_err(|e| format!("保存模板失败：{e}"))?;
+    AppState::write_json_atomic(&p, &value).map_err(|e| format!("保存模板失败：{e}"))?;
     Ok(value)
 }
 
 fn raw_field(v: &Value, key: &str, max_len: usize) -> Option<String> {
-    v.get(key).and_then(|x| x.as_str()).map(|s| {
-        s.trim()
-            .chars()
-            .take(max_len)
-            .collect::<String>()
-    })
+    v.get(key)
+        .and_then(|x| x.as_str())
+        .map(|s| s.trim().chars().take(max_len).collect::<String>())
 }
 
 fn text_of(v: &Value, key: &str) -> String {
@@ -199,7 +194,6 @@ fn clean_problem_text(s: &str) -> String {
     }
     out.trim_end_matches(is_sep).trim().to_string()
 }
-
 
 /// 台账/报告排序方式。必须与前端 TENANT_SORT_OPTIONS 的 value 一一对应。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -271,8 +265,10 @@ pub(crate) fn sort_tenants(
             TenantSort::Problems => {
                 let pa = ra.map(problems_of).unwrap_or_default().len();
                 let pb = rb.map(problems_of).unwrap_or_default().len();
-                pb.cmp(&pa)
-                    .then_with(|| sort_rank(status_of(ra), TenantSort::Abnormal).cmp(&sort_rank(status_of(rb), TenantSort::Abnormal)))
+                pb.cmp(&pa).then_with(|| {
+                    sort_rank(status_of(ra), TenantSort::Abnormal)
+                        .cmp(&sort_rank(status_of(rb), TenantSort::Abnormal))
+                })
             }
             TenantSort::Date => tenant_date(rb).cmp(tenant_date(ra)),
             TenantSort::Base => Ordering::Equal,
@@ -316,105 +312,325 @@ fn advice_of(rec: &Value, default_advice: &str, library: &[(String, String)]) ->
     }
 }
 
-pub(crate) const ADVICE_FALLBACK: &str = "建议限期整改，整改完成后由监督管理部门复查，并留存整改前后照片。";
+pub(crate) const ADVICE_FALLBACK: &str =
+    "建议限期整改，整改完成后由监督管理部门复查，并留存整改前后照片。";
 
 /// 与前端 TENANT_PROBLEM_LIBRARY 完全一致；问题项命中短语库时直接采用对应建议。
 pub(crate) const TENANT_PROBLEM_LIBRARY: &[(&str, &str)] = &[
-    ("灭火器过期或压力不足", "立即更换或充装灭火器，确保压力指针在绿区，并建立月度检查记录。"),
-    ("灭火器被遮挡或挪用", "立即移开遮挡物并归位，设置标识，禁止挪用。"),
+    (
+        "灭火器过期或压力不足",
+        "立即更换或充装灭火器，确保压力指针在绿区，并建立月度检查记录。",
+    ),
+    (
+        "灭火器被遮挡或挪用",
+        "立即移开遮挡物并归位，设置标识，禁止挪用。",
+    ),
     ("灭火器数量不足", "按配置标准补足灭火器，合理设置取用点。"),
-    ("灭火器无检查记录", "建立灭火器月度检查卡，记录压力、铅封、瓶体等情况。"),
-    ("疏散通道堆放杂物", "立即清理疏散通道，保持畅通，设置禁堆标识并纳入日常巡查。"),
-    ("安全出口锁闭或封堵", "立即解除锁闭和封堵，确保营业期间安全出口畅通。"),
-    ("安全出口标志缺失或损坏", "补齐或更换安全出口标志，确保断电后仍清晰可见。"),
-    ("疏散指示标志损坏或不亮", "更换损坏的疏散指示标志，并测试应急点亮功能。"),
-    ("应急照明灯具损坏或不亮", "更换损坏灯具，测试应急照明持续点亮时间。"),
-    ("应急照明测试时间不足", "检查电池和应急电源，确保应急点亮时间满足规范要求。"),
-    ("室内消火栓被遮挡", "清理消火栓箱前遮挡物，划设警戒线，确保箱门可正常开启。"),
-    ("消火栓箱门损坏或无法开启", "维修或更换箱门，确保紧急情况下能快速开启。"),
-    ("消火栓无水或压力不足", "检查管网阀门、水泵和供水，恢复正常压力并试水验证。"),
-    ("水带水枪缺失或损坏", "补齐水带、水枪并规范盘放，定期检查接口完好。"),
+    (
+        "灭火器无检查记录",
+        "建立灭火器月度检查卡，记录压力、铅封、瓶体等情况。",
+    ),
+    (
+        "疏散通道堆放杂物",
+        "立即清理疏散通道，保持畅通，设置禁堆标识并纳入日常巡查。",
+    ),
+    (
+        "安全出口锁闭或封堵",
+        "立即解除锁闭和封堵，确保营业期间安全出口畅通。",
+    ),
+    (
+        "安全出口标志缺失或损坏",
+        "补齐或更换安全出口标志，确保断电后仍清晰可见。",
+    ),
+    (
+        "疏散指示标志损坏或不亮",
+        "更换损坏的疏散指示标志，并测试应急点亮功能。",
+    ),
+    (
+        "应急照明灯具损坏或不亮",
+        "更换损坏灯具，测试应急照明持续点亮时间。",
+    ),
+    (
+        "应急照明测试时间不足",
+        "检查电池和应急电源，确保应急点亮时间满足规范要求。",
+    ),
+    (
+        "室内消火栓被遮挡",
+        "清理消火栓箱前遮挡物，划设警戒线，确保箱门可正常开启。",
+    ),
+    (
+        "消火栓箱门损坏或无法开启",
+        "维修或更换箱门，确保紧急情况下能快速开启。",
+    ),
+    (
+        "消火栓无水或压力不足",
+        "检查管网阀门、水泵和供水，恢复正常压力并试水验证。",
+    ),
+    (
+        "水带水枪缺失或损坏",
+        "补齐水带、水枪并规范盘放，定期检查接口完好。",
+    ),
     ("消火栓按钮故障", "维修或更换按钮，测试报警和启泵联动功能。"),
-    ("防火门常开", "保持常闭防火门关闭，安装闭门器并张贴常闭标识。"),
-    ("防火门闭门器损坏", "更换或维修闭门器，确保门扇自动关闭严密。"),
-    ("防火门顺序器损坏", "维修或更换顺序器，确保双扇门按顺序闭合。"),
-    ("防火卷帘下方堆放杂物", "清理卷帘下方及两侧障碍物，划定禁放区域。"),
-    ("防火卷帘故障", "联系专业单位维修，测试手动、自动和联动降落功能。"),
-    ("火灾探测器被遮挡或拆除", "恢复探测器安装，清除遮挡物，测试报警功能。"),
-    ("火灾探测器故障或误报", "清洗、维修或更换探测器，排查灰尘、蒸汽等干扰源。"),
-    ("手动报警按钮被遮挡或损坏", "清除遮挡物，维修或更换按钮，测试报警信号。"),
-    ("消防广播不响或声音不足", "检修广播线路和扬声器，测试分区广播音量。"),
-    ("消防控制室无人值班", "落实24小时值班制度，值班人员持证上岗并做好记录。"),
-    ("消防控制室值班记录不全", "规范填写值班、报警、故障和交接班记录。"),
-    ("电气线路私拉乱接", "拆除临时线路，规范敷设并由持证电工整改。"),
-    ("电线未穿管保护", "对明敷线路穿管保护，避免与可燃物直接接触。"),
-    ("插座超负荷使用", "减少大功率设备同时使用，更换合格插座并分路供电。"),
-    ("配电箱周围堆放可燃物", "清理配电箱周围可燃物，保持安全距离并设置警示标识。"),
-    ("配电箱门缺失或损坏", "修复或更换配电箱门，保持箱体封闭完好。"),
-    ("电气线路老化或发热", "更换老化线路，检测接头和负载，消除发热隐患。"),
-    ("违规使用大功率电器", "停止使用违规电器，核定用电负荷并规范取电。"),
+    (
+        "防火门常开",
+        "保持常闭防火门关闭，安装闭门器并张贴常闭标识。",
+    ),
+    (
+        "防火门闭门器损坏",
+        "更换或维修闭门器，确保门扇自动关闭严密。",
+    ),
+    (
+        "防火门顺序器损坏",
+        "维修或更换顺序器，确保双扇门按顺序闭合。",
+    ),
+    (
+        "防火卷帘下方堆放杂物",
+        "清理卷帘下方及两侧障碍物，划定禁放区域。",
+    ),
+    (
+        "防火卷帘故障",
+        "联系专业单位维修，测试手动、自动和联动降落功能。",
+    ),
+    (
+        "火灾探测器被遮挡或拆除",
+        "恢复探测器安装，清除遮挡物，测试报警功能。",
+    ),
+    (
+        "火灾探测器故障或误报",
+        "清洗、维修或更换探测器，排查灰尘、蒸汽等干扰源。",
+    ),
+    (
+        "手动报警按钮被遮挡或损坏",
+        "清除遮挡物，维修或更换按钮，测试报警信号。",
+    ),
+    (
+        "消防广播不响或声音不足",
+        "检修广播线路和扬声器，测试分区广播音量。",
+    ),
+    (
+        "消防控制室无人值班",
+        "落实24小时值班制度，值班人员持证上岗并做好记录。",
+    ),
+    (
+        "消防控制室值班记录不全",
+        "规范填写值班、报警、故障和交接班记录。",
+    ),
+    (
+        "电气线路私拉乱接",
+        "拆除临时线路，规范敷设并由持证电工整改。",
+    ),
+    (
+        "电线未穿管保护",
+        "对明敷线路穿管保护，避免与可燃物直接接触。",
+    ),
+    (
+        "插座超负荷使用",
+        "减少大功率设备同时使用，更换合格插座并分路供电。",
+    ),
+    (
+        "配电箱周围堆放可燃物",
+        "清理配电箱周围可燃物，保持安全距离并设置警示标识。",
+    ),
+    (
+        "配电箱门缺失或损坏",
+        "修复或更换配电箱门，保持箱体封闭完好。",
+    ),
+    (
+        "电气线路老化或发热",
+        "更换老化线路，检测接头和负载，消除发热隐患。",
+    ),
+    (
+        "违规使用大功率电器",
+        "停止使用违规电器，核定用电负荷并规范取电。",
+    ),
     ("电动自行车室内停放", "立即移出室内，设置室外集中停放区域。"),
-    ("电动自行车室内充电", "禁止室内充电，设置符合要求的集中充电设施。"),
-    ("锂电池充电区域不符合要求", "独立设置充电区域，配置灭火器材和断电保护。"),
+    (
+        "电动自行车室内充电",
+        "禁止室内充电，设置符合要求的集中充电设施。",
+    ),
+    (
+        "锂电池充电区域不符合要求",
+        "独立设置充电区域，配置灭火器材和断电保护。",
+    ),
     ("燃气软管老化或未固定", "更换合格燃气软管并固定，定期检漏。"),
-    ("燃气软管穿墙或超长", "规范燃气软管敷设，避免穿墙、超长和接头过多。"),
-    ("燃气阀门未关闭或泄漏", "立即关闭阀门、通风并报修，严禁明火和电气操作。"),
+    (
+        "燃气软管穿墙或超长",
+        "规范燃气软管敷设，避免穿墙、超长和接头过多。",
+    ),
+    (
+        "燃气阀门未关闭或泄漏",
+        "立即关闭阀门、通风并报修，严禁明火和电气操作。",
+    ),
     ("燃气灶具无熄火保护", "更换带熄火保护装置的灶具。"),
     ("油烟管道未定期清洗", "委托专业单位清洗油烟管道并留存记录。"),
     ("油烟净化器积油", "清洗或更换净化器滤芯，防止油污积聚。"),
-    ("厨房灭火毯或灭火器缺失", "配齐灭火毯和适用的灭火器，放置在便于取用处。"),
+    (
+        "厨房灭火毯或灭火器缺失",
+        "配齐灭火毯和适用的灭火器，放置在便于取用处。",
+    ),
     ("厨房与餐厅防火分隔损坏", "修复防火隔墙、防火门和封堵孔洞。"),
     ("违规住人", "立即搬离住宿人员，恢复经营用途。"),
-    ("存放易燃易爆物品", "清理违规存放物品，设置专用库房并控制存量。"),
-    ("装修材料不符合阻燃要求", "更换符合阻燃要求的装修材料，留存检测证明。"),
-    ("施工动火未审批", "停止动火作业，办理动火审批并落实监护措施。"),
-    ("动火作业无监护", "安排专人监护，清理周边可燃物并配备灭火器材。"),
-    ("消防设施被擅自停用", "立即恢复消防设施，落实停用审批和替代防范措施。"),
-    ("消防设施故障未报修", "登记故障并联系维保单位限期修复，修复前加强巡查。"),
-    ("消防设施维保记录缺失", "建立消防设施维保台账，保存检测、维修和维保记录。"),
+    (
+        "存放易燃易爆物品",
+        "清理违规存放物品，设置专用库房并控制存量。",
+    ),
+    (
+        "装修材料不符合阻燃要求",
+        "更换符合阻燃要求的装修材料，留存检测证明。",
+    ),
+    (
+        "施工动火未审批",
+        "停止动火作业，办理动火审批并落实监护措施。",
+    ),
+    (
+        "动火作业无监护",
+        "安排专人监护，清理周边可燃物并配备灭火器材。",
+    ),
+    (
+        "消防设施被擅自停用",
+        "立即恢复消防设施，落实停用审批和替代防范措施。",
+    ),
+    (
+        "消防设施故障未报修",
+        "登记故障并联系维保单位限期修复，修复前加强巡查。",
+    ),
+    (
+        "消防设施维保记录缺失",
+        "建立消防设施维保台账，保存检测、维修和维保记录。",
+    ),
     ("员工不会使用灭火器", "组织灭火器使用培训和实操演练。"),
     ("员工不熟悉疏散路线", "组织疏散路线培训和应急演练。"),
-    ("未开展消防培训或演练", "制定年度培训演练计划并留存签到、照片和记录。"),
-    ("消防安全责任人未明确", "明确消防安全责任人和管理人，张贴职责分工。"),
-    ("每日防火巡查记录缺失", "建立每日防火巡查制度，如实记录并闭环整改。"),
-    ("室外消防通道被占用", "清理占用车辆和物品，保持消防车通道畅通。"),
+    (
+        "未开展消防培训或演练",
+        "制定年度培训演练计划并留存签到、照片和记录。",
+    ),
+    (
+        "消防安全责任人未明确",
+        "明确消防安全责任人和管理人，张贴职责分工。",
+    ),
+    (
+        "每日防火巡查记录缺失",
+        "建立每日防火巡查制度，如实记录并闭环整改。",
+    ),
+    (
+        "室外消防通道被占用",
+        "清理占用车辆和物品，保持消防车通道畅通。",
+    ),
     ("消防车通道标识缺失", "施划消防车通道标线并设置禁停标识。"),
-    ("消防车通道被私家车占用", "劝离车辆，设置隔离设施并加强巡查。"),
+    (
+        "消防车通道被私家车占用",
+        "劝离车辆，设置隔离设施并加强巡查。",
+    ),
     ("疏散楼梯间堆放杂物", "清理楼梯间杂物，保持疏散楼梯畅通。"),
-    ("常闭式防火门未保持关闭", "加装闭门器、顺序器，张贴常闭标识并纳入巡查。"),
-    ("防盗窗未设逃生口", "开设符合要求的逃生口，确保紧急情况下可开启。"),
-    ("广告牌遮挡逃生窗", "拆除或调整广告牌，保证逃生窗和救援口可用。"),
+    (
+        "常闭式防火门未保持关闭",
+        "加装闭门器、顺序器，张贴常闭标识并纳入巡查。",
+    ),
+    (
+        "防盗窗未设逃生口",
+        "开设符合要求的逃生口，确保紧急情况下可开启。",
+    ),
+    (
+        "广告牌遮挡逃生窗",
+        "拆除或调整广告牌，保证逃生窗和救援口可用。",
+    ),
     ("店铺夹层违规住人", "停止夹层住人，恢复经营或储物用途。"),
-    ("店铺夹层疏散条件不足", "增设独立疏散通道和应急照明，确保夹层人员可安全疏散。"),
-    ("仓库货物堆放过高", "控制堆垛高度和间距，保持喷淋、灯具和通道净空。"),
+    (
+        "店铺夹层疏散条件不足",
+        "增设独立疏散通道和应急照明，确保夹层人员可安全疏散。",
+    ),
+    (
+        "仓库货物堆放过高",
+        "控制堆垛高度和间距，保持喷淋、灯具和通道净空。",
+    ),
     ("仓库与经营区未分隔", "设置防火分隔，控制火灾蔓延。"),
-    ("冷库保温材料不符合要求", "更换符合阻燃要求的保温材料，完善电气防火措施。"),
+    (
+        "冷库保温材料不符合要求",
+        "更换符合阻燃要求的保温材料，完善电气防火措施。",
+    ),
     ("消防水池或水箱水位不足", "补充水源，检查补水阀和液位报警。"),
-    ("消防水泵未处于自动状态", "将消防水泵切换至自动，检查控制柜和电源。"),
+    (
+        "消防水泵未处于自动状态",
+        "将消防水泵切换至自动，检查控制柜和电源。",
+    ),
     ("稳压设施故障", "维修稳压泵和气压罐，确保系统压力稳定。"),
-    ("水泵接合器损坏或被埋压", "修复接合器并清理周边，设置明显标识。"),
+    (
+        "水泵接合器损坏或被埋压",
+        "修复接合器并清理周边，设置明显标识。",
+    ),
     ("消防电源或备用电源失效", "检修主备电源，测试切换功能。"),
     ("声光报警器故障", "维修或更换声光报警器，测试报警效果。"),
     ("重点部位无防火标识", "设置禁烟、禁火、疏散等警示标识。"),
-    ("消防器材被挪用", "追回并归位消防器材，落实责任人和检查记录。"),
-    ("安全出口数量不足", "按规范增设安全出口，不得以锁闭方式替代管理。"),
-    ("疏散门开启方向错误", "调整为向疏散方向开启，确保紧急情况下快速逃生。"),
+    (
+        "消防器材被挪用",
+        "追回并归位消防器材，落实责任人和检查记录。",
+    ),
+    (
+        "安全出口数量不足",
+        "按规范增设安全出口，不得以锁闭方式替代管理。",
+    ),
+    (
+        "疏散门开启方向错误",
+        "调整为向疏散方向开启，确保紧急情况下快速逃生。",
+    ),
     ("疏散走道宽度不足", "清理占道物品，恢复疏散走道净宽。"),
-    ("安全出口灯具故障", "维修、更换或补装安全出口灯具，确保断电后正常点亮。"),
-    ("缺少安全出口灯具", "按规范补装安全出口灯具，确保疏散出口清晰可见。"),
-    ("疏散指示灯具故障", "维修或更换疏散指示灯具，并测试应急点亮功能。"),
-    ("手报或消报故障", "维修或更换手报、消报按钮，测试报警信号和联动功能。"),
-    ("防火卷帘不能正常工作", "维修防火卷帘并测试手动、自动和联动降落功能。"),
-    ("强电间未做防火封堵", "对强电间、管道井等孔洞进行防火封堵，恢复防火分隔完整性。"),
+    (
+        "安全出口灯具故障",
+        "维修、更换或补装安全出口灯具，确保断电后正常点亮。",
+    ),
+    (
+        "缺少安全出口灯具",
+        "按规范补装安全出口灯具，确保疏散出口清晰可见。",
+    ),
+    (
+        "疏散指示灯具故障",
+        "维修或更换疏散指示灯具，并测试应急点亮功能。",
+    ),
+    (
+        "手报或消报故障",
+        "维修或更换手报、消报按钮，测试报警信号和联动功能。",
+    ),
+    (
+        "防火卷帘不能正常工作",
+        "维修防火卷帘并测试手动、自动和联动降落功能。",
+    ),
+    (
+        "强电间未做防火封堵",
+        "对强电间、管道井等孔洞进行防火封堵，恢复防火分隔完整性。",
+    ),
     ("线缆杂乱", "整理电气线路，拆除私拉乱接，规范穿管敷设。"),
-    ("消火栓柜门被堵塞", "清理消火栓箱门及周边障碍物，确保箱门可正常开启。"),
-    ("消火栓缺少水枪头", "补齐消火栓水枪头，检查接口和箱内附件完好。"),
-    ("消防水带连接头丢失", "补齐消防水带及连接头，规范盘放并定期检查接口。"),
-    ("上月检查未整改", "对上次检查发现的问题限期完成整改，整改完成后由监督管理部门复查并留存记录。"),
-    ("状态卡日期超出当月", "核对并更新检查状态卡，日期应与当月实际检查日期一致，严禁提前填写。"),
-    ("消火栓缺少检查状态卡", "补齐消火栓检查状态卡，如实记录检查日期和检查结果。"),
-    ("消火栓内堆放灭火器", "清理消火栓箱内违规存放的灭火器，确保箱门可正常开启、器材可取用。"),
-    ("灭火器已收走未配置", "立即补配灭火器，确保配置数量满足要求并建立检查记录。"),
+    (
+        "消火栓柜门被堵塞",
+        "清理消火栓箱门及周边障碍物，确保箱门可正常开启。",
+    ),
+    (
+        "消火栓缺少水枪头",
+        "补齐消火栓水枪头，检查接口和箱内附件完好。",
+    ),
+    (
+        "消防水带连接头丢失",
+        "补齐消防水带及连接头，规范盘放并定期检查接口。",
+    ),
+    (
+        "上月检查未整改",
+        "对上次检查发现的问题限期完成整改，整改完成后由监督管理部门复查并留存记录。",
+    ),
+    (
+        "状态卡日期超出当月",
+        "核对并更新检查状态卡，日期应与当月实际检查日期一致，严禁提前填写。",
+    ),
+    (
+        "消火栓缺少检查状态卡",
+        "补齐消火栓检查状态卡，如实记录检查日期和检查结果。",
+    ),
+    (
+        "消火栓内堆放灭火器",
+        "清理消火栓箱内违规存放的灭火器，确保箱门可正常开启、器材可取用。",
+    ),
+    (
+        "灭火器已收走未配置",
+        "立即补配灭火器，确保配置数量满足要求并建立检查记录。",
+    ),
 ];
 
 /// 高频隐患短语库文件（相对 data/）。不存在时使用内置常量。
@@ -591,50 +807,270 @@ struct AdviceRule {
 }
 
 const ADVICE_RULES: &[AdviceRule] = &[
-    AdviceRule { pattern: r#"安全出口灯具|出口灯.*(故障|损坏|脱落|不亮)|缺少安全出口灯"#, advice: "维修、更换或补装安全出口灯具，确保断电后正常点亮。", group: "exit-light", priority: 3 },
-    AdviceRule { pattern: r#"疏散指示|指示灯具|应急照明|应急灯"#, advice: "维修或更换疏散指示、应急照明灯具，并测试应急点亮功能。", group: "emergency-light", priority: 3 },
-    AdviceRule { pattern: r#"手报|消报|手动报警|消火栓按钮|声光报警|消防广播"#, advice: "维修或更换手报、消报、声光报警等报警设备，测试报警信号和联动功能。", group: "alarm", priority: 3 },
-    AdviceRule { pattern: r#"防火卷帘"#, advice: "维修防火卷帘并测试手动、自动和联动降落功能。", group: "rollup", priority: 3 },
-    AdviceRule { pattern: r#"防火封堵|未封堵|孔洞|空洞"#, advice: "对强电间、管道井等孔洞进行防火封堵，恢复防火分隔完整性。", group: "firestop", priority: 3 },
-    AdviceRule { pattern: r#"线缆杂乱|线路杂乱|私拉乱接|未穿管"#, advice: "整理电气线路，拆除私拉乱接，规范穿管敷设。", group: "electrical", priority: 3 },
-    AdviceRule { pattern: r#"缺少水带|水带.*(丢失|缺失|损坏)|水带连接头"#, advice: "补齐消防水带及连接头，规范盘放并定期检查接口。", group: "hydrant-hose", priority: 3 },
-    AdviceRule { pattern: r#"水枪头|缺少水枪|卷盘水枪"#, advice: "补齐消火栓水枪头，检查接口和箱内附件完好。", group: "hydrant-nozzle", priority: 3 },
-    AdviceRule { pattern: r#"消火栓.*(堵塞|遮挡|柜门|箱门|堆放|存放|违规存放)"#, advice: "清理消火栓箱门及箱内违规存放物品，确保箱门可正常开启、器材可取用。", group: "hydrant-obstruction", priority: 3 },
-    AdviceRule { pattern: r#"消火栓.*(无水|压力不足)"#, advice: "检查管网阀门、水泵和供水，恢复正常压力并试水验证。", group: "hydrant-water", priority: 3 },
-    AdviceRule { pattern: r#"灭火器.*(过期|失压|压力不足|失效|收走|未配置)"#, advice: "立即更换、充装或补配灭火器，确保压力指针在绿区，并建立月度检查记录。", group: "extinguisher", priority: 3 },
-    AdviceRule { pattern: r#"已通知|负责人.*更换"#, advice: "跟踪灭火器更换或充装结果，完成后留存照片和检查记录。", group: "followup", priority: 3 },
-    AdviceRule { pattern: r#"状态卡.*(缺失|缺少|没有)|缺少.*状态卡"#, advice: "补齐消火栓检查状态卡，如实记录检查日期和检查结果。", group: "record-card", priority: 3 },
-    AdviceRule { pattern: r#"状态卡.*(日期|超出|提前)|检查卡.*日期"#, advice: "核对并更新检查状态卡，日期应与当月实际检查日期一致，严禁提前填写。", group: "record-card", priority: 3 },
-    AdviceRule { pattern: r#"未整改"#, advice: "对上次检查发现的问题限期完成整改，整改完成后由监督管理部门复查并留存记录。", group: "rectification", priority: 3 },
-    AdviceRule { pattern: r#"疏散通道.*(杂物|堆放|堵塞|占用)|楼梯.*(杂物|堆放)|疏散楼梯口"#, advice: "立即清理疏散通道和楼梯间，保持畅通并纳入日常巡查。", group: "evacuation", priority: 3 },
-    AdviceRule { pattern: r#"安全出口.*(锁闭|封堵)|锁闭.*安全出口"#, advice: "立即解除锁闭和封堵，确保营业期间安全出口畅通。", group: "evacuation", priority: 3 },
-    AdviceRule { pattern: r#"防火门|闭门器|顺序器|常闭防火门"#, advice: "维修闭门器、顺序器并保持常闭防火门关闭。", group: "fire-door", priority: 3 },
-    AdviceRule { pattern: r#"火灾探测器|探测器.*(故障|遮挡|拆除|误报)"#, advice: "维修或更换火灾探测器，清除遮挡并测试报警联动。", group: "detector", priority: 3 },
-    AdviceRule { pattern: r#"不会使用|培训|演练|员工|疏散路线"#, advice: "组织消防培训和实操演练，确保员工会报警、会灭火、会疏散。", group: "training", priority: 1 },
-    AdviceRule { pattern: r#"消防器材"#, advice: "追回并归位消防器材，落实责任人和检查记录。", group: "equipment", priority: 1 },
-    AdviceRule { pattern: r#"消防设施.*故障|故障.*消防设施|报修"#, advice: "登记故障并联系维保单位限期修复，修复前加强巡查。", group: "facility-fault", priority: 1 },
-    AdviceRule { pattern: r#"灭火器"#, advice: "立即检查灭火器配置、压力和有效期，缺失或失效的及时补足、充装或更换。", group: "extinguisher", priority: 1 },
-    AdviceRule { pattern: r#"疏散通道|安全出口|疏散楼梯|疏散走道|疏散门|疏散条件"#, advice: "立即清理、开启或修复疏散设施，保持通道和安全出口畅通。", group: "evacuation", priority: 1 },
-    AdviceRule { pattern: r#"应急照明|疏散指示"#, advice: "更换损坏灯具并测试应急点亮时间，确保断电后有效。", group: "emergency-light", priority: 1 },
-    AdviceRule { pattern: r#"消火栓"#, advice: "检查消火栓箱、水带、水枪和供水压力，确保随时可用。", group: "hydrant", priority: 1 },
-    AdviceRule { pattern: r#"防火门|闭门器|顺序器"#, advice: "维修闭门器、顺序器并保持常闭防火门关闭。", group: "fire-door", priority: 1 },
-    AdviceRule { pattern: r#"防火卷帘"#, advice: "清理卷帘下方障碍物并测试手动、自动和联动降落功能。", group: "rollup", priority: 1 },
-    AdviceRule { pattern: r#"探测器|报警按钮|消防广播|声光报警"#, advice: "维修或更换报警设备，清除遮挡并测试报警联动。", group: "alarm", priority: 1 },
-    AdviceRule { pattern: r#"电气|电线|插座|配电箱|大功率|线路"#, advice: "规范电气线路敷设，更换老化线路，核定用电负荷。", group: "electrical", priority: 1 },
-    AdviceRule { pattern: r#"电动自行车|锂电池|电池"#, advice: "禁止室内停放充电，设置符合要求的集中充电区域。", group: "ebike", priority: 1 },
-    AdviceRule { pattern: r#"燃气"#, advice: "检查燃气软管、阀门和灶具，发现泄漏立即关阀通风并报修。", group: "gas", priority: 1 },
-    AdviceRule { pattern: r#"油烟|厨房"#, advice: "清洗油烟管道和净化器，配齐厨房灭火器材。", group: "kitchen", priority: 1 },
-    AdviceRule { pattern: r#"违规住人|夹层住人"#, advice: "立即搬离住宿人员，恢复经营或仓储用途。", group: "residence", priority: 1 },
-    AdviceRule { pattern: r#"易燃易爆|危险品"#, advice: "清理违规存放物品，设置专用库房并控制存量。", group: "flammable", priority: 1 },
-    AdviceRule { pattern: r#"装修材料|阻燃|保温材料"#, advice: "更换符合阻燃要求的材料并留存检测证明。", group: "material", priority: 1 },
-    AdviceRule { pattern: r#"动火"#, advice: "停止违规动火，办理审批并落实监护和灭火措施。", group: "hot-work", priority: 1 },
-    AdviceRule { pattern: r#"消防设施.*停用|擅自停用"#, advice: "立即恢复消防设施，落实停用审批和替代防范措施。", group: "facility-stop", priority: 1 },
-    AdviceRule { pattern: r#"维保|台账|记录|制度|责任人|巡查"#, advice: "完善消防管理制度和记录，明确责任人并闭环整改。", group: "records", priority: 1 },
-    AdviceRule { pattern: r#"消防车通道|消防通道"#, advice: "清理占用车辆和物品，施划标线并设置禁停标识。", group: "fire-lane", priority: 1 },
-    AdviceRule { pattern: r#"防盗窗|广告牌|逃生窗"#, advice: "开设或恢复逃生口，移除遮挡物。", group: "escape-window", priority: 1 },
-    AdviceRule { pattern: r#"仓库|冷库|堆垛"#, advice: "控制堆垛高度和间距，完善防火分隔和电气防火措施。", group: "warehouse", priority: 1 },
-    AdviceRule { pattern: r#"水泵|水箱|水池|稳压|接合器|消防电源"#, advice: "检查消防水源、水泵、稳压设施和主备电源，恢复正常运行。", group: "water-supply", priority: 1 },
-    AdviceRule { pattern: r#"标志|标识"#, advice: "补齐或更换消防标识，确保清晰可见。", group: "signs", priority: 1 },
+    AdviceRule {
+        pattern: r#"安全出口灯具|出口灯.*(故障|损坏|脱落|不亮)|缺少安全出口灯"#,
+        advice: "维修、更换或补装安全出口灯具，确保断电后正常点亮。",
+        group: "exit-light",
+        priority: 3,
+    },
+    AdviceRule {
+        pattern: r#"疏散指示|指示灯具|应急照明|应急灯"#,
+        advice: "维修或更换疏散指示、应急照明灯具，并测试应急点亮功能。",
+        group: "emergency-light",
+        priority: 3,
+    },
+    AdviceRule {
+        pattern: r#"手报|消报|手动报警|消火栓按钮|声光报警|消防广播"#,
+        advice: "维修或更换手报、消报、声光报警等报警设备，测试报警信号和联动功能。",
+        group: "alarm",
+        priority: 3,
+    },
+    AdviceRule {
+        pattern: r#"防火卷帘"#,
+        advice: "维修防火卷帘并测试手动、自动和联动降落功能。",
+        group: "rollup",
+        priority: 3,
+    },
+    AdviceRule {
+        pattern: r#"防火封堵|未封堵|孔洞|空洞"#,
+        advice: "对强电间、管道井等孔洞进行防火封堵，恢复防火分隔完整性。",
+        group: "firestop",
+        priority: 3,
+    },
+    AdviceRule {
+        pattern: r#"线缆杂乱|线路杂乱|私拉乱接|未穿管"#,
+        advice: "整理电气线路，拆除私拉乱接，规范穿管敷设。",
+        group: "electrical",
+        priority: 3,
+    },
+    AdviceRule {
+        pattern: r#"缺少水带|水带.*(丢失|缺失|损坏)|水带连接头"#,
+        advice: "补齐消防水带及连接头，规范盘放并定期检查接口。",
+        group: "hydrant-hose",
+        priority: 3,
+    },
+    AdviceRule {
+        pattern: r#"水枪头|缺少水枪|卷盘水枪"#,
+        advice: "补齐消火栓水枪头，检查接口和箱内附件完好。",
+        group: "hydrant-nozzle",
+        priority: 3,
+    },
+    AdviceRule {
+        pattern: r#"消火栓.*(堵塞|遮挡|柜门|箱门|堆放|存放|违规存放)"#,
+        advice: "清理消火栓箱门及箱内违规存放物品，确保箱门可正常开启、器材可取用。",
+        group: "hydrant-obstruction",
+        priority: 3,
+    },
+    AdviceRule {
+        pattern: r#"消火栓.*(无水|压力不足)"#,
+        advice: "检查管网阀门、水泵和供水，恢复正常压力并试水验证。",
+        group: "hydrant-water",
+        priority: 3,
+    },
+    AdviceRule {
+        pattern: r#"灭火器.*(过期|失压|压力不足|失效|收走|未配置)"#,
+        advice: "立即更换、充装或补配灭火器，确保压力指针在绿区，并建立月度检查记录。",
+        group: "extinguisher",
+        priority: 3,
+    },
+    AdviceRule {
+        pattern: r#"已通知|负责人.*更换"#,
+        advice: "跟踪灭火器更换或充装结果，完成后留存照片和检查记录。",
+        group: "followup",
+        priority: 3,
+    },
+    AdviceRule {
+        pattern: r#"状态卡.*(缺失|缺少|没有)|缺少.*状态卡"#,
+        advice: "补齐消火栓检查状态卡，如实记录检查日期和检查结果。",
+        group: "record-card",
+        priority: 3,
+    },
+    AdviceRule {
+        pattern: r#"状态卡.*(日期|超出|提前)|检查卡.*日期"#,
+        advice: "核对并更新检查状态卡，日期应与当月实际检查日期一致，严禁提前填写。",
+        group: "record-card",
+        priority: 3,
+    },
+    AdviceRule {
+        pattern: r#"未整改"#,
+        advice: "对上次检查发现的问题限期完成整改，整改完成后由监督管理部门复查并留存记录。",
+        group: "rectification",
+        priority: 3,
+    },
+    AdviceRule {
+        pattern: r#"疏散通道.*(杂物|堆放|堵塞|占用)|楼梯.*(杂物|堆放)|疏散楼梯口"#,
+        advice: "立即清理疏散通道和楼梯间，保持畅通并纳入日常巡查。",
+        group: "evacuation",
+        priority: 3,
+    },
+    AdviceRule {
+        pattern: r#"安全出口.*(锁闭|封堵)|锁闭.*安全出口"#,
+        advice: "立即解除锁闭和封堵，确保营业期间安全出口畅通。",
+        group: "evacuation",
+        priority: 3,
+    },
+    AdviceRule {
+        pattern: r#"防火门|闭门器|顺序器|常闭防火门"#,
+        advice: "维修闭门器、顺序器并保持常闭防火门关闭。",
+        group: "fire-door",
+        priority: 3,
+    },
+    AdviceRule {
+        pattern: r#"火灾探测器|探测器.*(故障|遮挡|拆除|误报)"#,
+        advice: "维修或更换火灾探测器，清除遮挡并测试报警联动。",
+        group: "detector",
+        priority: 3,
+    },
+    AdviceRule {
+        pattern: r#"不会使用|培训|演练|员工|疏散路线"#,
+        advice: "组织消防培训和实操演练，确保员工会报警、会灭火、会疏散。",
+        group: "training",
+        priority: 1,
+    },
+    AdviceRule {
+        pattern: r#"消防器材"#,
+        advice: "追回并归位消防器材，落实责任人和检查记录。",
+        group: "equipment",
+        priority: 1,
+    },
+    AdviceRule {
+        pattern: r#"消防设施.*故障|故障.*消防设施|报修"#,
+        advice: "登记故障并联系维保单位限期修复，修复前加强巡查。",
+        group: "facility-fault",
+        priority: 1,
+    },
+    AdviceRule {
+        pattern: r#"灭火器"#,
+        advice: "立即检查灭火器配置、压力和有效期，缺失或失效的及时补足、充装或更换。",
+        group: "extinguisher",
+        priority: 1,
+    },
+    AdviceRule {
+        pattern: r#"疏散通道|安全出口|疏散楼梯|疏散走道|疏散门|疏散条件"#,
+        advice: "立即清理、开启或修复疏散设施，保持通道和安全出口畅通。",
+        group: "evacuation",
+        priority: 1,
+    },
+    AdviceRule {
+        pattern: r#"应急照明|疏散指示"#,
+        advice: "更换损坏灯具并测试应急点亮时间，确保断电后有效。",
+        group: "emergency-light",
+        priority: 1,
+    },
+    AdviceRule {
+        pattern: r#"消火栓"#,
+        advice: "检查消火栓箱、水带、水枪和供水压力，确保随时可用。",
+        group: "hydrant",
+        priority: 1,
+    },
+    AdviceRule {
+        pattern: r#"防火门|闭门器|顺序器"#,
+        advice: "维修闭门器、顺序器并保持常闭防火门关闭。",
+        group: "fire-door",
+        priority: 1,
+    },
+    AdviceRule {
+        pattern: r#"防火卷帘"#,
+        advice: "清理卷帘下方障碍物并测试手动、自动和联动降落功能。",
+        group: "rollup",
+        priority: 1,
+    },
+    AdviceRule {
+        pattern: r#"探测器|报警按钮|消防广播|声光报警"#,
+        advice: "维修或更换报警设备，清除遮挡并测试报警联动。",
+        group: "alarm",
+        priority: 1,
+    },
+    AdviceRule {
+        pattern: r#"电气|电线|插座|配电箱|大功率|线路"#,
+        advice: "规范电气线路敷设，更换老化线路，核定用电负荷。",
+        group: "electrical",
+        priority: 1,
+    },
+    AdviceRule {
+        pattern: r#"电动自行车|锂电池|电池"#,
+        advice: "禁止室内停放充电，设置符合要求的集中充电区域。",
+        group: "ebike",
+        priority: 1,
+    },
+    AdviceRule {
+        pattern: r#"燃气"#,
+        advice: "检查燃气软管、阀门和灶具，发现泄漏立即关阀通风并报修。",
+        group: "gas",
+        priority: 1,
+    },
+    AdviceRule {
+        pattern: r#"油烟|厨房"#,
+        advice: "清洗油烟管道和净化器，配齐厨房灭火器材。",
+        group: "kitchen",
+        priority: 1,
+    },
+    AdviceRule {
+        pattern: r#"违规住人|夹层住人"#,
+        advice: "立即搬离住宿人员，恢复经营或仓储用途。",
+        group: "residence",
+        priority: 1,
+    },
+    AdviceRule {
+        pattern: r#"易燃易爆|危险品"#,
+        advice: "清理违规存放物品，设置专用库房并控制存量。",
+        group: "flammable",
+        priority: 1,
+    },
+    AdviceRule {
+        pattern: r#"装修材料|阻燃|保温材料"#,
+        advice: "更换符合阻燃要求的材料并留存检测证明。",
+        group: "material",
+        priority: 1,
+    },
+    AdviceRule {
+        pattern: r#"动火"#,
+        advice: "停止违规动火，办理审批并落实监护和灭火措施。",
+        group: "hot-work",
+        priority: 1,
+    },
+    AdviceRule {
+        pattern: r#"消防设施.*停用|擅自停用"#,
+        advice: "立即恢复消防设施，落实停用审批和替代防范措施。",
+        group: "facility-stop",
+        priority: 1,
+    },
+    AdviceRule {
+        pattern: r#"维保|台账|记录|制度|责任人|巡查"#,
+        advice: "完善消防管理制度和记录，明确责任人并闭环整改。",
+        group: "records",
+        priority: 1,
+    },
+    AdviceRule {
+        pattern: r#"消防车通道|消防通道"#,
+        advice: "清理占用车辆和物品，施划标线并设置禁停标识。",
+        group: "fire-lane",
+        priority: 1,
+    },
+    AdviceRule {
+        pattern: r#"防盗窗|广告牌|逃生窗"#,
+        advice: "开设或恢复逃生口，移除遮挡物。",
+        group: "escape-window",
+        priority: 1,
+    },
+    AdviceRule {
+        pattern: r#"仓库|冷库|堆垛"#,
+        advice: "控制堆垛高度和间距，完善防火分隔和电气防火措施。",
+        group: "warehouse",
+        priority: 1,
+    },
+    AdviceRule {
+        pattern: r#"水泵|水箱|水池|稳压|接合器|消防电源"#,
+        advice: "检查消防水源、水泵、稳压设施和主备电源，恢复正常运行。",
+        group: "water-supply",
+        priority: 1,
+    },
+    AdviceRule {
+        pattern: r#"标志|标识"#,
+        advice: "补齐或更换消防标识，确保清晰可见。",
+        group: "signs",
+        priority: 1,
+    },
 ];
 
 /// 编译后的规则：只在首次使用时编译一次，导出/预览沿用同一套正则。
@@ -711,8 +1147,8 @@ fn labeled_text_paragraph(label: &str, text: &str, size: u32, color: &str, after
 /// 标签单独一行，下面每条内容各占一段，使用 · 项目符号。
 fn labeled_items_section(label: &str, items: &[String], size: u32, color: &str) -> String {
     // 与汇总表保持同一规则：标签和第一条同排，条目文字相对标签缩进 2 字符。
-    let tab = size * 70;  // 圆点列：5 字标签 + 2 字空档
-    let ind = size * 80;  // 条目正文列
+    let tab = size * 70; // 圆点列：5 字标签 + 2 字空档
+    let ind = size * 80; // 条目正文列
     let hang = ind - tab; // 后续行首行缩进 = 正文列 - 圆点列
     let label_run = run_xml(label, size, true, color);
     if items.is_empty() {
@@ -742,7 +1178,7 @@ fn labeled_items_section(label: &str, items: &[String], size: u32, color: &str) 
 }
 /// 与前端 splitIssueClauses 保持一致：按句内分隔符逐句匹配，避免长句整段命中造成建议串味。
 fn split_issue_clauses(text: &str) -> Vec<&str> {
-    text.split(|c: char| matches!(c, '、' | '，' | '。' | '；' | ';' | ','))
+    text.split(['、', '，', '。', '；', ';', ','])
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .collect()
@@ -943,7 +1379,12 @@ pub fn export_word(
         });
     }
     // 工作台显示和 Word 导出共用同一个排序参数，避免两边顺序不一致。
-    sort_tenants(&mut tenants, &configured, &recs, parse_tenant_sort(sort_key));
+    sort_tenants(
+        &mut tenants,
+        &configured,
+        &recs,
+        parse_tenant_sort(sort_key),
+    );
     let removed = tenants
         .iter()
         .filter(|n| !configured.iter().any(|c| c == *n))
@@ -982,7 +1423,15 @@ pub fn export_word(
     doc.media_base = month.to_string();
     let mut media: Vec<(String, PathBuf)> = Vec::new();
 
-    build_cover(&mut doc, pname, &month_label, &unit, &staff, &template, &stats);
+    build_cover(
+        &mut doc,
+        pname,
+        &month_label,
+        &unit,
+        &staff,
+        &template,
+        &stats,
+    );
     st.export_task_report(task, 60, "正在生成封面与汇总");
     build_summary(
         &mut doc,
@@ -996,9 +1445,7 @@ pub fn export_word(
         &recs,
     );
     // 只要有已检查的承租单位，明细段就要生成——问题项/整改建议不能因为没照片而整段消失。
-    let has_checked = tenants
-        .iter()
-        .any(|n| status_of(recs.get(n)) != "未检查");
+    let has_checked = tenants.iter().any(|n| status_of(recs.get(n)) != "未检查");
     if has_checked {
         st.export_task_report(task, 68, "正在写入逐户检查明细");
         build_inspection_photos(
@@ -1075,13 +1522,12 @@ fn build_cover(
         ],
     );
 }
-fn auto_intro(
-    project_name: &str,
-    month_label: &str,
-    unit: &str,
-    stats: &ReportStats,
-) -> String {
-    let checker = if unit.trim().is_empty() { "我单位" } else { unit };
+fn auto_intro(project_name: &str, month_label: &str, unit: &str, stats: &ReportStats) -> String {
+    let checker = if unit.trim().is_empty() {
+        "我单位"
+    } else {
+        unit
+    };
     let mut s = format!(
         "{month_label}，{checker}对{project_name}的{}家承租单位开展了消防安全月度检查。",
         stats.total
@@ -1186,7 +1632,11 @@ fn build_summary(
         rows.push(crate::docgen::SummaryRow {
             date: header_date,
             name: name.clone(),
-            name_note: if is_removed { "（已移除）".to_string() } else { String::new() },
+            name_note: if is_removed {
+                "（已移除）".to_string()
+            } else {
+                String::new()
+            },
             date_note: String::new(),
             verdict,
             verdict_color: color,
@@ -1241,9 +1691,13 @@ fn prepare_tenant_thumbnails(
                 for (tenant, fname) in part {
                     let _ = st.tenant_fit_thumb(project, month, tenant, fname, 2400);
                     let n = done_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                    if n % 5 == 0 || n == total {
+                    if n.is_multiple_of(5) || n == total {
                         let pct = 25 + (n * 28 / total.max(1)) as u8;
-                        st.export_task_report(task, pct, &format!("正在生成照片缩略图 {n}/{total}"));
+                        st.export_task_report(
+                            task,
+                            pct,
+                            &format!("正在生成照片缩略图 {n}/{total}"),
+                        );
                     }
                 }
             });
@@ -1252,6 +1706,7 @@ fn prepare_tenant_thumbnails(
     st.export_task_detail(task, "照片缩略图生成完成");
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_inspection_photos(
     doc: &mut DocBuilder,
     st: &AppState,
@@ -1378,7 +1833,11 @@ fn build_inspection_photos(
         } else {
             format!("（检查正常 · 照片 {} 张）", thumbs.len())
         };
-        let suffix_color = if status == "异常" { "B42318" } else { "067647" };
+        let suffix_color = if status == "异常" {
+            "B42318"
+        } else {
+            "067647"
+        };
         table_start(doc, &widths, true);
         // 第一行只放标题，作为可重复表头；这样跨页时只重复“承租单位+张数”。
         row_start_keep(doc, 520, true, true);
@@ -1438,17 +1897,7 @@ fn build_inspection_photos(
         } else {
             "（本月已检查的承租单位均正常，且未上传现场照片）"
         };
-        para(
-            doc,
-            msg,
-            21,
-            false,
-            "center",
-            FONT,
-            "6B7280",
-            100,
-            100,
-        );
+        para(doc, msg, 21, false, "center", FONT, "6B7280", 100, 100);
     }
 }
 
@@ -1502,7 +1951,10 @@ mod tests {
         let lib = builtin_problem_library();
         let advice = recommend_advice(&["1F东北角消火栓内2具灭火器过期".to_string()], &lib);
         assert!(advice.contains("灭火器"), "{advice}");
-        assert!(!advice.contains("违规存放"), "不应串到箱内违规存放：{advice}");
+        assert!(
+            !advice.contains("违规存放"),
+            "不应串到箱内违规存放：{advice}"
+        );
         assert!(!advice.contains("。；"), "建议里不应出现「。；」：{advice}");
     }
 
@@ -1576,15 +2028,28 @@ mod tests {
         assert!(auto.contains("灭火器"));
         let train = recommend_advice(&["员工不会使用灭火器".to_string()], &lib);
         assert!(train.contains("培训"));
-        assert_eq!(advice_of(&json!({"问题项": ["灭火器过期"]}), "默认建议", &lib), auto);
+        assert_eq!(
+            advice_of(&json!({"问题项": ["灭火器过期"]}), "默认建议", &lib),
+            auto
+        );
         // 有问题项时显式清空整改建议，尊重用户，不再自动补回
         assert_eq!(
-            advice_of(&json!({"整改建议": "", "问题项": ["灭火器过期"]}), "默认建议", &lib),
+            advice_of(
+                &json!({"整改建议": "", "问题项": ["灭火器过期"]}),
+                "默认建议",
+                &lib
+            ),
             ""
         );
         // 没有问题项时，空建议回落到模板默认建议
-        assert_eq!(advice_of(&json!({"整改建议": ""}), "默认建议", &lib), "默认建议");
-        assert_eq!(advice_of(&json!({"整改建议": "手动建议"}), "默认建议", &lib), "手动建议");
+        assert_eq!(
+            advice_of(&json!({"整改建议": ""}), "默认建议", &lib),
+            "默认建议"
+        );
+        assert_eq!(
+            advice_of(&json!({"整改建议": "手动建议"}), "默认建议", &lib),
+            "手动建议"
+        );
     }
 
     #[test]
@@ -1620,9 +2085,10 @@ mod tests {
         assert!(a.contains("疏散指示"));
         assert!(a.contains("消防水带"));
 
-        let b = recommend_advice(&[
-            "灭火器过期已通知负责人更换、状态卡日期超出当月".to_string(),
-        ], &lib);
+        let b = recommend_advice(
+            &["灭火器过期已通知负责人更换、状态卡日期超出当月".to_string()],
+            &lib,
+        );
         assert!(b.contains("灭火器"));
         assert!(b.contains("跟踪"));
         assert!(b.contains("状态卡"));
@@ -1675,7 +2141,10 @@ mod tests {
         };
         assert_eq!(ordered(TenantSort::Base), vec!["A", "B", "C", "D", "E"]);
         assert_eq!(ordered(TenantSort::Abnormal), vec!["A", "D", "B", "C", "E"]);
-        assert_eq!(ordered(TenantSort::Unchecked), vec!["C", "A", "D", "B", "E"]);
+        assert_eq!(
+            ordered(TenantSort::Unchecked),
+            vec!["C", "A", "D", "B", "E"]
+        );
         assert_eq!(ordered(TenantSort::Problems), vec!["D", "A", "B", "C", "E"]);
         assert_eq!(ordered(TenantSort::Date), vec!["B", "A", "D", "C", "E"]);
     }
@@ -1695,26 +2164,13 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "wb_tenant_tpl_{}_{}",
-            std::process::id(),
-            stamp
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("wb_tenant_tpl_{}_{}", std::process::id(), stamp));
         let _ = std::fs::remove_dir_all(&dir);
         let st = AppState::new(dir.clone());
 
-        save_template(
-            &st,
-            "甲项目",
-            &json!({"报告标题": "甲标题"}),
-        )
-        .unwrap();
-        save_template(
-            &st,
-            "乙项目",
-            &json!({"报告标题": "乙标题"}),
-        )
-        .unwrap();
+        save_template(&st, "甲项目", &json!({"报告标题": "甲标题"})).unwrap();
+        save_template(&st, "乙项目", &json!({"报告标题": "乙标题"})).unwrap();
         assert_eq!(
             load_template_json(&st, "甲项目").unwrap()["报告标题"],
             "甲标题"

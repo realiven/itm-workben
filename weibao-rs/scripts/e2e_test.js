@@ -1,6 +1,7 @@
 // itm-workben API/E2E 回归测试（需要先启动工作台）
 // 用法：node e2e_test.js http://127.0.0.1:8599
 const BASE = process.argv[2] || 'http://127.0.0.1:8599';
+const DATA_ROOT = process.argv[3] || require('path').resolve(__dirname, '..');
 const fs = require('fs');
 
 // 登录后拿到的会话令牌；业务接口全部要求 X-Session。
@@ -215,7 +216,7 @@ const TINY_JPEG = '/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLD
   check('tenant export', r.json.ok && r.json.data.filename, r);
   if (r.json.ok) {
     fs.writeFileSync('e2e-report.txt', r.json.data.filename);
-    const buf = fs.readFileSync('outputs/' + r.json.data.filename);
+    const buf = fs.readFileSync(DATA_ROOT + '/outputs/' + r.json.data.filename);
     check('exported docx is zip', buf[0] === 0x50 && buf[1] === 0x4b, buf.slice(0, 4));
   }
 

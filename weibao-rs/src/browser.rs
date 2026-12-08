@@ -6,11 +6,11 @@
 //! 用独立 --user-data-dir 启动会得到一个单独的进程，关它只影响工作台页面。
 
 use serde::{Deserialize, Serialize};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
 
 /// 本程序编译为 GUI 子系统，直接 spawn 控制台程序（taskkill/curl/powershell）
 /// 会闪一下黑框；统一加 CREATE_NO_WINDOW。
@@ -43,7 +43,10 @@ fn profile_dir(root: &Path) -> PathBuf {
 fn candidates() -> Vec<PathBuf> {
     let mut out = Vec::new();
     let keys = [
-        ("PROGRAMFILES(X86)", r"Microsoft\Edge\Application\msedge.exe"),
+        (
+            "PROGRAMFILES(X86)",
+            r"Microsoft\Edge\Application\msedge.exe",
+        ),
         ("PROGRAMFILES", r"Microsoft\Edge\Application\msedge.exe"),
         ("PROGRAMFILES", r"Google\Chrome\Application\chrome.exe"),
         ("PROGRAMFILES(X86)", r"Google\Chrome\Application\chrome.exe"),
