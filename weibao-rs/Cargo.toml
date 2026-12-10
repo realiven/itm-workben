@@ -1,6 +1,6 @@
 [package]
 name = "itm-workben"
-version = "1.5.3"
+version = "1.5.4"
 edition = "2021"
 description = "消防维保实测记录工作台"
 

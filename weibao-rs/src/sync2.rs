@@ -486,21 +486,62 @@ fn tombs_path(root: &Path) -> PathBuf {
     sync_dir(root).join("tombstones.json")
 }
 
+fn tombs_bak_path(root: &Path) -> PathBuf {
+    sync_dir(root).join("tombstones.json.bak")
+}
+
+/// 墓碑表读写的互斥锁：同步线程和保存线程会同时碰它，
+/// 不能一边“删了正式文件还没改名”一边被读到空表。
+fn tomb_file_lock() -> &'static Mutex<()> {
+    static L: OnceLock<Mutex<()>> = OnceLock::new();
+    L.get_or_init(|| Mutex::new(()))
+}
+
 fn load_tombs(root: &Path) -> BTreeMap<String, Tomb> {
-    fs::read_to_string(tombs_path(root))
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
+    let read = |p: PathBuf| {
+        fs::read_to_string(p)
+            .ok()
+            .and_then(|t| serde_json::from_str::<BTreeMap<String, Tomb>>(&t).ok())
+    };
+    // 正式文件读不到（正好在替换 / 被写坏）就退到上一份 .bak。
+    // 以前直接返回空表，会让对端清单里的删除墓碑被当成“还没落过本机”，
+    // 同一批文件每轮都重复“删除”一次（2026-12-10 现场日志实测 61 项刷 46 次）。
+    read(tombs_path(root))
+        .or_else(|| read(tombs_bak_path(root)))
         .unwrap_or_default()
 }
 
 fn save_tombs(root: &Path, m: &BTreeMap<String, Tomb>) {
+    let _g = tomb_file_lock().lock().unwrap_or_else(|e| e.into_inner());
     let _ = fs::create_dir_all(sync_dir(root));
-    if let Ok(text) = serde_json::to_string(m) {
-        let tmp = sync_dir(root).join("tombstones.json.tmp");
-        if fs::write(&tmp, text).is_ok() {
-            let _ = fs::remove_file(tombs_path(root));
-            let _ = fs::rename(&tmp, tombs_path(root));
+    let Ok(text) = serde_json::to_string(m) else {
+        return;
+    };
+    // 临时名带进程号，避免两个写入方互相覆盖同一个 tmp。
+    let tmp = sync_dir(root).join(format!("tombstones.json.{}.tmp", std::process::id()));
+    let target = tombs_path(root);
+    let bak = tombs_bak_path(root);
+    {
+        let Ok(mut f) = fs::File::create(&tmp) else {
+            return;
+        };
+        if f.write_all(text.as_bytes()).is_err() || f.sync_all().is_err() {
+            let _ = fs::remove_file(&tmp);
+            return;
         }
+    }
+    // 先把上一份留成 .bak，再原子替换；中间的空档由 load_tombs 的 .bak 兜底。
+    let _ = fs::remove_file(&bak);
+    let had_old = target.exists();
+    if had_old && fs::rename(&target, &bak).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return;
+    }
+    if fs::rename(&tmp, &target).is_err() {
+        if had_old {
+            let _ = fs::rename(&bak, &target);
+        }
+        let _ = fs::remove_file(&tmp);
     }
 }
 
@@ -953,30 +994,39 @@ fn build_manifest(root: &Path, sync_photos: bool) -> Manifest {
     // 兜底：上次索引里有、这次磁盘上消失的文件，自动补墓碑。
     // 正常删除路径都会调 mark_deleted；这一层防的是异常退出、手工删文件
     // 等没走到业务代码的情况。
+    //
+    // 注意条件顺序：以前写成 `sync_photos || (!照片 && 不在清单 && 无墓碑)`，
+    // sync_photos 恒为 true 时整句直接短路成立，于是每一轮都把索引里**所有**
+    // 文件（包括好端端存在的）重写成“文件已不在本机”墓碑，时间戳也被刷新，
+    // 既污染墓碑表，又会让回收站恢复的旧文件被误判成“比删除更旧”。
     let now = now_secs();
     let mut tombs = load_tombs(root);
-    let mut new_tombs: Vec<(String, String)> = Vec::new();
+    let mut changed = false;
     for old_path in old_index.keys() {
-        if sync_photos
-            || !is_photo_path(old_path)
-                && !entries.contains_key(old_path)
-                && !tombs.contains_key(old_path)
-        {
-            new_tombs.push((old_path.clone(), "文件已不在本机".to_string()));
+        if entries.contains_key(old_path) || tombs.contains_key(old_path) {
+            continue;
         }
+        if !sync_photos && is_photo_path(old_path) {
+            continue;
+        }
+        tombs.insert(
+            old_path.clone(),
+            Tomb {
+                at: now,
+                by: m.id.clone(),
+                note: "文件已不在本机".to_string(),
+            },
+        );
+        changed = true;
     }
-    if !new_tombs.is_empty() {
-        let by = m.id.clone();
-        for (path, note) in &new_tombs {
-            tombs.insert(
-                path.clone(),
-                Tomb {
-                    at: now,
-                    by: by.clone(),
-                    note: note.clone(),
-                },
-            );
-        }
+    // 文件已经回到磁盘上的旧墓碑要清掉：它只对“真的没有这个文件”有意义，
+    // 留着会越积越多，还可能干扰回收站恢复后的判断。
+    let before = tombs.len();
+    tombs.retain(|path, _| !entries.contains_key(path));
+    if tombs.len() != before {
+        changed = true;
+    }
+    if changed {
         save_tombs(root, &tombs);
     }
 
@@ -3639,6 +3689,16 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
                         None => continue,
                     };
                     let target = data_dir(root).join(&rel);
+                    // 本机本来就没有这个文件、墓碑也早就落过了：这条删除已经
+                    // 处理完，不要每轮重复记一次“删除”。以前对端每次重发墓碑，
+                    // 本机就再记一遍，同一批 61 个测试文件刷了 46 次历史。
+                    if !target.is_file() {
+                        if let Some(t) = load_tombs(root).get(&r.path) {
+                            if t.at >= r.deleted_at {
+                                continue;
+                            }
+                        }
+                    }
                     {
                         let _g = st.lock_writes();
                         if target.is_file() {
@@ -5074,6 +5134,103 @@ mod tests {
             "并发保存不能丢已配对的电脑：{:?}",
             got.peers
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_manifest_does_not_tombstone_existing_files() {
+        let root = std::env::temp_dir().join(format!("itm-tomb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let rel = "photos/p/2026-12/b/x.jpg";
+        let p = root.join("data").join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, b"x").unwrap();
+        // 先跑一次建索引
+        let m = build_manifest(&root, true);
+        assert_eq!(m.entries.len(), 1);
+        assert_eq!(m.entries[0].deleted_at, 0);
+        // sync_photos=true 时不能把存在的文件误标成已删除（旧条件会短路）
+        assert!(!load_tombs(&root).contains_key(rel), "存在的文件不该有墓碑");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_manifest_tombstones_missing_index_entry_and_prunes_stale() {
+        let root = std::env::temp_dir().join(format!("itm-tomb2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let rel = "photos/p/2026-12/b/x.jpg";
+        let p = root.join("data").join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, b"x").unwrap();
+        // 索引里有一个已不存在的文件，外加一个存在的照片
+        let mut idx = Index::new();
+        idx.insert(
+            "records/p/2026-12.json".into(),
+            CacheEntry {
+                size: 1,
+                mtime: 1,
+                hash: "h".into(),
+            },
+        );
+        idx.insert(
+            rel.into(),
+            CacheEntry {
+                size: 1,
+                mtime: 1,
+                hash: "h".into(),
+            },
+        );
+        save_index(&root, &idx);
+        // 给存在的照片塞一条旧墓碑，构建清单时应被清掉
+        let mut tombs = BTreeMap::new();
+        tombs.insert(
+            rel.to_string(),
+            Tomb {
+                at: 1,
+                by: "m".into(),
+                note: "旧墓碑".into(),
+            },
+        );
+        save_tombs(&root, &tombs);
+
+        let _m = build_manifest(&root, true);
+        let after = load_tombs(&root);
+        assert!(
+            after.contains_key("records/p/2026-12.json"),
+            "缺失的文件要补墓碑"
+        );
+        assert!(!after.contains_key(rel), "回到磁盘的旧墓碑要清掉");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_tombs_falls_back_to_backup_when_main_is_missing() {
+        let root = std::env::temp_dir().join(format!("itm-tomb3-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mut first = BTreeMap::new();
+        first.insert(
+            "a".to_string(),
+            Tomb {
+                at: 1,
+                by: "m".into(),
+                note: "x".into(),
+            },
+        );
+        let mut second = first.clone();
+        second.insert(
+            "b".to_string(),
+            Tomb {
+                at: 2,
+                by: "m".into(),
+                note: "y".into(),
+            },
+        );
+        save_tombs(&root, &first);
+        save_tombs(&root, &second); // first 进 .bak
+        fs::remove_file(tombs_path(&root)).unwrap();
+        let got = load_tombs(&root);
+        assert_eq!(got.len(), 1, "正式文件缺失时应从 .bak 恢复");
+        assert!(got.contains_key("a"));
         let _ = fs::remove_dir_all(&root);
     }
 
