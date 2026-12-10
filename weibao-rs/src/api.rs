@@ -2189,96 +2189,110 @@ pub fn dispatch(
         }
 
         "/api/sync2/config/save" => {
-            let mut cfg = crate::sync2::load_config(&st.root);
-            if let Some(v) = body_json
-                .as_ref()
-                .and_then(|b| b.get("enabled"))
-                .and_then(|v| v.as_bool())
-            {
-                cfg.enabled = v;
-            }
-            // 照片同步已改为始终开启（界面上不再提供开关）。
-            // 老配置里的 sync_photos=false 由 load_config 统一迁回 true；
-            // 这里不再接受该字段，避免留下一个用户看不见的关闭入口。
-            if let Some(v) = body_json.as_ref().and_then(|b| b.get("port")) {
+            let body = body_json.as_ref();
+            // 先校验，避免校验失败时已经写了一半配置。
+            if let Some(v) = body.and_then(|b| b.get("port")) {
                 let p = v.as_u64().unwrap_or(0);
                 if !(1024..=65535).contains(&p) {
                     return fail("同步端口应在 1024-65535 之间");
                 }
-                cfg.port = p as u16;
             }
-            if let Some(arr) = body_json
-                .as_ref()
-                .and_then(|b| b.get("peers"))
-                .and_then(|v| v.as_array())
-            {
-                let mut list: Vec<String> = Vec::new();
-                for item in arr {
-                    if let Some(s) = item.as_str() {
-                        let s = clean_controls(s, false);
-                        let s = s.trim();
-                        if !s.is_empty() && s.chars().count() <= 200 && !list.iter().any(|x| x == s)
-                        {
-                            list.push(s.to_string());
-                        }
-                    }
-                }
-                cfg.peers = list;
-                cfg.peer.clear();
-            }
-            if let Some(v) = body_json
-                .as_ref()
-                .and_then(|b| b.get("auto_discover"))
-                .and_then(|v| v.as_bool())
-            {
-                cfg.auto_discover = v;
-            }
-            if let Some(v) = body_json
-                .as_ref()
+            if let Some(v) = body
                 .and_then(|b| b.get("peer"))
                 .and_then(|v| v.as_str())
             {
-                let s = clean_controls(v, false);
-                let s = s.trim();
-                if s.chars().count() > 200 {
+                if clean_controls(v, false).trim().chars().count() > 200 {
                     return fail("对端地址过长（最多 200 字）");
                 }
-                cfg.peer = s.to_string();
             }
-            if let Some(v) = body_json
-                .as_ref()
+            if let Some(v) = body
                 .and_then(|b| b.get("key"))
                 .and_then(|v| v.as_str())
             {
                 let s = clean_controls(v, false);
-                let s = s.trim();
-                if s.chars().count() < 6 {
+                let n = s.trim().chars().count();
+                if n < 6 {
                     return fail("同步密钥至少 6 位");
                 }
-                if s.chars().count() > 64 {
+                if n > 64 {
                     return fail("同步密钥最多 64 位");
                 }
-                cfg.key = s.to_string();
             }
-            match crate::sync2::save_config(&st.root, &cfg) {
-                Ok(_) => {
+            // 读改写一次完成：后台配对线程可能同时在改配置，不能拿旧副本整份覆盖。
+            let saved = crate::sync2::update_config(&st.root, |cfg| {
+                if let Some(v) = body
+                    .and_then(|b| b.get("enabled"))
+                    .and_then(|v| v.as_bool())
+                {
+                    cfg.enabled = v;
+                }
+                // 照片同步已改为始终开启（界面上不再提供开关）。
+                // 老配置里的 sync_photos=false 由 load_config 统一迁回 true；
+                // 这里不再接受该字段，避免留下一个用户看不见的关闭入口。
+                if let Some(v) = body.and_then(|b| b.get("port")) {
+                    cfg.port = v.as_u64().unwrap_or(0) as u16;
+                }
+                if let Some(arr) = body
+                    .and_then(|b| b.get("peers"))
+                    .and_then(|v| v.as_array())
+                {
+                    let mut list: Vec<String> = Vec::new();
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            let s = clean_controls(s, false);
+                            let s = s.trim();
+                            if !s.is_empty()
+                                && s.chars().count() <= 200
+                                && !list.iter().any(|x| x == s)
+                            {
+                                list.push(s.to_string());
+                            }
+                        }
+                    }
+                    cfg.peers = list;
+                    cfg.peer.clear();
+                }
+                if let Some(v) = body
+                    .and_then(|b| b.get("auto_discover"))
+                    .and_then(|v| v.as_bool())
+                {
+                    cfg.auto_discover = v;
+                }
+                if let Some(v) = body
+                    .and_then(|b| b.get("peer"))
+                    .and_then(|v| v.as_str())
+                {
+                    cfg.peer = clean_controls(v, false).trim().to_string();
+                }
+                if let Some(v) = body
+                    .and_then(|b| b.get("key"))
+                    .and_then(|v| v.as_str())
+                {
+                    cfg.key = clean_controls(v, false).trim().to_string();
+                }
+                (
+                    cfg.enabled,
+                    cfg.port,
+                    cfg.key.clone(),
+                    crate::sync2::peer_list(cfg).len(),
+                    cfg.sync_photos,
+                )
+            });
+            match saved {
+                Ok((enabled, port, key, paired, photos)) => {
                     log_op(
                         st,
                         &format!(
                             "保存自动同步配置：{}，端口 {}，已配对 {} 台，照片{}",
-                            if cfg.enabled { "启用" } else { "停用" },
-                            cfg.port,
-                            crate::sync2::peer_list(&cfg).len(),
-                            if cfg.sync_photos {
-                                "同步"
-                            } else {
-                                "不同步"
-                            }
+                            if enabled { "启用" } else { "停用" },
+                            port,
+                            paired,
+                            if photos { "同步" } else { "不同步" }
                         ),
                     );
                     crate::sync2::kick();
                     let mut v = crate::sync2::status_json(&st.root);
-                    v["key"] = json!(cfg.key);
+                    v["key"] = json!(key);
                     ApiResult::data(v)
                 }
                 Err(e) => ApiResult::err(e),

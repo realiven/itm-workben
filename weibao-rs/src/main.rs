@@ -150,6 +150,16 @@ fn main() {
         api::log(&state, &format!("建立默认管理员失败：{e}"));
     }
 
+    // 修复旧版同步留下的“实测记录停在旧文本、台账已是新文本”。
+    // 只在异常条目还没有修改时间时按台账回填，升级后新保存的数据不会被覆盖。
+    let repaired = ledger::repair_records_from_ledger(&state);
+    if repaired > 0 {
+        api::log(
+            &state,
+            &format!("已按隐患台账回填 {repaired} 条被旧同步覆盖的实测异常描述"),
+        );
+    }
+
     // 先绑定端口，避免“检查后又被占用”的竞态
     let (listener, port_fallback) = match pick_listener(port) {
         Some(x) => x,

@@ -1468,6 +1468,116 @@ fn is_source_kind(src: &str) -> bool {
     src == "楼栋实测" || src == "承租单位"
 }
 
+/// 修复历史同步冲突留下的「实测记录还停在旧文本、台账已是新文本」。
+///
+/// 为什么以台账为准：来源条目的问题描述只能从实测记录保存进入台账，台账里
+/// 保存成功的那一次（带 `_字段时间`）就是用户最后一次改描述的时间。旧版本
+/// 同步合并「谁长信谁」，用户把描述改短后旧文本被写回实测记录，台账却保住
+/// 了新文本。这里按台账把实测记录回填一次，避免用户升级后还要再改一遍。
+///
+/// 只处理：异常条目还没有修改时间（升级前的老数据）、台账字段时间更晚、
+/// 且该异常在台账里唯一对应（没有拆成多条）、描述本身只写了一个问题。
+/// 升级后保存过的异常都会带时间，不会再被这里覆盖。
+pub fn repair_records_from_ledger(st: &AppState) -> usize {
+    let mut fixed = 0;
+    for project in st.list_projects() {
+        let Ok(ledger) = load(st, &project) else {
+            continue;
+        };
+        let mut by_id: HashMap<String, (String, u64)> = HashMap::new();
+        let mut duplicated: HashSet<String> = HashSet::new();
+        for e in entries(&ledger) {
+            if is_deleted(&e) || e["来源"].as_str() != Some("楼栋实测") {
+                continue;
+            }
+            let Some(id) = e["来源ID"]
+                .as_str()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let desc = e["问题描述"].as_str().unwrap_or("").trim().to_string();
+            if desc.is_empty() {
+                continue;
+            }
+            let ts = e
+                .get(crate::sync2::FIELD_TS)
+                .and_then(|m| m.get("问题描述"))
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0);
+            if ts == 0 {
+                continue;
+            }
+            if by_id.contains_key(&id) {
+                duplicated.insert(id);
+            } else {
+                by_id.insert(id, (desc, ts));
+            }
+        }
+        if by_id.is_empty() {
+            continue;
+        }
+        for month in st.record_months(&project) {
+            let Ok(mut recs) = st.load_record(&project, &month) else {
+                continue;
+            };
+            let mut changed = false;
+            for rec in recs.values_mut() {
+                let Some(systems) = rec.get_mut("系统").and_then(|x| x.as_array_mut()) else {
+                    continue;
+                };
+                for sys in systems.iter_mut() {
+                    let Some(anoms) = sys.get_mut("异常").and_then(|x| x.as_array_mut()) else {
+                        continue;
+                    };
+                    for a in anoms.iter_mut() {
+                        let Some(id) = a
+                            .get("id")
+                            .and_then(|x| x.as_str())
+                            .map(|s| s.to_string())
+                        else {
+                            continue;
+                        };
+                        if duplicated.contains(&id) {
+                            continue;
+                        }
+                        let Some((desc, ts)) = by_id.get(&id) else {
+                            continue;
+                        };
+                        let cur_ts = a
+                            .get(crate::sync2::ITEM_TS)
+                            .and_then(|x| x.as_u64())
+                            .unwrap_or(0);
+                        if cur_ts >= *ts {
+                            continue;
+                        }
+                        let cur = a.get("描述").and_then(|x| x.as_str()).unwrap_or("").trim();
+                        if cur.is_empty() || cur == desc {
+                            continue;
+                        }
+                        // 一条异常里写了多个问题时，台账里的描述只是其中一段，
+                        // 不能拿它把整句换掉。
+                        if split_source_issue(cur).len() != 1 {
+                            continue;
+                        }
+                        a["描述"] = json!(desc);
+                        if let Some(o) = a.as_object_mut() {
+                            o.insert(crate::sync2::ITEM_TS.into(), json!(*ts));
+                        }
+                        fixed += 1;
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                let _ = st.save_record(&project, &month, &recs);
+            }
+        }
+    }
+    fixed
+}
+
 /// 保存一条台账条目。
 ///
 /// 来源条目的「发现日期 / 楼宇名称 / 楼层 / 问题描述」由源记录决定，这里强制沿用

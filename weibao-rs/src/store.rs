@@ -436,6 +436,27 @@ impl AppState {
         }
     }
 
+    /// 去掉同步内部标记后再比较内容：`_同步时间`/`_字段时间` 不是业务内容，
+    /// 不能因为它们存在就认为条目变了（否则每次保存都会刷新一遍时间）。
+    fn strip_sync_meta(v: &mut Value) {
+        match v {
+            Value::Object(m) => {
+                m.remove(crate::sync2::ITEM_TS);
+                m.remove(crate::sync2::FIELD_TS);
+                m.remove(crate::sync2::LEGACY_SYNCED);
+                for (_, x) in m.iter_mut() {
+                    Self::strip_sync_meta(x);
+                }
+            }
+            Value::Array(a) => {
+                for x in a.iter_mut() {
+                    Self::strip_sync_meta(x);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// 给每条记录写“最后修改时间”。合并时用条目时间判断
     /// “删除后对方是否又改过这一条”，不能拿整个文件的 mtime 代替——
     /// 否则对方只改了同文件里的另一条，也会把删掉的条目“复活”。
@@ -448,12 +469,8 @@ impl AppState {
                 (Some(ov), Some(_)) => {
                     let mut a = ov.clone();
                     let mut b = v.clone();
-                    if let Some(o) = a.as_object_mut() {
-                        o.remove(crate::sync2::ITEM_TS);
-                    }
-                    if let Some(o) = b.as_object_mut() {
-                        o.remove(crate::sync2::ITEM_TS);
-                    }
+                    Self::strip_sync_meta(&mut a);
+                    Self::strip_sync_meta(&mut b);
                     a == b
                 }
                 _ => false,
@@ -469,6 +486,159 @@ impl AppState {
             if let Some(o) = v.as_object_mut() {
                 o.insert(crate::sync2::ITEM_TS.into(), json!(ts));
             }
+        }
+    }
+
+    /// 楼栋内部的细粒度时间：`处理情况` 的字段时间 + 每条异常自己的
+    /// `_同步时间`。同步合并按这些时间判断“谁改得更晚”，用户把描述改短、
+    /// 删半句或整句重写时，旧文本不会再被拼回来。
+    fn stamp_record_fields(old: Option<&Value>, data: &mut BTreeMap<String, Value>) {
+        let now = crate::sync2::now_secs();
+        let old_obj = old.and_then(|v| v.as_object());
+        for (bname, v) in data.iter_mut() {
+            let old_b = old_obj.and_then(|o| o.get(bname));
+            let Some(new_obj) = v.as_object_mut() else {
+                continue;
+            };
+            let old_b_obj = old_b.and_then(|x| x.as_object());
+
+            // 处理情况：变了就记 now，没变沿用旧时间（旧数据没有就不写）。
+            {
+                let same = old_b_obj
+                    .map(|ob| ob.get("处理情况") == new_obj.get("处理情况"))
+                    .unwrap_or(false);
+                let ts = if same {
+                    old_b_obj
+                        .map(|ob| Self::field_ts_of(ob.get(crate::sync2::FIELD_TS), "处理情况"))
+                        .unwrap_or(0)
+                } else if old_b_obj.is_some() {
+                    now
+                } else {
+                    0
+                };
+                if ts > 0 {
+                    Self::set_field_ts(new_obj, "处理情况", ts);
+                }
+            }
+
+            let old_systems: Vec<Value> = old_b
+                .and_then(|x| x.get("系统"))
+                .and_then(|x| x.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let Some(systems) = new_obj.get_mut("系统").and_then(|x| x.as_array_mut()) else {
+                continue;
+            };
+            for sys in systems.iter_mut() {
+                let sname = sys
+                    .get("名称")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let old_anoms: Vec<Value> = old_systems
+                    .iter()
+                    .find(|x| x.get("名称").and_then(|n| n.as_str()).unwrap_or("") == sname)
+                    .and_then(|x| x.get("异常"))
+                    .and_then(|x| x.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let Some(anoms) = sys.get_mut("异常").and_then(|x| x.as_array_mut()) else {
+                    continue;
+                };
+                for a in anoms.iter_mut() {
+                    let key = crate::sync2::item_key_text(a);
+                    let old_a = old_anoms
+                        .iter()
+                        .find(|x| crate::sync2::item_key_text(x) == key);
+                    let same = old_a
+                        .map(|oa| {
+                            let mut x = oa.clone();
+                            let mut y = a.clone();
+                            Self::strip_sync_meta(&mut x);
+                            Self::strip_sync_meta(&mut y);
+                            x == y
+                        })
+                        .unwrap_or(false);
+                    let ts = if same {
+                        old_a
+                            .and_then(|x| x.get(crate::sync2::ITEM_TS))
+                            .and_then(|x| x.as_u64())
+                            .unwrap_or(0)
+                    } else {
+                        now
+                    };
+                    if ts > 0 {
+                        if let Some(o) = a.as_object_mut() {
+                            o.insert(crate::sync2::ITEM_TS.into(), json!(ts));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn field_ts_of(m: Option<&Value>, field: &str) -> u64 {
+        m.and_then(|x| x.as_object())
+            .and_then(|x| x.get(field))
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0)
+    }
+
+    fn set_field_ts(o: &mut serde_json::Map<String, Value>, field: &str, ts: u64) {
+        let entry = o
+            .entry(crate::sync2::FIELD_TS)
+            .or_insert_with(|| json!({}));
+        if !entry.is_object() {
+            *entry = json!({});
+        }
+        if let Some(m) = entry.as_object_mut() {
+            let old = m.get(field).and_then(|x| x.as_u64()).unwrap_or(0);
+            if ts >= old {
+                m.insert(field.to_string(), json!(ts));
+            }
+        }
+    }
+
+    /// 保存记录时把“被删掉的异常项”记成墓碑，避免同步时被对方带回来。
+    fn note_removed_anomalies(&self, file: &str, old: Option<&Value>, data: &BTreeMap<String, Value>) {
+        let Some(old_obj) = old.and_then(|v| v.as_object()) else {
+            return;
+        };
+        let keys_of = |rec: &Value| -> Vec<(String, String)> {
+            let mut out = Vec::new();
+            for sys in rec
+                .get("系统")
+                .and_then(|x| x.as_array())
+                .map(|a| a.as_slice())
+                .unwrap_or(&[])
+            {
+                let sname = sys
+                    .get("名称")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                for a in sys
+                    .get("异常")
+                    .and_then(|x| x.as_array())
+                    .map(|a| a.as_slice())
+                    .unwrap_or(&[])
+                {
+                    out.push((sname.clone(), crate::sync2::item_key_text(a)));
+                }
+            }
+            out
+        };
+        let mut removed: Vec<String> = Vec::new();
+        for (bname, ov) in old_obj {
+            let new_anoms = data.get(bname).map(|v| keys_of(v)).unwrap_or_default();
+            for (sname, id) in keys_of(ov) {
+                if !new_anoms.iter().any(|(s, i)| s == &sname && i == &id) {
+                    removed.push(crate::sync2::anomaly_tomb_key(bname, &sname, &id));
+                }
+            }
+        }
+        if !removed.is_empty() {
+            crate::sync2::mark_item_deleted(&self.root, file, &removed, "删除实测异常项");
         }
     }
 
@@ -568,6 +738,9 @@ impl AppState {
         })();
         if write_result.is_err() {
             let _ = fs::remove_file(&tmp);
+        } else {
+            // 本机数据有变化：让对端尽快来拉（近实时同步）。
+            crate::sync2::signal_local_change();
         }
         write_result
     }
@@ -1325,6 +1498,8 @@ impl AppState {
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }
+        // 新照片上传成功：按门铃让对端马上来拉。
+        crate::sync2::signal_local_change();
         Ok(target)
     }
 
@@ -1346,6 +1521,7 @@ impl AppState {
         }
         if fs::remove_file(&src).is_ok() {
             self.mark_deleted_file(&src, &format!("删除承租单位照片 {filename}"));
+            crate::sync2::signal_local_change();
         }
     }
 
@@ -1675,14 +1851,17 @@ impl AppState {
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok());
         // 删除某栋楼的实测记录后记条目墓碑，防止按条目合并时被对方带回来。
+        let file = self.rel_of_data(&p).unwrap_or_default();
         if let Some(Value::Object(obj)) = &old_v {
             let old_keys: Vec<String> = obj.keys().cloned().collect();
             let new_keys: Vec<String> = data.keys().cloned().collect();
-            let file = self.rel_of_data(&p).unwrap_or_default();
             self.note_removed_items(&file, &old_keys, &new_keys, "删除楼栋实测记录");
         }
+        // 单条异常被删掉也要记墓碑，否则下次同步会从对方那里拉回来。
+        self.note_removed_anomalies(&file, old_v.as_ref(), data);
         let mut out = data.clone();
         Self::stamp_record_map(old_v.as_ref(), &mut out);
+        Self::stamp_record_fields(old_v.as_ref(), &mut out);
         let text =
             serde_json::to_string_pretty(&out).map_err(|e| std::io::Error::other(e.to_string()))?;
         Self::write_text_atomic(&p, &text)
@@ -1798,6 +1977,8 @@ impl AppState {
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }
+        // 新照片上传成功：按门铃让对端马上来拉。
+        crate::sync2::signal_local_change();
         Ok(target)
     }
 
@@ -1833,6 +2014,9 @@ impl AppState {
             })
             .collect();
         crate::sync2::mark_deleted(&self.root, &items);
+        if !deleted_files.is_empty() {
+            crate::sync2::signal_local_change();
+        }
         if failed > 0 {
             // 文件被预览程序/杀软占用时会删不掉，不能假装成功，
             // 否则记录里的「照片」字段被清空、文件却还躺在目录里。
@@ -1872,6 +2056,7 @@ impl AppState {
         match fs::remove_file(&src) {
             Ok(()) => {
                 self.mark_deleted_file(&src, &format!("删除现场照片 {filename}"));
+                crate::sync2::signal_local_change();
                 Ok(())
             }
             Err(e) => Err(format!("删除照片失败（可能正被其他程序打开）：{e}")),
@@ -2236,6 +2421,60 @@ impl ApiResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stamp_record_fields_keeps_unchanged_ts_and_updates_changed_desc() {
+        let old = json!({
+            "勤政楼": {
+                "_同步时间": 100,
+                "处理情况": "已上报",
+                "_字段时间": {"处理情况": 50},
+                "系统": [{
+                    "名称": "消火栓系统",
+                    "状态": "部分异常",
+                    "异常": [
+                        {"id": "an_1", "描述": "旧描述", "_同步时间": 40},
+                        {"id": "an_2", "描述": "另一条", "_同步时间": 60}
+                    ]
+                }]
+            }
+        });
+        let mut data: BTreeMap<String, Value> = serde_json::from_value(json!({
+            "勤政楼": {
+                "处理情况": "已上报",
+                "系统": [{
+                    "名称": "消火栓系统",
+                    "状态": "部分异常",
+                    "异常": [
+                        {"id": "an_1", "描述": "改短了"},
+                        {"id": "an_2", "描述": "另一条", "_同步时间": 60}
+                    ]
+                }]
+            }
+        }))
+        .unwrap();
+        AppState::stamp_record_fields(Some(&old), &mut data);
+        let rec = &data["勤政楼"];
+        // 处理情况没变，沿用旧字段时间；没被改成“现在”。
+        assert_eq!(rec[crate::sync2::FIELD_TS]["处理情况"], 50);
+        // 改过描述的异常记新时间；没改的保留原时间。
+        assert!(
+            rec["系统"][0]["异常"][0][crate::sync2::ITEM_TS]
+                .as_u64()
+                .unwrap()
+                > 60
+        );
+        assert_eq!(rec["系统"][0]["异常"][1][crate::sync2::ITEM_TS], 60);
+    }
+
+    #[test]
+    fn strip_sync_meta_ignores_internal_fields() {
+        let mut a = json!({"x": 1, "_同步时间": 5, "系统": [{"异常": [{"_同步时间": 9}]}]});
+        let mut b = json!({"x": 1, "系统": [{"异常": [{}]}]});
+        AppState::strip_sync_meta(&mut a);
+        AppState::strip_sync_meta(&mut b);
+        assert_eq!(a, b);
+    }
 
     #[test]
     fn safe_replaces_windows_invalid_chars() {

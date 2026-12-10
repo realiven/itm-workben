@@ -8270,6 +8270,15 @@ function syncDetailBodyHtml(d, items, part) {
       ${d.last_sync ? `<div class="muted">上次有数据变化：${esc(d.last_sync_text || '')}</div>` : ''}
       ${d.last_error ? `<div class="alert warn" style="margin:8px 0 0">${esc(d.last_error)}</div>` : ''}`;
   }
+  // 时间差 / 冲突留档：只做提示，不影响同步是否继续。
+  const skewSec = Math.abs(Number(d.clock_skew || 0));
+  const skewHtml = skewSec >= 120
+    ? `<div class="alert warn" style="margin-top:8px">⚠ 两台电脑时间相差约 ${Math.max(1, Math.round(skewSec / 60))} 分钟。先后判断主要靠“上次一致的底稿”，一般不影响合并；建议给两台电脑都开启自动校时。</div>`
+    : '';
+  const conflictCount = Number(d.conflict_files || 0);
+  const conflictHtml = conflictCount > 0
+    ? `<div class="muted" style="margin-top:6px">历史冲突留档 ${conflictCount} 份：发生“两边都改过”时会自动保存两个版本，不会丢掉整份数据。</div>`
+    : '';
   const listHtml = `
     <div class="card" style="margin-top:12px">
       <div class="card-row" style="align-items:baseline">
@@ -8282,6 +8291,8 @@ function syncDetailBodyHtml(d, items, part) {
       </div>
       ${pcRows || '<div class="muted">还没有设备。同一 WiFi 下打开软件会自动发现并配对；远程在下方填一次虚拟 IP。</div>'}
       <div class="muted" style="margin-top:6px">只显示当前实际连上的地址，没连上的路径显示「无」；同一台电脑的远程/局域网地址合并为一行。</div>
+      ${skewHtml}
+      ${conflictHtml}
     </div>`;
   if (part === 'list') return listHtml;
   return `

@@ -368,9 +368,10 @@ pub fn connect_addrs(root: &Path, input: &str) -> Value {
             Err(e) => results.push(json!({"addr": addr, "ok": false, "error": e})),
         }
     }
-    let mut cfg = crate::sync2::load_config(root);
-    cfg.manual_peers = saved.clone();
-    let _ = crate::sync2::save_config(root, &cfg);
+    // 用读改写整段更新，避免和后台配对线程同时保存时互相覆盖。
+    let _ = crate::sync2::update_config(root, |cfg| {
+        cfg.manual_peers = saved.clone();
+    });
     if ok_count > 0 {
         crate::sync2::kick();
     }

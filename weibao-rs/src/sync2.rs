@@ -19,10 +19,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -62,6 +62,81 @@ fn data_dir(root: &Path) -> PathBuf {
 
 fn sync_dir(root: &Path) -> PathBuf {
     root.join("data").join(".sync")
+}
+
+// ==================== 三方合并的“共同祖先” ====================
+//
+// Git / Syncthing 的思路：合并前先留一份“上次双方一致时的内容”做基线。
+// 下次同步先拿基线和两边比：
+//   - 只有本机改过：直接取本机；
+//   - 只有对方改过：直接取对方；
+//   - 两边都改过：才进入按字段/按条目合并。
+// 这样不依赖两台电脑的时钟是否一致，旧版本客户端没有时间戳也不会判错。
+// 基线只放在 .sync/base 里，不参与数据同步，也不占备份包。
+
+fn base_dir(root: &Path) -> PathBuf {
+    sync_dir(root).join("base")
+}
+
+fn base_path(root: &Path, rel: &str) -> Option<PathBuf> {
+    Some(base_dir(root).join(safe_rel(rel)?))
+}
+
+fn load_base(root: &Path, rel: &str) -> Option<Value> {
+    let p = base_path(root, rel)?;
+    fs::read_to_string(p)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+}
+
+fn save_base(root: &Path, rel: &str, v: &Value) {
+    let Some(p) = base_path(root, rel) else {
+        return;
+    };
+    if let Some(parent) = p.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(bytes) = serde_json::to_vec(v) {
+        let _ = write_atomic(&p, &bytes);
+    }
+}
+
+fn remove_base(root: &Path, rel: &str) {
+    if let Some(p) = base_path(root, rel) {
+        let _ = fs::remove_file(p);
+    }
+}
+
+/// 首次升级后补齐基线：只有双方清单里哈希完全一致的文件，才说明两边
+/// 手里是同一份内容，可以作为“共同祖先”。只看本机索引不行——本机刚合并
+/// 出来、对方还没拿到时，索引也是新的，会把未共识内容误当基线。
+fn seed_bases(root: &Path, local: &Manifest, remote: &Manifest) {
+    let remote_hash: BTreeMap<&str, &str> = remote
+        .entries
+        .iter()
+        .filter(|e| e.deleted_at == 0)
+        .map(|e| (e.path.as_str(), e.hash.as_str()))
+        .collect();
+    for e in &local.entries {
+        if e.deleted_at != 0 || !is_merge_file(&e.path) {
+            continue;
+        }
+        if remote_hash.get(e.path.as_str()).copied() != Some(e.hash.as_str()) {
+            continue;
+        }
+        if base_path(root, &e.path)
+            .map(|p| p.exists())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let p = data_dir(root).join(&e.path);
+        if let Ok(text) = fs::read_to_string(p) {
+            if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                save_base(root, &e.path, &v);
+            }
+        }
+    }
 }
 
 fn random_hex(n: usize) -> String {
@@ -218,43 +293,126 @@ fn config_path(root: &Path) -> PathBuf {
     sync_dir(root).join("config.json")
 }
 
-pub fn load_config(root: &Path) -> Config {
-    let _ = fs::create_dir_all(sync_dir(root));
-    let p = config_path(root);
-    match fs::read_to_string(&p)
-        .ok()
-        .and_then(|t| serde_json::from_str::<Config>(&t).ok())
-    {
-        Some(mut c) => {
-            if c.port == 0 {
-                c.port = DEFAULT_PORT;
-            }
-            if c.key.is_empty() {
-                c.key = random_hex(20);
-                let _ = save_config(root, &c);
-            }
-            // 现场照片始终参与同步。界面从 v1.4.6 起移除了「同步现场照片」开关，
-            // 老配置里的 false 必须迁回 true，否则升级后照片会静默停止同步，
-            // 而用户已经没有任何地方能把它打开。
-            c.sync_photos = true;
-            c
-        }
-        None => {
-            let c = Config::default();
-            let _ = save_config(root, &c);
-            c
-        }
-    }
+fn config_bak_path(root: &Path) -> PathBuf {
+    sync_dir(root).join("config.json.bak")
 }
 
-pub fn save_config(root: &Path, c: &Config) -> Result<(), String> {
+/// 同步配置的读改写都走这把锁：后台配对、保存远程 IP、移除电脑可能同时
+/// 发生，不能各自拿着旧配置整份覆盖，否则会丢掉刚配好的电脑。
+static CONFIG_LOCK: Mutex<()> = Mutex::new(());
+
+fn read_config_file(path: &Path) -> Option<Config> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Config>(&t).ok())
+}
+
+/// 修正老配置里的字段。返回 true 表示需要写回。
+fn normalize_config(c: &mut Config) -> bool {
+    let mut dirty = false;
+    if c.port == 0 {
+        c.port = DEFAULT_PORT;
+        dirty = true;
+    }
+    if c.key.is_empty() {
+        c.key = random_hex(20);
+        dirty = true;
+    }
+    // 现场照片始终参与同步。界面从 v1.4.6 起移除了「同步现场照片」开关，
+    // 老配置里的 false 必须迁回 true，否则升级后照片会静默停止同步，
+    // 而用户已经没有任何地方能把它打开。
+    if !c.sync_photos {
+        c.sync_photos = true;
+        dirty = true;
+    }
+    dirty
+}
+
+/// 读配置；主文件丢了/坏了就退到 `.bak`，不轻易重建默认值。
+/// 必须在持有 CONFIG_LOCK 时调用。
+fn read_or_recover(root: &Path) -> (Config, bool, bool) {
+    let p = config_path(root);
+    let bak = config_bak_path(root);
+    if let Some(c) = read_config_file(&p) {
+        return (c, false, false);
+    }
+    if p.exists() {
+        // 文件在但解析不了：留个证据，别当成“没配置”把配对信息全重置。
+        let bad = sync_dir(root).join(format!("config.json.corrupt-{}", now_secs()));
+        let _ = fs::rename(&p, &bad);
+    }
+    if let Some(c) = read_config_file(&bak) {
+        return (c, true, false);
+    }
+    (Config::default(), false, true)
+}
+
+pub fn load_config(root: &Path) -> Config {
+    let _ = fs::create_dir_all(sync_dir(root));
+    let (c, recovered) = {
+        let _g = CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut c, recovered, created) = read_or_recover(root);
+        let normalized = normalize_config(&mut c);
+        if recovered || created || normalized {
+            let _ = save_config_locked(root, &c);
+        }
+        (c, recovered)
+    };
+    if recovered {
+        // 同步记录里留一条，用户以后能看到“配置恢复过”，不是悄悄变了。
+        add_history(
+            root,
+            "警告",
+            "",
+            "同步配置丢失或损坏，已从备份恢复：已配对电脑、远程 IP 和密钥都保留",
+            "",
+        );
+    }
+    c
+}
+
+fn save_config_locked(root: &Path, c: &Config) -> Result<(), String> {
     let _ = fs::create_dir_all(sync_dir(root));
     let text = serde_json::to_string_pretty(c).map_err(|e| e.to_string())?;
-    let tmp = sync_dir(root).join("config.json.tmp");
-    fs::write(&tmp, text).map_err(|e| format!("保存同步配置失败：{e}"))?;
-    // Windows 上 rename 不能覆盖已存在的目标，必须先删。
-    let _ = fs::remove_file(config_path(root));
-    fs::rename(&tmp, config_path(root)).map_err(|e| format!("保存同步配置失败：{e}"))
+    let target = config_path(root);
+    let bak = config_bak_path(root);
+    // 临时文件名带进程号：两个实例也不会互相写坏同一个 tmp。
+    let tmp = sync_dir(root).join(format!("config.json.{}.tmp", std::process::id()));
+    {
+        let mut f = fs::File::create(&tmp).map_err(|e| format!("保存同步配置失败：{e}"))?;
+        f.write_all(text.as_bytes())
+            .map_err(|e| format!("保存同步配置失败：{e}"))?;
+        f.sync_all()
+            .map_err(|e| format!("保存同步配置失败：{e}"))?;
+    }
+    // 先把上一份配置留成 .bak，再替换正式文件。以前是“先删再改名”，
+    // 删完改名之前正好有线程读配置，会读到“没有配置”而重建默认值，
+    // 已配对电脑、手动远程 IP、密钥全部丢失（2026-12-10 现场故障）。
+    let _ = fs::remove_file(&bak);
+    let had_old = target.exists();
+    if had_old {
+        fs::rename(&target, &bak).map_err(|e| format!("保存同步配置失败：{e}"))?;
+    }
+    if let Err(e) = fs::rename(&tmp, &target) {
+        // 替换失败就把旧配置放回去，不能留下“有 tmp、没正式文件”的状态。
+        if had_old {
+            let _ = fs::rename(&bak, &target);
+        }
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("保存同步配置失败：{e}"));
+    }
+    Ok(())
+}
+
+/// 读-改-写一次配置：整个过程中别的线程不会插进来整份覆盖。
+/// 配对、移除电脑、保存远程 IP 这类操作必须基于最新配置修改。
+pub fn update_config<R>(root: &Path, f: impl FnOnce(&mut Config) -> R) -> Result<R, String> {
+    let _g = CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut c, _, _) = read_or_recover(root);
+    normalize_config(&mut c);
+    let r = f(&mut c);
+    save_config_locked(root, &c)?;
+    Ok(r)
 }
 
 pub fn remove_peer(root: &Path, addr: &str) -> Result<(), String> {
@@ -262,16 +420,17 @@ pub fn remove_peer(root: &Path, addr: &str) -> Result<(), String> {
     if addr.is_empty() {
         return Err("要移除的电脑地址为空".into());
     }
-    let mut cfg = load_config(root);
-    let before = cfg.peers.len();
-    cfg.peers.retain(|p| p != addr);
-    if cfg.peer == addr {
-        cfg.peer.clear();
-    }
-    if cfg.peers.len() == before {
+    let removed = update_config(root, |cfg| {
+        let before = cfg.peers.len();
+        cfg.peers.retain(|p| p != addr);
+        if cfg.peer == addr {
+            cfg.peer.clear();
+        }
+        cfg.peers.len() != before
+    })?;
+    if !removed {
         return Err("没有找到这台电脑".into());
     }
-    save_config(root, &cfg)?;
     with_status(|s| s.peers.retain(|p| p.addr != addr));
     Ok(())
 }
@@ -372,6 +531,11 @@ fn item_tombs_path(root: &Path) -> PathBuf {
 fn item_key(file: &str, key: &str) -> String {
     // 用不可见分隔符，避免单位名/楼栋名里本身带 # 或 / 时撞车。
     format!("{file}\u{1f}{key}")
+}
+
+/// 单条异常项的删除墓碑键（楼栋 + 系统 + 异常 id），供保存和合并两端共用。
+pub(crate) fn anomaly_tomb_key(building: &str, system: &str, id: &str) -> String {
+    format!("anomaly\u{1f}{building}\u{1f}{system}\u{1f}{id}")
 }
 
 fn load_item_tombs(root: &Path) -> ItemTombs {
@@ -649,6 +813,10 @@ struct Manifest {
     /// 无法区分“对方从来没有”还是“对方刚删掉”。
     #[serde(default)]
     item_tombs: BTreeMap<String, ItemTomb>,
+    /// 发清单这一端的当前时间（秒）。只用来提示两台电脑时间差太大，
+    /// 不参与“谁先谁后”的判断（先后靠基线和字段时间）。
+    #[serde(default)]
+    now: u64,
 }
 
 fn is_local_only_name(name: &str) -> bool {
@@ -841,6 +1009,7 @@ fn build_manifest(root: &Path, sync_photos: bool) -> Manifest {
         version: env!("CARGO_PKG_VERSION").to_string(),
         entries: entries.into_values().collect(),
         item_tombs: load_item_tombs(root),
+        now: now_secs(),
     }
 }
 
@@ -918,6 +1087,131 @@ fn union_array(l: &Value, r: &Value) -> Value {
     Value::Array(out)
 }
 
+/// 去掉同步内部标记，只留业务内容。三方合并比较“改没改”时用。
+pub(crate) fn strip_sync_meta(v: &mut Value) {
+    match v {
+        Value::Object(m) => {
+            m.remove(ITEM_TS);
+            m.remove(FIELD_TS);
+            m.remove(LEGACY_SYNCED);
+            for (_, x) in m.iter_mut() {
+                strip_sync_meta(x);
+            }
+        }
+        Value::Array(a) => {
+            for x in a.iter_mut() {
+                strip_sync_meta(x);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 业务内容是否相同（忽略 `_同步时间` / `_字段时间`，数组顺序不同也算相同）。
+/// 合并结果总是“本地顺序优先”，两边顺序不同时如果按顺序比，会被误判成
+/// “两边都改过”，白白制造冲突。
+pub(crate) fn content_eq(a: &Value, b: &Value) -> bool {
+    if a == b {
+        return true;
+    }
+    let mut x = a.clone();
+    let mut y = b.clone();
+    strip_sync_meta(&mut x);
+    strip_sync_meta(&mut y);
+    same_json_ignoring_order(&x, &y)
+}
+
+/// 三方合并（Git 的规则）：返回 Some 表示“只有一边改过或都没改”，直接采用；
+/// None 表示两边都改过，需要继续按字段/条目合并。
+fn three_way_take(l: &Value, r: &Value, base: Option<&Value>) -> Option<Value> {
+    let b = base?;
+    let l_changed = !content_eq(l, b);
+    let r_changed = !content_eq(r, b);
+    if !l_changed && !r_changed {
+        return Some(l.clone());
+    }
+    if l_changed && !r_changed {
+        return Some(l.clone());
+    }
+    if !l_changed && r_changed {
+        return Some(r.clone());
+    }
+    None
+}
+
+/// 合并后是否可以把结果推进成新的“共同祖先”。
+///
+/// 只有在能确定双方手里都有这份内容时才推进：
+/// - 只有一边相对基线改过，且合并结果就是那一边；
+/// - 或两边本来就一致。
+/// 两边都改过、合并出来的新内容对方还没拿到时，基线不动，宁可下一轮再判。
+fn can_advance_base(
+    l: &Value,
+    r: &Value,
+    merged: &Value,
+    base: Option<&Value>,
+) -> bool {
+    if content_eq(l, r) {
+        return true;
+    }
+    let Some(b) = base else {
+        return false;
+    };
+    let local_same = content_eq(l, b);
+    let remote_same = content_eq(r, b);
+    (local_same && content_eq(merged, r)) || (remote_same && content_eq(merged, l))
+}
+
+/// 合并结果里到底哪几个业务字段不一样，给同步记录写人话说明用。
+fn changed_fields_brief(l: &Value, r: &Value) -> String {
+    let mut names: Vec<String> = Vec::new();
+    collect_changed_names(l, r, "", &mut names);
+    names.retain(|s| !s.is_empty());
+    names.dedup();
+    names.truncate(6);
+    if names.is_empty() {
+        "内容".to_string()
+    } else {
+        names.join("、")
+    }
+}
+
+fn collect_changed_names(a: &Value, b: &Value, key: &str, out: &mut Vec<String>) {
+    if out.len() >= 6 || a == b {
+        return;
+    }
+    match (a, b) {
+        (Value::Object(oa), Value::Object(ob)) => {
+            for k in oa.keys().chain(ob.keys()) {
+                if k == ITEM_TS || k == FIELD_TS || k == LEGACY_SYNCED {
+                    continue;
+                }
+                collect_changed_names(
+                    oa.get(k).unwrap_or(&Value::Null),
+                    ob.get(k).unwrap_or(&Value::Null),
+                    k,
+                    out,
+                );
+            }
+        }
+        (Value::Array(ia), Value::Array(ib)) => {
+            if canonical_json(a) != canonical_json(b) {
+                out.push(key.to_string());
+            }
+            // 异常/条目数组：按 id 找同一项继续细看，能指出“描述”而不是“系统”。
+            for x in ia {
+                let id = item_key_text(x);
+                if let Some(y) = ib.iter().find(|y| item_key_text(y) == id) {
+                    collect_changed_names(x, y, key, out);
+                }
+            }
+        }
+        _ => {
+            out.push(key.to_string());
+        }
+    }
+}
+
 /// 把 JSON 规范化成与数组顺序无关的字符串，只用于判断“内容是否相同”。
 ///
 /// 台账记录、照片、异常数组的**顺序**在不同电脑上可能不同（各自追加的结果），
@@ -954,18 +1248,55 @@ fn same_json_ignoring_order(a: &Value, b: &Value) -> bool {
     a == b || canonical_json(a) == canonical_json(b)
 }
 
-/// 合并两段文本：一方为空取另一方；一方包含另一方取更完整的；
-/// 两边都改且互不包含时保留两段（去重后拼接），绝不静默丢掉一边。
-fn merge_text(l: &str, r: &str) -> (String, bool) {
+fn is_text_field(key: &str) -> bool {
+    ["建议", "描述", "内容", "情况", "备注", "措施", "处理"]
+        .iter()
+        .any(|k| key.contains(k))
+}
+
+/// 条目里某个业务字段的最后修改时间（秒），没有就返回 0。
+fn field_time(v: &Value, field: &str) -> u64 {
+    v.get(FIELD_TS)
+        .and_then(|m| m.get(field))
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0)
+}
+
+/// 按字段时间判断该取哪一边：Some(true)=远端较新，Some(false)=本机较新，
+/// None=两边都没有可信的时间，只能退回保守合并。
+fn field_dir(l: &Value, r: &Value, field: &str) -> Option<bool> {
+    let lt = field_time(l, field);
+    let rt = field_time(r, field);
+    if lt != rt {
+        Some(rt > lt)
+    } else {
+        None
+    }
+}
+
+/// 合并两段文本。
+///
+/// `prefer_remote` 有时间依据时按较新的一方整体取（缩短、删半句、清空都算
+/// 有效修改）；没有时间依据时退回保守规则：一方为空取另一方、一方包含另
+/// 一方取更完整的、两边互不包含才去重拼接。
+///
+/// 以前的规则是“谁长信谁”。用户把「全楼消报未通电、二楼北走道…」改成
+/// 「二楼北走道…」后，旧的长文本永远赢，每次同步都把删掉的那半句写回来
+/// （2026-12-10 现场记录冲突即此原因）。
+fn merge_text(l: &str, r: &str, prefer_remote: Option<bool>) -> (String, bool) {
     let lt = l.trim();
     let rt = r.trim();
+    if lt == rt {
+        return (l.to_string(), false);
+    }
+    if let Some(pref) = prefer_remote {
+        let winner = if pref { r } else { l };
+        return (winner.to_string(), true);
+    }
     if lt.is_empty() {
         return (r.to_string(), !rt.is_empty());
     }
     if rt.is_empty() {
-        return (l.to_string(), false);
-    }
-    if lt == rt {
         return (l.to_string(), false);
     }
     if lt.contains(rt) {
@@ -991,7 +1322,7 @@ fn merge_text(l: &str, r: &str) -> (String, bool) {
     (parts.join(sep), true)
 }
 
-fn merge_string(l: &str, r: &str, key: &str, remote_newer: bool) -> (Value, usize) {
+fn merge_string(l: &str, r: &str, key: &str, prefer_remote: Option<bool>) -> (Value, usize) {
     if key == "状态" {
         let s = worse_status(l, r);
         let changed = s != l;
@@ -1004,24 +1335,58 @@ fn merge_string(l: &str, r: &str, key: &str, remote_newer: bool) -> (Value, usiz
     }
     // 销号人员可能是多人，两个人都填过时保留双方名字。
     if key.contains("维修人员") || key.contains("销号人员") {
-        let (s, c) = merge_text(l, r);
+        let (s, c) = merge_text(l, r, prefer_remote);
         return (json!(s), if c { 1 } else { 0 });
     }
-    let is_text = ["建议", "描述", "内容", "情况", "备注", "措施", "处理"]
-        .iter()
-        .any(|k| key.contains(k));
-    if is_text {
-        let (s, c) = merge_text(l, r);
+    if is_text_field(key) {
+        let (s, c) = merge_text(l, r, prefer_remote);
         return (json!(s), if c { 1 } else { 0 });
     }
-    // 名称/人员/单位这类字段不能拼接，取修改文件较新的一方；
+    // 名称/人员/单位这类字段不能拼接，取较新的一方；
     // 两边确实不同就记一次冲突，至少同步记录里能看见。
-    let pick_r = remote_newer;
+    let pick_r = prefer_remote.unwrap_or(false);
     let v = if pick_r { r } else { l };
     (json!(v), if l != r { 1 } else { 0 })
 }
 
-fn merge_value(l: &Value, r: &Value, key: &str, remote_newer: bool) -> (Value, usize) {
+/// 合并两边的 `_字段时间`：每个字段取较晚的一次，不参与冲突计数。
+fn merge_field_ts_value(l: &Value, r: &Value) -> Value {
+    let mut m: BTreeMap<String, u64> = BTreeMap::new();
+    for src in [
+        l.get(FIELD_TS).and_then(|x| x.as_object()),
+        r.get(FIELD_TS).and_then(|x| x.as_object()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for (k, v) in src {
+            if let Some(t) = v.as_u64() {
+                let cur = m.entry(k.clone()).or_insert(0);
+                if t > *cur {
+                    *cur = t;
+                }
+            }
+        }
+    }
+    if m.is_empty() {
+        Value::Null
+    } else {
+        json!(m)
+    }
+}
+
+fn merge_field_ts_into(out: &mut Value, l: &Value, r: &Value) {
+    let v = merge_field_ts_value(l, r);
+    if let Some(o) = out.as_object_mut() {
+        if v.is_null() {
+            o.remove(FIELD_TS);
+        } else {
+            o.insert(FIELD_TS.into(), v);
+        }
+    }
+}
+
+fn merge_value(l: &Value, r: &Value, key: &str, prefer_remote: Option<bool>) -> (Value, usize) {
     if l == r {
         return (l.clone(), 0);
     }
@@ -1032,6 +1397,9 @@ fn merge_value(l: &Value, r: &Value, key: &str, remote_newer: bool) -> (Value, u
         let lt = l.as_u64().unwrap_or(0);
         let rt = r.as_u64().unwrap_or(0);
         return (json!(lt.max(rt)), 0);
+    }
+    if key == FIELD_TS {
+        return (merge_field_ts_value(l, r), 0);
     }
     if key == "更新时间" || key == "创建时间" {
         // 同一类时间戳两边不同很常见（各自保存过一次），不代表内容冲突：
@@ -1065,7 +1433,7 @@ fn merge_value(l: &Value, r: &Value, key: &str, remote_newer: bool) -> (Value, u
             for (k, rv) in ro {
                 match lo.get(k) {
                     Some(lv) => {
-                        let (v, n) = merge_value(lv, rv, k, remote_newer);
+                        let (v, n) = merge_value(lv, rv, k, prefer_remote);
                         out.insert(k.clone(), v);
                         c += n;
                     }
@@ -1082,7 +1450,7 @@ fn merge_value(l: &Value, r: &Value, key: &str, remote_newer: bool) -> (Value, u
             for rv in ra {
                 let rk = item_key_text(rv);
                 if let Some(pos) = out.iter().position(|x| item_key_text(x) == rk) {
-                    let (v, n) = merge_value(&out[pos], rv, key, remote_newer);
+                    let (v, n) = merge_value(&out[pos], rv, key, prefer_remote);
                     out[pos] = v;
                     c += n;
                 } else {
@@ -1091,19 +1459,95 @@ fn merge_value(l: &Value, r: &Value, key: &str, remote_newer: bool) -> (Value, u
             }
             (Value::Array(out), c)
         }
-        (Value::String(ls), Value::String(rs)) => merge_string(ls, rs, key, remote_newer),
+        (Value::String(ls), Value::String(rs)) => merge_string(ls, rs, key, prefer_remote),
         (Value::Null, _) => (r.clone(), 0),
         (_, Value::Null) => (l.clone(), 0),
         _ => {
-            let v = if remote_newer { r.clone() } else { l.clone() };
+            let v = if prefer_remote.unwrap_or(false) {
+                r.clone()
+            } else {
+                l.clone()
+            };
             (v, 1)
         }
     }
 }
 
+/// 一条异常（隐患）的修改方向：优先看它自己的 `_同步时间`，
+/// 老数据没有时退回楼栋/文件级判断。
+fn anomaly_dir(l: &Value, r: &Value, fallback: bool) -> bool {
+    let lt = l.get(ITEM_TS).and_then(|x| x.as_u64()).unwrap_or(0);
+    let rt = r.get(ITEM_TS).and_then(|x| x.as_u64()).unwrap_or(0);
+    if lt != rt {
+        rt > lt
+    } else {
+        fallback
+    }
+}
+
+/// 合并同一条异常。异常只有描述/类型这类文本，按条目时间整体取较新的一方：
+/// 用户缩短、删除半句、清空或整句重写都能生效，不再把旧文本拼回来。
+fn merge_anomaly(l: &Value, r: &Value, prefer_remote: bool) -> (Value, usize) {
+    let (Some(lo), Some(ro)) = (l.as_object(), r.as_object()) else {
+        return (
+            if prefer_remote { r.clone() } else { l.clone() },
+            1,
+        );
+    };
+    let mut out = lo.clone();
+    let lt = l.get(ITEM_TS).and_then(|x| x.as_u64()).unwrap_or(0);
+    let rt = r.get(ITEM_TS).and_then(|x| x.as_u64()).unwrap_or(0);
+    // 两边时间相同（或都没有时间）时才算一次真正的冲突；时间不同说明
+    // 只有一边改过，取较新的一方即可，不刷冲突噪声。
+    let count_conflict = lt == rt;
+    let mut c = 0;
+    for (k, rv) in ro {
+        if k == ITEM_TS || k == FIELD_TS || k == LEGACY_SYNCED {
+            continue;
+        }
+        match lo.get(k) {
+            Some(lv) => {
+                if lv == rv {
+                    continue;
+                }
+                if k == "id" {
+                    // id 相同才会配对到这里；万一一边是空的，保留非空的那个。
+                    if lv.as_str().map(|s| s.trim().is_empty()).unwrap_or(true) {
+                        out.insert(k.clone(), rv.clone());
+                    }
+                    continue;
+                }
+                let winner = if prefer_remote { rv } else { lv };
+                out.insert(k.clone(), winner.clone());
+                if count_conflict {
+                    c += 1;
+                }
+            }
+            None => {
+                out.insert(k.clone(), rv.clone());
+            }
+        }
+    }
+    if lt.max(rt) > 0 {
+        out.insert(ITEM_TS.into(), json!(lt.max(rt)));
+    } else {
+        out.remove(ITEM_TS);
+    }
+    let mut merged = Value::Object(out);
+    merge_field_ts_into(&mut merged, l, r);
+    (merged, c)
+}
+
+/// 楼栋 + 系统两层上下文，用于按异常 id 查删除墓碑。
+struct RecordCtx<'a> {
+    file: &'a str,
+    building: &'a str,
+    tombs: &'a ItemTombs,
+}
+
 /// 系统的异常按 id 合并，状态由异常数量重新推导，避免一边“正常”一边“异常”时
 /// 把隐患漏掉。
-fn merge_system(l: &Value, r: &Value, remote_newer: bool) -> (Value, usize) {
+fn merge_system(l: &Value, r: &Value, prefer_remote: bool) -> (Value, usize) {
     let mut out = l.clone();
     let la = l
         .get("异常")
@@ -1120,7 +1564,8 @@ fn merge_system(l: &Value, r: &Value, remote_newer: bool) -> (Value, usize) {
     for rv in ra {
         let rk = item_key_text(&rv);
         if let Some(pos) = arr.iter().position(|x| item_key_text(x) == rk) {
-            let (v, n) = merge_value(&arr[pos], &rv, "异常", remote_newer);
+            let dir = anomaly_dir(&arr[pos], &rv, prefer_remote);
+            let (v, n) = merge_anomaly(&arr[pos], &rv, dir);
             arr[pos] = v;
             c += n;
         } else {
@@ -1135,7 +1580,22 @@ fn merge_system(l: &Value, r: &Value, remote_newer: bool) -> (Value, usize) {
     (out, c)
 }
 
-fn merge_systems(l: &Value, r: &Value, remote_newer: bool) -> (Value, usize) {
+/// 本机删掉的异常项，如果对方又带回来，且删除之后对方没再改过，就不加回来。
+fn filter_anomaly_tombs(arr: &mut Vec<Value>, ctx: &RecordCtx, system: &str) {
+    arr.retain(|a| {
+        let key = anomaly_tomb_key(ctx.building, system, &item_key_text(a));
+        match ctx.tombs.get(&item_key(ctx.file, &key)) {
+            Some(t) => {
+                let at = a.get(ITEM_TS).and_then(|x| x.as_u64()).unwrap_or(0);
+                // 删除之后（严格晚于墓碑）又改过的，说明用户确实改了，保留。
+                at > t.at
+            }
+            None => true,
+        }
+    });
+}
+
+fn merge_systems(l: &Value, r: &Value, prefer_remote: bool, ctx: &RecordCtx) -> (Value, usize) {
     let mut out: Vec<Value> = l.as_array().cloned().unwrap_or_default();
     let mut c = 0;
     for rv in r.as_array().cloned().unwrap_or_default() {
@@ -1144,20 +1604,55 @@ fn merge_systems(l: &Value, r: &Value, remote_newer: bool) -> (Value, usize) {
             .iter()
             .position(|x| x.get("名称").and_then(|n| n.as_str()).unwrap_or("") == name)
         {
-            let (v, n) = merge_system(&out[pos], &rv, remote_newer);
+            let (v, n) = merge_system(&out[pos], &rv, prefer_remote);
             out[pos] = v;
             c += n;
         } else {
             out.push(rv);
         }
     }
+    // 合并完统一过一遍删除墓碑：本机删掉、对方还留着的异常不再复活。
+    for sys in out.iter_mut() {
+        let name = sys
+            .get("名称")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        if let Some(a) = sys.get_mut("异常").and_then(|x| x.as_array_mut()) {
+            filter_anomaly_tombs(a, ctx, &name);
+        }
+        let has = sys
+            .get("异常")
+            .and_then(|x| x.as_array())
+            .map(|a| !a.is_empty())
+            .unwrap_or(false);
+        if let Some(o) = sys.as_object_mut() {
+            o.insert("状态".into(), json!(if has { "部分异常" } else { "正常" }));
+        }
+    }
     (Value::Array(out), c)
 }
 
 /// 楼栋实测记录：日期取较晚、照片/补测日期取并集、系统按名称和异常 id 合并。
-fn merge_fire_record(l: &Value, r: &Value, remote_newer: bool) -> (Value, usize) {
+/// `prefer_remote` 是楼栋级方向，只在字段没有自己的修改时间时兜底。
+fn merge_fire_record(
+    l: &Value,
+    r: &Value,
+    prefer_remote: bool,
+    file: &str,
+    building: &str,
+    tombs: &ItemTombs,
+) -> (Value, usize) {
     let (Value::Object(lo), Value::Object(ro)) = (l, r) else {
-        return (if remote_newer { r.clone() } else { l.clone() }, 1);
+        return (
+            if prefer_remote { r.clone() } else { l.clone() },
+            1,
+        );
+    };
+    let ctx = RecordCtx {
+        file,
+        building,
+        tombs,
     };
     let mut out = lo.clone();
     let mut c = 0;
@@ -1184,129 +1679,122 @@ fn merge_fire_record(l: &Value, r: &Value, remote_newer: bool) -> (Value, usize)
                 out.insert(k.clone(), union_array(lv, rv));
             }
             "系统" => {
-                let (v, n) = merge_systems(lv, rv, remote_newer);
+                let (v, n) = merge_systems(lv, rv, prefer_remote, &ctx);
                 out.insert(k.clone(), v);
                 c += n;
             }
             _ => {
-                let (v, n) = merge_value(lv, rv, k, remote_newer);
+                // 文本字段优先按自己的字段时间判断；没有字段时间就退回
+                // 保守合并（拼接双方内容），避免把对方填的处理情况清掉。
+                let dir = field_dir(l, r, &k);
+                let (v, n) = if dir.is_some() || !is_text_field(&k) {
+                    merge_value(lv, rv, k, dir.or(Some(prefer_remote)))
+                } else {
+                    merge_value(lv, rv, k, None)
+                };
                 out.insert(k.clone(), v);
                 c += n;
             }
         }
     }
-    (Value::Object(out), c)
+    let mut merged = Value::Object(out);
+    merge_field_ts_into(&mut merged, l, r);
+    (merged, c)
 }
 
 /// 承租单位记录的问题项和问题项ID 必须一一对应，不能像普通数组那样直接并集。
-fn merge_problem_pairs(l: &Value, r: &Value) -> (Vec<Value>, Vec<Value>) {
-    let lp: Vec<String> = l
-        .get("问题项")
-        .and_then(|v| v.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
-    let li: Vec<String> = l
-        .get("问题项ID")
-        .and_then(|v| v.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
-    let rp: Vec<String> = r
-        .get("问题项")
-        .and_then(|v| v.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
-    let ri: Vec<String> = r
-        .get("问题项ID")
-        .and_then(|v| v.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
+/// 同一个 id 的条目是「同一条问题」，两边描述不同时按较新的一方取（缩短、
+/// 改写都生效），只有 id 不相同时才当新增条目追加。
+fn merge_problem_pairs(
+    l: &Value,
+    r: &Value,
+    prefer_remote: bool,
+) -> (Vec<Value>, Vec<Value>, usize) {
+    let read = |v: &Value, field: &str| -> Vec<String> {
+        v.get(field)
+            .and_then(|x| x.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let lp = read(l, "问题项");
+    let li = read(l, "问题项ID");
+    let rp = read(r, "问题项");
+    let ri = read(r, "问题项ID");
 
     let mut texts: Vec<String> = Vec::new();
     let mut ids: Vec<String> = Vec::new();
-    let mut used_ids: Vec<String> = Vec::new();
-    let push = |text: &str,
-                id: &str,
-                texts: &mut Vec<String>,
-                ids: &mut Vec<String>,
-                used: &mut Vec<String>| {
-        let t = text.trim();
-        if t.is_empty() || texts.iter().any(|x| x == t) {
-            return;
+    let mut c = 0;
+
+    // 本机条目原样保留（空文本跳过）。
+    for (i, t) in lp.iter().enumerate() {
+        let t = t.trim();
+        if t.is_empty() {
+            continue;
         }
-        let id = id.trim();
-        let final_id = if !id.is_empty() && !used.iter().any(|x| x == id) {
-            id.to_string()
+        let mut id = li.get(i).map(|s| s.trim().to_string()).unwrap_or_default();
+        if id.is_empty() {
+            id = crate::ledger::new_source_id();
+        }
+        if ids.iter().any(|x| x == &id) {
+            continue;
+        }
+        texts.push(t.to_string());
+        ids.push(id);
+    }
+
+    // 远端：同 id 视为同一条问题，按时间方向决定文本；没有配上的才算新增。
+    for (i, t) in rp.iter().enumerate() {
+        let t = t.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let rid = ri.get(i).map(|s| s.trim().to_string()).unwrap_or_default();
+        if !rid.is_empty() {
+            if let Some(pos) = ids.iter().position(|x| x == &rid) {
+                if texts[pos] != t {
+                    if prefer_remote {
+                        texts[pos] = t.to_string();
+                    }
+                    c += 1;
+                }
+                continue;
+            }
+        }
+        if texts.iter().any(|x| x == t) {
+            continue;
+        }
+        let id = if !rid.is_empty() && !ids.iter().any(|x| x == &rid) {
+            rid
         } else {
             crate::ledger::new_source_id()
         };
-        if !used.iter().any(|x| x == &final_id) {
-            used.push(final_id.clone());
-        }
         texts.push(t.to_string());
-        ids.push(final_id);
-    };
-    for (i, t) in lp.iter().enumerate() {
-        push(
-            t,
-            li.get(i).map(|s| s.as_str()).unwrap_or(""),
-            &mut texts,
-            &mut ids,
-            &mut used_ids,
-        );
-    }
-    for (i, t) in rp.iter().enumerate() {
-        push(
-            t,
-            ri.get(i).map(|s| s.as_str()).unwrap_or(""),
-            &mut texts,
-            &mut ids,
-            &mut used_ids,
-        );
+        ids.push(id);
     }
     (
         texts.into_iter().map(Value::String).collect(),
         ids.into_iter().map(Value::String).collect(),
+        c,
     )
 }
 
-fn merge_tenant_record(l: &Value, r: &Value, remote_newer: bool) -> (Value, usize) {
+fn merge_tenant_record(l: &Value, r: &Value, prefer_remote: bool) -> (Value, usize) {
     let (Value::Object(lo), Value::Object(ro)) = (l, r) else {
-        return (if remote_newer { r.clone() } else { l.clone() }, 1);
+        return (
+            if prefer_remote { r.clone() } else { l.clone() },
+            1,
+        );
     };
     let mut out = lo.clone();
     let mut c = 0;
-    let (texts, ids) = merge_problem_pairs(l, r);
-    let local_problems = lo
-        .get("问题项")
-        .and_then(|v| v.as_array())
-        .map(|a| a.len())
-        .unwrap_or(0);
-    let remote_problems = ro
-        .get("问题项")
-        .and_then(|v| v.as_array())
-        .map(|a| a.len())
-        .unwrap_or(0);
+    let (texts, ids, pc) = merge_problem_pairs(l, r, prefer_remote);
     out.insert("问题项".into(), Value::Array(texts));
     out.insert("问题项ID".into(), Value::Array(ids));
-    if local_problems != remote_problems {
-        c += 1;
-    }
+    c += pc;
 
     for (k, rv) in ro {
         let Some(lv) = lo.get(k) else {
@@ -1342,7 +1830,11 @@ fn merge_tenant_record(l: &Value, r: &Value, remote_newer: bool) -> (Value, usiz
                 out.insert(k.clone(), union_array(lv, rv));
             }
             "整改建议" => {
-                let (s, ch) = merge_text(lv.as_str().unwrap_or(""), rv.as_str().unwrap_or(""));
+                let (s, ch) = merge_text(
+                    lv.as_str().unwrap_or(""),
+                    rv.as_str().unwrap_or(""),
+                    None,
+                );
                 out.insert(k.clone(), json!(s));
                 // 合并过两边的文字就不再算“自动生成”，避免下次又覆盖掉
                 out.insert("整改建议来源".into(), json!("manual"));
@@ -1351,19 +1843,27 @@ fn merge_tenant_record(l: &Value, r: &Value, remote_newer: bool) -> (Value, usiz
                 }
             }
             _ => {
-                let (v, n) = merge_value(lv, rv, k, remote_newer);
+                let dir = field_dir(l, r, &k);
+                let (v, n) = if dir.is_some() || !is_text_field(&k) {
+                    merge_value(lv, rv, k, dir.or(Some(prefer_remote)))
+                } else {
+                    merge_value(lv, rv, k, None)
+                };
                 out.insert(k.clone(), v);
                 c += n;
             }
         }
     }
-    (Value::Object(out), c)
+    let mut merged = Value::Object(out);
+    merge_field_ts_into(&mut merged, l, r);
+    (merged, c)
 }
 
 fn merge_map_file(
     file: &str,
     l: &Value,
     r: &Value,
+    base: Option<&Value>,
     remote_newer: bool,
     tombs: &ItemTombs,
     local_mtime: u64,
@@ -1379,23 +1879,53 @@ fn merge_map_file(
         let tkey = item_key(file, k);
         match lo.get(k) {
             Some(lv) => {
-                let (merged, n) = if file.starts_with("tenant_records/") {
-                    merge_tenant_record(lv, rv, remote_newer)
-                } else {
-                    merge_fire_record(lv, rv, remote_newer)
+                // 先问“谁改过”：只有一边相对基线变了就直接取那一边。
+                // 这一步不依赖时间戳，旧版客户端或时钟不准也不会判错。
+                let base_item = base.and_then(|b| b.get(k));
+                if let Some(taken) = three_way_take(lv, rv, base_item) {
+                    out.insert(k.clone(), taken);
+                    continue;
+                }
+                // 每个楼栋/承租单位有自己的 `_同步时间`：不要拿整份文件的
+                // mtime 决定所有条目谁新谁旧。
+                let dir = {
+                    let lt = lv.get(ITEM_TS).and_then(|x| x.as_u64()).unwrap_or(0);
+                    let rt = rv.get(ITEM_TS).and_then(|x| x.as_u64()).unwrap_or(0);
+                    if lt != rt {
+                        rt > lt
+                    } else {
+                        remote_newer
+                    }
                 };
+                let (merged, n) = if file.starts_with("tenant_records/") {
+                    merge_tenant_record(lv, rv, dir)
+                } else {
+                    merge_fire_record(lv, rv, dir, file, k, tombs)
+                };
+                // 两边都相对基线改过：这是真正的并发修改。即使时间戳能
+                // 分出先后，也要按 Syncthing/CouchDB 的做法记一次冲突、
+                // 把两个版本都留档，不能悄悄丢掉输的那一边。
+                let concurrent = base_item.is_some();
+                let n = if concurrent && n == 0 { 1 } else { n };
                 if n > 0 {
                     details.push(json!({
                         "key": k,
                         "local": lv,
                         "remote": rv,
                         "merged": merged,
+                        "说明": format!("更新：{k}（{}）", changed_fields_brief(lv, rv)),
                     }));
                 }
                 c += n;
                 out.insert(k.clone(), merged);
             }
             None => {
+                // 基线里有、本机删了、对方没改：删除生效，不要顺着对方的旧文件加回来。
+                if let Some(bv) = base.and_then(|b| b.get(k)) {
+                    if content_eq(rv, bv) {
+                        continue;
+                    }
+                }
                 // 只有对方有：如果本机在这之后删过它，就不要加回来。
                 // 用条目自己的更新时间判断，避免“对方只是改了同文件的另一条”
                 // 导致整个文件的 mtime 变新、删掉的条目被误判为“后来改过”。
@@ -1420,6 +1950,14 @@ fn merge_map_file(
         if ro.contains_key(&k) {
             continue;
         }
+        // 基线里有、对方删了、本机没改：以对方的删除为准（不依赖墓碑时间）。
+        let lv = lo.get(&k);
+        if let (Some(bv), Some(lv)) = (base.and_then(|b| b.get(&k)), lv) {
+            if content_eq(lv, bv) {
+                out.remove(&k);
+                continue;
+            }
+        }
         if let Some(t) = tombs.get(&item_key(file, &k)) {
             let ts = lo
                 .get(&k)
@@ -1438,12 +1976,18 @@ fn merge_doc_file(
     file: &str,
     l: &Value,
     r: &Value,
+    base: Option<&Value>,
     remote_newer: bool,
     tombs: &ItemTombs,
     local_mtime: u64,
     remote_mtime: u64,
 ) -> (Value, usize, Vec<Value>) {
-    let (mut merged, c) = merge_value(l, r, "", remote_newer);
+    // 项目基础信息 / 承租单位库这类文档：只有一边改过就整份采用，不再靠时钟。
+    if let Some(mut merged) = three_way_take(l, r, base) {
+        filter_tombstoned(file, &mut merged, l, r, tombs, local_mtime, remote_mtime);
+        return (merged, 0, vec![]);
+    }
+    let (mut merged, c) = merge_value(l, r, "", Some(remote_newer));
     filter_tombstoned(file, &mut merged, l, r, tombs, local_mtime, remote_mtime);
     (merged, c, vec![])
 }
@@ -1461,6 +2005,7 @@ fn merge_ledger_file(
     file: &str,
     l: &Value,
     r: &Value,
+    base: Option<&Value>,
     remote_newer: bool,
     tombs: &ItemTombs,
     local_mtime: u64,
@@ -1474,10 +2019,11 @@ fn merge_ledger_file(
     if let Some(o) = ro.as_object_mut() {
         o.remove("记录");
     }
-    let (mut merged, mut conflicts) = merge_value(&lo, &ro, "", remote_newer);
+    let (mut merged, mut conflicts) = merge_value(&lo, &ro, "", Some(remote_newer));
     let (records, c, items) = merge_ledger_records(
         l.get("记录").unwrap_or(&Value::Null),
         r.get("记录").unwrap_or(&Value::Null),
+        base.and_then(|b| b.get("记录")),
         remote_newer,
     );
     conflicts += c;
@@ -1553,6 +2099,7 @@ fn short_hash(s: &str) -> String {
 fn merge_ledger_records(
     l: &Value,
     r: &Value,
+    base: Option<&Value>,
     remote_newer: bool,
 ) -> (Vec<Value>, usize, Vec<String>) {
     let mut out: Vec<Value> = l.as_array().cloned().unwrap_or_default();
@@ -1574,6 +2121,16 @@ fn merge_ledger_records(
             continue;
         };
         let le = out[pos].clone();
+        // 先按基线判断“谁改过”：只有一边改过就直接取那一边，
+        // 不依赖两台电脑的时间戳（旧版客户端没有时间戳也能正确合并）。
+        let base_entry = base.and_then(|b| b.as_array()).and_then(|a| {
+            a.iter()
+                .find(|x| x.get("id").and_then(|v| v.as_str()) == Some(rid.as_str()))
+        });
+        if let Some(taken) = three_way_take(&le, &re, base_entry) {
+            out[pos] = taken;
+            continue;
+        }
         let ld = le
             .get("问题描述")
             .and_then(|v| v.as_str())
@@ -1756,7 +2313,7 @@ fn merge_ledger_record_fields(le: &Value, re: &Value, remote_newer: bool) -> (Va
         o.remove(LEGACY_SYNCED);
     }
 
-    let (mut v, mut c) = merge_value(&l2, &r2, "", remote_newer);
+    let (mut v, mut c) = merge_value(&l2, &r2, "", Some(remote_newer));
     let Some(vo) = v.as_object_mut() else {
         return (v, c);
     };
@@ -1877,8 +2434,15 @@ fn filter_tombstoned(
     }
 }
 
-fn save_merge_conflicts(root: &Path, file: &str, details: &[Value]) {
-    if details.is_empty() {
+/// 历史冲突留档数量（.sync/conflicts 下的文件）。只做展示，便于用户知道
+/// “曾经有过需要人看一眼的冲突”，不是待处理任务。
+fn conflict_file_count(root: &Path) -> usize {
+    fs::read_dir(sync_dir(root).join("conflicts"))
+        .map(|rd| rd.flatten().filter(|e| e.path().is_file()).count())
+        .unwrap_or(0)
+}
+
+fn save_merge_conflicts(root: &Path, file: &str, details: &[Value]) {    if details.is_empty() {
         return;
     }
     let dir = sync_dir(root).join("conflicts");
@@ -2587,6 +3151,9 @@ pub fn status_json(root: &Path) -> Value {
         "online_count": s.peers.iter().filter(|p| p.online).count(),
         "auto_discover": cfg.auto_discover,
         "sync_photos": cfg.sync_photos,
+        // 最近一次看到的对端时间差（秒），以及历史冲突留档数量。
+        "clock_skew": CLOCK_SKEW.load(Ordering::Relaxed),
+        "conflict_files": conflict_file_count(root),
         "machine": m.id,
         "name": m.name,
         "local_ips": local_ips(),
@@ -2880,6 +3447,42 @@ fn probe_target(
 
 static KICK: AtomicBool = AtomicBool::new(false);
 
+/// 本机业务数据变化的计数。保存/上传/删除后 +1，
+/// 后台通知线程看到变化就“按门铃”让对端立刻来拉（Dropbox/Syncthing 的
+/// 变更通知思路）；门铃失败也没关系，原来的 20 秒轮询兜底。
+static CHANGE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// 最近一次看到的“对端时间 - 本机时间”（秒）。只用于提示，不参与合并判断。
+static CLOCK_SKEW: AtomicI64 = AtomicI64::new(0);
+static CLOCK_WARN_AT: AtomicU64 = AtomicU64::new(0);
+
+/// 两台电脑时间差太大时提醒用户。15 分钟最多提醒一次，避免刷屏。
+/// 先后判断已经不依赖时钟（有基线和字段时间），但差太多仍可能影响
+/// 旧版本客户端和“两边都改过”时的取舍。
+fn warn_clock_skew(root: &Path, peer_name: &str, skew: i64) {
+    let now = now_secs();
+    let last = CLOCK_WARN_AT.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < 900 {
+        return;
+    }
+    if CLOCK_WARN_AT
+        .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let mins = (skew.unsigned_abs() / 60).max(1);
+    add_history(
+        root,
+        "警告",
+        "",
+        &format!(
+            "两台电脑时间相差约 {mins} 分钟，修改先后可能判断不准；建议两台都开启自动校时"
+        ),
+        peer_name,
+    );
+}
+
 /// 更新程序期间把自动同步停住：不再开启新一轮，避免升级替换文件时
 /// 同步还在写 data。只停「新一轮」，正在跑的那一轮会到文件边界自然收尾；
 /// 每个文件都是临时文件写完整再改名，所以停在哪都算完整，下一轮按清单
@@ -2898,6 +3501,44 @@ pub fn is_paused() -> bool {
 /// 保存/删除后调用，让后台尽快跑一次，而不是等下一个轮询周期。
 pub fn kick() {
     KICK.store(true, Ordering::Relaxed);
+}
+
+/// 业务数据写盘成功时调用：本机尽快同步一次，并让对端也尽快来拉。
+pub fn signal_local_change() {
+    CHANGE_EPOCH.fetch_add(1, Ordering::Relaxed);
+    kick();
+}
+
+/// 变更通知线程：合并短时间内的连续保存，逐个给已配对电脑“按门铃”。
+/// 对端收到后只做一件事——立刻跑一轮同步。
+fn start_notifier(st: Arc<AppState>) {
+    std::thread::spawn(move || {
+        let mut sent = 0u64;
+        loop {
+            std::thread::sleep(Duration::from_millis(700));
+            if is_paused() {
+                continue;
+            }
+            let cur = CHANGE_EPOCH.load(Ordering::Relaxed);
+            if cur == sent {
+                continue;
+            }
+            // 一次粘贴多张照片会连续写很多文件：等一下再统一通知一次。
+            std::thread::sleep(Duration::from_millis(400));
+            sent = CHANGE_EPOCH.load(Ordering::Relaxed);
+            let cfg = load_config(&st.root);
+            if !cfg.enabled {
+                continue;
+            }
+            for peer in peer_list(&cfg) {
+                let Ok((host, port)) = split_peer(&peer, cfg.port) else {
+                    continue;
+                };
+                let path = format!("/sync2/notify?key={}", url_encode(&cfg.key));
+                let _ = http_get(&host, port, &path, &cfg.key, Duration::from_millis(900));
+            }
+        }
+    });
 }
 
 /// 对一台对端跑一次同步。多台时由 run_once 逐个调用，单台失败不影响其它台。
@@ -2937,6 +3578,14 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
         if remote.machine == me.id {
             return Err("对端地址填成了本机，请填写另一台电脑的地址".into());
         }
+        // 时间差只做提示：合并判断靠基线 + 字段时间，不再靠“谁的文件更新”。
+        if remote.now > 0 {
+            let skew = remote.now as i64 - now_secs() as i64;
+            CLOCK_SKEW.store(skew, Ordering::Relaxed);
+            if skew.unsigned_abs() >= 120 {
+                warn_clock_skew(root, &remote.name, skew);
+            }
+        }
 
         // 不在整个同步过程持写锁：首次同步几百兆照片可能要几十分钟，
         // 一直锁着会让用户点保存一直转圈。只在真正写/删单个文件时短暂加锁。
@@ -2946,6 +3595,8 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
         flush_missing_tombs(root, cfg.sync_photos);
         let local = build_manifest(root, cfg.sync_photos);
         let mut idx = load_index(root);
+        // 老安装第一次升级后还没有基线：双方清单哈希一致的文件才落基线。
+        seed_bases(root, &local, &remote);
         let actions = plan(&remote, &local, cfg.sync_photos);
         with_status(|s| {
             s.total = actions.len();
@@ -3006,6 +3657,8 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
                             remove_thumbs_for(root, &r.path);
                         }
                     }
+                    // 文件删了，对应的共同祖先也一起清掉，避免以后重建时拿旧基线误判。
+                    remove_base(root, &r.path);
                     pending_tombs.push((
                         r.path.clone(),
                         Tomb {
@@ -3110,10 +3763,18 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
                                     changed_files.push(describe_path(&entry.path));
                                 }
                             }
+                            // 语义一致（只有顺序不同）：两边手里是同一份内容，
+                            // 可以作为新的共同祖先，下一轮不用再靠时间判断。
+                            if let Ok(text) = fs::read_to_string(&local_path) {
+                                if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                                    save_base(root, &entry.path, &v);
+                                }
+                            }
                             with_status(|s| s.done = i + 1);
                             continue;
                         }
                         let remote_newer = entry.mtime >= local_mtime;
+                        let base = load_base(root, &entry.path);
                         let mut details: Vec<Value> = Vec::new();
                         let mut notes: Vec<String> = Vec::new();
                         let (merged, c) = if is_map_file(&entry.path) {
@@ -3121,6 +3782,7 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
                                 &entry.path,
                                 &lv,
                                 &rv,
+                                base.as_ref(),
                                 remote_newer,
                                 &tombs,
                                 local_mtime,
@@ -3133,6 +3795,7 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
                                 &entry.path,
                                 &lv,
                                 &rv,
+                                base.as_ref(),
                                 remote_newer,
                                 &tombs,
                                 local_mtime,
@@ -3145,6 +3808,7 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
                                 &entry.path,
                                 &lv,
                                 &rv,
+                                base.as_ref(),
                                 remote_newer,
                                 &tombs,
                                 local_mtime,
@@ -3153,6 +3817,17 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
                             details = d;
                             (m, c)
                         };
+                        // 台账/项目文件是整份合并的，没有逐条明细：只要有差异，
+                        // 就把本地、对方、合并三份都写进冲突留档，绝不静默丢版本。
+                        if c > 0 && details.is_empty() {
+                            details.push(json!({
+                                "key": "整份文件",
+                                "local": &lv,
+                                "remote": &rv,
+                                "merged": &merged,
+                                "说明": format!("{c} 处两边差异，两个版本都已留档"),
+                            }));
+                        }
                         if !details.is_empty() {
                             save_merge_conflicts(root, &entry.path, &details);
                         }
@@ -3181,6 +3856,11 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
                             idx.insert(entry.path.clone(), CacheEntry { size, mtime, hash });
                             pulled += 1;
                             changed_files.push(describe_path(&entry.path));
+                        }
+                        // 只有在能确定双方手里都是这份内容时，才把它推进成新的
+                        // “共同祖先”；两边都改过、对方还没拿到合并结果时基线不动。
+                        if can_advance_base(&lv, &rv, &merged, base.as_ref()) {
+                            save_base(root, &entry.path, &merged);
                         }
                         if c > 0 {
                             conflicts += c;
@@ -3247,6 +3927,11 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
                         }
                         if write_atomic(&local_path, &bytes).is_ok() {
                             pulled += 1;
+                            if is_merge_file(&entry.path) {
+                                if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+                                    save_base(root, &entry.path, &v);
+                                }
+                            }
                         }
                     }
                 }
@@ -3313,6 +3998,12 @@ fn run_peer(st: &AppState, cfg: &Config, peer: &str) -> Result<Value, String> {
                     pulled += 1;
                     changed_files.push(describe_path(&entry.path));
                     pulled_paths.push(entry.path.clone());
+                    // 整份拉取后双方内容一致，这份内容就是新的共同祖先。
+                    if is_merge_file(&entry.path) {
+                        if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+                            save_base(root, &entry.path, &v);
+                        }
+                    }
                 }
             }
             with_status(|s| s.done = i + 1);
@@ -3553,36 +4244,36 @@ fn pair_request(
         .and_then(|x| x.as_str())
         .unwrap_or("")
         .to_string();
-    let mut cfg = load_config(root);
     let addr = peer_socket(host, port);
-    {
-        let meta = cfg.peer_meta.entry(addr.clone()).or_default();
-        if !their_name.is_empty() {
-            meta.name = their_name;
-        }
-        if !their_lan.is_empty() {
-            meta.lan = their_lan;
-        }
-        if !their_remote.is_empty() {
-            meta.remote = their_remote;
-        }
-        meta.kind = kind.to_string();
-    }
-    if !cfg.peers.iter().any(|p| p == &addr) {
-        if cfg.peers.len() >= 32 {
-            cfg.peers.remove(0);
-        }
-        cfg.peers.push(addr);
-    }
-    if !cfg.trusted.iter().any(|k| constant_eq(k, &their_key)) {
-        if cfg.trusted.len() >= 32 {
-            cfg.trusted.remove(0);
-        }
-        cfg.trusted.push(their_key);
-    }
     // 注意：不在这里改 enabled —— 用户关掉「启用自动同步」后，
     // 不能被对方的配对请求偷偷打开。
-    save_config(root, &cfg)
+    update_config(root, |cfg| {
+        {
+            let meta = cfg.peer_meta.entry(addr.clone()).or_default();
+            if !their_name.is_empty() {
+                meta.name = their_name;
+            }
+            if !their_lan.is_empty() {
+                meta.lan = their_lan;
+            }
+            if !their_remote.is_empty() {
+                meta.remote = their_remote;
+            }
+            meta.kind = kind.to_string();
+        }
+        if !cfg.peers.iter().any(|p| p == &addr) {
+            if cfg.peers.len() >= 32 {
+                cfg.peers.remove(0);
+            }
+            cfg.peers.push(addr);
+        }
+        if !cfg.trusted.iter().any(|k| constant_eq(k, &their_key)) {
+            if cfg.trusted.len() >= 32 {
+                cfg.trusted.remove(0);
+            }
+            cfg.trusted.push(their_key);
+        }
+    })
 }
 
 /// 在同 Tailscale 网络里找运行本软件的设备，自动配对并开始同步。
@@ -3730,7 +4421,7 @@ fn serve_on(st: Arc<AppState>, server: tiny_http::Server) {
                 );
                 continue;
             }
-            let mut cfg = load_config(&st.root);
+            let cfg = load_config(&st.root);
             // 只接受来自私网地址的配对：同一局域网，或蒲公英这类虚拟内网。
             if !cfg.auto_discover || !is_private_ip(remote.ip()) {
                 respond_json(
@@ -3749,39 +4440,43 @@ fn serve_on(st: Arc<AppState>, server: tiny_http::Server) {
                 .filter(|p| (1024..=65535).contains(p))
                 .unwrap_or(cfg.port as u64) as u16;
             let addr = peer_socket(&remote.ip().to_string(), peer_port);
-            if !cfg.peers.iter().any(|p| p == &addr) {
-                if cfg.peers.len() >= 32 {
-                    cfg.peers.remove(0);
-                }
-                cfg.peers.push(addr.clone());
-            }
-            if !cfg.trusted.iter().any(|k| constant_eq(k, &key)) {
-                if cfg.trusted.len() >= 32 {
-                    cfg.trusted.remove(0);
-                }
-                cfg.trusted.push(key);
-            }
             let peer_name = body
                 .get("name")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
                 .or_else(|| query_param(query, "name"))
                 .unwrap_or_else(|| "另一台电脑".to_string());
-            {
-                let kind = if crate::netdirect::is_same_lan(&remote.ip().to_string()) {
-                    "lan"
-                } else {
-                    "remote"
-                };
+            let kind = if crate::netdirect::is_same_lan(&remote.ip().to_string()) {
+                "lan"
+            } else {
+                "remote"
+            };
+            // 基于最新配置修改，避免和后台配对线程互相覆盖。
+            let our_key = match update_config(&st.root, |cfg| {
+                if !cfg.peers.iter().any(|p| p == &addr) {
+                    if cfg.peers.len() >= 32 {
+                        cfg.peers.remove(0);
+                    }
+                    cfg.peers.push(addr.clone());
+                }
+                if !cfg.trusted.iter().any(|k| constant_eq(k, &key)) {
+                    if cfg.trusted.len() >= 32 {
+                        cfg.trusted.remove(0);
+                    }
+                    cfg.trusted.push(key);
+                }
                 let meta = cfg.peer_meta.entry(addr.clone()).or_default();
                 meta.name = peer_name.clone();
                 meta.kind = kind.to_string();
-            }
-            // 保留用户「启用自动同步」的开关状态，不因为被请求配对就打开。
-            if let Err(e) = save_config(&st.root, &cfg) {
-                respond_json(req, 500, json!({"ok": false, "error": e}));
-                continue;
-            }
+                // 保留用户「启用自动同步」的开关状态，不因为被请求配对就打开。
+                cfg.key.clone()
+            }) {
+                Ok(k) => k,
+                Err(e) => {
+                    respond_json(req, 500, json!({"ok": false, "error": e}));
+                    continue;
+                }
+            };
             crate::api::log_op(
                 &st,
                 &format!("自动同步：已与「{peer_name}」（{addr}）自动配对"),
@@ -3794,7 +4489,7 @@ fn serve_on(st: Arc<AppState>, server: tiny_http::Server) {
                 200,
                 json!({
                     "ok": true,
-                    "key": cfg.key,
+                    "key": our_key,
                     "name": m.name,
                     "machine": m.id,
                     "port": cfg.port,
@@ -3832,6 +4527,12 @@ fn serve_on(st: Arc<AppState>, server: tiny_http::Server) {
                         "remote": remote,
                     }),
                 );
+            }
+            "/sync2/notify" => {
+                // 对端刚保存了数据，按了一下门铃：本机立刻跑一轮拉取。
+                // 只触发同步，不做任何写入；密钥已在上面校验。
+                kick();
+                respond_json(req, 200, json!({"ok": true}));
             }
             "/sync2/manifest" => {
                 let manifest = build_manifest(&st.root, cfg.sync_photos);
@@ -3934,6 +4635,8 @@ pub fn start(st: Arc<AppState>) {
     }
     // 局域网自动发现：持续广播、自动配对，不依赖任何第三方。
     crate::netdirect::start(st.clone());
+    // 变更通知：本机保存后让对端立刻来拉；失败由下面的 20 秒轮询兜底。
+    start_notifier(st.clone());
     std::thread::spawn(move || loop {
         // 更新程序期间把整轮自动同步停住：不读 config、不消费 KICK。
         // 恢复后第一次轮询会立刻补跑，等于从中断处继续，不丢数据。
@@ -3963,6 +4666,416 @@ pub fn start(st: Arc<AppState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fire_record(desc: &str, ts: u64) -> Value {
+        json!({
+            "_同步时间": 100,
+            "日期": "2026-12-05",
+            "照片": [],
+            "系统": [{
+                "名称": "消火栓系统",
+                "状态": "部分异常",
+                "异常": [{"id": "an_1", "描述": desc, "类型": "", "_同步时间": ts}]
+            }]
+        })
+    }
+
+    const LONG_DESC: &str = "全楼消报未通电、二楼北走道西侧2309房间旁消火栓柜门被桌椅遮挡。";
+    const SHORT_DESC: &str = "二楼北走道西侧2309房间旁消火栓柜门被桌椅遮挡。";
+
+    #[test]
+    fn three_way_only_remote_changed_wins_without_any_timestamps() {
+        // 模拟旧版客户端：改过的描述没有时间戳。有共同祖先就不靠时钟，
+        // 直接判成“只有对方改过”。这正是 Git 三方合并的规则。
+        let base = fire_record("旧描述", 0);
+        let l = base.clone();
+        let mut r = base.clone();
+        r["系统"][0]["异常"][0]["描述"] = json!("对方改成的新描述");
+        let (m, c, _) = merge_map_file(
+            "records/p/2026-12.json",
+            &json!({"勤政楼": l}),
+            &json!({"勤政楼": r}),
+            Some(&json!({"勤政楼": base})),
+            true,
+            &ItemTombs::new(),
+            100,
+            200,
+        );
+        assert_eq!(
+            m["勤政楼"]["系统"][0]["异常"][0]["描述"],
+            "对方改成的新描述"
+        );
+        assert_eq!(c, 0, "只有一边改过不算冲突");
+    }
+
+    #[test]
+    fn three_way_only_local_changed_wins_even_if_remote_file_is_newer() {
+        let base = fire_record("旧描述", 0);
+        let mut l = base.clone();
+        l["系统"][0]["异常"][0]["描述"] = json!("我改成的新描述");
+        let r = base.clone();
+        let (m, c, _) = merge_map_file(
+            "records/p/2026-12.json",
+            &json!({"勤政楼": l}),
+            &json!({"勤政楼": r}),
+            Some(&json!({"勤政楼": base})),
+            true, // 文件时间看起来对方更新，但内容没变，不能听对方的
+            &ItemTombs::new(),
+            100,
+            200,
+        );
+        assert_eq!(
+            m["勤政楼"]["系统"][0]["异常"][0]["描述"],
+            "我改成的新描述"
+        );
+        assert_eq!(c, 0);
+    }
+
+    #[test]
+    fn three_way_both_changed_still_uses_field_times() {
+        let base = fire_record("旧描述", 0);
+        let l = fire_record("我改的", 100);
+        let r = fire_record("对方改的", 200);
+        let (m, c, _) = merge_map_file(
+            "records/p/2026-12.json",
+            &json!({"勤政楼": l}),
+            &json!({"勤政楼": r}),
+            Some(&json!({"勤政楼": base})),
+            false,
+            &ItemTombs::new(),
+            100,
+            200,
+        );
+        assert_eq!(m["勤政楼"]["系统"][0]["异常"][0]["描述"], "对方改的");
+        assert_eq!(c, 1, "两边都改过同一处，记一次冲突");
+    }
+
+    #[test]
+    fn three_way_deletion_wins_when_the_other_side_is_unchanged() {
+        let a = fire_record("旧描述", 0);
+        let base = json!({"勤政楼": a.clone(), "求是楼": a.clone()});
+        // 本机删了求是楼，对方没动。
+        let l = json!({"勤政楼": a.clone()});
+        let r = base.clone();
+        let (m, _, _) = merge_map_file(
+            "records/p/2026-12.json",
+            &l,
+            &r,
+            Some(&base),
+            true,
+            &ItemTombs::new(),
+            100,
+            200,
+        );
+        assert!(m.get("求是楼").is_none(), "本机的删除不能被对方旧文件带回来");
+        // 反过来：对方删了求是楼，本机没动。
+        let l2 = base.clone();
+        let r2 = json!({"勤政楼": a});
+        let (m2, _, _) = merge_map_file(
+            "records/p/2026-12.json",
+            &l2,
+            &r2,
+            Some(&base),
+            false,
+            &ItemTombs::new(),
+            100,
+            200,
+        );
+        assert!(m2.get("求是楼").is_none(), "对方删掉的条目本机要跟着删");
+    }
+
+    #[test]
+    fn base_only_advances_when_the_other_side_can_have_the_result() {
+        let b = json!({"x": 1});
+        let l = json!({"x": 2});
+        let r = json!({"x": 1});
+        // 只有本机改：对方手里就是基线，合并结果本机马上能传给对方，可推进。
+        assert!(can_advance_base(&l, &r, &l, Some(&b)));
+        // 双方都改且结果既不是本机也不是对方：对方还没拿到，不能推进。
+        let r2 = json!({"x": 3});
+        let merged = json!({"x": 4});
+        assert!(!can_advance_base(&l, &r2, &merged, Some(&b)));
+        // 两边本来就一样：可以推进。
+        assert!(can_advance_base(&l, &l.clone(), &l, Some(&b)));
+        // 没有基线时只有完全一致才推进。
+        assert!(!can_advance_base(&l, &r, &l, None));
+    }
+
+    #[test]
+    fn changed_fields_brief_names_the_real_field() {
+        let base = fire_record("旧描述", 0);
+        let mut r = base.clone();
+        r["系统"][0]["异常"][0]["描述"] = json!("新描述");
+        let brief = changed_fields_brief(&base, &r);
+        assert!(brief.contains("描述"), "应指出具体字段：{brief}");
+    }
+
+    #[test]
+    fn content_eq_ignores_internal_timestamps() {
+        let a = fire_record("同一句", 100);
+        let b = fire_record("同一句", 900);
+        assert!(content_eq(&a, &b));
+    }
+
+    #[test]
+    fn content_eq_ignores_array_order() {
+        // 合并结果以本地顺序优先，两边顺序不同很常见；不能因此判成“都改了”。
+        let a = json!({"照片": ["a.jpg", "b.jpg"], "系统": [{"名称": "x"}, {"名称": "y"}]});
+        let b = json!({"照片": ["b.jpg", "a.jpg"], "系统": [{"名称": "y"}, {"名称": "x"}]});
+        assert!(content_eq(&a, &b));
+    }
+
+    #[test]
+    fn three_way_ledger_only_remote_changed_without_timestamps() {
+        let file = "ledger/p.json";
+        let base = json!({"记录": [{"id": "a", "问题描述": "旧描述"}]});
+        let l = base.clone();
+        let r = json!({"记录": [{"id": "a", "问题描述": "对方改的新描述"}]});
+        let (m, c, _) = merge_ledger_file(
+            file,
+            &l,
+            &r,
+            Some(&base),
+            true,
+            &ItemTombs::new(),
+            100,
+            200,
+        );
+        assert_eq!(m["记录"][0]["问题描述"], "对方改的新描述");
+        assert_eq!(c, 0);
+    }
+
+    #[test]
+    fn three_way_doc_only_remote_changed() {
+        let file = "projects/p.json";
+        let base = json!({"楼栋": [{"名称": "A"}]});
+        let l = base.clone();
+        let r = json!({"楼栋": [{"名称": "A"}, {"名称": "B"}]});
+        let (m, c, _) = merge_doc_file(
+            file,
+            &l,
+            &r,
+            Some(&base),
+            true,
+            &ItemTombs::new(),
+            100,
+            200,
+        );
+        assert_eq!(m["楼栋"].as_array().unwrap().len(), 2);
+        assert_eq!(c, 0);
+    }
+
+    #[test]
+    fn seed_bases_only_when_both_sides_have_the_same_hash() {
+        let root = std::env::temp_dir().join(format!("itm-base-seed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let rel = "records/p/2026-12.json";
+        fs::create_dir_all(root.join("data/records/p")).unwrap();
+        fs::write(root.join("data").join(rel), br#"{"a":1}"#).unwrap();
+        let local = manifest(vec![entry(rel, "same", 100, 0)]);
+        let remote_same = manifest(vec![entry(rel, "same", 100, 0)]);
+        seed_bases(&root, &local, &remote_same);
+        assert!(base_path(&root, rel).unwrap().exists(), "一致时应落基线");
+        // 对方的哈希不同：说明还没共识，不能落基线。
+        let rel2 = "records/p/2026-11.json";
+        fs::write(root.join("data").join(rel2), br#"{"a":2}"#).unwrap();
+        let local2 = manifest(vec![entry(rel2, "aaa", 100, 0)]);
+        let remote2 = manifest(vec![entry(rel2, "bbb", 100, 0)]);
+        seed_bases(&root, &local2, &remote2);
+        assert!(!base_path(&root, rel2).unwrap().exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn signal_local_change_bumps_epoch() {
+        let before = CHANGE_EPOCH.load(Ordering::Relaxed);
+        signal_local_change();
+        assert!(CHANGE_EPOCH.load(Ordering::Relaxed) > before);
+    }
+
+    #[test]
+    fn shortened_anomaly_text_wins_when_newer() {
+        // 现场故障：用户把描述改短后，旧版按“谁长信谁”把前半句写回来了。
+        let l = fire_record(LONG_DESC, 100);
+        let r = fire_record(SHORT_DESC, 200);
+        let tombs = ItemTombs::new();
+        let file = "records/p/2026-12.json";
+        let (m, _) = merge_fire_record(&l, &r, false, file, "勤政楼", &tombs);
+        assert_eq!(m["系统"][0]["异常"][0]["描述"], SHORT_DESC);
+        // 反过来（本机是新的）也要收敛到同一句，不能两台各自留住自己的。
+        let (m2, _) = merge_fire_record(&r, &l, true, file, "勤政楼", &tombs);
+        assert_eq!(m2["系统"][0]["异常"][0]["描述"], SHORT_DESC);
+    }
+
+    #[test]
+    fn cleared_anomaly_text_sticks() {
+        // 用户把描述清空也是一次修改，不能被对方的旧文本填回来。
+        let l = fire_record("灭火器过期", 100);
+        let r = fire_record("", 200);
+        let (m, _) = merge_fire_record(
+            &l,
+            &r,
+            false,
+            "records/p/2026-12.json",
+            "勤政楼",
+            &ItemTombs::new(),
+        );
+        assert_eq!(m["系统"][0]["异常"][0]["描述"], "");
+    }
+
+    #[test]
+    fn rewritten_anomaly_text_is_not_concatenated() {
+        // 整句重写（两边互不包含）也按时间取较新的一方，不再拼成“新；旧”。
+        let l = fire_record("一层消火栓箱玻璃破损", 100);
+        let r = fire_record("二层消火栓箱玻璃破损", 200);
+        let (m, _) = merge_fire_record(
+            &l,
+            &r,
+            false,
+            "records/p/2026-12.json",
+            "勤政楼",
+            &ItemTombs::new(),
+        );
+        assert_eq!(m["系统"][0]["异常"][0]["描述"], "二层消火栓箱玻璃破损");
+    }
+
+    #[test]
+    fn deleted_anomaly_is_not_resurrected_by_sync() {
+        let file = "records/p/2026-12.json";
+        let l = json!({"_同步时间": 100, "系统": []});
+        let r = fire_record("灭火器过期", 100);
+        let mut tombs = ItemTombs::new();
+        tombs.insert(
+            item_key(file, &anomaly_tomb_key("勤政楼", "消火栓系统", "an_1")),
+            ItemTomb {
+                at: 300,
+                by: "m1".into(),
+                note: "删除实测异常项".into(),
+            },
+        );
+        let (m, _) = merge_fire_record(&l, &r, false, file, "勤政楼", &tombs);
+        assert_eq!(m["系统"][0]["异常"].as_array().unwrap().len(), 0);
+        // 删除之后对方又改过（时间晚于墓碑），说明确实改动了，保留。
+        let newer = fire_record("灭火器过期（已更换）", 400);
+        let (m2, _) = merge_fire_record(&l, &newer, false, file, "勤政楼", &tombs);
+        assert_eq!(m2["系统"][0]["异常"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn processing_note_uses_its_own_field_time() {
+        let l = json!({
+            "日期": "2026-12-05", "处理情况": "已上报，等待更换",
+            "_字段时间": {"处理情况": 100}
+        });
+        let r = json!({
+            "日期": "2026-12-05", "处理情况": "已更换",
+            "_字段时间": {"处理情况": 200}
+        });
+        let (m, _) = merge_fire_record(
+            &l,
+            &r,
+            false,
+            "records/p/2026-12.json",
+            "勤政楼",
+            &ItemTombs::new(),
+        );
+        assert_eq!(m["处理情况"], "已更换");
+    }
+
+    #[test]
+    fn tenant_problem_edit_by_same_id_wins() {
+        let l = json!({
+            "问题项": ["灭火器压力不足"], "问题项ID": ["p1"], "_同步时间": 100
+        });
+        let r = json!({
+            "问题项": ["灭火器过期"], "问题项ID": ["p1"], "_同步时间": 200
+        });
+        let (m, _) = merge_tenant_record(&l, &r, true);
+        assert_eq!(m["问题项"], json!(["灭火器过期"]));
+        assert_eq!(m["问题项ID"], json!(["p1"]));
+        // 本机较新时保留本机文本，不会多出一行旧问题。
+        let (m2, _) = merge_tenant_record(&l, &r, false);
+        assert_eq!(m2["问题项"], json!(["灭火器压力不足"]));
+        assert_eq!(m2["问题项ID"], json!(["p1"]));
+    }
+
+    #[test]
+    fn config_recovers_from_backup_instead_of_resetting_peers() {
+        let root = std::env::temp_dir().join(format!("itm-cfg-recover-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let _ = load_config(&root);
+        update_config(&root, |c| {
+            c.key = "abcdef123456".into();
+            c.peers = vec!["172.16.2.150:17878".into()];
+            c.manual_peers = vec!["172.16.2.150:17878".into()];
+        })
+        .unwrap();
+        // 再写一次，让上一份（含远程 IP）进入 .bak
+        update_config(&root, |c| c.port = DEFAULT_PORT).unwrap();
+        // 模拟保存途中「正式文件先被移走、还没改名」的瞬间。
+        fs::remove_file(config_path(&root)).unwrap();
+        let got = load_config(&root);
+        assert_eq!(got.key, "abcdef123456");
+        assert!(got.peers.iter().any(|p| p == "172.16.2.150:17878"));
+        assert!(config_path(&root).exists(), "恢复后必须把正式文件写回来");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn corrupt_config_falls_back_to_backup() {
+        let root = std::env::temp_dir().join(format!("itm-cfg-corrupt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let _ = load_config(&root);
+        update_config(&root, |c| {
+            c.key = "abcdef123456".into();
+            c.peers = vec!["172.16.2.150:17878".into()];
+        })
+        .unwrap();
+        update_config(&root, |c| c.port = DEFAULT_PORT).unwrap();
+        fs::write(config_path(&root), "{ 这不是合法配置").unwrap();
+        let got = load_config(&root);
+        assert_eq!(got.key, "abcdef123456");
+        assert!(got.peers.iter().any(|p| p == "172.16.2.150:17878"));
+        let has_evidence = fs::read_dir(sync_dir(&root))
+            .map(|rd| {
+                rd.flatten().any(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with("config.json.corrupt-")
+                })
+            })
+            .unwrap_or(false);
+        assert!(has_evidence, "坏配置要留证据，不能直接覆盖掉");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn concurrent_config_updates_do_not_lose_peers() {
+        let root = std::env::temp_dir().join(format!("itm-cfg-race-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let _ = load_config(&root);
+        let mut handles = Vec::new();
+        for i in 0..12u32 {
+            let r = root.clone();
+            handles.push(std::thread::spawn(move || {
+                update_config(&r, |c| {
+                    c.peers.push(format!("10.0.0.{}:17878", i + 1));
+                })
+                .unwrap();
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let got = load_config(&root);
+        assert_eq!(
+            got.peers.len(),
+            12,
+            "并发保存不能丢已配对的电脑：{:?}",
+            got.peers
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn hist_item_reads_old_records_without_peer() {
@@ -4002,6 +5115,48 @@ mod tests {
         assert!(split_peer("  ", 1).is_err());
     }
 
+    /// 2026-12-10 现场回归：用户把文本改短（删掉前半句），必须保留短版。
+    ///
+    /// 这里直接测 `merge_text`——`处理情况`、`整改建议` 等字段走的就是它。
+    /// 旧规则是"谁长信谁"，短版永远赢不了，所以下面同时断言旧行为会失败。
+    #[test]
+    fn shortened_text_wins_when_timestamp_says_local_is_newer() {
+        let long = "全楼消报未通电、二楼北走道西侧2309房间旁消火栓柜门被桌椅遮挡。";
+        let short = "二楼北走道西侧2309房间旁消火栓柜门被桌椅遮挡。";
+
+        // 本机较新：本机（l）已是短版，对端（r）还是旧长版 → 必须保留短版。
+        let (got, changed) = merge_text(short, long, Some(false));
+        assert_eq!(got, short, "本机改短的文本被旧长文本覆盖");
+        assert!(changed);
+
+        // 反方向：对端较新且对端是短版，本机仍留长版 → 取对端短版。
+        let (got, _) = merge_text(long, short, Some(true));
+        assert_eq!(got, short);
+
+        // 对照：旧规则（谁长信谁）在同样输入下会选 long —— 证明本用例能抓住原 bug。
+        let old_rule = if short.trim().contains(long.trim()) { short } else { long };
+        assert_eq!(old_rule, long, "旧规则应当选更长的旧文本");
+        assert_ne!(got, old_rule, "新逻辑必须与旧规则结果不同");
+    }
+
+    /// 对端确实更晚改过时，即使内容更短也以对端为准。
+    #[test]
+    fn newer_remote_shorter_text_is_accepted() {
+        let local = "已经全部整改完毕，等待复查确认";
+        let remote = "已整改";
+        let (got, _) = merge_text(local, remote, Some(true));
+        assert_eq!(got, remote);
+    }
+
+    /// 没有时间依据的旧数据：退回保守合并，两边内容都要保留，不能丢。
+    #[test]
+    fn legacy_text_without_timestamp_keeps_both() {
+        let (got, changed) = merge_text("已通知物业", "等待配件", None);
+        assert!(changed);
+        assert!(got.contains("已通知物业"), "丢了本机内容：{got}");
+        assert!(got.contains("等待配件"), "丢了对端内容：{got}");
+    }
+
     fn entry(path: &str, hash: &str, mtime: u64, deleted: u64) -> Entry {
         Entry {
             path: path.into(),
@@ -4019,6 +5174,7 @@ mod tests {
             version: "1".into(),
             entries,
             item_tombs: BTreeMap::new(),
+            now: 0,
         }
     }
 
@@ -4173,6 +5329,7 @@ mod tests {
             "records/p/2026-12.json",
             &l,
             &r,
+            None,
             true,
             &ItemTombs::new(),
             100,
@@ -4191,6 +5348,7 @@ mod tests {
             "records/p/2026-12.json",
             &l,
             &r,
+            None,
             true,
             &ItemTombs::new(),
             100,
@@ -4208,6 +5366,7 @@ mod tests {
             "records/p/2026-12.json",
             &l,
             &r,
+            None,
             true,
             &ItemTombs::new(),
             100,
@@ -4227,6 +5386,7 @@ mod tests {
             "records/p/2026-12.json",
             &l,
             &r,
+            None,
             true,
             &ItemTombs::new(),
             100,
@@ -4251,10 +5411,10 @@ mod tests {
             },
         );
         // 对方文件比删除时间旧：真删除，不能带回
-        let (m, _, _) = merge_map_file(file, &l, &r, true, &t, 100, 200);
+        let (m, _, _) = merge_map_file(file, &l, &r, None, true, &t, 100, 200);
         assert!(m.get("平价超市").is_none());
         // 对方在删除之后又改过这一项：保留对方的修改
-        let (m2, _, _) = merge_map_file(file, &l, &r, true, &t, 100, 400);
+        let (m2, _, _) = merge_map_file(file, &l, &r, None, true, &t, 100, 400);
         assert!(m2.get("平价超市").is_some());
     }
 
@@ -4266,6 +5426,7 @@ mod tests {
             "tenant_records/p/2026-12.json",
             &json!({"超市": l}),
             &json!({"超市": r}),
+            None,
             true,
             &ItemTombs::new(),
             100,
@@ -4299,7 +5460,7 @@ mod tests {
                 note: String::new(),
             },
         );
-        let (m, _, _) = merge_map_file(file, &l, &r, true, &t, 250, 200);
+        let (m, _, _) = merge_map_file(file, &l, &r, None, true, &t, 250, 200);
         assert!(m.get("1号楼").is_some());
         assert!(m.get("2号楼").is_none());
     }
@@ -4314,7 +5475,7 @@ mod tests {
             {"id": "a", "销号日期": "", "维修人员": "张三", "备注": "已整改"},
             {"id": "b", "销号日期": ""}
         ]});
-        let (m, _, _) = merge_doc_file(file, &l, &r, true, &ItemTombs::new(), 100, 200);
+        let (m, _, _) = merge_doc_file(file, &l, &r, None, true, &ItemTombs::new(), 100, 200);
         let rows = m["记录"].as_array().unwrap();
         let a = rows.iter().find(|x| x["id"] == "a").unwrap();
         assert_eq!(a["销号日期"], "2026-12-01");
@@ -4337,7 +5498,7 @@ mod tests {
                 note: String::new(),
             },
         );
-        let (m, _, _) = merge_doc_file(file, &l, &r, true, &t, 250, 200);
+        let (m, _, _) = merge_doc_file(file, &l, &r, None, true, &t, 250, 200);
         assert!(m["记录"].as_array().unwrap().is_empty());
     }
 
@@ -4354,7 +5515,7 @@ mod tests {
             "id": "lg_same", "创建时间": "20261204_084203",
             "楼宇名称": "活动中心", "楼层": "5F", "问题描述": "5F东南角应急灯脱落"
         }]});
-        let (m, c, items) = merge_ledger_file(file, &l, &r, true, &ItemTombs::new(), 100, 200);
+        let (m, c, items) = merge_ledger_file(file, &l, &r, None, true, &ItemTombs::new(), 100, 200);
         let rows = m["记录"].as_array().unwrap();
         assert_eq!(rows.len(), 2);
         assert!(rows
@@ -4375,7 +5536,7 @@ mod tests {
             "id": "a", "创建时间": "20261201_100000", "_同步时间": 200,
             "问题描述": "5F东南角应急灯脱落", "销号日期": "2026-12-02"
         }]});
-        let (m, c, _) = merge_ledger_file(file, &l, &r, true, &ItemTombs::new(), 100, 200);
+        let (m, c, _) = merge_ledger_file(file, &l, &r, None, true, &ItemTombs::new(), 100, 200);
         let rows = m["记录"].as_array().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["问题描述"], "5F东南角应急灯脱落");
@@ -4392,7 +5553,7 @@ mod tests {
         let r = json!({"记录": [{
             "id": "a", "问题描述": "灭火器过期", "_同步时间": 200
         }]});
-        let (m, c, _) = merge_ledger_file(file, &l, &r, false, &ItemTombs::new(), 100, 200);
+        let (m, c, _) = merge_ledger_file(file, &l, &r, None, false, &ItemTombs::new(), 100, 200);
         assert_eq!(c, 0);
         assert_eq!(m["记录"][0]["_同步时间"], 200);
     }
@@ -4413,7 +5574,7 @@ mod tests {
                 "问题描述": "灭火器过期", "备注": "v1", "_同步时间": 100
             }]});
             let (m, c, _) =
-                merge_ledger_file(file, &l, &r, remote_newer, &ItemTombs::new(), 200, 100);
+                merge_ledger_file(file, &l, &r, None, remote_newer, &ItemTombs::new(), 200, 100);
             assert_eq!(m["记录"][0]["备注"], "v2", "remote_newer={remote_newer}");
             assert_eq!(c, 0, "只有一边改过，不算冲突");
             assert_eq!(m["记录"][0][FIELD_TS]["备注"], 200);
@@ -4428,7 +5589,7 @@ mod tests {
             "问题描述": "灭火器过期", "备注": "v2", "_同步时间": 200,
             "_字段时间": {"备注": 200}
         }]});
-        let (m, _, _) = merge_ledger_file(file, &l, &r, false, &ItemTombs::new(), 100, 200);
+        let (m, _, _) = merge_ledger_file(file, &l, &r, None, false, &ItemTombs::new(), 100, 200);
         assert_eq!(m["记录"][0]["备注"], "v2");
     }
 
@@ -4444,7 +5605,7 @@ mod tests {
             "id": "a", "问题描述": "灭火器过期", "备注": "旧备注", "_同步时间": 100,
             "_字段时间": {"备注": 100}
         }]});
-        let (m, _, _) = merge_ledger_file(file, &l, &r, false, &ItemTombs::new(), 300, 100);
+        let (m, _, _) = merge_ledger_file(file, &l, &r, None, false, &ItemTombs::new(), 300, 100);
         assert_eq!(m["记录"][0]["备注"], "");
     }
 
@@ -4462,7 +5623,7 @@ mod tests {
             "销号日期": "2026-12-02", "_同步时间": 300,
             "_字段时间": {"销号日期": 300}
         }]});
-        let (m, c, _) = merge_ledger_file(file, &l, &r, false, &ItemTombs::new(), 200, 300);
+        let (m, c, _) = merge_ledger_file(file, &l, &r, None, false, &ItemTombs::new(), 200, 300);
         assert_eq!(m["记录"][0]["备注"], "新备注");
         assert_eq!(m["记录"][0]["销号日期"], "2026-12-02");
         assert_eq!(c, 0, "改的是不同字段，不算冲突");
@@ -4482,7 +5643,7 @@ mod tests {
             "问题描述": "灭火器过期", "备注": "v3", "_同步时间": 300,
             "_字段时间": {"备注": 300}
         }]});
-        let (m, c, _) = merge_ledger_file(file, &l, &r, false, &ItemTombs::new(), 200, 300);
+        let (m, c, _) = merge_ledger_file(file, &l, &r, None, false, &ItemTombs::new(), 200, 300);
         assert_eq!(m["记录"][0]["备注"], "v3");
         assert_eq!(c, 1, "两边都改了同一字段，记一次冲突");
     }
@@ -4498,8 +5659,8 @@ mod tests {
         let r = json!({"记录": [{
             "id": "a", "问题描述": "灭火器过期", "备注": "v1", "_同步时间": 100
         }]});
-        let (a, _, _) = merge_ledger_file(file, &l, &r, false, &ItemTombs::new(), 200, 100);
-        let (b, _, _) = merge_ledger_file(file, &r, &l, true, &ItemTombs::new(), 100, 200);
+        let (a, _, _) = merge_ledger_file(file, &l, &r, None, false, &ItemTombs::new(), 200, 100);
+        let (b, _, _) = merge_ledger_file(file, &r, &l, None, true, &ItemTombs::new(), 100, 200);
         assert_eq!(a["记录"][0][FIELD_TS], b["记录"][0][FIELD_TS]);
         assert_eq!(a["记录"][0]["备注"], b["记录"][0]["备注"]);
     }
@@ -4526,8 +5687,8 @@ mod tests {
             {"id": "a", "问题描述": "A", "_同步时间": 100}
         ]});
         assert!(same_json_ignoring_order(&l, &r));
-        let (m1, c1, _) = merge_ledger_file(file, &l, &r, true, &ItemTombs::new(), 100, 101);
-        let (m2, c2, _) = merge_ledger_file(file, &r, &l, true, &ItemTombs::new(), 101, 100);
+        let (m1, c1, _) = merge_ledger_file(file, &l, &r, None, true, &ItemTombs::new(), 100, 101);
+        let (m2, c2, _) = merge_ledger_file(file, &r, &l, None, true, &ItemTombs::new(), 101, 100);
         assert_eq!(c1, 0);
         assert_eq!(c2, 0);
         // 两边合并结果不再产生新的业务差异，下一轮会按机器 id 对齐字节。
@@ -4545,10 +5706,10 @@ mod tests {
             "id": "same", "创建时间": "20261202_090000", "_同步时间": 200,
             "问题描述": "5F 应急灯脱落"
         }]});
-        let (m1, _, _) = merge_ledger_file(file, &l, &r, true, &ItemTombs::new(), 100, 200);
+        let (m1, _, _) = merge_ledger_file(file, &l, &r, None, true, &ItemTombs::new(), 100, 200);
         assert_eq!(m1["记录"].as_array().unwrap().len(), 2);
         // 再合一次同一份数据，不能每轮又 push 一条同名副本。
-        let (m2, _, _) = merge_ledger_file(file, &m1, &r, true, &ItemTombs::new(), 100, 200);
+        let (m2, _, _) = merge_ledger_file(file, &m1, &r, None, true, &ItemTombs::new(), 100, 200);
         assert_eq!(m2["记录"].as_array().unwrap().len(), 2);
     }
 }
