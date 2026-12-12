@@ -107,8 +107,8 @@ html, body {
 .project-nav .select { margin-top: 2px; }
 
 .sidebar-foot { margin-top: auto; padding: 12px 10px 0; border-top: 1px solid var(--border); }
-.version { font-size: 11.5px; color: var(--muted); }
-.local-note { font-size: 11px; color: #9ca3af; margin-top: 4px; }
+.version { font-size: 11.5px; color: var(--muted); line-height: 1.6; }
+.local-note { font-size: 11px; color: var(--muted); margin-top: 2px; line-height: 1.6; }
 
 /* ---------------- 主区 ---------------- */
 /* 用 flex 列 + align-items:center 居中内容，而不是靠子元素的 margin:auto。
@@ -2111,11 +2111,18 @@ table.work-tbl tbody tr:last-child td { border-bottom: none; }
 .work-row.is-unchecked td:first-child { box-shadow: inset 3px 0 0 #c4b69f; }
 .work-name { font-weight: 700; color: var(--text); font-family: var(--font-serif); letter-spacing: .5px; }
 
-/* 未录入提醒里的逐栋「忽略」：只影响当前月份，按钮保持轻量 */
-.fire-missing-alert { line-height: 2; }
-.missing-bld-list { display: inline-flex; flex-wrap: wrap; gap: 4px 10px; margin-left: 4px; }
-.missing-bld { display: inline-flex; align-items: center; gap: 6px; }
-.missing-bld .ignore-inline { padding: 1px 9px; font-size: 12px; line-height: 1.6; }
+/* 未录入提醒：楼栋名和「忽略」按钮排成整齐网格，只影响当前月份 */
+.fire-missing-alert { padding: 10px 14px; }
+.fire-missing-head { font-weight: 600; margin-bottom: 8px; }
+.fire-missing-head .muted { font-weight: 400; margin-left: 8px; }
+.missing-bld-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(148px, 1fr)); gap: 6px 8px; }
+.missing-bld {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 5px 6px 5px 10px; border: 1px solid var(--border);
+  border-radius: 6px; background: var(--surface);
+}
+.missing-bld-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; }
+.missing-bld .ignore-inline { flex: 0 0 auto; padding: 1px 8px; font-size: 12px; line-height: 1.6; }
 /* 已忽略名单：按月展示，可逐个恢复 */
 .ignore-panel-head { font-weight: 600; }
 .ignore-chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
@@ -2290,13 +2297,6 @@ mark.wt-hit { background: #fde68a; color: inherit; padding: 0 1px; border-radius
   padding: 6px 8px; font-size: 12px; cursor: pointer;
 }
 .help-btn:hover { border-color: var(--primary); color: var(--primary); }
-/* 消息中心 */
-.msg-list { max-height: 50vh; overflow-y: auto; border: 1px solid var(--border); border-radius: 8px; }
-.msg-item { display: flex; gap: 10px; padding: 8px 12px; border-bottom: 1px solid var(--border); font-size: 13px; }
-.msg-item:last-child { border-bottom: 0; }
-.msg-item.is-err .msg-text { color: #b23a2a; }
-.msg-time { color: var(--text-3); flex: 0 0 62px; font-variant-numeric: tabular-nums; }
-.msg-text { flex: 1; word-break: break-all; }
 /* 首次使用引导卡 */
 .onboard-steps { margin: 0; padding-left: 22px; line-height: 1.6; }
 .onboard-steps li { margin-bottom: 12px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }

@@ -962,18 +962,10 @@ document.addEventListener('paste', async (e) => {
 
 // 可堆叠、可手动关闭的全局提示。每条独立计时，不再用新消息覆盖旧消息；
 // #toast 是 aria-live 容器，读屏能播报。#toast._timer 保留给旧代码清理用。
-// 最近提示的历史，点侧栏「消息中心」能回看（错过 toast 也不怕）。
-const _msgHistory = [];
 function toast(msg, isErr, opts) {
   const o = opts || {};
   const t = $('#toast');
   if (!t) return;
-  try {
-    const d = new Date();
-    const pad = (n) => String(n).padStart(2, '0');
-    _msgHistory.push({ t: `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`, msg: String(msg), err: !!isErr });
-    if (_msgHistory.length > 100) _msgHistory.shift();
-  } catch (_) { /* 记录失败不影响提示本身 */ }
   const bar = $('#updateBar');
   const above = bar && !bar.classList.contains('hidden');
   const el = document.createElement('div');
@@ -1605,8 +1597,9 @@ async function renderFire(main) {
       { k: '录入进度', v: `<span id="fMetricPct">${activeBuildings.length ? Math.round(doneCount / activeBuildings.length * 100) : 0}%</span>` },
     ])}
 
-    ${(recNames.length && leftBuildings.length) ? `<div class="alert warn fire-missing-alert">⚠️ 还有 ${leftBuildings.length} 栋未录入：
-      <span class="missing-bld-list">${leftBuildings.map(n => `<span class="missing-bld">${esc(n)}<button type="button" class="btn sm ignore-inline" data-ignorebld="${esc(n)}" title="只在 ${esc(S.month)} 月不统计这栋楼，记录和照片不受影响，可随时恢复">忽略</button></span>`).join('')}</span>
+    ${(recNames.length && leftBuildings.length) ? `<div class="alert warn fire-missing-alert">
+      <div class="fire-missing-head">⚠️ 还有 ${leftBuildings.length} 栋未录入<span class="muted">（点「忽略」后本月不再统计，记录和照片都保留，可随时恢复）</span></div>
+      <div class="missing-bld-list">${leftBuildings.map(n => `<span class="missing-bld"><span class="missing-bld-name">${esc(n)}</span><button type="button" class="btn sm ignore-inline" data-ignorebld="${esc(n)}" title="只在 ${esc(S.month)} 月不统计这栋楼，记录和照片不受影响，可随时恢复">忽略</button></span>`).join('')}</div>
     </div>` : ''}
     ${ignoredBld.length ? `<div class="alert info ignore-panel">
       <div class="ignore-panel-head">🗂️ ${esc(S.month)} 已忽略 ${ignoredBld.length} 栋<span class="muted">（不参与进度统计和报告导出，可随时恢复）</span></div>
@@ -2545,7 +2538,7 @@ let T = null;
 const TENANT_SORT_OPTIONS = [
   ['base', '基础信息顺序'],
   ['abnormal', '异常优先'],
-  ['unchecked', '未检查优先'],
+  ['unchecked', '未检优先'],
   ['problems', '问题多优先'],
   ['date', '最近检查日期'],
 ];
@@ -2580,6 +2573,11 @@ function sortTenantRows(rows, sort, configured) {
   });
 }
 
+/// 承租单位状态显示文字：内部仍用「异常/正常/未检查」归一化，界面统一压成两字。
+function tenantStatusText(status) {
+  return status === '异常' ? '异常' : status === '正常' ? '正常' : '未检';
+}
+
 /// 承租单位表格行：和隐患台账同一套表格外观。
 /// 行内只读展示，修改一律点「查看 / 编辑」在弹窗里处理。
 function tenantRowHtml(row, idx) {
@@ -2589,12 +2587,12 @@ function tenantRowHtml(row, idx) {
   const selected = row.rec.问题项 || [];
   const removed = T.configured && !T.configured.includes(row.name);
   const statusPill = abn
-    ? '<span class="pill pill-warn">有问题</span>'
+    ? '<span class="pill pill-warn">异常</span>'
     : status === '正常'
       ? '<span class="pill pill-ok">正常</span>'
-      : '<span class="pill pill-muted">未检查</span>';
+      : '<span class="pill pill-muted">未检</span>';
   const rowClass = abn ? 'is-bad' : status === '正常' ? 'is-ok' : 'is-unchecked';
-  const savedPill = `<span class="pill ${row.saved ? 'pill-ok' : 'pill-muted'}" data-saved-pill="${idx}">${row.saved ? '已保存' : '未保存'}</span>`;
+  const savedPill = `<span class="pill ${row.saved ? 'pill-ok' : 'pill-muted'}" data-saved-pill="${idx}">${row.saved ? '已存' : '未存'}</span>`;
   // 只显示数量；具体内容点「查看」看详情，列表保持清爽。
   const problemCell = selected.length
     ? `<span class="work-problem-count" title="${esc(selected.join('；'))}">${selected.length} 项</span>`
@@ -2638,14 +2636,14 @@ function openTenantRecordView(idx) {
         <div class="muted">${esc(row.name)} · ${esc(T.month)}</div>
       </div>
       <div class="detail-head-state">
-        <span class="pill ${status === '异常' ? 'pill-warn' : status === '正常' ? 'pill-ok' : 'pill-muted'}">${status === '异常' ? '有问题' : status}</span>
+        <span class="pill ${status === '异常' ? 'pill-warn' : status === '正常' ? 'pill-ok' : 'pill-muted'}">${tenantStatusText(status)}</span>
       </div>
     </div>
     <div class="detail-grid">
       ${ledgerDetailRow('检查日期', esc(row.rec.日期 || '未填'))}
       ${ledgerDetailRow('问题项', `${problems.length} 条`)}
       ${ledgerDetailRow('现场照片', `${photos.length} 张`)}
-      ${ledgerDetailRow('保存状态', row.saved ? '已保存' : '未保存')}
+      ${ledgerDetailRow('保存状态', row.saved ? '已存' : '未存')}
     </div>
     <div class="detail-section-title">问题项</div>
     ${problems.length
@@ -2718,7 +2716,7 @@ function openTenantEditor(idx) {
     <div class="grid2">
       <label class="field">检查日期<input type="date" id="teDate" class="inp" value="${esc(row.rec.日期 || '')}"></label>
       <label class="field">状态<select id="teStatus" class="inp">
-        <option value="未检查" ${status === '未检查' ? 'selected' : ''}>未检查</option>
+        <option value="未检查" ${status === '未检查' ? 'selected' : ''}>未检</option>
         <option value="正常" ${status === '正常' ? 'selected' : ''}>正常</option>
         <option value="异常" ${status === '异常' ? 'selected' : ''}>异常</option>
       </select></label>
@@ -3073,10 +3071,10 @@ async function renderTenant(main) {
       { k: '承租单位', v: `<span id="tMetricTotal">${activeRows.length}</span>` },
       { k: '已检查', v: `<span id="tMetricChecked">${checked}</span>`, cls: 'is-ok' },
       { k: '正常', v: `<span id="tMetricNormal">${normal}</span>` },
-      { k: '有问题', v: `<span id="tMetricAbn">${abn}</span>`, cls: 'is-warn' },
-      { k: '未检查', v: `<span id="tMetricUnchecked">${unchecked}</span>` },
+      { k: '异常', v: `<span id="tMetricAbn">${abn}</span>`, cls: 'is-warn' },
+      { k: '未检', v: `<span id="tMetricUnchecked">${unchecked}</span>` },
       { k: '现场照片', v: `<span id="tMetricPhotos">${photos}</span>` },
-      { k: '已保存', v: `<span id="tSavedText">${savedCount} / ${activeRows.length} 户</span>` },
+      { k: '已存', v: `<span id="tSavedText">${savedCount} / ${activeRows.length} 户</span>` },
     ])}
 
     ${ignoredRows.length ? `<div class="alert info ignore-panel">
@@ -3096,10 +3094,10 @@ async function renderTenant(main) {
           name: r.name,
           '承租单位': r.name,
           '检查日期': r.rec.日期 || '',
-          '状态': r.rec.状态 === '异常' ? '有问题' : r.rec.状态 === '正常' ? '正常' : '未检查',
+          '状态': tenantStatusText(r.rec.状态),
           '照片': (r.rec._photos || []).length,
           '问题项': (r.rec.问题项 || []).length ? `${r.rec.问题项.length} 项` : '',
-          '保存': r.saved ? '已保存' : '未保存',
+          '保存': r.saved ? '已存' : '未存',
           _wtText: [r.name, r.rec.日期 || '', (r.rec.问题项 || []).join(' ')].join(' '),
         });
       });
@@ -4536,13 +4534,13 @@ function ledgerRowHtml(row) {
   const building = esc(row['楼宇名称'] || '');
   const desc = esc(row['问题描述'] || '');
   const close = row['销号日期'] || '';
-  // 未销号时不再显示「未指派」，改为与销号日期列一致的「未销号」标记。
+  // 未销号显示「未销号」；已销号但没填整改人就留空，跟详情页一致，不再显示「未指派」。
   const staffText = parseStaffText(row['维修人员']).join(' ');
   const staff = open
     ? '<span class="pill pill-warn ledger-pill">未销号</span>'
     : (staffText
       ? `<span class="ledger-staff-text">${esc(staffText)}</span>`
-      : '<span class="muted">未指派</span>');
+      : '<span class="muted">—</span>');
   const note = row['备注'] ? esc(row['备注']) : '<span class="muted">—</span>';
   const locked = ledgerHasSource(row);
   const cell = (field, html, extraClass) => {
@@ -6436,7 +6434,7 @@ async function renderDataPage(main) {
   const monthOpts = months.map((m) => `<option value="${esc(m)}" ${m === selected ? 'selected' : ''}>${esc(m)}</option>`).join('');
   main.innerHTML = `
     <h1 class="page-title">💾 备份与恢复</h1>
-    <div class="page-desc">数据只保存在本机。这一页打包备份、导出照片包，也负责恢复、运行日志、回收站和合并楼栋。自动同步放在左下角「同步」弹窗里。</div>
+    <div class="page-desc">数据只保存在本机。这一页只做三件事：看清数据在哪、备份与导出、恢复与日常维护（日志、回收站、合并楼栋）。自动同步放在左下角「同步」弹窗里。</div>
 
     <div class="card" style="margin:0 0 14px">
       <div class="card-title">📁 数据保存在哪里</div>
@@ -6447,7 +6445,7 @@ async function renderDataPage(main) {
       </div>
     </div>
 
-    <div class="data-page-section"><div class="data-page-section-title">① 打包备份文件</div></div>
+    <div class="data-page-section"><div class="data-page-section-title">① 备份与导出</div></div>
     <div class="grid2">
       <div class="card tool-card">
         <div class="card-title">📦 生成备份文件</div>
@@ -6472,7 +6470,7 @@ async function renderDataPage(main) {
       </div>
     </div>
 
-    <div class="data-page-section"><div class="data-page-section-title">② 从备份文件恢复</div></div>
+    <div class="data-page-section"><div class="data-page-section-title">② 恢复与维护</div></div>
     <div class="grid2">
       <div class="card tool-card">
         <div class="card-title">♻️ 从备份文件恢复</div>
@@ -6490,13 +6488,9 @@ async function renderDataPage(main) {
         <div class="muted" style="margin:6px 0 12px">删除项目时数据先移到这里，可查看占用空间并彻底清空。</div>
         <button class="btn block" id="dataTrashBtn">🗑️ 管理回收站</button>
       </div>
-    </div>
-
-    <div class="data-page-section"><div class="data-page-section-title">③ 数据整理</div></div>
-    <div class="grid2">
       <div class="card tool-card">
         <div class="card-title">🔗 合并楼栋</div>
-        <div class="muted" style="margin:6px 0 12px">把重复楼栋的系统、记录和照片并成一个。可以只并某一个月（源楼栋保留），也可以整栋并入后删除源楼栋。</div>
+        <div class="muted" style="margin:6px 0 12px">把重复楼栋的系统、记录和照片并成一个。可以只并某个月（源楼栋保留），也可以整栋并入后删除源楼栋。</div>
         <button class="btn block" id="dataMergeBtn">🔗 合并楼栋</button>
       </div>
     </div>
@@ -7546,7 +7540,7 @@ function applyZoom(level, show) {
   document.documentElement.style.zoom = clamped === 1 ? '' : String(clamped);
   try { localStorage.setItem(ZOOM_KEY, String(clamped)); } catch (e) { /* 本地存储被禁用时忽略 */ }
   const hint = document.getElementById('zoomHint');
-  if (hint) hint.textContent = `Ctrl+滚轮缩放 · ${Math.round(clamped * 100)}%`;
+  if (hint) hint.textContent = `本机运行 · 数据在本机 · 缩放 ${Math.round(clamped * 100)}%`;
   if (show) zoomBadge(`界面缩放 ${Math.round(clamped * 100)}%`);
 }
 
@@ -7579,23 +7573,6 @@ function initZoom() {
       applyZoom(_zoomLevel - 0.1, true);
     }
   });
-}
-
-// 消息中心：错过 toast 后还能回看最近 100 条提示。
-function showMessageCenter() {
-  const rows = _msgHistory.length
-    ? _msgHistory.slice().reverse().map((m) => `<div class="msg-item ${m.err ? 'is-err' : ''}">
-        <span class="msg-time">${esc(m.t)}</span><span class="msg-text">${esc(m.msg)}</span>
-      </div>`).join('')
-    : '<div class="muted" style="padding:20px;text-align:center">还没有提示记录。</div>';
-  showModal(`
-    <h3>🔔 消息中心</h3>
-    <div class="muted" style="margin-bottom:10px">最近 100 条操作提示，按时间倒序。红色的需要留意。</div>
-    <div class="msg-list">${rows}</div>
-    <div class="toolbar"><span class="spacer"></span><button class="btn" id="msgClear">清空记录</button><button class="btn primary" id="msgClose">关闭</button></div>
-  `);
-  $('#msgClose').onclick = closeModal;
-  $('#msgClear').onclick = () => { _msgHistory.length = 0; closeModal(); toast('消息记录已清空'); };
 }
 
 
@@ -7633,8 +7610,6 @@ async function boot() {
   });
   const helpBtn = document.getElementById('helpBtn');
   if (helpBtn) helpBtn.onclick = showHelp;
-  const msgBtn = document.getElementById('msgCenterBtn');
-  if (msgBtn) msgBtn.onclick = showMessageCenter;
   // 先确认会话有效，再加载业务数据。
   // 先确认会话有效，再加载业务数据。
   // 先确认会话有效，再加载业务数据。

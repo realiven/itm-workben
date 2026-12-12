@@ -332,7 +332,7 @@ check('ledger ui redesigned', /\.ledger-stats\s*\{/.test(styleCss) && /\.ledger-
 
 // 18) 本轮新增能力（防止以后改回去）
 check('toast stackable with close + aria-live', /toast-item/.test(appJs) && /toast-close/.test(appJs) && /aria-live="polite"/.test(indexHtml));
-check('message center wired', /function showMessageCenter/.test(appJs) && /msgCenterBtn/.test(indexHtml));
+check('message center removed', !/showMessageCenter|msgCenterBtn|_msgHistory/.test(appJs + indexHtml));
 check('help panel wired', /function showHelp/.test(appJs) && /helpBtn/.test(indexHtml));
 check('data dir endpoints wired', /\/api\/data\/dir/.test(appJs) && /\/api\/data\/reveal/.test(appJs));
 check('export cancel wired', /\/api\/export\/cancel/.test(appJs) && /id="expStop"/.test(appJs));
