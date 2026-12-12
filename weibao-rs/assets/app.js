@@ -4438,9 +4438,18 @@ function statsBarHtml(items) {
   return `<div class="ledger-stats" style="grid-template-columns:repeat(${cols},minmax(0,1fr))">${items.map(item).join('')}</div>`;
 }
 
+/// 整改人名单里的占位符：历史数据有人把「/」「-」当空值填进去，
+/// 显示和点选时都要过滤掉，避免出现一个名为「/」的假整改人。
+const STAFF_PLACEHOLDERS = new Set(['/', '／', '-', '—', '–', '无', '暂无', 'N/A', 'n/a', 'NA', 'na']);
+function cleanStaffNames(arr) {
+  return [...new Set((Array.isArray(arr) ? arr : [])
+    .map((x) => String(x == null ? '' : x).trim())
+    .filter((x) => x && !STAFF_PLACEHOLDERS.has(x)))];
+}
+
 function ledgerStaffLibrary() {
   const list = (L && L.meta && (L.meta['人员库'] || L.meta['维修人员'])) || [];
-  return [...new Set(list.map((x) => String(x || '').trim()).filter(Boolean))];
+  return cleanStaffNames(list);
 }
 
 /// 台账里填了名单外的整改人：立即写回项目「人员库」，
@@ -5829,9 +5838,9 @@ async function renderRules(main) {
     const isNew = index < 0;
     const pair = isNew ? ['', ''] : (TENANT_PROBLEM_LIBRARY[index] || ['', '']);
     showModal(`<h3>${isNew ? '＋ 新增隐患短语' : '✏️ 编辑隐患短语'}</h3>
-      <label class="field">隐患短语</label>
+      <label class="field">${reqLabel('隐患短语')}</label>
       <input class="inp" id="rulePhrase" maxlength="120" value="${esc(pair[0])}" placeholder="例如：灭火器过期或压力不足">
-      <label class="field" style="margin-top:12px">默认整改建议</label>
+      <label class="field" style="margin-top:12px">${reqLabel('默认整改建议')}</label>
       <textarea class="inp" id="ruleAdvice" maxlength="1000" style="height:150px" placeholder="填写点到问题后的默认整改建议">${esc(pair[1])}</textarea>
       <div class="muted" style="margin-top:8px">保存后，工作台生成整改建议和 Word 导出会自动使用这条短语。</div>
       <div class="toolbar"><div class="spacer"></div>
@@ -5840,12 +5849,13 @@ async function renderRules(main) {
       </div>`);
     $('#ruleCancel').onclick = closeModal;
     $('#ruleSave').onclick = async () => {
+      // 走统一必填校验：空值加红框 + 聚焦 + 红字提示，和项目其它表单一致。
+      if (!validateRequired([
+        { el: '#rulePhrase', label: '隐患短语' },
+        { el: '#ruleAdvice', label: '默认整改建议' },
+      ])) return;
       const phrase = $('#rulePhrase').value.trim();
       const advice = $('#ruleAdvice').value.trim();
-      if (!phrase || !advice) {
-        toast('短语和默认建议都不能为空', true);
-        return;
-      }
       const next = TENANT_PROBLEM_LIBRARY.map((x) => x.slice());
       const dup = next.findIndex((x, i) => x[0] === phrase && i !== index);
       if (dup >= 0) {
@@ -5968,9 +5978,12 @@ async function renderBaseinfo(main) {
   const proj = projResp.data || {};
   const buildings = proj['楼栋'] || [];
   // 整改人名单：优先用「人员库」；老项目从「维保人员」文本里拆出来。
-  let staffLib = Array.isArray(proj['人员库']) && proj['人员库'].length
-    ? proj['人员库'].map((x) => String(x || '').trim()).filter(Boolean)
-    : parseStaffText(proj['维保人员']);
+  // 统一过滤历史数据里的「/」等占位符，别让它显示成一个假整改人。
+  let staffLib = cleanStaffNames(
+    Array.isArray(proj['人员库']) && proj['人员库'].length
+      ? proj['人员库']
+      : parseStaffText(proj['维保人员'])
+  );
 
   const tbaseResp = await api(`/api/tenant/base?project=${encodeURIComponent(S.project)}`);
   if (!tbaseResp.ok) {
