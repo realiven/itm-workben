@@ -21,8 +21,18 @@ REPO_URL="https://github.com/realiven/itm-workben.git"
 # 那个代理没开时 git 会直接失败。这里显式清空该项，直连 GitHub。
 # 同时固定提交身份：镜像目录在工作区外，不继承本工作区的 user.name/email。
 GIT_ID=(-c user.name=realiven -c user.email=349211804+realiven@users.noreply.github.com)
+# 默认直连。若本机 github.com 域名解析被污染、但官方 IP 可通，可先起一个本地
+# CONNECT 隧道，再设置 ITM_GITHUB_PROXY=http://127.0.0.1:端口 走隧道推送。
+if [ -n "${ITM_GITHUB_PROXY:-}" ]; then
+  GIT_NET=(
+    -c "http.proxy=$ITM_GITHUB_PROXY"
+    -c "http.https://github.com.proxy=$ITM_GITHUB_PROXY"
+  )
+else
+  GIT_NET=(-c 'http.https://github.com.proxy=')
+fi
 git_direct() {
-  git -c 'http.https://github.com.proxy=' "${GIT_ID[@]}" "$@"
+  git "${GIT_NET[@]}" "${GIT_ID[@]}" "$@"
 }
 
 push=0

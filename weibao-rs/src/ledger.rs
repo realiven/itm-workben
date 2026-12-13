@@ -1268,6 +1268,22 @@ pub fn sync_fire_saved(
     Ok(n)
 }
 
+/// 批量录入多栋楼后的台账同步：整份台账只加载、保存一次，避免逐栋重复读写。
+pub fn sync_fire_batch_saved(
+    st: &AppState,
+    project: &str,
+    month: &str,
+    records: &[(String, Value)],
+) -> Result<usize, String> {
+    let mut ledger = load(st, project)?;
+    let mut n = 0;
+    for (building, record) in records {
+        n += sync_fire_into(&mut ledger, month, building, record, true);
+    }
+    save(st, project, &ledger)?;
+    Ok(n)
+}
+
 /// 把一条楼栋记录展开成待同步的源事实。异常自带的 id 是稳定引用；
 /// 老数据没有 id 时用内容生成确定性 id，保证多次同步不漂移。
 fn fire_source_items(record: &Value, building: &str) -> Vec<SourceItem> {

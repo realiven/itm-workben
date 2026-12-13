@@ -331,6 +331,11 @@ table.tbl th, table.tbl td {
   border-bottom: 1px solid #f0f1f3;
 }
 table.tbl th { background: var(--surface-2); font-size: 12px; color: var(--muted); font-weight: 700; }
+/* 首页「各月明细」：整行可点，点了直接跳到消防页那个月 */
+table.tbl tr.row-link { cursor: pointer; }
+table.tbl tr.row-link:hover td { background: var(--surface-2); }
+/* 数字类的提醒色：仍然走变量，不写死颜色 */
+.txt-warn { color: var(--warn); }
 table.tbl tr:last-child td { border-bottom: none; }
 table.tbl tbody tr:hover td { background: var(--surface-2); }
 
@@ -2123,6 +2128,13 @@ table.work-tbl tbody tr:last-child td { border-bottom: none; }
 }
 .missing-bld-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; }
 .missing-bld .ignore-inline { flex: 0 0 auto; padding: 1px 8px; font-size: 12px; line-height: 1.6; }
+/* 未录楼栋面板底部：大部分楼栋都正常时，一次按「全部系统正常」补齐 */
+.fire-missing-actions {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  margin-top: 10px; padding-top: 10px;
+  border-top: 1px dashed var(--border);
+}
+.fire-missing-actions .muted { font-size: 12px; }
 /* 已忽略名单：按月展示，可逐个恢复 */
 .ignore-panel-head { font-weight: 600; }
 .ignore-chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }

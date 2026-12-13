@@ -1,6 +1,6 @@
 // 全功能实测：逐项调用 API，验证真实业务数据上的每个功能
 // 用法：node feature_test.js [port] [dataRoot]
-// 默认数据根 = 本脚本上两级的 itm-workben/（源码就在它的 weibao-rs/ 下）。
+// 默认数据根 = 项目根下的 .runtime/cache（隔离测试实例的工作目录）。
 const fs = require('fs');
 const path = require('path');
 
@@ -11,7 +11,7 @@ const BASE = `http://127.0.0.1:${PORT}`;
 let PROJ = process.argv[4] || '';
 const DATA_ROOT = process.argv[3]
   ? path.resolve(process.argv[3])
-  : path.join(__dirname, '..', '..');
+  : path.join(__dirname, '..', '..', '..', '.runtime', 'cache');
 
 let pass = 0, fail = 0;
 const failures = [];

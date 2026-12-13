@@ -22,7 +22,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -30,7 +30,12 @@ pub(crate) const DEFAULT_PORT: u16 = 17878;
 /// 墓碑保留 180 天：足够覆盖“两台电脑几个月没同时开机”的情况，
 /// 又不会让墓碑表无限增长。
 const TOMB_KEEP_SECS: u64 = 180 * 24 * 3600;
-const MAX_ENTRIES: usize = 30_000;
+// 单份清单最多带多少个文件条目。早年定 3 万，本意是防单次清单过大；
+// 实际大项目（二十多栋楼 × 12 个月 × 多张照片）很容易越过，越过后按路径
+// 字典序截断，后面的文件永远同步不过去，而且界面上一点提示都没有。
+// 现在放宽到 12 万（清单约 10 MB 量级，局域网内几十毫秒），真越界时
+// 由 status_json 的 manifest_truncated 在同步面板里明确告警。
+const MAX_ENTRIES: usize = 120_000;
 const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
 
 pub(crate) const ITEM_TS: &str = "_同步时间";
@@ -960,8 +965,21 @@ fn build_manifest(root: &Path, sync_photos: bool) -> Manifest {
         walk(&data, &data, &mut files, sync_photos);
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
-    if files.len() > MAX_ENTRIES {
+    let total_files = files.len();
+    MANIFEST_FILES.store(total_files, Ordering::Relaxed);
+    let truncated = total_files > MAX_ENTRIES;
+    MANIFEST_TRUNCATED.store(truncated, Ordering::Relaxed);
+    if truncated {
         files.truncate(MAX_ENTRIES);
+        // 只在数量变化时记一次，免得每 20 秒一轮都刷屏。
+        if MANIFEST_WARNED_AT.swap(total_files, Ordering::Relaxed) != total_files {
+            eprintln!(
+                "[sync2] 数据文件过多：本轮扫描到 {} 个，超过上限 {}，超出的部分本轮不同步",
+                total_files, MAX_ENTRIES
+            );
+        }
+    } else {
+        MANIFEST_WARNED_AT.store(0, Ordering::Relaxed);
     }
 
     let mut entries: BTreeMap<String, Entry> = BTreeMap::new();
@@ -3204,6 +3222,11 @@ pub fn status_json(root: &Path) -> Value {
         // 最近一次看到的对端时间差（秒），以及历史冲突留档数量。
         "clock_skew": CLOCK_SKEW.load(Ordering::Relaxed),
         "conflict_files": conflict_file_count(root),
+        // 本机本轮清单扫到的文件数；超过上限时 manifest_truncated 为 true，
+        // 前端同步面板会提示「文件太多，本轮只同步了一部分」。
+        "manifest_files": MANIFEST_FILES.load(Ordering::Relaxed),
+        "manifest_truncated": MANIFEST_TRUNCATED.load(Ordering::Relaxed),
+        "manifest_limit": MAX_ENTRIES,
         "machine": m.id,
         "name": m.name,
         "local_ips": local_ips(),
@@ -3504,6 +3527,11 @@ static CHANGE_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 /// 最近一次看到的“对端时间 - 本机时间”（秒）。只用于提示，不参与合并判断。
 static CLOCK_SKEW: AtomicI64 = AtomicI64::new(0);
+// 本轮清单实际扫到多少文件、有没有被上限截断（同步面板用）。
+static MANIFEST_FILES: AtomicUsize = AtomicUsize::new(0);
+static MANIFEST_TRUNCATED: AtomicBool = AtomicBool::new(false);
+// 上次告警时的文件数，避免每 20 秒一轮刷一遍日志。
+static MANIFEST_WARNED_AT: AtomicUsize = AtomicUsize::new(0);
 static CLOCK_WARN_AT: AtomicU64 = AtomicU64::new(0);
 
 /// 两台电脑时间差太大时提醒用户。15 分钟最多提醒一次，避免刷屏。

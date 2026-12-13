@@ -380,6 +380,71 @@ pub fn dispatch(
             None => ApiResult::err("缺少 project"),
         },
 
+        // 首页看板用的汇总：一次请求拿到所有月份的「每栋楼异常数/照片数/按系统分布」。
+        // 以前首页是逐月串行请求 /api/records，月份一多首屏就明显变慢。
+        "/api/records/overview" => match q.get("project") {
+            Some(p) => {
+                let mut out = serde_json::Map::new();
+                for m in st
+                    .record_months(p)
+                    .into_iter()
+                    .filter(|m| crate::docgen::valid_month(m))
+                {
+                    let Ok(recs) = st.load_record(p, &m) else {
+                        continue;
+                    };
+                    let mut month_map = serde_json::Map::new();
+                    for (bname, rec) in recs {
+                        let mut systems = serde_json::Map::new();
+                        let mut abn = 0usize;
+                        for s in rec
+                            .get("系统")
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .unwrap_or_default()
+                        {
+                            let cnt = s
+                                .get("异常")
+                                .and_then(|v| v.as_array())
+                                .map(|a| {
+                                    a.iter()
+                                        .filter(|x| {
+                                            let t = x
+                                                .get("类型")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("");
+                                            let d = x
+                                                .get("描述")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("");
+                                            !(t.trim().is_empty() && d.trim().is_empty())
+                                        })
+                                        .count()
+                                })
+                                .unwrap_or(0);
+                            if cnt > 0 {
+                                let name = s
+                                    .get("名称")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                systems.insert(name, json!(cnt));
+                            }
+                            abn += cnt;
+                        }
+                        let photos = st.list_photos(p, &m, &bname).len();
+                        month_map.insert(
+                            bname,
+                            json!({ "abn": abn, "photos": photos, "systems": systems }),
+                        );
+                    }
+                    out.insert(m, Value::Object(month_map));
+                }
+                ApiResult::data(Value::Object(out))
+            }
+            None => ApiResult::err("缺少 project"),
+        },
+
         // 有照片的月份：导出中心的月份下拉要把它和记录月份合并，
         // 否则“只传了照片、没保存记录”的月份在界面上根本选不到。
         "/api/photo/months" => match q.get("project") {
@@ -523,6 +588,86 @@ pub fn dispatch(
                         }
                         Err(e) => ApiResult::err(format!("保存失败：{e}")),
                     }
+                }
+                _ => ApiResult::err("缺少参数"),
+            }
+        }
+
+        // 批量录入「全部系统正常」：只补本月还没录的楼栋，已有记录一律不动。
+        // 用于大部分楼栋都正常的月份，省去逐栋点「新增 → 保存」。
+        "/api/record/normal/batch" => {
+            let p = body_json
+                .as_ref()
+                .and_then(|b| b.get("project"))
+                .and_then(|v| v.as_str());
+            let m = body_json
+                .as_ref()
+                .and_then(|b| b.get("month"))
+                .and_then(|v| v.as_str());
+            let date = body_json
+                .as_ref()
+                .and_then(|b| b.get("date"))
+                .and_then(|v| v.as_str());
+            let names: Vec<String> = body_json
+                .as_ref()
+                .and_then(|b| b.get("buildings"))
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            match (p, m, date) {
+                (Some(p), Some(m), Some(date)) => {
+                    if !crate::docgen::valid_month(m) {
+                        return fail("月份格式不正确（应为 YYYY-MM）");
+                    }
+                    if !valid_date(date) {
+                        return fail("实测日期格式不正确（应为 YYYY-MM-DD）");
+                    }
+                    if names.is_empty() {
+                        return fail("没有要录入的楼栋");
+                    }
+                    let proj = match st.load_project(p) {
+                        Ok(v) => v,
+                        Err(e) => return fail(e),
+                    };
+                    let _guard = st.lock_writes();
+                    let mut recs = match st.load_record(p, m) {
+                        Ok(v) => v,
+                        Err(e) => return fail(e),
+                    };
+                    let (created, skipped, unknown) =
+                        fill_normal_records(&mut recs, &proj, &names, date);
+                    if !created.is_empty() {
+                        if let Err(e) = st.save_record(p, m, &recs) {
+                            return fail(format!("保存失败：{e}"));
+                        }
+                        // 这些楼栋本月只有「正常」状态，台账里不该留有本月的异常项。
+                        // 一次加载、一次保存，避免逐栋重复读写整份台账。
+                        let items: Vec<(String, Value)> = created
+                            .iter()
+                            .filter_map(|n| recs.get(n).map(|r| (n.clone(), r.clone())))
+                            .collect();
+                        if let Err(e) = crate::ledger::sync_fire_batch_saved(st, p, m, &items) {
+                            log(st, &format!("批量录入后同步隐患台账失败（{p}/{m}）：{e}"));
+                        }
+                        log_op(
+                            st,
+                            &format!(
+                                "批量录入全部正常：{p} / {m}，新建 {} 栋",
+                                created.len()
+                            ),
+                        );
+                    }
+                    ApiResult::data(json!({
+                        "created": created.len(),
+                        "skipped": skipped,
+                        "unknown": unknown,
+                    }))
                 }
                 _ => ApiResult::err("缺少参数"),
             }
@@ -2443,6 +2588,29 @@ pub fn dispatch(
             "outputs": st.outputs_dir().to_string_lossy().to_string(),
         })),
 
+        // 数据体检：把历次自动化测试留下的项目列出来，让用户自己决定要不要清。
+        // 只读：这里绝不删除任何东西，清理走常规的 /api/project/delete（移入回收站，可恢复）。
+        "/api/data/suspects" => {
+            let mut list: Vec<Value> = Vec::new();
+            for p in st.list_projects() {
+                let low = p.to_lowercase();
+                let hit = low.starts_with("e2e_")
+                    || low.starts_with("e2e-")
+                    || low.starts_with("restore_a_")
+                    || low.starts_with("restore_b_")
+                    || low.starts_with("test_")
+                    || low.starts_with("tmp_")
+                    || p.starts_with("测试项目")
+                    || p == "台账单向测试";
+                if !hit {
+                    continue;
+                }
+                let (files, bytes) = st.project_usage(&p);
+                list.push(json!({ "name": p, "files": files, "bytes": bytes }));
+            }
+            ApiResult::data(json!(list))
+        }
+
         // 打开数据/备份目录。路径由服务端白名单决定，不拼用户传来的任意路径。
         "/api/data/reveal" => {
             let which = body_json
@@ -2891,6 +3059,66 @@ fn clean_controls(s: &str, allow_newlines: bool) -> String {
             }
         })
         .collect()
+}
+
+/// 批量录入「全部系统正常」的默认记录。
+/// 只处理项目里真实存在、且本月还没有记录的楼栋；已有记录原样保留。
+/// 返回（本次新建的楼栋、因已有记录而跳过的楼栋、项目里找不到的楼栋）。
+fn fill_normal_records(
+    recs: &mut BTreeMap<String, Value>,
+    proj: &Value,
+    names: &[String],
+    date: &str,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let buildings: BTreeMap<&str, &Value> = proj
+        .get("楼栋")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|b| {
+                    b.get("名称")
+                        .and_then(|v| v.as_str())
+                        .map(|n| (n, b))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut created = Vec::new();
+    let mut skipped = Vec::new();
+    let mut unknown = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for raw in names {
+        let name = raw.trim();
+        if name.is_empty() || !seen.insert(name) {
+            continue;
+        }
+        let Some(b) = buildings.get(name) else {
+            unknown.push(name.to_string());
+            continue;
+        };
+        if recs.contains_key(name) {
+            skipped.push(name.to_string());
+            continue;
+        }
+        // 系统清单以项目基础信息为准：本月新加/删除的系统都能对上。
+        let systems: Vec<Value> = b
+            .get("系统")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|s| s.get("名称").and_then(|v| v.as_str()))
+                    .filter(|n| !n.trim().is_empty())
+                    .map(|n| json!({ "名称": n, "异常": [], "状态": "正常" }))
+                    .collect()
+            })
+            .unwrap_or_default();
+        recs.insert(
+            name.to_string(),
+            json!({ "日期": date, "系统": systems, "照片": [] }),
+        );
+        created.push(name.to_string());
+    }
+    (created, skipped, unknown)
 }
 
 /// 校验 YYYY-MM-DD，并按真实日历校验（含闰年）。
@@ -3741,6 +3969,49 @@ mod tests {
         assert!(!valid_date("2026-1-1"));
         assert!(!valid_date("2026-11-2中"));
         assert!(!valid_date("0000-01-01"));
+    }
+
+    #[test]
+    fn fill_normal_records_only_fills_missing() {
+        let proj = json!({
+            "楼栋": [
+                { "名称": "1#楼", "系统": [{ "名称": "消火栓系统" }, { "名称": "火灾自动报警系统" }] },
+                { "名称": "2#楼", "系统": [] }
+            ]
+        });
+        let mut recs = BTreeMap::new();
+        recs.insert("2#楼".to_string(), json!({ "日期": "2026-12-01", "系统": [] }));
+        let names = vec![
+            "1#楼".to_string(),
+            "2#楼".to_string(),
+            "不存在的楼".to_string(),
+            "1#楼".to_string(),
+        ];
+        let (created, skipped, unknown) =
+            fill_normal_records(&mut recs, &proj, &names, "2026-12-13");
+        assert_eq!(created, vec!["1#楼"]);
+        assert_eq!(skipped, vec!["2#楼"]);
+        assert_eq!(unknown, vec!["不存在的楼"]);
+        let r = recs.get("1#楼").expect("应新建 1#楼记录");
+        assert_eq!(r["日期"], "2026-12-13");
+        assert_eq!(r["照片"].as_array().unwrap().len(), 0);
+        let sys = r["系统"].as_array().unwrap();
+        assert_eq!(sys.len(), 2);
+        assert_eq!(sys[0]["状态"], "正常");
+        assert!(sys[0]["异常"].as_array().unwrap().is_empty());
+        // 已有记录不能被批量录入覆盖。
+        assert_eq!(recs.get("2#楼").unwrap()["日期"], "2026-12-01");
+    }
+
+    #[test]
+    fn fill_normal_records_handles_empty_system_list() {
+        let proj = json!({ "楼栋": [{ "名称": "空系统楼", "系统": [] }] });
+        let mut recs = BTreeMap::new();
+        let (created, skipped, unknown) =
+            fill_normal_records(&mut recs, &proj, &["空系统楼".to_string()], "2026-12-13");
+        assert_eq!(created, vec!["空系统楼"]);
+        assert!(skipped.is_empty() && unknown.is_empty());
+        assert!(recs["空系统楼"]["系统"].as_array().unwrap().is_empty());
     }
 
     #[test]

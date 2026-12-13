@@ -16,7 +16,7 @@ function check(name, cond, detail) {
 }
 
 // 前端逻辑放在浏览器里跑，这里只做静态检查：确认关键函数与绑定都存在。
-// 真正的交互验证由 tools/ui_click_test.mjs（Playwright 版）完成。
+// 真正的点击流程验证由 e2e_test.js（跑接口）与人工 P0-12~P0-18 用例完成。
 const fs = require('fs');
 const path = require('path');
 
@@ -360,6 +360,32 @@ check('upload undo action wired', /actionLabel: '撤销'/.test(appJs) && /\.toas
   && /"names": names/.test(apiRs));
 check('page refresh busy bar wired', /id="pageBusy"/.test(indexHtml) && /function showPageBusy/.test(appJs)
   && /main\.classList\.add\('is-refreshing'\)/.test(appJs) && /\.page-busy-bar\s*\{/.test(styleCss));
+
+// 20) 首页取数：一次汇总接口替代逐月串行请求
+check('home uses one-shot overview endpoint', /\/api\/records\/overview\?project=/.test(appJs));
+check('overview endpoint served by backend', /"\/api\/records\/overview" =>/.test(apiRs));
+check('home no longer loops /api/records per month', !/for \(const m of months\) \{\s*\n\s*const recResp = await api\(/.test(appJs));
+
+// 21) 数据体检：识别自动化测试残留项目（只列出，用户点了才移回收站）
+check('data page has suspect checker', /id="dataSuspectBtn"/.test(appJs) && /\/api\/data\/suspects/.test(appJs));
+check('suspect endpoint served by backend', /"\/api\/data\/suspects" =>/.test(apiRs));
+check('suspect cleanup goes through trash delete', /\/api\/project\/delete[\s\S]{0,200}x\.name/.test(appJs));
+
+// 22) 首页各月明细：未录楼栋列 + 整行点了跳消防页那个月
+check('home month table shows missing count', /<th>未录楼栋<\/th>/.test(appJs) && /s\.active\.length - s\.n/.test(appJs));
+check('home month row jumps to fire page', /tr\.row-link\[data-month\]/.test(appJs) && /S\.monthPicked = true/.test(appJs));
+check('row-link style defined', /tr\.row-link\s*\{\s*cursor: pointer/.test(styleCss));
+
+// 23) 导出前提示未录楼栋（先去补录，而不是闷头导出缺楼栋的报告）
+check('export warns about missing buildings', /function fireMissingFor/.test(appJs) && /id="expWarn"/.test(appJs));
+check('export asks before partial run', /这个月还没录完/.test(appJs) && /去补录/.test(appJs));
+
+// 24) 未录楼栋一键录入：只补本月空缺，已有记录不覆盖
+check('fire page has one-click normal fill', /id="fillNormalBtn"/.test(appJs) && /\/api\/record\/normal\/batch/.test(appJs));
+check('batch normal endpoint served by backend', /"\/api\/record\/normal\/batch" =>/.test(apiRs));
+check('batch normal only fills missing', /fn fill_normal_records/.test(apiRs) && /recs\.contains_key\(name\)/.test(apiRs));
+check('batch normal asks before writing', /title: '一键录入正常'/.test(appJs) && /已有记录的楼栋不会动/.test(appJs));
+check('one-click fill style defined', /\.fire-missing-actions\s*\{/.test(styleCss));
 
 console.log(`\n${'='.repeat(46)}`);
 console.log(`TOTAL PASS ${pass}  FAIL ${fail}`);

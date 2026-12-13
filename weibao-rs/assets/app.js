@@ -1331,27 +1331,27 @@ async function renderHome(main) {
   const months = monthsResp.data || [];
 
   let stats = [];
+  // 一次拿到所有月份的汇总（异常数/照片数/按系统分布）。
+  // 以前是逐月串行请求 /api/records，月份多的项目首页要连等十几秒。
+  const ovResp = await api(`/api/records/overview?project=${encodeURIComponent(S.project)}`);
+  if (!ovResp.ok) {
+    showLoadError(main, '🏠 首页 · 数据看板', '读取各月汇总失败', ovResp);
+    return;
+  }
+  const overview = ovResp.data || {};
   for (const m of months) {
-    const recResp = await api(`/api/records?project=${encodeURIComponent(S.project)}&month=${encodeURIComponent(m)}`);
-    if (!recResp.ok) {
-      showLoadError(main, '🏠 首页 · 数据看板', `读取 ${m} 记录失败`, recResp);
-      return;
-    }
-    const recs = recResp.data || {};
+    const recs = overview[m] || {};
     let abn = 0, photos = 0, n = 0;
     // 只按“基础信息里仍在配置、且该月未被忽略的楼栋”统计：
     // 删过楼栋后残留的旧记录、后来才新增的楼栋都不该算进历史月份进度。
     const ignored = new Set(ignoredNamesFor(proj, '忽略楼栋', m));
     const active = buildings.filter(b => !ignored.has(b['名称']));
     for (const b of active) {
-      const rec = recs[b['名称']];
-      if (!rec) continue;
+      const r = recs[b['名称']];
+      if (!r) continue;
       n += 1;
-      for (const s of (rec['系统'] || [])) {
-        // 与导出的“异常汇总”口径一致：类型（新）或描述（旧）有其一就算一条
-        abn += (s['异常'] || []).filter(a => String(a['类型'] || a['描述'] || '').trim()).length;
-      }
-      photos += (rec['_photos'] || []).length;
+      abn += Number(r.abn || 0);
+      photos += Number(r.photos || 0);
     }
     stats.push({ m, n, abn, photos, recs, active: active.map(b => b['名称']) });
   }
@@ -1360,16 +1360,16 @@ async function renderHome(main) {
   const total = latest ? latest.active.length : buildings.length;
   const done = latest ? latest.active.filter(n => latest.recs[n]).length : 0;
   const pct = total ? Math.round((done / total) * 100) : 0;
-  // 本月异常按系统汇总，用于首页进度卡下方的小标签
+  // 本月异常按系统汇总，用于首页进度卡下方的小标签（数据来自 /api/records/overview）
   const abnTop = (() => {
     const map = {};
     if (latest) {
       for (const k of latest.active) {
-        if (!latest.recs[k]) continue;
-        const sys = latest.recs[k]['系统'] || [];
-        for (const s of sys) {
-          const n = (s['异常'] || []).filter(a => String(a['类型'] || a['描述'] || '').trim()).length;
-          if (n) map[s['名称']] = (map[s['名称']] || 0) + n;
+        const r = latest.recs[k];
+        if (!r) continue;
+        for (const [name, c] of Object.entries(r.systems || {})) {
+          const v = Number(c || 0);
+          if (v) map[name] = (map[name] || 0) + v;
         }
       }
     }
@@ -1456,16 +1456,32 @@ async function renderHome(main) {
         </div>
       </div>
 
-      <h2 class="section">各月明细 <span class="section-sub">共 ${months.length} 个月</span></h2>
+      <h2 class="section">各月明细 <span class="section-sub">共 ${months.length} 个月 · 点某一行直接去那个月补录</span></h2>
       <div class="table-wrap">
         <table class="tbl">
-          <tr><th>月份</th><th>已录楼栋</th><th>异常条数</th><th>照片</th></tr>
-          ${stats.slice().reverse().map(s => `<tr><td>${esc(s.m)}</td><td>${s.n}</td><td>${s.abn}</td><td>${s.photos}</td></tr>`).join('')}
+          <tr><th>月份</th><th>已录楼栋</th><th>未录楼栋</th><th>异常条数</th><th>照片</th></tr>
+          ${stats.slice().reverse().map(s => {
+            const miss = Math.max(0, s.active.length - s.n);
+            return `<tr class="row-link" data-month="${esc(s.m)}" title="点这行去 ${esc(s.m)} 的消防维保记录">
+              <td>${esc(s.m)}</td>
+              <td>${s.n} / ${s.active.length}</td>
+              <td>${miss ? `<b class="txt-warn">${miss}</b>` : '—'}</td>
+              <td>${s.abn}</td>
+              <td>${s.photos}</td></tr>`;
+          }).join('')}
         </table>
       </div>
     ` : `<div class="alert info">该项目还没有任何实测记录，点击上方「开始录入实测」。</div>`}
   `;
   $('#goFire').onclick = () => go('fire');
+  // 各月明细整行可点：直接切到消防页的那个月，省得自己再选一次月份。
+  document.querySelectorAll('tr.row-link[data-month]').forEach(tr => {
+    tr.onclick = async () => {
+      S.month = tr.dataset.month;
+      S.monthPicked = true;
+      await go('fire');
+    };
+  });
   document.querySelectorAll('[data-go]').forEach(el => {
     el.onclick = async () => {
       await go(el.dataset.go);
@@ -1597,9 +1613,13 @@ async function renderFire(main) {
       { k: '录入进度', v: `<span id="fMetricPct">${activeBuildings.length ? Math.round(doneCount / activeBuildings.length * 100) : 0}%</span>` },
     ])}
 
-    ${(recNames.length && leftBuildings.length) ? `<div class="alert warn fire-missing-alert">
+    ${leftBuildings.length ? `<div class="alert warn fire-missing-alert">
       <div class="fire-missing-head">⚠️ 还有 ${leftBuildings.length} 栋未录入<span class="muted">（点「忽略」后本月不再统计，记录和照片都保留，可随时恢复）</span></div>
       <div class="missing-bld-list">${leftBuildings.map(n => `<span class="missing-bld"><span class="missing-bld-name">${esc(n)}</span><button type="button" class="btn sm ignore-inline" data-ignorebld="${esc(n)}" title="只在 ${esc(S.month)} 月不统计这栋楼，记录和照片不受影响，可随时恢复">忽略</button></span>`).join('')}</div>
+      <div class="fire-missing-actions">
+        <button type="button" class="btn sm primary" id="fillNormalBtn">⚡ 这些楼栋都正常，一键录入</button>
+        <span class="muted">按「本栋所有系统都正常」保存，日期用今天；之后仍可逐栋点「编辑」补照片或登记异常。</span>
+      </div>
     </div>` : ''}
     ${ignoredBld.length ? `<div class="alert info ignore-panel">
       <div class="ignore-panel-head">🗂️ ${esc(S.month)} 已忽略 ${ignoredBld.length} 栋<span class="muted">（不参与进度统计和报告导出，可随时恢复）</span></div>
@@ -1607,7 +1627,7 @@ async function renderFire(main) {
     </div>` : ''}
     ${recNames.length === 0 ? (ignoredBld.length
       ? '<div class="alert info">本月可统计的楼栋都已忽略；恢复后记录会重新显示，记录和照片一直保留。</div>'
-      : '<div class="alert info">本月还没有录入记录，点击右上角「新增楼栋实测」开始。</div>') : ''}
+      : (leftBuildings.length ? '' : '<div class="alert info">本月还没有录入记录，点击右上角「新增楼栋实测」开始。</div>')) : ''}
     ${orphanNames.length ? `<div class="alert info">ℹ️ ${orphanNames.map(esc).join('、')} 已从楼栋名单移除（只影响以后新录入，不会再选到它）；它在本月的记录和照片<b>原样保留</b>，导出报告照常包含（排在末尾）。确认不要这份记录就点下方「删除」。</div>` : ''}
     ${(() => {
       if (!recNames.length) return '';
@@ -1700,6 +1720,32 @@ async function renderFire(main) {
     });
     if (!r.ok) { toast(r.error || '操作失败', true); return; }
     toast(ignored ? `已忽略「${name}」（仅 ${S.month} 月）` : `已恢复「${name}」`);
+    render();
+  };
+  // 一键录入：大部分楼栋都正常的月份，不用逐栋点「新增 → 保存」。
+  // 后端只补本月还没录的楼栋，已有记录一律不动（create_only 语义）。
+  const fillNormalBtn = $('#fillNormalBtn');
+  if (fillNormalBtn) fillNormalBtn.onclick = async () => {
+    const names = leftBuildings.slice();
+    const date = todayStr();
+    const ok = await askConfirm(
+      `将把 ${names.length} 栋未录楼栋按「本栋所有系统都正常」保存，日期用 ${date}。\n\n`
+      + '已有记录的楼栋不会动；保存后仍可逐栋点「编辑」补照片或登记异常。',
+      { title: '一键录入正常', okText: '一键录入' }
+    );
+    if (!ok) return;
+    const op = beginOperation('批量录入实测记录');
+    op.set('保存中', 40);
+    const r = await api('/api/record/normal/batch', {
+      project: S.project, month: S.month, date, buildings: names,
+    });
+    op.done();
+    if (!r.ok) { toast(r.error || '批量录入失败', true); return; }
+    const d = r.data || {};
+    const parts = [`已录入 ${d.created || 0} 栋`];
+    if (d.skipped && d.skipped.length) parts.push(`${d.skipped.length} 栋已有记录未覆盖`);
+    if (d.unknown && d.unknown.length) parts.push(`${d.unknown.length} 栋不在项目名单已跳过`);
+    toast(parts.join('，'));
     render();
   };
   main.querySelectorAll('[data-ignorebld]').forEach(el => {
@@ -1829,6 +1875,22 @@ function openFireRecordView(name) {
 }
 
 /// 导出中心与消防页共用：不再依赖页面上的下拉框，直接按传入的项目/月份生成。
+/// 导出前检查：这个月还有哪些「已配置、没被忽略」的楼栋没录。
+/// 返回 null 表示读取失败（不拦着用户导出），空数组表示录齐了。
+async function fireMissingFor(project, month) {
+  const [pr, rr] = await Promise.all([
+    api(`/api/project?name=${encodeURIComponent(project)}`),
+    api(`/api/records?project=${encodeURIComponent(project)}&month=${encodeURIComponent(month)}`),
+  ]);
+  if (!pr.ok || !pr.data) return null;
+  const proj = pr.data;
+  const recs = rr.ok ? (rr.data || {}) : {};
+  const ignored = new Set(ignoredNamesFor(proj, '忽略楼栋', month));
+  return (proj['楼栋'] || [])
+    .map(b => b['名称'])
+    .filter(n => n && !ignored.has(n) && !recs[n]);
+}
+
 function openFireWordExport(project, month, months, sec) {
   const secMap = { all: null, summary: ['summary', 'overview'], detail: ['detail', 'photos'] };
   const secLabel = { all: '全套（汇总 + 总览 + 明细 + 照片）', summary: '仅汇总', detail: '仅明细（含照片）' };
@@ -1847,10 +1909,47 @@ function openFireWordExport(project, month, months, sec) {
       <label class="field">内容
         <select class="inp" id="expSec">${Object.entries(secLabel).map(([v, t]) => `<option value="${v}" ${v === presetSec ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select>
       </label>
-    </div>`,
-    prepare: () => ({ month: $('#expMonth').value, sections: secMap[$('#expSec').value] }),
+    </div>
+    <div id="expWarn" class="alert warn hidden" style="margin:10px 0 0"></div>`,
+    prepare: async () => {
+      const m = $('#expMonth').value;
+      // 没录齐时不偷偷导：先告诉用户缺哪几栋，让他自己决定「照样导出」还是「去补录」。
+      const miss = await fireMissingFor(project, m);
+      if (miss && miss.length) {
+        const go = await askConfirm(
+          `${m} 还有 ${miss.length} 栋没录：${miss.join('、')}。\n\n照样导出的话，报告里不会有这几栋。`,
+          { title: '这个月还没录完', okText: '照样导出', cancelText: '去补录' }
+        );
+        if (!go) {
+          // 选「去补录」：关掉导出弹窗，直接切到消防页这个月。
+          closeModal();
+          S.month = m;
+          S.monthPicked = true;
+          await go('fire');
+          return false;
+        }
+      }
+      return { month: m, sections: secMap[$('#expSec').value] };
+    },
     run: (task, p) => api('/api/export/word', { project, month: p.month, sections: p.sections, task }),
   });
+  // 弹窗里实时提示缺哪几栋：换月份也跟着刷新。
+  const syncWarn = async () => {
+    const m = $('#expMonth')?.value || month;
+    const miss = await fireMissingFor(project, m);
+    const box = $('#expWarn');
+    if (!box) return;
+    if (!miss || !miss.length) {
+      box.classList.add('hidden');
+      box.innerHTML = '';
+      return;
+    }
+    box.classList.remove('hidden');
+    box.innerHTML = `⚠️ <b>${esc(m)}</b> 还有 <b>${miss.length}</b> 栋没录：${miss.map(esc).join('、')}。现在导出的话，报告里不会有这几栋。`;
+  };
+  const monthSel = $('#expMonth');
+  if (monthSel) monthSel.onchange = syncWarn;
+  syncWarn();
 }
 
 /// 消防页原导出按钮：沿用页面上的月份/内容选择作为默认值。
@@ -4262,9 +4361,9 @@ function wtBind(root, st, kind, refresh) {
   if (count && st._lastCount) count.textContent = st._lastCount;
 }
 
-// ==================== 基础信息页 ====================
 // ==================== 隐患台账 ====================
-// 与 Excel 表头一致的 7 列；来源、系统等放在隐藏字段里，不占导出列。
+// 与 Excel 表头一致的 6 列（发现日期、楼宇名称、问题描述、销号日期、整改人、备注）；
+// 来源、系统等放在隐藏字段里，不占导出列。
 const LEDGER_FIELDS = ['发现日期', '楼宇名称', '问题描述', '销号日期', '维修人员', '备注'];
 // 数据字段仍叫「维修人员」（旧数据/同步/报告兼容），界面统一显示为「整改人」。
 const LEDGER_FIELD_LABELS = { '维修人员': '整改人' };
@@ -5293,15 +5392,6 @@ function openLedgerDelete(ids) {
     await reloadLedger(true);
     flash(`已删除 ${r.data['删除'] || ids.length} 条`);
   };
-}
-
-function fileToBase64(file) {
-  return new Promise((resolve, reject) => {
-    const fr = new FileReader();
-    fr.onload = () => resolve(String(fr.result || '').split(',')[1] || '');
-    fr.onerror = () => reject(fr.error || new Error('读取文件失败'));
-    fr.readAsDataURL(file);
-  });
 }
 
 function buildLedgerImportRows(raw, autoSplit) {
@@ -6489,6 +6579,11 @@ async function renderDataPage(main) {
         <button class="btn block" id="dataTrashBtn">🗑️ 管理回收站</button>
       </div>
       <div class="card tool-card">
+        <div class="card-title">🧹 数据体检</div>
+        <div class="muted" style="margin:6px 0 12px">把历次自动化测试留下的项目（名字像 E2E_、RESTORE_、测试项目）列出来。只是列出来给你看，点了按钮才移进回收站，事后还能恢复。</div>
+        <button class="btn block" id="dataSuspectBtn">🧹 检查测试残留</button>
+      </div>
+      <div class="card tool-card">
         <div class="card-title">🔗 合并楼栋</div>
         <div class="muted" style="margin:6px 0 12px">把重复楼栋的系统、记录和照片并成一个。可以只并某个月（源楼栋保留），也可以整栋并入后删除源楼栋。</div>
         <button class="btn block" id="dataMergeBtn">🔗 合并楼栋</button>
@@ -6522,6 +6617,29 @@ async function renderDataPage(main) {
   $('#dataRestoreBtn').onclick = () => doRestore($('#dataRestoreFile'), $('#dataRestoreBtn'));
   $('#dataLogBtn').onclick = () => showLog();
   $('#dataTrashBtn').onclick = () => showTrash();
+  $('#dataSuspectBtn').onclick = async () => {
+    const r = await api('/api/data/suspects');
+    if (!r.ok) { toast(r.error || '读取失败', true); return; }
+    const list = Array.isArray(r.data) ? r.data : [];
+    if (!list.length) { toast('没有发现测试残留项目'); return; }
+    const total = list.reduce((n, x) => n + Number(x.bytes || 0), 0);
+    const lines = list.map(x => `· ${x.name}（${x.files} 个文件，${s2FmtBytes(x.bytes)}）`);
+    const ok = await askConfirm(
+      `发现 ${list.length} 个疑似测试残留项目，共占 ${s2FmtBytes(total)}：\n${lines.join('\n')}\n\n点「移到回收站」会把它们移进回收站——不是立即删除，事后还能在回收站里恢复。`,
+      { title: '疑似测试残留项目', okText: '移到回收站', danger: true }
+    );
+    if (!ok) return;
+    let done = 0;
+    const failed = [];
+    for (const x of list) {
+      const d = await api('/api/project/delete', { name: x.name });
+      if (d.ok) done += 1; else failed.push(`${x.name}：${d.error || '失败'}`);
+    }
+    if (done) toast(`已移入回收站 ${done} 个`);
+    if (failed.length) toast(`${failed.length} 个没清掉：${failed.join('；')}`, true);
+    S.projects = (await api('/api/projects')).data || [];
+    render();
+  };
   $('#dataMergeBtn').onclick = async () => {
     if (!S.project) { toast('还没有项目：先在「基础信息管理」创建项目和楼栋', true); return; }
     const pr = await api(`/api/project?name=${encodeURIComponent(S.project)}`);
@@ -7583,11 +7701,11 @@ function showHelp() {
     <div class="alert info">按下面的顺序用，数据只保存在本机，不用联网。</div>
     <ol style="line-height:2;padding-left:22px">
       <li><b>先建项目和楼栋</b>：基础信息管理 → 新建项目 → 加楼栋 → 点「编辑」勾选系统（决定导出报告内容）。</li>
-      <li><b>录消防实测</b>：消防维保实测记录 → 新增楼栋实测 → 登记异常、传照片 → 保存。</li>
+      <li><b>录消防实测</b>：消防维保实测记录 → 新增楼栋实测 → 登记异常、传照片 → 保存。大部分楼栋都正常时，可在「还有 N 栋未录入」面板点「⚡ 这些楼栋都正常，一键录入」，一次补齐。</li>
       <li><b>承租月检</b>：承租单位月检查 → 逐户检查 → 「暂存本户」→ 再点底部「保存本月检查」才真正写盘。</li>
       <li><b>看台账、销号</b>：隐患台账 → 填销号日期和整改人 → 可导出 Excel。</li>
-      <li><b>导出报告</b>：在实测/承租页点导出，完成后可打开位置、下载副本、转 PDF。</li>
-      <li><b>备份和换电脑</b>：备份与恢复 → 生成备份 zip；新电脑打开后 → 恢复备份。这一页还能看到数据目录在哪并一键打开。</li>
+      <li><b>导出报告</b>：在实测/承租页点导出，完成后可打开位置、下载副本、转 PDF。实测这边没录齐会先提醒缺哪几栋，可选「去补录」或「照样导出」。</li>
+      <li><b>备份和换电脑</b>：备份与恢复 → 生成备份 zip；新电脑打开后 → 恢复备份。这一页还能看到数据目录在哪并一键打开；下面「② 恢复与维护」里的「🧹 数据体检」可列出历次测试留下的项目（只列不删，点了才进回收站）。</li>
       <li><b>多台电脑同步</b>：点左下角同步状态 → 同一 WiFi 全自动；异地填一次虚拟 IP。</li>
     </ol>
     <p class="muted">详细手册见程序目录里的 USER-GUIDE.md；出问题可看「备份与恢复 → 运行日志」。</p>
@@ -8267,6 +8385,12 @@ function syncDetailBodyHtml(d, items, part) {
   const conflictHtml = conflictCount > 0
     ? `<div class="muted" style="margin-top:6px">历史冲突留档 ${conflictCount} 份：发生“两边都改过”时会自动保存两个版本，不会丢掉整份数据。</div>`
     : '';
+  // 清单上限：只在真的越界时才告警（以前是静默截断，后面的文件永远同步不过去）。
+  const manifestCount = Number(d.manifest_files || 0);
+  const manifestLimit = Number(d.manifest_limit || 0);
+  const manifestHtml = d.manifest_truncated
+    ? `<div class="alert warn" style="margin-top:8px">⚠ 本机数据文件太多（${manifestCount} 个，同步上限 ${manifestLimit} 个）：本轮只同步了排在前面的部分，靠后的照片和记录不会传过去。建议把老项目的照片归档后移出 data 目录，或按月清理。</div>`
+    : (manifestCount > 0 ? `<div class="muted" style="margin-top:6px">本机数据文件 ${manifestCount} 个${manifestLimit ? `（上限 ${manifestLimit}）` : ''}。</div>` : '');
   const listHtml = `
     <div class="card" style="margin-top:12px">
       <div class="card-row" style="align-items:baseline">
@@ -8281,6 +8405,7 @@ function syncDetailBodyHtml(d, items, part) {
       <div class="muted" style="margin-top:6px">只显示当前实际连上的地址，没连上的路径显示「无」；同一台电脑的远程/局域网地址合并为一行。</div>
       ${skewHtml}
       ${conflictHtml}
+      ${manifestHtml}
     </div>`;
   if (part === 'list') return listHtml;
   return `

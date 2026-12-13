@@ -908,6 +908,35 @@ impl AppState {
         names
     }
 
+    /// 项目的磁盘占用：返回（记录文件数 + 照片文件数, 总字节数）。
+    /// 只读统计，供「数据体检」判断哪些是自动化测试留下的空壳项目。
+    pub fn project_usage(&self, name: &str) -> (usize, u64) {
+        let safe = Self::safe(name);
+        let mut files = 0usize;
+        let mut bytes = 0u64;
+        for dir in [
+            self.data_dir().join("records").join(&safe),
+            self.data_dir().join("photos").join(&safe),
+        ] {
+            let mut stack = vec![dir];
+            while let Some(d) = stack.pop() {
+                let Ok(rd) = fs::read_dir(&d) else { continue };
+                for e in rd.filter_map(|e| e.ok()) {
+                    let p = e.path();
+                    match fs::metadata(&p) {
+                        Ok(md) if md.is_dir() => stack.push(p),
+                        Ok(md) => {
+                            files += 1;
+                            bytes += md.len();
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+        (files, bytes)
+    }
+
     pub fn project_path(&self, name: &str) -> PathBuf {
         self.data_dir()
             .join("projects")

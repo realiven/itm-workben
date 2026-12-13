@@ -8,6 +8,10 @@
 #
 # 用法：在 dev/weibao-rs 目录运行
 #   powershell -ExecutionPolicy Bypass -File scripts\build.ps1
+#
+# 注意：本文件必须保存成「UTF-8 带 BOM」。PowerShell 5.1 读不带 BOM 的 UTF-8
+# 会按 ANSI 解码，中文注释一乱，脚本直接解析失败（提示 Unexpected token '$h'）。
+# 用编辑器改完后确认首字节是 EF BB BF。
 # 产物输出到项目根 dist/（exe + WebView2Loader.dll + 图标 + SHA256SUMS.txt），
 # dist/ 是完整可运行包，已写入 .gitignore。
 
@@ -34,6 +38,10 @@ try {
   $projectRoot = Split-Path -Parent (Split-Path -Parent $root)
   $distDir = Join-Path $projectRoot 'dist'
   if (-not (Test-Path $distDir)) { New-Item -ItemType Directory -Path $distDir | Out-Null }
+
+  # 先清空 dist/：以前残留的旧文件会被一起算进 SHA256SUMS.txt 并随包发布，
+  # 用户会下载到和本次构建无关的东西（也容易以为更新没生效）。
+  Get-ChildItem -LiteralPath $distDir -Force | Remove-Item -Recurse -Force
 
   $dest = Join-Path $distDir 'itm-workben-dev.exe'
   Copy-Item $exe $dest -Force

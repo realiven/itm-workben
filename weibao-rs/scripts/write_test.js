@@ -8,10 +8,11 @@ const PROJ = 'ZZ_UI测试_' + Date.now();
 const fs = require('fs');
 const path = require('path');
 // 注意：运行目录就是仓库目录 itm-workben/，__dirname 已是 weibao-rs/scripts，
-// `..\..` 正好到 itm-workben/，不要再拼一层。
+// 默认数据目录取项目根的 .runtime/cache（隔离测试实例的工作目录），
+// 不要再用 `..\..`（那是 dev/，已经没有 data 了）。
 const DATA_ROOT = process.argv[3]
   ? path.resolve(process.argv[3])
-  : path.join(__dirname, '..', '..');
+  : path.join(__dirname, '..', '..', '..', '.runtime', 'cache');
 
 let pass = 0, fail = 0;
 const failures = [];
