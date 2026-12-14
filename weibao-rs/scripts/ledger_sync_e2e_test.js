@@ -57,7 +57,9 @@ async function ledger() {
   return r.json.data;
 }
 
+const ensureIsolated = require('./test_guard');
 (async () => {
+  await ensureIsolated(BASE);
   const a = await call('/api/auth/auto', {});
   SESSION = a.json && a.json.data && a.json.data.token;
   if (!SESSION) { console.log('ABORT: 无法自动登录'); process.exit(1); }

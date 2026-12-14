@@ -17,7 +17,9 @@ async function call(path, body) {
   let json; try { json = JSON.parse(text); } catch { json = text; }
   return { status: r.status, json };
 }
+const ensureIsolated = require('./test_guard');
 (async () => {
+  await ensureIsolated(BASE);
   // 本机免登录：走 /api/auth/auto 领会话
   let r = await call('/api/auth/auto');
   check('login (local auto)', !!(r && r.json && r.json.ok && r.json.data?.token), r);

@@ -100,6 +100,14 @@ fn main() {
         }
     }
 
+    // 开发/测试版（exe 名含 -dev / -test）一律不启动自动同步。
+    // 以前手工起测试实例时忘了加 --no-sync，测试项目会通过局域网自动配对
+    // 同步到真实电脑的数据里；这里按文件名兜底，不依赖启动命令写对。
+    let test_build = store::is_test_build();
+    if test_build {
+        no_sync = true;
+    }
+
     let root = app_root();
     println!("联齐消防工作台 v{}", env!("CARGO_PKG_VERSION"));
     println!("数据目录：{}", root.display());
@@ -186,6 +194,20 @@ fn main() {
         );
     }
 
+    // 测试残留自检：历次自动化测试留下的项目/孤儿目录直接移入回收站。
+    // 只认固定测试命名，真实数据不动；删除会写同步墓碑，另一台电脑也会跟着清掉。
+    let (residue_projects, residue_orphans) = state.cleanup_test_residue();
+    if !residue_projects.is_empty() || !residue_orphans.is_empty() {
+        api::log(
+            &state,
+            &format!(
+                "启动清理：测试遗留项目 {} 个、残留目录/文件 {} 个已移入回收站（可恢复）",
+                residue_projects.len(),
+                residue_orphans.len()
+            ),
+        );
+    }
+
     // 先绑定端口，避免“检查后又被占用”的竞态
     let (listener, port_fallback) = match pick_listener(port) {
         Some(x) => x,
@@ -268,7 +290,11 @@ fn main() {
     // 也启动监听，方便另一台电脑来拉；不配置对端就不会主动连别人。
     // --no-sync 时完全跳过：测试实例绝不能和真实电脑自动配对。
     if no_sync {
-        println!("自动同步：已通过 --no-sync 禁用");
+        if test_build {
+            println!("自动同步：开发/测试版已强制禁用");
+        } else {
+            println!("自动同步：已通过 --no-sync 禁用");
+        }
     } else {
         sync2::start(state.clone());
     }

@@ -60,7 +60,9 @@ async function login() {
 
 const TINY_JPEG = '/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AKp//2Q==';
 
+const ensureIsolated = require('./test_guard');
 (async () => {
+  await ensureIsolated(BASE);
   const stamp = Date.now();
   const proj = 'E2E_' + stamp;
   const other = 'E2E_OTHER_' + stamp;

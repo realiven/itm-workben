@@ -41,7 +41,9 @@ async function call(p, body) {
   return { status: r.status, json, raw: text };
 }
 
+const ensureIsolated = require('./test_guard');
 (async () => {
+  await ensureIsolated(BASE);
   // ---- 本机免登录：走 /api/auth/auto 领会话 ----
   const auto = await call('/api/auth/auto');
   SESSION = auto.json && auto.json.ok && auto.json.data ? auto.json.data.token : null;

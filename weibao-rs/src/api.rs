@@ -55,6 +55,9 @@ pub fn dispatch(
         {
             Some(name) => match body_json.as_ref().and_then(|b| b.get("data")) {
                 Some(data) if data.is_object() => {
+                    if !st.isolated && crate::store::is_test_project_name(name) {
+                        return fail("测试专用项目名不允许写入正式数据");
+                    }
                     if let Some(pn) = data.get("项目名称").and_then(|v| v.as_str()) {
                         if clean_controls(pn, false).trim().chars().count() > 80 {
                             return fail("项目名称最多 80 字");
@@ -187,6 +190,9 @@ pub fn dispatch(
                     ApiResult::err("名称不能为空")
                 } else if name.chars().count() > 80 {
                     ApiResult::err("项目名称最多 80 字")
+                } else if !st.isolated && crate::store::is_test_project_name(name) {
+                    // 正式实例拒绝测试专用项目名；测试只能打在隔离实例上。
+                    ApiResult::err("测试专用项目名不允许写入正式数据")
                 } else if st.project_path(name).exists() {
                     // 文件存在但可能损坏时，也不能走“创建”把它覆盖掉。
                     ApiResult::err("该项目已存在")
@@ -219,6 +225,12 @@ pub fn dispatch(
                 .and_then(|v| v.as_str());
             match (old, new) {
                 (Some(o), Some(n)) => {
+                    if !st.isolated
+                        && (crate::store::is_test_project_name(o)
+                            || crate::store::is_test_project_name(n))
+                    {
+                        return fail("测试专用项目名不允许写入正式数据");
+                    }
                     let _guard = st.lock_writes();
                     match st.rename_project(o, n) {
                         Ok(_) => {
@@ -2128,6 +2140,9 @@ pub fn dispatch(
                 // 数据目录结构版本，排障时可直接看到当前数据处于哪一代结构。
                 "data_version": crate::schema::data_version(&st.root),
                 "data_version_supported": crate::schema::CURRENT_DATA_VERSION,
+                // 隔离测试实例（exe 名含 -dev/-test）：测试脚本必须看到 true 才允许跑，
+                // 防止再出现「测试打到真实实例、测试项目写进真实数据」。
+                "isolated": st.isolated,
             }))
         }
 
@@ -2595,16 +2610,8 @@ pub fn dispatch(
         "/api/data/suspects" => {
             let mut list: Vec<Value> = Vec::new();
             for p in st.list_projects() {
-                let low = p.to_lowercase();
-                let hit = low.starts_with("e2e_")
-                    || low.starts_with("e2e-")
-                    || low.starts_with("restore_a_")
-                    || low.starts_with("restore_b_")
-                    || low.starts_with("test_")
-                    || low.starts_with("tmp_")
-                    || p.starts_with("测试项目")
-                    || p == "台账单向测试";
-                if !hit {
+                // 与启动自检共用同一套判定，避免两边名单不一致。
+                if !crate::store::is_test_project_name(&p) {
                     continue;
                 }
                 let (files, bytes) = st.project_usage(&p);

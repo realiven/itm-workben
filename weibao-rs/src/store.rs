@@ -41,6 +41,9 @@ pub struct AppState {
     pub root: PathBuf,
     /// 仅供本机单实例接管/退出接口使用的随机令牌。
     pub token: String,
+    /// 开发/测试版实例（exe 名含 -dev / -test）：自动同步强制关闭，
+    /// 并只在这样的实例上允许创建测试专用项目名。
+    pub isolated: bool,
     write_lock: Mutex<()>,
     export_lock: Mutex<()>,
     /// 导出任务进度：key 是前端生成的 task id。导出接口本身仍是同步的，
@@ -240,6 +243,40 @@ fn write_ignored_month(v: &mut Value, field: &str, month: &str, names: &[String]
     map.insert(month.to_string(), json!(names));
 }
 
+/// 是否是开发/测试版：按 exe 文件名判断（itm-workben-dev.exe / itm-workben-test.exe）。
+/// 这类实例永远不启动自动同步，避免测试项目顺着局域网写进真实电脑的数据。
+pub fn is_test_build_name(file_stem: &str) -> bool {
+    let s = file_stem.to_lowercase();
+    s.contains("-dev") || s.contains("-test")
+}
+
+pub fn is_test_build() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_string()))
+        .map(|s| is_test_build_name(&s))
+        .unwrap_or(false)
+}
+
+/// 历次自动化测试使用的项目名。只认这些固定前缀/名字，真实项目不受影响。
+pub fn is_test_project_name(name: &str) -> bool {
+    let n = name.trim();
+    let low = n.to_lowercase();
+    low.starts_with("e2e_")
+        || low.starts_with("e2e-")
+        || low.starts_with("restore_a_")
+        || low.starts_with("restore_b_")
+        || low.starts_with("photo_e2e_")
+        || low.starts_with("test_")
+        || low.starts_with("tmp_")
+        || low.starts_with("zz_ui测试")
+        || n.starts_with("测试项目")
+        || n == "台账单向测试"
+        || n == "一致性测试项目"
+        || n == "拆分测试"
+        || n == "数据项目"
+}
+
 impl AppState {
     pub fn new(root: PathBuf) -> Self {
         let token = make_instance_token(&root);
@@ -247,6 +284,7 @@ impl AppState {
         let s = Self {
             root,
             token,
+            isolated: is_test_build(),
             write_lock: Mutex::new(()),
             export_lock: Mutex::new(()),
             export_tasks: Mutex::new(HashMap::new()),
@@ -1142,6 +1180,98 @@ impl AppState {
         }
         crate::sync2::mark_deleted(&self.root, &deleted_rels);
         Ok(format!("项目已删除，数据已移入回收站：{}", trash.display()))
+    }
+
+    /// 把一个测试残留目录/文件移入回收站，并收集同步墓碑。
+    fn archive_test_orphan(
+        &self,
+        src: &Path,
+        label: &str,
+        name: &str,
+        stamp: &str,
+        rels: &mut Vec<(String, String)>,
+    ) -> bool {
+        if !src.exists() {
+            return false;
+        }
+        let dst = self
+            .trash_dir()
+            .join(format!("{}_测试残留_{}", Self::safe(name), stamp))
+            .join(label);
+        if let Some(parent) = dst.parent() {
+            if fs::create_dir_all(parent).is_err() {
+                return false;
+            }
+        }
+        let before = rels.len();
+        if src.starts_with(self.data_dir()) {
+            rels.extend(self.collect_rel_under(src, &format!("清理测试残留「{name}」：{label}")));
+        }
+        if fs::rename(src, &dst).is_err() {
+            rels.truncate(before);
+            return false;
+        }
+        true
+    }
+
+    /// 启动自检：把历次自动化测试留下的项目、孤儿目录/台账移入回收站。
+    /// 只认固定测试命名，真实项目一律不动；走常规删除通道（可恢复，并同步墓碑）。
+    /// 返回 (清掉的项目, 清掉的残留目录/文件)。
+    pub fn cleanup_test_residue(&self) -> (Vec<String>, Vec<String>) {
+        let mut removed_projects = Vec::new();
+        for name in self.list_projects() {
+            if !is_test_project_name(&name) {
+                continue;
+            }
+            if self.delete_project(&name).is_ok() {
+                removed_projects.push(name);
+            }
+        }
+
+        let data = self.data_dir();
+        let stamp = crate::api_now_stamp();
+        let mut removed_orphans: Vec<String> = Vec::new();
+        let mut rels: Vec<(String, String)> = Vec::new();
+
+        // 没有项目文件、只剩目录的残留（项目已删/测试脚本半途退出）
+        for dir in ["records", "photos", "tenant_records", "tenant_photos"] {
+            let root = data.join(dir);
+            let Ok(rd) = fs::read_dir(&root) else { continue };
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if !is_test_project_name(&name) || self.project_path(&name).exists() {
+                    continue;
+                }
+                if self.archive_test_orphan(&e.path(), dir, &name, &stamp, &mut rels) {
+                    removed_orphans.push(format!("{dir}/{name}"));
+                }
+            }
+        }
+
+        // 同名 JSON：承租单位基础信息 / 台账 / 报告模板
+        for (dir, label) in [
+            ("tenant_base", "tenant_base.json"),
+            ("ledger", "ledger.json"),
+            ("tenant_report_templates", "tenant_report_template.json"),
+        ] {
+            let root = data.join(dir);
+            let Ok(rd) = fs::read_dir(&root) else { continue };
+            for e in rd.flatten() {
+                let fname = e.file_name().to_string_lossy().to_string();
+                let Some(name) = fname.strip_suffix(".json") else { continue };
+                if !is_test_project_name(name) || self.project_path(name).exists() {
+                    continue;
+                }
+                if self.archive_test_orphan(&e.path(), label, name, &stamp, &mut rels) {
+                    removed_orphans.push(format!("{dir}/{fname}"));
+                }
+            }
+        }
+
+        if !rels.is_empty() {
+            crate::sync2::mark_deleted(&self.root, &rels);
+        }
+        (removed_projects, removed_orphans)
     }
 
     // ---------- 回收站 ----------
@@ -2685,6 +2815,74 @@ mod tests {
     fn temp_state(tag: &str) -> (AppState, PathBuf) {
         let dir = crate::testutil::temp_dir(&format!("store-{tag}"));
         (AppState::new(dir.clone()), dir)
+    }
+
+    #[test]
+    fn test_build_name_detection() {
+        assert!(is_test_build_name("itm-workben-dev"));
+        assert!(is_test_build_name("itm-workben-test"));
+        assert!(is_test_build_name("ITM-Workben-TEST"));
+        assert!(!is_test_build_name("itm-workben"));
+        assert!(!is_test_build_name("工作台"));
+    }
+
+    #[test]
+    fn test_residue_detection_keeps_real_projects() {
+        for n in [
+            "E2E_1796784898809",
+            "E2E_OTHER_1796784898809",
+            "RESTORE_A_1",
+            "RESTORE_B_1",
+            "PHOTO_E2E_1",
+            "ZZ_UI测试_1",
+            "测试项目A",
+            "台账单向测试",
+            "一致性测试项目",
+            "拆分测试",
+            "数据项目",
+            "TEST_1",
+            "TMP_1",
+        ] {
+            assert!(is_test_project_name(n), "应识别为测试：{n}");
+        }
+        for n in ["亳州学院南湖校区", "1#公寓项目", "测试记录院区", "台账测试楼"] {
+            assert!(!is_test_project_name(n), "不应误伤：{n}");
+        }
+    }
+
+    #[test]
+    fn startup_cleanup_moves_test_residue_to_trash() {
+        let (st, dir) = temp_state("residue");
+        let real = "真实项目";
+        st.save_project(real, &json!({"项目名称": real, "楼栋": []}))
+            .unwrap();
+        let fake = "E2E_123";
+        st.save_project(fake, &json!({"项目名称": fake, "楼栋": []}))
+            .unwrap();
+        st.save_tenant_base(fake, &json!({"承租单位": ["甲"], "检查问题项": []}))
+            .unwrap();
+
+        // 孤儿目录：只有记录、没有项目文件（测试脚本半途退出会留下）
+        let orphan = "测试项目B";
+        let rec_dir = st.data_dir().join("records").join(orphan);
+        std::fs::create_dir_all(&rec_dir).unwrap();
+        std::fs::write(rec_dir.join("2026-12.json"), b"{}").unwrap();
+
+        let (projects, orphans) = st.cleanup_test_residue();
+        assert!(projects.contains(&fake.to_string()), "测试项目应被清理");
+        assert!(
+            orphans.iter().any(|x| x.contains(orphan)),
+            "孤儿目录应被清理：{orphans:?}"
+        );
+        assert!(!st.project_path(fake).exists());
+        assert!(!st.tenant_base_path(fake).exists());
+        assert!(!rec_dir.exists());
+        assert!(st.project_path(real).exists(), "真实项目不能被清理");
+        assert!(
+            std::fs::read_dir(st.trash_dir()).unwrap().count() >= 2,
+            "清理物应进入回收站"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

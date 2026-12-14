@@ -25,17 +25,35 @@ const S = {
 })();
 
 // ==================== 主题 ====================
-// 跟随 Windows「应用模式」：深色系统整体深色，浅色系统保持宣纸浅色。
-// 用户也可以在使用帮助里强制指定，存本机 localStorage。
+// 跟随 Windows「应用模式」；侧栏右上角小图标可循环切换 跟随系统 / 深色 / 浅色，存本机 localStorage。
 const THEME_KEY = 'itm-workben.theme';
+const THEME_LABELS = { auto: '跟随系统', dark: '深色', light: '浅色' };
+const THEME_ICONS = { auto: '🖥️', dark: '🌙', light: '☀️' };
 function themeMode() {
   try { return localStorage.getItem(THEME_KEY) || 'auto'; } catch (_) { return 'auto'; }
+}
+function updateThemeToggle() {
+  const btn = document.getElementById('themeToggle');
+  if (!btn) return;
+  const mode = themeMode();
+  const label = THEME_LABELS[mode] || THEME_LABELS.auto;
+  btn.textContent = THEME_ICONS[mode] || THEME_ICONS.auto;
+  btn.title = `外观：${label}（点击切换）`;
+  btn.setAttribute('aria-label', `外观：${label}，点击切换`);
 }
 function applyTheme() {
   const mode = themeMode();
   const light = window.matchMedia('(prefers-color-scheme: light)').matches;
   const dark = mode === 'dark' || (mode !== 'light' && !light);
   document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+  updateThemeToggle();
+}
+function cycleThemeMode() {
+  const order = ['auto', 'dark', 'light'];
+  const next = order[(order.indexOf(themeMode()) + 1) % order.length];
+  try { localStorage.setItem(THEME_KEY, next); } catch (_) { /* 忽略 */ }
+  applyTheme();
+  toast(`外观已切换：${THEME_LABELS[next]}`);
 }
 window.matchMedia('(prefers-color-scheme: light)').addEventListener('change', () => {
   if (themeMode() === 'auto') applyTheme();
@@ -7729,13 +7747,6 @@ function showHelp() {
       <li><b>多台电脑同步</b>：点左下角同步状态 → 同一 WiFi 全自动；异地填一次虚拟 IP。</li>
     </ol>
     <p class="muted">详细手册见程序目录里的 USER-GUIDE.md；出问题可看「备份与恢复 → 运行日志」。</p>
-    <label class="field" style="max-width:280px;margin-top:10px">外观
-      <select class="inp" id="helpTheme">
-        <option value="auto">跟随系统（推荐）</option>
-        <option value="dark">深色</option>
-        <option value="light">浅色</option>
-      </select>
-    </label>
     <div class="alert info" style="margin-top:10px">运行产生的下载、临时文件、窗口缓存都在程序目录里，不会写到系统下载/AppData/临时目录。需要桌面图标时，点下面按钮创建/更新。</div>
     <div class="toolbar">
       <button class="btn" id="helpShortcut" type="button">创建桌面快捷方式</button>
@@ -7745,14 +7756,6 @@ function showHelp() {
   `);
   const b = $('#helpClose');
   if (b) b.onclick = closeModal;
-  const tm = $('#helpTheme');
-  if (tm) {
-    tm.value = themeMode();
-    tm.onchange = () => {
-      try { localStorage.setItem(THEME_KEY, tm.value); } catch (_) { /* 忽略 */ }
-      applyTheme();
-    };
-  }
   const sc = $('#helpShortcut');
   if (sc) sc.onclick = async () => {
     sc.disabled = true;
@@ -7776,6 +7779,9 @@ async function boot() {
   });
   const helpBtn = document.getElementById('helpBtn');
   if (helpBtn) helpBtn.onclick = showHelp;
+  const themeBtn = document.getElementById('themeToggle');
+  if (themeBtn) themeBtn.onclick = cycleThemeMode;
+  updateThemeToggle();
   // 先确认会话有效，再加载业务数据。
   // 先确认会话有效，再加载业务数据。
   // 先确认会话有效，再加载业务数据。

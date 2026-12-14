@@ -6,7 +6,7 @@
 <meta name="color-scheme" content="light dark">
 <script>
 /* 主题在 CSS 之前确定，避免先白后黑的闪烁。
-   默认跟随 Windows“应用模式”；用户也可在使用帮助里强制深/浅。 */
+   默认跟随 Windows“应用模式”；侧栏右上角小图标可切换 跟随系统 / 深色 / 浅色。 */
 (function () {
   var root = document.documentElement;
   var media = window.matchMedia('(prefers-color-scheme: light)');
@@ -42,9 +42,10 @@
   <aside class="sidebar">
     <div class="brand">
       <div class="brand-mark brand-img"><img src="/logo.png" alt="联齐消防"></div>
-      <div>
+      <div class="brand-text">
         <div class="brand-title">联齐消防工作台</div>
       </div>
+      <button class="theme-toggle" id="themeToggle" type="button" title="外观：跟随系统（点击切换）" aria-label="外观：跟随系统，点击切换">🖥️</button>
     </div>
 
     <div class="nav">
