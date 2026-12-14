@@ -194,6 +194,51 @@ const ensureIsolated = require('./test_guard');
   const staff = (data['元数据'] || {})['人员库'] || [];
   check('元数据返回人员库', staff.includes('谢赛赛') && staff.includes('刘通'), staff);
 
+  // 8) 两个楼栋共用同一个旧版来源ID：台账必须各有一行，备注不串。
+  await call('/api/project/save', {
+    name: PROJ,
+    data: {
+      项目名称: PROJ, 维保单位: '', 维保人员: '', 技术负责人: '',
+      人员库: ['谢赛赛', '刘通'],
+      楼栋: [
+        { 名称: '1#楼', 系统: [{ 名称: '消火栓系统' }] },
+        { 名称: '2#楼', 系统: [{ 名称: '消火栓系统' }] },
+      ],
+    },
+  });
+  // 第 4 步把台账行删了，先重新保存 1#楼记录，让台账重新生成一行。
+  const recNow = JSON.parse(fs.readFileSync(recordFile, 'utf8'))['1#楼'];
+  await call('/api/record/save', { project: PROJ, month: '2026-12', building: '1#楼', record: recNow });
+  const sourceRow = (await ledger())['记录'].find(
+    (e) => e['来源'] === '楼栋实测' && e['楼宇名称'] === '1#楼' && !e['源已删除'],
+  );
+  check('找到 1#楼来源行用于撞车测试', !!sourceRow, sourceRow);
+  const sharedId = sourceRow['来源ID'];
+  const sameRecord = {
+    日期: '2026-12-01', 照片: [],
+    系统: [{ 名称: '消火栓系统', 状态: '部分异常', 异常: [{ id: sharedId, 描述: sourceRow['问题描述'] }] }],
+  };
+  await call('/api/record/save', { project: PROJ, month: '2026-12', building: '1#楼', record: sameRecord });
+  await call('/api/record/save', { project: PROJ, month: '2026-12', building: '2#楼', record: sameRecord });
+  data = await ledger();
+  const dupRows = (data['记录'] || []).filter((e) => e['来源'] === '楼栋实测' && !e['源已删除']);
+  check('不同楼栋共用旧ID也各有一行', dupRows.length === 2, dupRows);
+  const row1 = dupRows.find((e) => e['楼宇名称'] === '1#楼');
+  const row2 = dupRows.find((e) => e['楼宇名称'] === '2#楼');
+  check('1#、2#楼都有台账行', !!row1 && !!row2, dupRows);
+
+  const noteSave = await call('/api/ledger/save', {
+    project: PROJ,
+    record: { ...row1, 备注: '1#楼已处理' },
+  });
+  check('1#楼备注保存成功', noteSave.json.ok, noteSave.json);
+  await call('/api/record/save', { project: PROJ, month: '2026-12', building: '2#楼', record: sameRecord });
+  data = await ledger();
+  const after1 = (data['记录'] || []).find((e) => e['id'] === row1.id);
+  const after2 = (data['记录'] || []).find((e) => e['id'] === row2.id);
+  check('1#楼备注保留', after1 && after1['备注'] === '1#楼已处理', after1);
+  check('2#楼备注未被带过去', after2 && after2['备注'] === '', after2);
+
   console.log(`\nTOTAL PASS ${pass}  FAIL ${fail}`);
   if (failures.length) {
     console.log('失败项：');

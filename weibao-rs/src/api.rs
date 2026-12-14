@@ -1113,7 +1113,14 @@ pub fn dispatch(
                     let _export_guard = st.lock_exports();
                     match st.rename_tenant(p, old_clean.trim(), new_clean.trim()) {
                         Ok(name) => {
-                            // 台账跟随改名：逐月把新名字的记录同步一遍。
+                            // 台账跟随改名：先把旧名字的来源行改成新名字，
+                            // 再逐月同步；否则按「来源ID+楼栋+月份」匹配会
+                            // 把旧行当成已删除、新名字全部重新建一行。
+                            if let Err(e) =
+                                crate::ledger::rename_tenant_entries(st, p, old_clean.trim(), &name)
+                            {
+                                log(st, &format!("台账跟随承租单位改名失败（{p}/{name}）：{e}"));
+                            }
                             for m in st.tenant_record_months(p) {
                                 if let Ok(recs) = st.load_tenant_record(p, &m) {
                                     if let Some(rec) = recs.get(&name) {
@@ -2263,6 +2270,13 @@ pub fn dispatch(
                     let scope = months.as_deref().filter(|v| !v.is_empty());
                     match merge_buildings(st, p, src, dst, scope) {
                         Ok(n) => {
+                            // 台账来源行跟着换楼栋名，销号/整改人/备注不丢；
+                            // 否则按「来源ID+楼栋+月份」匹配会认不出旧行。
+                            if let Err(e) =
+                                crate::ledger::merge_building_entries(st, p, src, dst, scope)
+                            {
+                                log(st, &format!("合并楼栋后台账跟随失败（{p}）：{e}"));
+                            }
                             log_op(
                                 st,
                                 &format!(

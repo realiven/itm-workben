@@ -194,6 +194,16 @@ fn main() {
         );
     }
 
+    // 旧迁移的「来源ID」是内容哈希，不含楼栋/单位，不同单位同一句话会撞车；
+    // 这里按月份+楼栋重新绑定、合并重复行、补回缺失行。只改台账，不动源记录。
+    let link_fix = ledger::repair_source_links(&state);
+    if link_fix.changed() {
+        for d in &link_fix.details {
+            api::log(&state, &format!("台账来源修复：{d}"));
+        }
+        api::log(&state, &link_fix.summary());
+    }
+
     // 测试残留自检：历次自动化测试留下的项目/孤儿目录直接移入回收站。
     // 只认固定测试命名，真实数据不动；删除会写同步墓碑，另一台电脑也会跟着清掉。
     let (residue_projects, residue_orphans) = state.cleanup_test_residue();

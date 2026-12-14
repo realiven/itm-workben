@@ -1042,9 +1042,22 @@ fn source_key(kind: &str, building: &str, month: &str, system: &str, source_id: 
 }
 
 /// 旧源记录没有 id 时，用内容生成一个确定性的 id，保证多次同步稳定。
-fn legacy_source_id(kind: &str, system: &str, date: &str, desc: &str) -> String {
+///
+/// 必须带上月份和楼栋/单位：早期迁移只哈希「系统+日期+描述」，
+/// 不同楼栋写同一句话时会算出同一个 id，台账按 id 找行就会串到别的楼栋。
+fn legacy_source_id(
+    kind: &str,
+    month: &str,
+    building: &str,
+    system: &str,
+    date: &str,
+    desc: &str,
+) -> String {
     let mut h: u64 = 0xcbf29ce484222325;
-    let text = format!("{kind}|{system}|{date}|{}", norm_text(desc));
+    let text = format!(
+        "{kind}|{month}|{building}|{system}|{date}|{}",
+        norm_text(desc)
+    );
     for b in text.as_bytes() {
         h ^= *b as u64;
         h = h.wrapping_mul(0x100000001b3);
@@ -1076,6 +1089,7 @@ impl SourceItem {
             "来源月份": month,
             "来源系统": self.system,
             "原始数据": {"源描述": self.original, "源日期": self.date},
+            "源已删除": false,
         });
         e["来源键"] = json!(source_key(
             kind,
@@ -1126,9 +1140,13 @@ fn upsert_source_items(
         seen.insert(item.source_id.clone());
 
         // 1) 稳定 id 命中：源里改了描述，也更新同一行。
+        // 旧迁移可能给不同楼栋/单位生成了同一个 id，所以这里必须同时比
+        // 月份和楼栋/单位；只看 id 会把甲单位的销号、备注改到乙单位身上。
         let by_id = entries.iter().position(|e| {
             !is_deleted(e)
                 && e["来源"].as_str() == Some(source)
+                && e["来源月份"].as_str() == Some(month)
+                && e["楼宇名称"].as_str() == Some(item.building.as_str())
                 && e["来源ID"].as_str() == Some(item.source_id.as_str())
         });
         // 2) 旧台账没有 来源ID：按来源键兜底。
@@ -1286,7 +1304,7 @@ pub fn sync_fire_batch_saved(
 
 /// 把一条楼栋记录展开成待同步的源事实。异常自带的 id 是稳定引用；
 /// 老数据没有 id 时用内容生成确定性 id，保证多次同步不漂移。
-fn fire_source_items(record: &Value, building: &str) -> Vec<SourceItem> {
+fn fire_source_items(record: &Value, month: &str, building: &str) -> Vec<SourceItem> {
     let rec_date = fire_record_date(record);
     let mut items = Vec::new();
     let systems = record
@@ -1328,7 +1346,9 @@ fn fire_source_items(record: &Value, building: &str) -> Vec<SourceItem> {
                 .map(|s| s.trim())
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string())
-                .unwrap_or_else(|| legacy_source_id("fire", &sys_name, &date, &desc));
+                .unwrap_or_else(|| {
+                    legacy_source_id("fire", month, building, &sys_name, &date, &desc)
+                });
             for (i, part) in split_source_issue(&desc).into_iter().enumerate() {
                 items.push(SourceItem {
                     source_id: source_ref(&id, i),
@@ -1351,7 +1371,7 @@ fn sync_fire_into(
     record: &Value,
     mark_deleted: bool,
 ) -> usize {
-    let items = fire_source_items(record, building);
+    let items = fire_source_items(record, month, building);
     upsert_source_items(
         ledger,
         "楼栋实测",
@@ -1376,9 +1396,90 @@ pub fn sync_tenant_saved(
     Ok(n)
 }
 
+/// 承租单位改名：台账里对应行的楼宇名称、来源键、来源记录一起改。
+/// 改名后、重新同步新名字的记录之前调用；否则按「楼栋+月份」匹配
+/// 会认不出旧行，看起来像旧单位被删除、新单位全是新增。
+pub fn rename_tenant_entries(
+    st: &AppState,
+    project: &str,
+    old: &str,
+    new: &str,
+) -> Result<usize, String> {
+    move_source_building(st, project, "承租单位", old, new, None)
+}
+
+/// 合并楼栋：把源楼栋的台账来源行改到目标楼栋名下，销号日期/整改人/备注保留。
+/// `months` 为空表示整个楼栋合并；否则只改指定月份，和合并楼栋的范围一致。
+pub fn merge_building_entries(
+    st: &AppState,
+    project: &str,
+    src: &str,
+    dst: &str,
+    months: Option<&[String]>,
+) -> Result<usize, String> {
+    move_source_building(st, project, "楼栋实测", src, dst, months)
+}
+
+fn move_source_building(
+    st: &AppState,
+    project: &str,
+    source: &str,
+    old: &str,
+    new: &str,
+    months: Option<&[String]>,
+) -> Result<usize, String> {
+    if old == new {
+        return Ok(0);
+    }
+    let mut ledger = load(st, project)?;
+    let mut n = 0;
+    for e in entries_mut(&mut ledger).iter_mut() {
+        if is_deleted(e)
+            || e["来源"].as_str() != Some(source)
+            || e["楼宇名称"].as_str() != Some(old)
+        {
+            continue;
+        }
+        let month = e["来源月份"].as_str().unwrap_or("").to_string();
+        if let Some(ms) = months {
+            if !ms.iter().any(|m| m == &month) {
+                continue;
+            }
+        }
+        e["楼宇名称"] = json!(new);
+        let system = e["来源系统"].as_str().unwrap_or("").to_string();
+        let source_id = e["来源ID"].as_str().unwrap_or("").to_string();
+        e["来源键"] = json!(source_key(
+            if source == "楼栋实测" {
+                "fire"
+            } else {
+                "tenant"
+            },
+            new,
+            &month,
+            &system,
+            &source_id
+        ));
+        if let Some(rec) = e.get_mut("来源记录").and_then(|v| v.as_object_mut()) {
+            let key = if source == "楼栋实测" {
+                "楼栋"
+            } else {
+                "承租单位"
+            };
+            rec.insert(key.into(), json!(new));
+        }
+        e["更新时间"] = json!(now_stamp());
+        n += 1;
+    }
+    if n > 0 {
+        save(st, project, &ledger)?;
+    }
+    Ok(n)
+}
+
 /// 把一条承租单位记录展开成待同步的源事实。问题项是字符串数组，
 /// 稳定 id 存在与它等长的「问题项ID」数组里（保存时由后端维护）。
-fn tenant_source_items(record: &Value, tenant: &str) -> Vec<SourceItem> {
+fn tenant_source_items(record: &Value, month: &str, tenant: &str) -> Vec<SourceItem> {
     let date = record
         .get("日期")
         .and_then(|v| v.as_str())
@@ -1412,7 +1513,7 @@ fn tenant_source_items(record: &Value, tenant: &str) -> Vec<SourceItem> {
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string())
-            .unwrap_or_else(|| legacy_source_id("tenant", "", &date, text));
+            .unwrap_or_else(|| legacy_source_id("tenant", month, tenant, "", &date, text));
         for (i, part) in split_source_issue(text).into_iter().enumerate() {
             items.push(SourceItem {
                 source_id: source_ref(&id, i),
@@ -1434,7 +1535,7 @@ fn sync_tenant_into(
     record: &Value,
     mark_deleted: bool,
 ) -> usize {
-    let items = tenant_source_items(record, tenant);
+    let items = tenant_source_items(record, month, tenant);
     upsert_source_items(
         ledger,
         "承租单位",
@@ -1592,6 +1693,470 @@ pub fn repair_records_from_ledger(st: &AppState) -> usize {
         }
     }
     fixed
+}
+
+/// 台账来源绑定修复结果。启动时只处理确有变化的项目，报告写进
+/// `backups/ledger_repair_<时间>/`，方便回查和回滚。
+#[derive(Default, Debug, Clone)]
+pub struct SourceLinkRepairReport {
+    pub projects: usize,
+    pub rebound: usize,
+    pub merged: usize,
+    pub recovered: usize,
+    pub details: Vec<String>,
+}
+
+impl SourceLinkRepairReport {
+    pub fn changed(&self) -> bool {
+        self.rebound > 0 || self.merged > 0 || self.recovered > 0
+    }
+
+    pub fn summary(&self) -> String {
+        format!(
+            "台账来源修复：{} 个项目，重绑 {} 条，合并重复 {} 行，补回 {} 条",
+            self.projects, self.rebound, self.merged, self.recovered
+        )
+    }
+}
+
+/// 一条源事实在台账里的“标准答案”。修复时按「类型+月份+楼栋/单位」
+/// 先认行，再核对来源ID；重复ID只作为辅助线索，不再单独决定归属。
+struct RepairOccurrence {
+    source: &'static str,
+    kind: &'static str,
+    month: String,
+    building: String,
+    item: SourceItem,
+}
+
+fn row_stamp(e: &Value) -> &str {
+    e.get("更新时间").and_then(|v| v.as_str()).unwrap_or("")
+}
+
+/// 某个字段最后一次改动的排序键：优先用「字段时间」，老数据退回更新时间。
+fn field_rank(e: &Value, field: &str) -> (u64, String) {
+    let ts = e
+        .get(crate::sync2::FIELD_TS)
+        .and_then(|m| m.get(field))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    (ts, row_stamp(e).to_string())
+}
+
+/// 合并重复行时的保留顺序：更新时间晚的优先；同一秒优先已绑来源ID的行。
+fn row_rank(e: &Value) -> (String, bool, String) {
+    let has_id = e
+        .get("来源ID")
+        .and_then(|v| v.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    (
+        row_stamp(e).to_string(),
+        has_id,
+        e.get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+    )
+}
+
+fn apply_occurrence(e: &mut Value, occ: &RepairOccurrence) {
+    let item = &occ.item;
+    e["发现日期"] = json!(item.date);
+    e["楼宇名称"] = json!(item.building);
+    e["问题描述"] = json!(item.desc);
+    e["来源"] = json!(occ.source);
+    e["来源ID"] = json!(item.source_id);
+    e["来源月份"] = json!(occ.month);
+    e["来源系统"] = json!(item.system);
+    e["来源键"] = json!(source_key(
+        occ.kind,
+        &item.building,
+        &occ.month,
+        &item.system,
+        &item.source_id
+    ));
+    e["来源记录"] = if occ.kind == "fire" {
+        json!({"月份": occ.month, "楼栋": item.building, "系统": item.system})
+    } else {
+        json!({"月份": occ.month, "承租单位": item.building})
+    };
+    e["原始数据"] = json!({"源描述": item.original, "源日期": item.date});
+    e["源已删除"] = json!(false);
+}
+
+/// 合并同一来源条目的多行台账：先按字段挑最近一次非空值，再删掉重复行。
+fn merge_duplicate_rows(
+    rows: &[Value],
+    primary_idx: usize,
+    occ: &RepairOccurrence,
+    report: &mut SourceLinkRepairReport,
+) -> Value {
+    let mut primary = rows[primary_idx].clone();
+    let before = primary.clone();
+    for field in ["销号日期", "维修人员", "备注"] {
+        let mut best = String::new();
+        let mut best_rank = (0u64, String::new());
+        let mut distinct_notes: Vec<String> = Vec::new();
+        for e in rows {
+            let v = e.get(field).and_then(|x| x.as_str()).unwrap_or("").trim();
+            if field == "备注" && !v.is_empty() && !distinct_notes.iter().any(|x| x == v) {
+                distinct_notes.push(v.to_string());
+            }
+            if v.is_empty() {
+                continue;
+            }
+            let rank = field_rank(e, field);
+            if best.is_empty() || rank > best_rank {
+                best = v.to_string();
+                best_rank = rank;
+            }
+        }
+        if !best.is_empty() {
+            primary[field] = json!(best);
+        }
+        if field == "备注" && distinct_notes.len() > 1 {
+            let kept = primary[field].as_str().unwrap_or("");
+            let others: Vec<&str> = distinct_notes
+                .iter()
+                .map(|s| s.as_str())
+                .filter(|s| *s != kept)
+                .collect();
+            if !others.is_empty() {
+                report.details.push(format!(
+                    "合并备注：{} / {} / {}，保留「{}」，未选中的「{}」仍在修复前备份里",
+                    occ.source,
+                    occ.month,
+                    occ.building,
+                    kept,
+                    others.join("」「")
+                ));
+            }
+        }
+    }
+    // 创建时间取最早的一条；不把修复时间写成“新创建”。
+    let created = rows
+        .iter()
+        .filter_map(|e| e.get("创建时间").and_then(|v| v.as_str()))
+        .filter(|s| !s.is_empty())
+        .min()
+        .map(|s| s.to_string());
+    if let Some(c) = created {
+        primary["创建时间"] = json!(c);
+    }
+    // 字段时间和同步时间取各行的最大值，避免修复把“最后修改”改早。
+    let mut fts: serde_json::Map<String, Value> = primary
+        .get(crate::sync2::FIELD_TS)
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    let mut sync_ts = primary
+        .get(crate::sync2::ITEM_TS)
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    for e in rows {
+        if let Some(m) = e.get(crate::sync2::FIELD_TS).and_then(|v| v.as_object()) {
+            for (k, v) in m {
+                let t = v.as_u64().unwrap_or(0);
+                let old = fts.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
+                if t > old {
+                    fts.insert(k.clone(), json!(t));
+                }
+            }
+        }
+        sync_ts = sync_ts.max(
+            e.get(crate::sync2::ITEM_TS)
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+        );
+    }
+    if !fts.is_empty() {
+        primary[crate::sync2::FIELD_TS] = json!(fts);
+    }
+    if sync_ts > 0 {
+        primary[crate::sync2::ITEM_TS] = json!(sync_ts);
+    }
+    apply_occurrence(&mut primary, occ);
+    if primary != before {
+        // 只更新来源/事实字段也算一次修复，但不重复计“合并”。
+        primary["更新时间"] = json!(now_stamp());
+    }
+    primary
+}
+
+fn repair_project_source_links(
+    st: &AppState,
+    project: &str,
+    ledger: &mut Value,
+    report: &mut SourceLinkRepairReport,
+) -> bool {
+    let before = ledger.clone();
+    // 1) 收集当前实测/承租源记录里的全部“事实”，包括一条描述拆出的多段。
+    let mut occs: Vec<RepairOccurrence> = Vec::new();
+    for month in st.record_months(project) {
+        let Ok(recs) = st.load_record(project, &month) else {
+            continue;
+        };
+        for (building, rec) in recs {
+            for item in fire_source_items(&rec, &month, &building) {
+                occs.push(RepairOccurrence {
+                    source: "楼栋实测",
+                    kind: "fire",
+                    month: month.clone(),
+                    building: building.clone(),
+                    item,
+                });
+            }
+        }
+    }
+    for month in st.tenant_record_months(project) {
+        let Ok(recs) = st.load_tenant_record(project, &month) else {
+            continue;
+        };
+        for (tenant, rec) in recs {
+            for item in tenant_source_items(&rec, &month, &tenant) {
+                occs.push(RepairOccurrence {
+                    source: "承租单位",
+                    kind: "tenant",
+                    month: month.clone(),
+                    building: tenant.clone(),
+                    item,
+                });
+            }
+        }
+    }
+    if occs.is_empty() {
+        return false;
+    }
+
+    let entries = entries_mut(ledger);
+    // 已删除的台账行是用户主动删的，修复不能把它们复活；补行前先记下来。
+    let deleted_sources: Vec<Value> = entries
+        .iter()
+        .filter(|e| is_deleted(e) && is_source_kind(e["来源"].as_str().unwrap_or("")))
+        .cloned()
+        .collect();
+
+    // 2) 把现有台账行对到源事实上。来源ID只在一个楼栋/单位内有效，
+    //    因此先按「类型+月份+楼栋+ID」找，再看描述；重复行都落到同一条事实上。
+    let mut occ_rows: Vec<Vec<usize>> = vec![Vec::new(); occs.len()];
+    for (ri, e) in entries.iter().enumerate() {
+        if is_deleted(e) {
+            continue;
+        }
+        let source = e["来源"].as_str().unwrap_or("");
+        if !is_source_kind(source) {
+            continue;
+        }
+        let kind = if source == "楼栋实测" {
+            "fire"
+        } else {
+            "tenant"
+        };
+        let month = e["来源月份"].as_str().unwrap_or("");
+        let building = e["楼宇名称"].as_str().unwrap_or("");
+        let sid = e["来源ID"].as_str().unwrap_or("").trim();
+        let desc = e["问题描述"].as_str().unwrap_or("").trim();
+        let original = e["原始数据"]["源描述"].as_str().unwrap_or("").trim();
+        let mut pick: Option<usize> = None;
+        if !sid.is_empty() {
+            let mut cands: Vec<usize> = occs
+                .iter()
+                .enumerate()
+                .filter(|(_, o)| {
+                    o.kind == kind
+                        && o.month == month
+                        && o.building == building
+                        && o.item.source_id == sid
+                })
+                .map(|(i, _)| i)
+                .collect();
+            cands.sort_by_key(|i| occ_rows[*i].len());
+            pick = cands
+                .iter()
+                .copied()
+                .find(|i| occs[*i].item.desc == desc)
+                .or_else(|| cands.first().copied());
+        }
+        if pick.is_none() {
+            // 老台账没有来源ID，或旧迁移把ID算到了别的单位；按同月同楼同描述补绑。
+            let mut cands: Vec<usize> = occs
+                .iter()
+                .enumerate()
+                .filter(|(_, o)| {
+                    o.kind == kind
+                        && o.month == month
+                        && o.building == building
+                        && (o.item.desc == desc
+                            || o.item.original == desc
+                            || (!original.is_empty() && o.item.original == original))
+                })
+                .map(|(i, _)| i)
+                .collect();
+            cands.sort_by_key(|i| occ_rows[*i].len());
+            pick = cands.first().copied();
+        }
+        if let Some(oi) = pick {
+            occ_rows[oi].push(ri);
+        }
+    }
+
+    // 3) 有行：核对/补绑来源信息；重复行合并。没行：补一条来源行。
+    let mut remove: HashSet<usize> = HashSet::new();
+    let mut used_ids: HashSet<String> = entries
+        .iter()
+        .filter_map(|e| e.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()))
+        .collect();
+    for (oi, rows) in occ_rows.iter().enumerate() {
+        let occ = &occs[oi];
+        if rows.is_empty() {
+            // 用户主动删过这条，尊重删除，不补回来。
+            let already_deleted = deleted_sources.iter().any(|e| {
+                e["来源"].as_str() == Some(occ.source)
+                    && e["来源月份"].as_str() == Some(occ.month.as_str())
+                    && e["楼宇名称"].as_str() == Some(occ.building.as_str())
+                    && (e["来源ID"].as_str() == Some(occ.item.source_id.as_str())
+                        || e["问题描述"].as_str() == Some(occ.item.desc.as_str()))
+            });
+            if already_deleted {
+                continue;
+            }
+            let mut entry = occ.item.to_entry(occ.source, occ.kind, &occ.month);
+            let mut h: u64 = 0xcbf29ce484222325;
+            let key = format!(
+                "{}|{}|{}|{}|{}",
+                occ.kind, occ.month, occ.building, occ.item.source_id, occ.item.desc
+            );
+            for b in key.as_bytes() {
+                h ^= *b as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            let mut id = format!("lg_fix_{h:016x}");
+            let mut n = 2;
+            while used_ids.contains(&id) {
+                id = format!("lg_fix_{h:016x}_{n}");
+                n += 1;
+            }
+            used_ids.insert(id.clone());
+            entry["id"] = json!(id);
+            entry["创建时间"] = json!(now_stamp());
+            entry["更新时间"] = json!(now_stamp());
+            entries.push(entry);
+            report.recovered += 1;
+            report.details.push(format!(
+                "补回台账：{} / {} / {} / {}",
+                occ.source, occ.month, occ.building, occ.item.desc
+            ));
+            continue;
+        }
+
+        let primary_idx = rows
+            .iter()
+            .copied()
+            .max_by_key(|ri| row_rank(&entries[*ri]))
+            .unwrap_or(rows[0]);
+        let old = entries[primary_idx].clone();
+        let merged = merge_duplicate_rows(
+            &rows
+                .iter()
+                .map(|ri| entries[*ri].clone())
+                .collect::<Vec<_>>(),
+            rows.iter().position(|ri| *ri == primary_idx).unwrap_or(0),
+            occ,
+            report,
+        );
+        let rebind_changed = old["来源ID"].as_str() != Some(occ.item.source_id.as_str())
+            || old["来源月份"].as_str() != Some(occ.month.as_str())
+            || old["楼宇名称"].as_str() != Some(occ.building.as_str())
+            || old["来源键"].as_str() != merged["来源键"].as_str();
+        entries[primary_idx] = merged;
+        if rebind_changed {
+            report.rebound += 1;
+        }
+        for ri in rows {
+            if *ri != primary_idx {
+                remove.insert(*ri);
+                report.merged += 1;
+            }
+        }
+    }
+
+    if !remove.is_empty() {
+        let mut out = Vec::with_capacity(entries.len().saturating_sub(remove.len()));
+        for (i, e) in std::mem::take(entries).into_iter().enumerate() {
+            if !remove.contains(&i) {
+                out.push(e);
+            }
+        }
+        *entries = out;
+    }
+
+    let changed = *ledger != before;
+    if changed {
+        report.projects += 1;
+    }
+    changed
+}
+
+/// 启动时修复旧版遗留的台账来源绑定：
+/// - 来源ID 是旧“内容哈希”时，不同楼栋/单位可能撞车；
+/// - 老台账没有来源ID，或同一来源被建成了多行；
+/// - 源记录有、台账却缺行。
+///
+/// 只改台账，不动实测/承租源记录；先备份到 `backups/ledger_repair_<时间>/`。
+/// 可重复执行：修好后再跑不会产生新变化。
+pub fn repair_source_links(st: &AppState) -> SourceLinkRepairReport {
+    let mut report = SourceLinkRepairReport::default();
+    let mut backup_dir: Option<PathBuf> = None;
+    let stamp = now_stamp();
+    for project in st.list_projects() {
+        let path = ledger_path(st, &project);
+        if !path.exists() {
+            continue;
+        }
+        let Ok(mut ledger) = load(st, &project) else {
+            report
+                .details
+                .push(format!("项目「{project}」台账读取失败，跳过"));
+            continue;
+        };
+        if !repair_project_source_links(st, &project, &mut ledger, &mut report) {
+            continue;
+        }
+        let dir = backup_dir.get_or_insert_with(|| {
+            let base = st.root.join("backups");
+            let mut dir = base.join(format!("ledger_repair_{stamp}"));
+            let mut n = 2;
+            while dir.exists() {
+                dir = base.join(format!("ledger_repair_{stamp}_{n}"));
+                n += 1;
+            }
+            dir
+        });
+        let _ = std::fs::create_dir_all(&*dir);
+        let _ = std::fs::copy(
+            &path,
+            dir.join(format!("{}.json", AppState::safe(&project))),
+        );
+        if let Err(e) = save(st, &project, &ledger) {
+            report
+                .details
+                .push(format!("项目「{project}」保存失败：{e}"));
+        }
+    }
+    if let Some(dir) = backup_dir {
+        let mut text = format!("{}\n\n", report.summary());
+        if report.details.is_empty() {
+            text.push_str("没有需要逐条说明的改动。\n");
+        } else {
+            for d in &report.details {
+                text.push_str(d);
+                text.push('\n');
+            }
+        }
+        let _ = std::fs::write(dir.join("report.txt"), text);
+    }
+    report
 }
 
 /// 保存一条台账条目。
@@ -2365,6 +2930,294 @@ mod tests {
             .unwrap();
         assert_eq!(trow["源已删除"], true);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn duplicate_source_id_does_not_cross_buildings() {
+        use std::collections::BTreeMap;
+        let root = crate::testutil::temp_dir("ledger-dup-id");
+        let st = AppState::new(root.clone());
+        let project = "来源ID撞车测试";
+        st.save_project(
+            project,
+            &json!({
+                "项目名称":project,
+                "人员库":["谢赛赛"],
+                "楼栋":[
+                    {"名称":"1#楼","系统":[{"名称":"防烟排烟系统"}]},
+                    {"名称":"2#楼","系统":[{"名称":"防烟排烟系统"}]}
+                ]
+            }),
+        )
+        .unwrap();
+        st.save_tenant_base(project, &json!({"承租单位":["A店","B店"], "检查问题项":[]}))
+            .unwrap();
+
+        // 两个楼栋共用同一个旧版内容哈希 ID，且描述完全一样。
+        let mut recs: BTreeMap<String, Value> = BTreeMap::new();
+        for b in ["1#楼", "2#楼"] {
+            recs.insert(
+                b.to_string(),
+                json!({
+                    "日期":"2026-12-01","照片":[],
+                    "系统":[{"名称":"防烟排烟系统","状态":"部分异常","异常":[
+                        {"id":"an_same_hash","描述":"风机测试未启动"}
+                    ]}]
+                }),
+            );
+        }
+        st.save_record(project, "2026-12", &recs).unwrap();
+        for (b, rec) in &recs {
+            sync_fire_saved(&st, project, "2026-12", b, rec).unwrap();
+        }
+        let rows = entries(&load(&st, project).unwrap());
+        let fire: Vec<&Value> = rows.iter().filter(|e| e["来源"] == "楼栋实测").collect();
+        assert_eq!(fire.len(), 2, "不同楼栋必须各有一行，不能按重复 ID 合并");
+        assert!(fire.iter().any(|e| e["楼宇名称"] == "1#楼"));
+        assert!(fire.iter().any(|e| e["楼宇名称"] == "2#楼"));
+
+        // 在 1#楼那行登记备注，再保存 2#楼源记录：备注不能被带到 2#楼。
+        let one = fire
+            .iter()
+            .find(|e| e["楼宇名称"] == "1#楼")
+            .copied()
+            .unwrap()
+            .clone();
+        save_entry(
+            &st,
+            project,
+            &json!({
+                "id": one["id"], "发现日期": one["发现日期"], "楼宇名称": one["楼宇名称"],
+                "问题描述": one["问题描述"], "销号日期": "", "维修人员": "", "备注": "1#楼已处理"
+            }),
+        )
+        .unwrap();
+        sync_fire_saved(&st, project, "2026-12", "2#楼", &recs["2#楼"]).unwrap();
+        let rows = entries(&load(&st, project).unwrap());
+        let one = rows
+            .iter()
+            .find(|e| e["楼宇名称"] == "1#楼")
+            .expect("1#楼台账行应保留");
+        let two = rows
+            .iter()
+            .find(|e| e["楼宇名称"] == "2#楼")
+            .expect("2#楼台账行应保留");
+        assert_eq!(one["备注"], "1#楼已处理");
+        assert_eq!(two["备注"], "");
+        assert_ne!(one["id"], two["id"]);
+
+        // 承租单位也一样：不同单位同一句问题、同一个旧 ID，各建各的行。
+        let mut trs: BTreeMap<String, Value> = BTreeMap::new();
+        for t in ["A店", "B店"] {
+            trs.insert(
+                t.to_string(),
+                json!({
+                    "日期":"2026-12-02","状态":"异常","问题项":["灭火器过期或压力不足"],
+                    "问题项ID":["an_tenant_same"],"整改建议":"","整改建议来源":"auto","照片":[]
+                }),
+            );
+        }
+        st.save_tenant_record(project, "2026-12", &trs).unwrap();
+        for (t, rec) in &trs {
+            sync_tenant_saved(&st, project, "2026-12", t, rec).unwrap();
+        }
+        let rows = entries(&load(&st, project).unwrap());
+        let tenant: Vec<&Value> = rows.iter().filter(|e| e["来源"] == "承租单位").collect();
+        assert_eq!(tenant.len(), 2, "不同承租单位必须各有一行");
+        assert!(tenant.iter().any(|e| e["楼宇名称"] == "A店"));
+        assert!(tenant.iter().any(|e| e["楼宇名称"] == "B店"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn repair_source_links_merges_duplicates_and_recovers_missing() {
+        use std::collections::BTreeMap;
+        let root = crate::testutil::temp_dir("ledger-repair-links");
+        let st = AppState::new(root.clone());
+        let project = "来源修复测试";
+        st.save_project(
+            project,
+            &json!({
+                "项目名称":project,
+                "人员库":[],
+                "楼栋":[
+                    {"名称":"1#楼","系统":[{"名称":"防烟排烟系统"}]},
+                    {"名称":"2#楼","系统":[{"名称":"防烟排烟系统"}]}
+                ]
+            }),
+        )
+        .unwrap();
+
+        // 源记录：两个楼栋同描述、同 ID（模拟旧迁移撞车），2#楼台账行缺失。
+        let mut recs: BTreeMap<String, Value> = BTreeMap::new();
+        for b in ["1#楼", "2#楼"] {
+            recs.insert(
+                b.to_string(),
+                json!({
+                    "日期":"2026-10-20","照片":[],
+                    "系统":[{"名称":"防烟排烟系统","状态":"部分异常","异常":[
+                        {"id":"an_old_hash","描述":"风机测试未启动"}
+                    ]}]
+                }),
+            );
+        }
+        st.save_record(project, "2026-10", &recs).unwrap();
+        let record_file = root.join("data/records").join(project).join("2026-10.json");
+        let record_before = std::fs::read(&record_file).unwrap();
+
+        // 旧台账：1#楼被建成两行（一行绑 ID、一行没绑），2#楼完全没有。
+        let old = json!({"版本": 1, "记录": [
+            {
+                "id":"lg_a","发现日期":"2026-10-20","楼宇名称":"1#楼",
+                "问题描述":"风机测试未启动","销号日期":"","维修人员":"","备注":"已修复",
+                "来源":"楼栋实测","来源ID":"an_old_hash","来源月份":"2026-10",
+                "来源系统":"防烟排烟系统","来源键":"fire|1#楼|2026-10|防烟排烟系统|an_old_hash",
+                "原始数据":{"源描述":"风机测试未启动","源日期":"2026-10-20"},
+                "源已删除":false,"更新时间":"20261201_100000"
+            },
+            {
+                "id":"lg_b","发现日期":"2026-10-20","楼宇名称":"1#楼",
+                "问题描述":"风机测试未启动","销号日期":"2026-10-21","维修人员":"谢赛赛","备注":"已修复并复查",
+                "来源":"楼栋实测","来源ID":"","来源月份":"2026-10",
+                "来源系统":"防烟排烟系统","来源键":"fire|1#楼|2026-10|防烟排烟系统|2026-10-20|old",
+                "原始数据":{"源描述":"风机测试未启动","源日期":"2026-10-20"},
+                "源已删除":false,"更新时间":"20261202_100000"
+            }
+        ]});
+        AppState::write_json_atomic(&ledger_path(&st, project), &old).unwrap();
+
+        let report = repair_source_links(&st);
+        assert!(report.changed(), "旧台账应被修复");
+        assert_eq!(report.merged, 1, "1#楼重复行应合并掉一行");
+        assert_eq!(report.recovered, 1, "2#楼缺失行应补回");
+
+        let rows = entries(&load(&st, project).unwrap());
+        let one = rows
+            .iter()
+            .find(|e| e["楼宇名称"] == "1#楼")
+            .expect("1#楼应保留一行");
+        let two = rows
+            .iter()
+            .find(|e| e["楼宇名称"] == "2#楼")
+            .expect("2#楼应补回一行");
+        assert_eq!(one["备注"], "已修复并复查", "备注取更新的一次");
+        assert_eq!(one["销号日期"], "2026-10-21");
+        assert_eq!(one["维修人员"], "谢赛赛");
+        assert_eq!(one["来源ID"], "an_old_hash");
+        assert_eq!(two["来源ID"], "an_old_hash");
+        assert_eq!(two["备注"], "");
+        assert_eq!(
+            rows.iter().filter(|e| e["来源"] == "楼栋实测").count(),
+            2,
+            "修复后应正好两行"
+        );
+
+        // 源记录不能被台账修复碰过。
+        assert_eq!(
+            std::fs::read(&record_file).unwrap(),
+            record_before,
+            "修复台账不能改动实测记录"
+        );
+
+        // 再跑一次：没有新变化，不能反复改写。
+        let ledger_after = std::fs::read(ledger_path(&st, project)).unwrap();
+        let again = repair_source_links(&st);
+        let ledger_again = std::fs::read(ledger_path(&st, project)).unwrap();
+        assert!(!again.changed(), "修复应可重复执行且第二次无变化");
+        assert_eq!(ledger_again, ledger_after, "第二次修复不应改写台账文件");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rename_tenant_keeps_ledger_source_link() {
+        let root = crate::testutil::temp_dir("ledger-rename-tenant");
+        let st = AppState::new(root.clone());
+        let project = "改名前绑测试";
+        st.save_project(project, &json!({"项目名称":project,"人员库":[],"楼栋":[]}))
+            .unwrap();
+        let mut rows = json!({"版本":1,"记录":[{
+            "id":"lg_a","发现日期":"2026-11-01","楼宇名称":"老食堂",
+            "问题描述":"灭火器过期","销号日期":"","维修人员":"","备注":"已更换",
+            "来源":"承租单位","来源ID":"q1","来源月份":"2026-11",
+            "来源系统":"","来源键":"tenant|老食堂|2026-11||q1",
+            "来源记录":{"月份":"2026-11","承租单位":"老食堂"},
+            "原始数据":{"源描述":"灭火器过期","源日期":"2026-11-01"},
+            "源已删除":false
+        }]});
+        AppState::write_json_atomic(&ledger_path(&st, project), &rows).unwrap();
+        let n = rename_tenant_entries(&st, project, "老食堂", "新食堂").unwrap();
+        assert_eq!(n, 1);
+        rows = load(&st, project).unwrap();
+        assert_eq!(rows["记录"][0]["楼宇名称"], "新食堂");
+        assert_eq!(rows["记录"][0]["来源ID"], "q1");
+        assert_eq!(rows["记录"][0]["备注"], "已更换");
+        assert!(rows["记录"][0]["来源键"]
+            .as_str()
+            .unwrap()
+            .contains("新食堂"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn merge_building_moves_only_scoped_ledger_rows() {
+        let root = crate::testutil::temp_dir("ledger-merge-building");
+        let st = AppState::new(root.clone());
+        let project = "合并楼栋台账测试";
+        st.save_project(project, &json!({"项目名称":project,"人员库":[],"楼栋":[]}))
+            .unwrap();
+        let rows = json!({"版本":1,"记录":[
+            {
+                "id":"lg_a","发现日期":"2026-11-01","楼宇名称":"源楼栋",
+                "问题描述":"灭火器过期","销号日期":"2026-11-02","维修人员":"谢赛赛","备注":"已更换",
+                "来源":"楼栋实测","来源ID":"a1","来源月份":"2026-11",
+                "来源系统":"消火栓系统","来源键":"fire|源楼栋|2026-11|消火栓系统|a1",
+                "来源记录":{"月份":"2026-11","楼栋":"源楼栋","系统":"消火栓系统"},
+                "原始数据":{"源描述":"灭火器过期","源日期":"2026-11-01"},
+                "源已删除":false
+            },
+            {
+                "id":"lg_b","发现日期":"2026-12-01","楼宇名称":"源楼栋",
+                "问题描述":"应急灯不亮","销号日期":"","维修人员":"","备注":"待处理",
+                "来源":"楼栋实测","来源ID":"b1","来源月份":"2026-12",
+                "来源系统":"消防应急照明和疏散指示系统","来源键":"fire|源楼栋|2026-12|消防应急照明和疏散指示系统|b1",
+                "来源记录":{"月份":"2026-12","楼栋":"源楼栋","系统":"消防应急照明和疏散指示系统"},
+                "原始数据":{"源描述":"应急灯不亮","源日期":"2026-12-01"},
+                "源已删除":false
+            }
+        ]});
+        AppState::write_json_atomic(&ledger_path(&st, project), &rows).unwrap();
+
+        // 只合并 2026-11：11 月那行跟到目标楼栋，12 月保持原样。
+        let n = merge_building_entries(
+            &st,
+            project,
+            "源楼栋",
+            "目标楼栋",
+            Some(&["2026-11".into()]),
+        )
+        .unwrap();
+        assert_eq!(n, 1);
+        let got = load(&st, project).unwrap();
+        let a = got["记录"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == "lg_a")
+            .unwrap();
+        let b = got["记录"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == "lg_b")
+            .unwrap();
+        assert_eq!(a["楼宇名称"], "目标楼栋");
+        assert_eq!(a["备注"], "已更换");
+        assert_eq!(a["来源ID"], "a1");
+        assert_eq!(a["来源记录"]["楼栋"], "目标楼栋");
+        assert_eq!(b["楼宇名称"], "源楼栋");
         let _ = std::fs::remove_dir_all(&root);
     }
 
