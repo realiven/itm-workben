@@ -973,12 +973,7 @@ mod tests {
     fn generated_ledger_matches_layout_requirements() {
         use std::io::Read;
 
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("wb_ledger_{}_{}", std::process::id(), stamp));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::testutil::temp_dir("ledger-docgen");
         let data = dir.join("data");
         std::fs::create_dir_all(data.join("projects")).unwrap();
         std::fs::create_dir_all(data.join("tenant_base")).unwrap();

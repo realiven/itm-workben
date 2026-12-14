@@ -2130,13 +2130,7 @@ mod tests {
 
     #[test]
     fn template_is_per_project_and_corrupt_is_reported() {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("wb_tenant_tpl_{}_{}", std::process::id(), stamp));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::testutil::temp_dir("tenant-tpl");
         let st = AppState::new(dir.clone());
 
         // 模板文件仍由旧版本/备份提供，这里直接落文件验证按项目隔离读取。

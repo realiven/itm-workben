@@ -3,6 +3,27 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="color-scheme" content="light dark">
+<script>
+/* 主题在 CSS 之前确定，避免先白后黑的闪烁。
+   默认跟随 Windows“应用模式”；用户也可在使用帮助里强制深/浅。 */
+(function () {
+  var root = document.documentElement;
+  var media = window.matchMedia('(prefers-color-scheme: light)');
+  function stored() {
+    try { return localStorage.getItem('itm-workben.theme') || 'auto'; } catch (_) { return 'auto'; }
+  }
+  function apply() {
+    var mode = stored();
+    var dark = mode === 'dark' || (mode !== 'light' && !media.matches);
+    root.setAttribute('data-theme', dark ? 'dark' : 'light');
+  }
+  apply();
+  media.addEventListener('change', function () {
+    if (stored() === 'auto') apply();
+  });
+})();
+</script>
 <title>联齐消防工作台</title>
 <!-- 图标文件名带版本：浏览器对 favicon 的缓存极顽固，
      不带参数时换了图标用户也看不到，必须靠 URL 变化强制重新拉取。 -->

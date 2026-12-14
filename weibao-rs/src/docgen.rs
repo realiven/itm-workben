@@ -1266,7 +1266,7 @@ fn card_block(
                 if let Some(fname) = row_photos.get(i) {
                     let src = p.st.photo_abs_path(p.project, p.month, p.building, fname);
                     if src.exists() {
-                        if let Some(thumb) = embed_image_path(&src) {
+                        if let Some(thumb) = embed_image_path(&src, &p.st.tmp_dir()) {
                             photo_cell(doc, p.media, &thumb, photo_w, 3, "image");
                             continue;
                         }
@@ -1826,7 +1826,7 @@ fn build_photos(
                     if let Some(fname) = row_photos.get(i) {
                         let src = st.photo_abs_path(project, month, &it.b, fname);
                         if src.exists() {
-                            if let Some(thumb) = embed_image_path(&src) {
+                            if let Some(thumb) = embed_image_path(&src, &st.tmp_dir()) {
                                 photo_cell(doc, media, &thumb, cell_w, 1, "image");
                                 continue;
                             }
@@ -1844,7 +1844,11 @@ fn build_photos(
     }
 }
 
-/// 并行预热缩略图缓存（8 线程）
+/// 并行预热缩略图缓存。
+///
+/// 不用 8 线程：一张手机原图解码后约 40–50MB，8 张同时解码峰值能到 300MB+。
+/// 这个程序是长期开着的，导出又常有几百上千张照片，改成 2 线程把峰值压到
+/// 约 100MB；缩略图生成后进磁盘缓存，第二次导出不再重复解码。
 fn prepare_thumbnails(
     st: &AppState,
     project: &str,
@@ -1874,7 +1878,7 @@ fn prepare_thumbnails(
     if jobs.is_empty() {
         return;
     }
-    const WORKERS: usize = 8;
+    const WORKERS: usize = 2;
     let chunk = jobs.len().div_ceil(WORKERS);
     let total = jobs.len();
     st.export_task_detail(task, &format!("需要生成 {total} 张照片缩略图"));
@@ -1929,8 +1933,9 @@ fn make_thumb_file(src: &std::path::Path, out: &std::path::Path, width: u32) -> 
     Some(())
 }
 
-/// 返回嵌入用的图片文件（优先用 3:4 缓存，零处理）
-fn embed_image_path(src: &std::path::Path) -> Option<PathBuf> {
+/// 返回嵌入用的图片文件（优先用 3:4 缓存，零处理）。
+/// 兜底生成的临时图放程序目录的 tmp\，打包时用完即删，绝不写系统临时目录。
+fn embed_image_path(src: &std::path::Path, tmp_dir: &std::path::Path) -> Option<PathBuf> {
     let stem = src.file_stem()?.to_string_lossy().to_string();
     let cache = src
         .parent()?
@@ -1939,8 +1944,7 @@ fn embed_image_path(src: &std::path::Path) -> Option<PathBuf> {
     if cache.exists() {
         return Some(cache);
     }
-    // 兜底：解码原图生成临时文件
-    let tmp = std::env::temp_dir().join(format!(
+    let tmp = tmp_dir.join(format!(
         "wb_embed_{}.jpg",
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2410,14 +2414,7 @@ mod tests {
     /// 用户要求：照片和楼栋明细必须在同一张表里，标题行跨页重复。
     #[test]
     fn detail_card_keeps_photos_in_same_table_and_repeats_header() {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let root =
-            std::env::temp_dir().join(format!("wb_docgen_photo_{}_{}", std::process::id(), stamp));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
+        let root = crate::testutil::temp_dir("docgen-photo");
         let st = AppState::new(root.clone());
         let dir = st.photo_dir("P", "2026-11", "1#楼");
         std::fs::create_dir_all(&dir).unwrap();

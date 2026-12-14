@@ -2586,6 +2586,8 @@ pub fn dispatch(
             "root": st.root.to_string_lossy().to_string(),
             "data": st.root.join("data").to_string_lossy().to_string(),
             "outputs": st.outputs_dir().to_string_lossy().to_string(),
+            "downloads": crate::runtime::downloads_dir(&st.root).to_string_lossy().to_string(),
+            "updates": crate::runtime::updates_dir(&st.root).to_string_lossy().to_string(),
         })),
 
         // 数据体检：把历次自动化测试留下的项目列出来，让用户自己决定要不要清。
@@ -2627,6 +2629,25 @@ pub fn dispatch(
             match reveal_dir_in_explorer(&path) {
                 Ok(_) => ApiResult::ok(),
                 Err(e) => ApiResult::err(e),
+            }
+        }
+
+        // 桌面快捷方式：默认不自动创建（运行产物只留程序目录）。
+        // 只有用户在使用帮助里主动点「创建桌面快捷方式」才写桌面。
+        #[cfg(windows)]
+        "/api/shortcut/create" => {
+            let icon = crate::instance::write_icon(&st.root);
+            let ok = crate::instance::ensure_desktop_shortcut(
+                &st.root,
+                icon.as_deref(),
+                env!("CARGO_PKG_VERSION"),
+                true,
+            );
+            if ok {
+                log_op(st, "已按用户请求创建桌面快捷方式");
+                ApiResult::ok()
+            } else {
+                ApiResult::err("创建桌面快捷方式失败（桌面不可写或被安全软件拦截）")
             }
         }
 
@@ -2672,7 +2693,7 @@ pub fn dispatch(
             if file.is_empty() || pure_name != file {
                 return fail("文件名不正确");
             }
-            // 用户自选保存位置；不传时兼容旧调用，落到系统下载文件夹。
+            // 用户自选保存位置；不传时兼容旧调用，落到程序目录下的 downloads。
             let dir_text = body_json
                 .as_ref()
                 .and_then(|b| b.get("dir"))
@@ -2680,7 +2701,7 @@ pub fn dispatch(
                 .map(str::trim)
                 .unwrap_or("");
             let target_dir = if dir_text.is_empty() {
-                downloads_dir()
+                crate::runtime::downloads_dir(&st.root)
             } else {
                 let d = PathBuf::from(dir_text);
                 if !d.is_dir() {
@@ -2719,10 +2740,10 @@ pub fn dispatch(
             }
         }
 
-        // 系统「下载」文件夹的实际路径，供前端预填保存位置输入框。
-        "/api/downloads/default" => {
-            ApiResult::data(json!({ "dir": downloads_dir().to_string_lossy() }))
-        }
+        // 默认保存位置：程序目录下的 downloads，供前端预填保存位置输入框。
+        "/api/downloads/default" => ApiResult::data(json!({
+            "dir": crate::runtime::downloads_dir(&st.root).to_string_lossy()
+        })),
 
         // 打开 Windows 文件夹选择框，让用户自己挑保存位置。
         "/api/pick-folder" => match crate::filedlg::pick_folder() {
@@ -2874,9 +2895,9 @@ pub fn dispatch(
             ))
         }
 
-        // 打开系统下载文件夹（备份/副本结果用）。
+        // 打开程序目录下的 downloads（备份/副本结果用）。
         "/api/downloads/open" => {
-            let dir = downloads_dir();
+            let dir = crate::runtime::downloads_dir(&st.root);
             let _ = std::fs::create_dir_all(&dir);
             match open::that(&dir) {
                 Ok(_) => ApiResult::ok(),
@@ -2941,6 +2962,9 @@ fn is_quiet_path(path: &str) -> bool {
             | "/api/update/status"
             // 自动同步页每 2 秒轮询一次状态；记访问日志会一天刷几万条。
             | "/api/sync2/status"
+            // 同步弹窗打开期间还会轮询历史/在线探测，同样不记。
+            | "/api/sync2/history"
+            | "/api/sync2/peers/probe"
             // 导出期间每 400ms 轮询一次进度，同样不记访问日志。
             | "/api/export/progress"
     )
@@ -3745,36 +3769,6 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
-/// 系统「下载」文件夹。优先用 Windows Known Folder（OneDrive 重定向也能对上），
-/// 失败再退回 USERPROFILE\Downloads。
-fn downloads_dir() -> PathBuf {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::System::Com::CoTaskMemFree;
-        use windows_sys::Win32::UI::Shell::{FOLDERID_Downloads, SHGetKnownFolderPath};
-        unsafe {
-            let mut p: *mut u16 = std::ptr::null_mut();
-            if SHGetKnownFolderPath(&FOLDERID_Downloads, 0, std::ptr::null_mut(), &mut p) >= 0
-                && !p.is_null()
-            {
-                let mut len = 0usize;
-                while *p.add(len) != 0 {
-                    len += 1;
-                }
-                let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, len));
-                CoTaskMemFree(p as *const core::ffi::c_void);
-                if !s.trim().is_empty() {
-                    return PathBuf::from(s);
-                }
-            }
-        }
-    }
-    std::env::var("USERPROFILE")
-        .or_else(|_| std::env::var("HOME"))
-        .map(|h| PathBuf::from(h).join("Downloads"))
-        .unwrap_or_else(|_| std::env::temp_dir())
-}
-
 /// 在资源管理器里选中文件。
 /// 必须用 raw_arg 原样传 `/select,"路径"`：std::process 会自动给参数再加一层
 /// 引号并转义里面的引号，结果 explorer 认不出 /select，只会打开「此电脑」。
@@ -3824,7 +3818,7 @@ fn allow_user_file(st: &AppState, raw: &str) -> Option<PathBuf> {
         .canonicalize()
         .map(|d| canon.starts_with(d))
         .unwrap_or(false);
-    let dl = downloads_dir();
+    let dl = crate::runtime::downloads_dir(&st.root);
     let ok_downloads = dl
         .canonicalize()
         .map(|d| canon.starts_with(d))
@@ -3888,27 +3882,7 @@ fn record_download(root: &Path, filename: &str, path: &Path, size: u64) {
 }
 
 fn unique_download_target(dir: &Path, filename: &str) -> PathBuf {
-    let p = Path::new(filename);
-    let stem = p
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let ext = p
-        .extension()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_default();
-    for n in 2..1000 {
-        let name = if ext.is_empty() {
-            format!("{stem} ({n})")
-        } else {
-            format!("{stem} ({n}).{ext}")
-        };
-        let candidate = dir.join(name);
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    dir.join(format!("{stem}-{}.{}", std::process::id(), ext))
+    crate::runtime::unique_path(dir, filename)
 }
 
 /// 把成品复制到指定文件夹：同名被占用时改用「文件名-进程号」，
@@ -4078,13 +4052,7 @@ mod tests {
     }
 
     fn temp_state(tag: &str) -> (AppState, PathBuf) {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("wb_api_{tag}_{}_{}", std::process::id(), stamp));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::testutil::temp_dir(&format!("api-{tag}"));
         (AppState::new(dir.clone()), dir)
     }
 
@@ -4215,14 +4183,7 @@ mod tests {
         assert!(alarm.contains(&"x"));
         assert!(n.get("").is_none());
         // 内置库非空，且为「系统 → 类型」扁平结构；「其他」分类存在（灭火器等非系统隐患挂这里）
-        let st_dir = std::env::temp_dir().join(format!(
-            "wb_at_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
+        let st_dir = crate::testutil::temp_dir("api-anomaly-types");
         let st = AppState::new(st_dir.clone());
         let lib = load_anomaly_types(&st).unwrap();
         let obj = lib.as_object().unwrap();

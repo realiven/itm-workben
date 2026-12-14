@@ -1997,13 +1997,7 @@ mod tests {
     /// 存量条目（没有字段时间）第一次改备注时，只有备注得到时间，别的字段不补。
     #[test]
     fn save_records_field_times_only_for_changed_fields() {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("wb_ledger_mark_{}_{}", std::process::id(), stamp));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::testutil::temp_dir("ledger-mark");
         let st = crate::store::AppState::new(dir.clone());
         let project = "字段时间测试";
         let v = json!({"版本": 1, "记录": [{
@@ -2255,11 +2249,7 @@ mod tests {
     #[test]
     fn source_records_are_read_only_from_ledger() {
         use std::collections::BTreeMap;
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!("itm_ledger_it_{stamp}"));
+        let root = crate::testutil::temp_dir("ledger-it");
         let st = AppState::new(root.clone());
         st.save_project(
             "测试项目",

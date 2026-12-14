@@ -24,6 +24,23 @@ const S = {
   if (p && ['home', 'fire', 'tenant', 'ledger', 'baseinfo', 'rules', 'data'].includes(p)) S.page = p;
 })();
 
+// ==================== 主题 ====================
+// 跟随 Windows「应用模式」：深色系统整体深色，浅色系统保持宣纸浅色。
+// 用户也可以在使用帮助里强制指定，存本机 localStorage。
+const THEME_KEY = 'itm-workben.theme';
+function themeMode() {
+  try { return localStorage.getItem(THEME_KEY) || 'auto'; } catch (_) { return 'auto'; }
+}
+function applyTheme() {
+  const mode = themeMode();
+  const light = window.matchMedia('(prefers-color-scheme: light)').matches;
+  const dark = mode === 'dark' || (mode !== 'light' && !light);
+  document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+}
+window.matchMedia('(prefers-color-scheme: light)').addEventListener('change', () => {
+  if (themeMode() === 'auto') applyTheme();
+});
+
 // ==================== 工具 ====================
 const $ = (sel) => document.querySelector(sel);
 const esc = (s) => String(s == null ? '' : s)
@@ -931,12 +948,12 @@ document.addEventListener('click', (e) => {
 }, true);
 
 // 下载链接的提示。内嵌窗口没有浏览器的下载栏，点完文件会静默存到
-// 系统「下载」文件夹，不提示的话用户会以为没反应、反复点。
+// 程序目录下的 downloads 文件夹，不提示的话用户会以为没反应、反复点。
 document.addEventListener('click', (e) => {
   const a = e.target.closest('a[download]');
   if (!a) return;
   const name = a.getAttribute('download') || '';
-  toast('正在保存到「下载」文件夹' + (name ? '：' + name : ''));
+  toast('正在保存到程序目录的 downloads 文件夹' + (name ? '：' + name : ''));
 }, true);
 
 document.addEventListener('paste', async (e) => {
@@ -1222,6 +1239,8 @@ function hasUnsavedWork() {
   return !!((T && T.dirty) || (S.page === 'fire' && S.editing && S.editorDirty));
 }
 function syncGlobalDirty() {
+  // 窗口在后台时不用改标题/角标；切回前台后的下一次轮询会补上。
+  if (document.hidden) return;
   const on = hasUnsavedWork();
   const flag = $('#globalDirty');
   if (flag) flag.classList.toggle('hidden', !on);
@@ -1229,7 +1248,8 @@ function syncGlobalDirty() {
     document.title = on ? `● ${APP_TITLE}` : APP_TITLE;
   }
 }
-setInterval(syncGlobalDirty, 1200);
+// 未保存标记只是看两个内存标志，2 秒一次足够；1.2 秒属于无谓唤醒。
+setInterval(syncGlobalDirty, 2000);
 setTimeout(syncGlobalDirty, 0); // 等 T 等后置声明完成后再跑，避免初始化顺序问题
 
 async function go(page) {
@@ -6994,7 +7014,7 @@ async function askSaveLocation(defaultName, onCancel) {
   return new Promise((resolve) => {
     showModal(`
       <h3>选择保存位置</h3>
-      <div class="muted" style="margin:6px 0 10px">文件会直接保存到你指定的文件夹，不再默认放进「下载」。</div>
+      <div class="muted" style="margin:6px 0 10px">默认保存到程序目录下的 downloads 文件夹（整个文件夹可随时拷走）；也可以点「选择文件夹」另存到你自己的位置。</div>
       <label class="field" style="margin-bottom:10px">文件名
         <input class="inp" id="saveName" value="${esc(defaultName || '')}">
       </label>
@@ -7709,10 +7729,38 @@ function showHelp() {
       <li><b>多台电脑同步</b>：点左下角同步状态 → 同一 WiFi 全自动；异地填一次虚拟 IP。</li>
     </ol>
     <p class="muted">详细手册见程序目录里的 USER-GUIDE.md；出问题可看「备份与恢复 → 运行日志」。</p>
-    <div class="toolbar"><span class="spacer"></span><button class="btn primary" id="helpClose">知道了</button></div>
+    <label class="field" style="max-width:280px;margin-top:10px">外观
+      <select class="inp" id="helpTheme">
+        <option value="auto">跟随系统（推荐）</option>
+        <option value="dark">深色</option>
+        <option value="light">浅色</option>
+      </select>
+    </label>
+    <div class="alert info" style="margin-top:10px">运行产生的下载、临时文件、窗口缓存都在程序目录里，不会写到系统下载/AppData/临时目录。需要桌面图标时，点下面按钮创建/更新。</div>
+    <div class="toolbar">
+      <button class="btn" id="helpShortcut" type="button">创建桌面快捷方式</button>
+      <span class="spacer"></span>
+      <button class="btn primary" id="helpClose">知道了</button>
+    </div>
   `);
   const b = $('#helpClose');
   if (b) b.onclick = closeModal;
+  const tm = $('#helpTheme');
+  if (tm) {
+    tm.value = themeMode();
+    tm.onchange = () => {
+      try { localStorage.setItem(THEME_KEY, tm.value); } catch (_) { /* 忽略 */ }
+      applyTheme();
+    };
+  }
+  const sc = $('#helpShortcut');
+  if (sc) sc.onclick = async () => {
+    sc.disabled = true;
+    const r = await api('/api/shortcut/create', {});
+    sc.disabled = false;
+    if (r.ok) toast('桌面快捷方式已创建');
+    else toast(r.error || '创建桌面快捷方式失败', true);
+  };
 }
 
 async function boot() {
@@ -7793,7 +7841,11 @@ async function boot() {
     if (S.page === 'login') return; // 未登录时不检测
     checkUpdate();
   }, 2 * 60 * 60 * 1000);
-  setInterval(watchServer, 4000);
+  // 服务存活检测：15 秒一次足够，窗口在后台时不检测，切回前台立刻补一次。
+  setInterval(watchServer, 15000);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) watchServer();
+  });
 }
 
 // 检查更新是否正在进行，避免手动连点叠加请求。
@@ -8085,7 +8137,7 @@ async function doUpdate() {
 // 服务被关闭时（托盘“彻底关闭”/进程退出），页面自动提示并关闭
 // serverGone 已在 doUpdate 之前声明
 async function watchServer() {
-  if (serverGone) return;
+  if (serverGone || document.hidden) return;
   try {
     const r = await fetch('/api/version', { headers: { 'X-Session': sessionToken() } });
     if (r.ok) return;
@@ -8120,6 +8172,7 @@ function initVersionBox() {
 // ---------- 左下角同步状态 ----------
 let _syncBarTimer = null;
 let _syncBarVisibilityBound = false;
+let _syncBarLastSig = '';
 
 function initSyncBar() {
   const bar = $('#syncBar');
@@ -8135,7 +8188,7 @@ function initSyncBar() {
   };
   tick();
   if (_syncBarTimer) clearInterval(_syncBarTimer);
-  _syncBarTimer = setInterval(tick, 3000);
+  _syncBarTimer = setInterval(tick, 10000);
   if (!_syncBarVisibilityBound) {
     _syncBarVisibilityBound = true;
     document.addEventListener('visibilitychange', () => {
@@ -8148,6 +8201,10 @@ function renderSyncBar(d) {
   const dot = $('#syncDot');
   const text = $('#syncBarText');
   if (!dot || !text) return;
+  // 状态没变就不动 DOM，避免每 10 秒都触发一次无意义的重排。
+  const sig = JSON.stringify(d || {});
+  if (sig === _syncBarLastSig) return;
+  _syncBarLastSig = sig;
   let label;
   let cls = 'sync-dot';
   if (d.paused) {
@@ -8536,8 +8593,8 @@ async function showSyncDetail() {
   if (!$('#syncDetailBody')) return;
   // 对方连上、同步开始/结束时，弹窗自己更新，不用关掉再点左下角。
   // 窗口在后台时跳过轮询，切回前台自动继续。
-  _syncDetailTimer = setInterval(() => { if (!document.hidden) refreshSyncDetail(); }, 1500);
-  _s2ProbeTimer = setInterval(() => { if (!document.hidden) probePeers(); }, 3000);
+  _syncDetailTimer = setInterval(() => { if (!document.hidden) refreshSyncDetail(); }, 5000);
+  _s2ProbeTimer = setInterval(() => { if (!document.hidden) probePeers(); }, 10000);
 }
 
 // 关标签页/刷新前提示未保存的承租检查数据

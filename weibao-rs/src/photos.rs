@@ -20,7 +20,6 @@ use crate::store::{natural_cmp, AppState};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::io::Read;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 const FIRE_LABEL: &str = "实测记录照片";
@@ -179,7 +178,8 @@ fn push_photo(
     if ext.is_empty() {
         return Ok(());
     }
-    let data = std::fs::read(file).map_err(|e| format!("读取照片失败（{file_name}）：{e}"))?;
+    let mut src =
+        std::fs::File::open(file).map_err(|e| format!("读取照片失败（{file_name}）：{e}"))?;
     let stem = file
         .file_stem()
         .map(|x| x.to_string_lossy().to_string())
@@ -189,7 +189,8 @@ fn push_photo(
         .compression_method(zip::CompressionMethod::Deflated);
     zip.start_file(&entry, opts)
         .map_err(|e| format!("写入照片失败（{entry}）：{e}"))?;
-    zip.write_all(&data)
+    // 边读边写，不把整张照片读进内存；导出上千张时内存占用更平稳。
+    std::io::copy(&mut src, zip)
         .map_err(|e| format!("写入照片内容失败（{entry}）：{e}"))?;
 
     let idx = match groups

@@ -686,8 +686,7 @@ mod tests {
             json!({"发现日期":"2026-08-01","楼宇名称":"图书馆","问题描述":"1F测试","销号日期":"2026-08-02","维修人员":"张三","备注":"已修复"}),
             json!({"发现日期":"2026-08-03","楼宇名称":"博学楼","问题描述":"另一个问题","销号日期":"","维修人员":"","备注":""}),
         ];
-        let path =
-            std::env::temp_dir().join(format!("itm_ledger_test_{}.xlsx", std::process::id()));
+        let path = crate::testutil::temp_dir("xlsx-own-export").join("ledger.xlsx");
         write_ledger(&path, &rows).unwrap();
         let bytes = std::fs::read(&path).unwrap();
         let parsed = parse_ledger(&bytes).unwrap();

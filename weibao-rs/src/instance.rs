@@ -318,18 +318,26 @@ fn desktop_dir() -> Option<PathBuf> {
     Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])))
 }
 
-/// 保证桌面快捷方式存在且指向当前程序。
-/// `version` 变化时会覆盖重建；首次运行也会创建。
-pub fn ensure_desktop_shortcut(root: &Path, icon: Option<&Path>, version: &str) {
+/// 在桌面创建/更新「联齐消防工作台」快捷方式。
+///
+/// 默认不再随启动自动调用：运行产物只留程序目录，桌面是唯一的例外，
+/// 必须由用户主动点「创建桌面快捷方式」（或带 `--shortcut` 启动）。
+/// `force=true` 时即使标记文件没变也重建，保证指向当前 exe。
+pub fn ensure_desktop_shortcut(
+    root: &Path,
+    icon: Option<&Path>,
+    version: &str,
+    force: bool,
+) -> bool {
     use windows_sys::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
     };
     let Some(lnk) = shortcut_path(root) else {
-        return;
+        return false;
     };
     let exe = match std::env::current_exe() {
         Ok(p) => p,
-        Err(_) => return,
+        Err(_) => return false,
     };
 
     // 标记文件：版本、图标内容指纹、exe 路径任一变化都重建快捷方式。
@@ -341,16 +349,16 @@ pub fn ensure_desktop_shortcut(root: &Path, icon: Option<&Path>, version: &str) 
         .map(|b| short_sig(&b))
         .unwrap_or_default();
     let stamp_text = format!("{version}|{icon_sig}|{}", exe.display());
-    let need = !lnk.exists() || prev.trim() != stamp_text;
+    let need = force || !lnk.exists() || prev.trim() != stamp_text;
     if !need {
-        return;
+        return true;
     }
 
     unsafe {
         let hr = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
         let created = hr >= 0; // S_OK / S_FALSE 都表示本次已初始化，需要配对反初始化
         if hr < 0 {
-            return;
+            return false;
         }
 
         let mut link: *mut core::ffi::c_void = std::ptr::null_mut();
@@ -362,6 +370,7 @@ pub fn ensure_desktop_shortcut(root: &Path, icon: Option<&Path>, version: &str) 
             &mut link,
         ) >= 0;
 
+        let mut saved = false;
         if ok && !link.is_null() {
             let vtbl = *(link as *mut *const usize);
             let set_path: extern "system" fn(*mut core::ffi::c_void, *const u16) -> i32 =
@@ -387,6 +396,7 @@ pub fn ensure_desktop_shortcut(root: &Path, icon: Option<&Path>, version: &str) 
                 let lnk_w = wide(&lnk.to_string_lossy());
                 if save(pf, lnk_w.as_ptr(), 1) >= 0 {
                     let _ = fs::write(&stamp, &stamp_text);
+                    saved = true;
                 }
                 Release(pf);
             }
@@ -406,6 +416,7 @@ pub fn ensure_desktop_shortcut(root: &Path, icon: Option<&Path>, version: &str) 
             std::ptr::null(),
             std::ptr::null(),
         );
+        saved
     }
 }
 

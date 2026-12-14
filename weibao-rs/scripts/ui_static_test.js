@@ -281,8 +281,12 @@ check('ledger stat vertically centered', /\.ledger-stat \{[\s\S]{0,420}align-ite
 check('old connection code removed', !/ITM1-/.test(appJs) && !/id="s2CodeInput"/.test(appJs));
 check('sync computer list has both IP columns', /function syncDetailBodyHtml/.test(appJs) &&
   /远程 IP/.test(appJs) && /局域网 IP/.test(appJs) && /pc-row/.test(appJs));
-check('detail probes peers every 3s', /\/api\/sync2\/peers\/probe/.test(appJs) &&
-  /_s2ProbeTimer = setInterval\([\s\S]{0,60}probePeers\(\)[\s\S]{0,20}3000\)/.test(appJs));
+check('detail probes peers every 10s', /\/api\/sync2\/peers\/probe/.test(appJs) &&
+  /_s2ProbeTimer = setInterval\([\s\S]{0,60}probePeers\(\)[\s\S]{0,20}10000\)/.test(appJs));
+check('background polling is throttled',
+  /setInterval\(watchServer, 15000\)/.test(appJs) &&
+  /setInterval\(syncGlobalDirty, 2000\)/.test(appJs) &&
+  /_syncBarTimer = setInterval\(tick, 10000\)/.test(appJs));
 check('status bar shows offline count', /台离线/.test(appJs));
 check('old manual pull removed', !/\/api\/sync\/discover/.test(appJs) && !/id="syncTabPull"/.test(appJs));
 

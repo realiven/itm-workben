@@ -453,12 +453,27 @@ fn machine_path(root: &Path) -> PathBuf {
 }
 
 fn machine(root: &Path) -> Machine {
+    // 状态条每几秒读一次、发现广播每 10 秒读一次；机器标识根本不会变，
+    // 缓存起来，避免常驻后台反复 create_dir_all + 读文件。
+    static CACHE: OnceLock<Mutex<Option<(PathBuf, Machine)>>> = OnceLock::new();
+    let slot = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(c) = slot.lock() {
+        if let Some((r, m)) = c.as_ref() {
+            if r == root {
+                return m.clone();
+            }
+        }
+    }
+
     let _ = fs::create_dir_all(sync_dir(root));
     if let Some(m) = fs::read_to_string(machine_path(root))
         .ok()
         .and_then(|t| serde_json::from_str::<Machine>(&t).ok())
     {
         if !m.id.is_empty() {
+            if let Ok(mut c) = slot.lock() {
+                *c = Some((root.to_path_buf(), m.clone()));
+            }
             return m;
         }
     }
@@ -474,6 +489,9 @@ fn machine(root: &Path) -> Machine {
         machine_path(root),
         serde_json::to_string_pretty(&m).unwrap_or_default(),
     );
+    if let Ok(mut c) = slot.lock() {
+        *c = Some((root.to_path_buf(), m.clone()));
+    }
     m
 }
 
@@ -753,15 +771,44 @@ fn add_history_items(
 }
 
 pub fn read_history(root: &Path, limit: usize) -> Vec<Value> {
-    let text = fs::read_to_string(history_path(root)).unwrap_or_default();
-    let items: Vec<Value> = text
-        .lines()
-        .rev()
-        .take(limit)
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .collect();
+    // 同步弹窗打开时会定时读历史；文件最多 1MB，但每 5 秒重新读+解析也浪费。
+    // 按文件 mtime/长度缓存，只有真的同步过才重新读。
+    static CACHE: OnceLock<Mutex<Option<(PathBuf, Option<SystemTime>, u64, Vec<Value>)>>> =
+        OnceLock::new();
+    let slot = CACHE.get_or_init(|| Mutex::new(None));
+    let path = history_path(root);
+    let meta = fs::metadata(&path).ok();
+    let stamp = meta.as_ref().and_then(|m| m.modified().ok());
+    let len = meta.map(|m| m.len()).unwrap_or(0);
+
+    let items: Vec<Value> = if let Ok(c) = slot.lock() {
+        match c.as_ref() {
+            Some((r, t, l, items)) if r == root && *t == stamp && *l == len => items.clone(),
+            _ => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+    let items = if items.is_empty() {
+        let text = fs::read_to_string(&path).unwrap_or_default();
+        // 只保留最近 200 条足够界面用；调用方最多要 100 条。
+        let fresh: Vec<Value> = text
+            .lines()
+            .rev()
+            .take(200)
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .collect();
+        if let Ok(mut c) = slot.lock() {
+            *c = Some((root.to_path_buf(), stamp, len, fresh.clone()));
+        }
+        fresh
+    } else {
+        items
+    };
+
     items
         .into_iter()
+        .take(limit)
         .map(|v| {
             json!({
                 "ts": v.get("ts").and_then(|x| x.as_u64()).unwrap_or(0),
@@ -2505,9 +2552,25 @@ fn filter_tombstoned(
 /// 历史冲突留档数量（.sync/conflicts 下的文件）。只做展示，便于用户知道
 /// “曾经有过需要人看一眼的冲突”，不是待处理任务。
 fn conflict_file_count(root: &Path) -> usize {
-    fs::read_dir(sync_dir(root).join("conflicts"))
+    // 状态接口 10 秒一次；冲突目录很少变，按目录 mtime 缓存，避免反复扫描。
+    static CACHE: OnceLock<Mutex<Option<(PathBuf, Option<SystemTime>, usize)>>> = OnceLock::new();
+    let slot = CACHE.get_or_init(|| Mutex::new(None));
+    let dir = sync_dir(root).join("conflicts");
+    let mtime = fs::metadata(&dir).ok().and_then(|m| m.modified().ok());
+    if let Ok(c) = slot.lock() {
+        if let Some((r, t, n)) = c.as_ref() {
+            if r == root && *t == mtime {
+                return *n;
+            }
+        }
+    }
+    let n = fs::read_dir(&dir)
         .map(|rd| rd.flatten().filter(|e| e.path().is_file()).count())
-        .unwrap_or(0)
+        .unwrap_or(0);
+    if let Ok(mut c) = slot.lock() {
+        *c = Some((root.to_path_buf(), mtime, n));
+    }
+    n
 }
 
 fn save_merge_conflicts(root: &Path, file: &str, details: &[Value]) {    if details.is_empty() {
@@ -3252,13 +3315,14 @@ pub fn status_json(root: &Path) -> Value {
 }
 
 fn local_ips() -> Vec<String> {
-    // 解析网卡要跑 ipconfig，状态接口和后台同步会频繁调用，缓存 60 秒。
+    // 解析网卡要跑 ipconfig，状态接口会频繁调用；网卡不会几秒一变，
+    // 缓存 5 分钟，避免常驻后台每分钟拉起一个 ipconfig。
     static CACHE: std::sync::OnceLock<std::sync::Mutex<(u64, Vec<String>)>> =
         std::sync::OnceLock::new();
     let slot = CACHE.get_or_init(|| std::sync::Mutex::new((0, Vec::new())));
     let now = now_secs();
     if let Ok(c) = slot.lock() {
-        if c.0 != 0 && now.saturating_sub(c.0) < 60 {
+        if c.0 != 0 && now.saturating_sub(c.0) < 300 {
             return c.1.clone();
         }
     }
@@ -3593,7 +3657,8 @@ fn start_notifier(st: Arc<AppState>) {
     std::thread::spawn(move || {
         let mut sent = 0u64;
         loop {
-            std::thread::sleep(Duration::from_millis(700));
+            // 只是看一个原子变量，1 秒一次足够；有变更才读配置、发通知。
+            std::thread::sleep(Duration::from_secs(1));
             if is_paused() {
                 continue;
             }
@@ -4723,31 +4788,35 @@ pub fn start(st: Arc<AppState>) {
     }
     // 局域网自动发现：持续广播、自动配对，不依赖任何第三方。
     crate::netdirect::start(st.clone());
-    // 变更通知：本机保存后让对端立刻来拉；失败由下面的 20 秒轮询兜底。
+    // 变更通知：本机保存后让对端立刻来拉；失败由下面的 120 秒轮询兜底。
     start_notifier(st.clone());
     std::thread::spawn(move || loop {
         // 更新程序期间把整轮自动同步停住：不读 config、不消费 KICK。
         // 恢复后第一次轮询会立刻补跑，等于从中断处继续，不丢数据。
         if is_paused() {
-            std::thread::sleep(Duration::from_secs(2));
+            std::thread::sleep(Duration::from_secs(5));
             continue;
         }
         let cfg = load_config(&st.root);
         let kicked = KICK.swap(false, Ordering::Relaxed);
         let peers = peer_list(&cfg);
-        if cfg.enabled && !peers.is_empty() {
+        let active = cfg.enabled && !peers.is_empty();
+        if active {
             let due = {
                 let s = status_slot().lock().unwrap_or_else(|e| e.into_inner());
-                // 对端在线时 20 秒一轮，保存后立即触发；对端离线时降到 60 秒，
-                // 避免一整天没人开机时每 20 秒无意义地连一次。
-                let interval = if s.peer_online { 20 } else { 60 };
+                // 保存后会通过 notifier 立刻同步，这里的轮询只是兜底：
+                // 对端在线 120 秒一轮，离线 300 秒。清单扫描要遍历全部数据，
+                // 拉长间隔能明显降低常驻 CPU/磁盘；真正改数据仍会秒级通知。
+                let interval = if s.peer_online { 120 } else { 300 };
                 s.last_attempt == 0 || now_secs().saturating_sub(s.last_attempt) >= interval
             };
             if kicked || due {
                 let _ = run_once(&st);
             }
         }
-        std::thread::sleep(Duration::from_secs(2));
+        // 有对端时 5 秒看一次门铃；没配置同步时 15 秒看一次即可，
+        // 不再每 2 秒读一遍同步配置。
+        std::thread::sleep(Duration::from_secs(if active { 5 } else { 15 }));
     });
 }
 
@@ -4955,8 +5024,7 @@ mod tests {
 
     #[test]
     fn seed_bases_only_when_both_sides_have_the_same_hash() {
-        let root = std::env::temp_dir().join(format!("itm-base-seed-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+        let root = crate::testutil::temp_dir("sync-base-seed");
         let rel = "records/p/2026-12.json";
         fs::create_dir_all(root.join("data/records/p")).unwrap();
         fs::write(root.join("data").join(rel), br#"{"a":1}"#).unwrap();
@@ -5089,8 +5157,7 @@ mod tests {
 
     #[test]
     fn config_recovers_from_backup_instead_of_resetting_peers() {
-        let root = std::env::temp_dir().join(format!("itm-cfg-recover-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+        let root = crate::testutil::temp_dir("sync-cfg-recover");
         let _ = load_config(&root);
         update_config(&root, |c| {
             c.key = "abcdef123456".into();
@@ -5111,8 +5178,7 @@ mod tests {
 
     #[test]
     fn corrupt_config_falls_back_to_backup() {
-        let root = std::env::temp_dir().join(format!("itm-cfg-corrupt-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+        let root = crate::testutil::temp_dir("sync-cfg-corrupt");
         let _ = load_config(&root);
         update_config(&root, |c| {
             c.key = "abcdef123456".into();
@@ -5139,8 +5205,7 @@ mod tests {
 
     #[test]
     fn concurrent_config_updates_do_not_lose_peers() {
-        let root = std::env::temp_dir().join(format!("itm-cfg-race-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+        let root = crate::testutil::temp_dir("sync-cfg-race");
         let _ = load_config(&root);
         let mut handles = Vec::new();
         for i in 0..12u32 {
@@ -5167,8 +5232,7 @@ mod tests {
 
     #[test]
     fn build_manifest_does_not_tombstone_existing_files() {
-        let root = std::env::temp_dir().join(format!("itm-tomb-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+        let root = crate::testutil::temp_dir("sync-tomb");
         let rel = "photos/p/2026-12/b/x.jpg";
         let p = root.join("data").join(rel);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -5184,8 +5248,7 @@ mod tests {
 
     #[test]
     fn build_manifest_tombstones_missing_index_entry_and_prunes_stale() {
-        let root = std::env::temp_dir().join(format!("itm-tomb2-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+        let root = crate::testutil::temp_dir("sync-tomb-missing");
         let rel = "photos/p/2026-12/b/x.jpg";
         let p = root.join("data").join(rel);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -5233,8 +5296,7 @@ mod tests {
 
     #[test]
     fn load_tombs_falls_back_to_backup_when_main_is_missing() {
-        let root = std::env::temp_dir().join(format!("itm-tomb3-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+        let root = crate::testutil::temp_dir("sync-tomb-backup");
         let mut first = BTreeMap::new();
         first.insert(
             "a".to_string(),
@@ -5427,12 +5489,7 @@ mod tests {
     /// P0：同步删除前先把文件挪进 backups/sync_deleted，不直接永久删除。
     #[test]
     fn sync_delete_backs_up_before_removing() {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("wb_sync_deleted_{}_{}", std::process::id(), stamp));
+        let dir = crate::testutil::temp_dir("sync-deleted");
         let data = dir.join("data");
         fs::create_dir_all(data.join("ledger")).unwrap();
         fs::write(data.join("ledger/p.json"), b"{}").unwrap();
@@ -5454,12 +5511,7 @@ mod tests {
     /// QA-007：关闭照片同步时，photos/ 和 tenant_photos/ 根目录下的文件也要排除。
     #[test]
     fn photo_toggle_excludes_root_level_photos() {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("wb_walk_photos_{}_{}", std::process::id(), stamp));
+        let dir = crate::testutil::temp_dir("sync-walk-photos");
         let data = dir.join("data");
         fs::create_dir_all(data.join("photos/p/2026-12/b")).unwrap();
         fs::create_dir_all(data.join("tenant_photos/p/2026-12")).unwrap();

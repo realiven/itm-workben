@@ -35,7 +35,21 @@ pub fn serve(listener: std::net::TcpListener, state: Arc<AppState>) {
     }
 }
 
-const MAX_BODY_BYTES: u64 = 256 * 1024 * 1024;
+// 单次 JSON 请求体上限。照片上传是「一张一个请求」，单张手机原图 base64
+// 后一般 20MB 以内；64MB 足够，同时避免恶意/误操作一次占几百 MB。
+// 备份恢复走单独的流式上传（上限 4GB），不经过这里。
+const MAX_BODY_BYTES: u64 = 64 * 1024 * 1024;
+
+/// 前端后台轮询接口：只用来刷新状态，不代表用户正在操作。
+fn is_polling_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/version"
+            | "/api/sync2/status"
+            | "/api/export/progress"
+            | "/api/update/status"
+    ) || path.starts_with("/api/sync2/probe")
+}
 
 fn security_headers() -> Vec<Header> {
     vec![
@@ -70,6 +84,11 @@ fn handle(mut req: Request, st: &Arc<AppState>) {
     let method = req.method().clone();
     let url = req.url().to_string();
     let path = url.split('?').next().unwrap_or("/").to_string();
+    // 前端每 3–4 秒会轮询版本/同步状态，这些不算“有人在操作”；
+    // 否则窗口一直开着，内存守护永远不会被认为空闲。
+    if !is_polling_path(&path) {
+        st.touch_activity();
+    }
     let query = url
         .split_once('?')
         .map(|(_, q)| q.to_string())
@@ -682,10 +701,11 @@ fn zip_add_dir<W: std::io::Write + std::io::Seek>(
             let name = rel.to_string_lossy().replace('\\', "/");
             zip.start_file(name, opts)
                 .map_err(|e| format!("写入备份条目失败（{}）：{e}", p.display()))?;
-            let bytes =
-                std::fs::read(&p).map_err(|e| format!("读取文件失败（{}）：{e}", p.display()))?;
-            use std::io::Write;
-            zip.write_all(&bytes)
+            // 边读边写：以前先 fs::read 整个文件再写 zip，打包几百 MB 数据时
+            // 每个文件都要完整进内存。改成流式后峰值只跟单个读缓冲有关。
+            let mut file =
+                std::fs::File::open(&p).map_err(|e| format!("读取文件失败（{}）：{e}", p.display()))?;
+            std::io::copy(&mut file, zip)
                 .map_err(|e| format!("写入备份内容失败（{}）：{e}", p.display()))?;
             *entries += 1;
             if (*entries).is_multiple_of(20) || *entries == total {
@@ -741,8 +761,10 @@ fn serve_file(req: Request, file_path: &std::path::Path, attachment: bool) {
         let _ = req.respond(Response::from_string("not found").with_status_code(404));
         return;
     }
-    let data = match std::fs::read(file_path) {
-        Ok(d) => d,
+    // 流式发送：以前是整个文件读进 Vec 再发，导出几十 MB 的 Word/Excel、
+    // 或查看原图时，几个请求同时来就会把内存顶高。从文件直接流不会。
+    let file = match std::fs::File::open(file_path) {
+        Ok(f) => f,
         Err(_) => {
             let _ = req.respond(Response::from_string("read error").with_status_code(500));
             return;
@@ -764,7 +786,7 @@ fn serve_file(req: Request, file_path: &std::path::Path, attachment: bool) {
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
-    let mut resp = Response::from_data(data);
+    let mut resp = Response::from_file(file);
     resp.add_header(Header::from_bytes(&b"Content-Type"[..], ctype.as_bytes()).unwrap());
     // 照片可能被同名替换，缩略图必须每次回源校验，避免浏览器继续用旧图。
     resp.add_header(Header::from_bytes(&b"Cache-Control"[..], &b"no-cache"[..]).unwrap());
@@ -824,7 +846,19 @@ pub fn pct_encode(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::pct_decode;
+    use super::{is_polling_path, pct_decode};
+
+    #[test]
+    fn background_polling_is_not_user_activity() {
+        assert!(is_polling_path("/api/version"));
+        assert!(is_polling_path("/api/sync2/status"));
+        assert!(is_polling_path("/api/sync2/probe"));
+        assert!(is_polling_path("/api/export/progress"));
+        assert!(is_polling_path("/api/update/status"));
+        // 真正的业务请求要算活动，避免内存守护在用户操作时整理。
+        assert!(!is_polling_path("/api/record/save"));
+        assert!(!is_polling_path("/api/projects"));
+    }
 
     #[test]
     fn pct_decode_handles_multibyte_and_invalid_input() {

@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::net::{SocketAddr, UdpSocket};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -20,6 +21,9 @@ type AddrList = Vec<(String, String)>;
 
 const DISCOVERY_PORT: u16 = 17879;
 const APP_TAG: &str = "itm-workben";
+
+/// 用户点「重新查找」时置位，广播线程下一轮立刻补发，不用等 10 秒周期。
+static FORCE_DISCOVER: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
@@ -63,7 +67,7 @@ fn lan_ipv4() -> String {
     out
 }
 
-/// 本机每块 IPv4 网卡的（地址, 子网广播地址），缓存 60 秒。
+/// 本机每块 IPv4 网卡的（地址, 子网广播地址），缓存 5 分钟。
 ///
 /// 蒲公英这类虚拟组网软件会多出一块网卡，它的地址不是默认出口，
 /// `255.255.255.255` 广播不会从它发出去，所以在虚拟网里发现不到对方。
@@ -73,7 +77,8 @@ pub fn local_v4_nets() -> Vec<(String, String)> {
     let slot = CACHE.get_or_init(|| Mutex::new((0, Vec::new())));
     let now = now_secs();
     if let Ok(c) = slot.lock() {
-        if c.0 != 0 && now.saturating_sub(c.0) < 60 {
+        // 网卡不会几秒钟变一次；ipconfig 是独立进程，拉长到 5 分钟能明显降 CPU。
+        if c.0 != 0 && now.saturating_sub(c.0) < 300 {
             return c.1.clone();
         }
     }
@@ -220,14 +225,16 @@ fn is_generic_virtual(name: &str) -> bool {
     (n.contains("virtual") || n.contains("虚拟") || n.contains("vpn")) && !n.contains("hyper-v")
 }
 
-/// 本机 IP 及所属网卡名（ipconfig 的“适配器 xxx”标题），缓存 60 秒。
+/// 本机 IP 及所属网卡名（ipconfig 的“适配器 xxx”标题），缓存 10 分钟。
+/// 这个函数要起 PowerShell，属于最贵的探测，只在配对/判断虚拟网时用，
+/// 缓存拉长到 10 分钟，避免常驻后台每分钟拉起一个 PowerShell。
 #[cfg(windows)]
 fn adapter_desc_map() -> Vec<(String, String)> {
     static CACHE: OnceLock<Mutex<(u64, AddrList)>> = OnceLock::new();
     let slot = CACHE.get_or_init(|| Mutex::new((0, Vec::new())));
     let now = now_secs();
     if let Ok(c) = slot.lock() {
-        if c.0 != 0 && now.saturating_sub(c.0) < 60 {
+        if c.0 != 0 && now.saturating_sub(c.0) < 600 {
             return c.1.clone();
         }
     }
@@ -516,11 +523,15 @@ pub fn start(st: std::sync::Arc<AppState>) {
             return;
         };
         let _ = sock.set_broadcast(true);
+        // 800ms 超时只为让“重新查找”最多等一秒就能补发；平时 recv 阻塞，不占 CPU。
         let _ = sock.set_read_timeout(Some(Duration::from_millis(800)));
-        let mut last_send = Instant::now() - Duration::from_secs(10);
+        let mut last_send = Instant::now() - Duration::from_secs(30);
         let mut buf = [0u8; 2048];
         loop {
-            if last_send.elapsed() >= Duration::from_secs(3) {
+            // 自动发现每 10 秒广播一次即可：配对不是秒级业务，没必要 3 秒一包。
+            // 用户点“重新查找”时 FORCE_DISCOVER 立即补发一次。
+            let force = FORCE_DISCOVER.swap(false, Ordering::Relaxed);
+            if force || last_send.elapsed() >= Duration::from_secs(10) {
                 send_beacon(&sock, &st);
                 last_send = Instant::now();
             }
@@ -531,9 +542,9 @@ pub fn start(st: std::sync::Arc<AppState>) {
     });
 }
 
-/// 「重新查找」：补发一次广播，短暂收集后返回结果。
+/// 「重新查找」：让广播线程立刻补发一次，短暂收集后返回结果。
 pub fn discover_now() -> Value {
-    // 广播线程本身每 3 秒就发一次，这里只需等待一个周期并读设备表。
+    FORCE_DISCOVER.store(true, Ordering::Relaxed);
     std::thread::sleep(Duration::from_millis(1200));
     let list = devices_slot().lock().unwrap_or_else(|e| e.into_inner());
     let now = now_secs();

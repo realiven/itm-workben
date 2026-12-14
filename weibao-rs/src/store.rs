@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -46,6 +47,17 @@ pub struct AppState {
     /// 前端在等待响应期间轮询 /api/export/progress 读取这里的阶段。
     export_tasks: Mutex<HashMap<String, ExportTask>>,
     pub sessions: crate::auth::Sessions,
+    /// 最近一次有 HTTP 请求的 Unix 秒。内存守护靠它判断“真的没人用了”，
+    /// 只在空闲时整理工作集，避免用户回来时页面被换出、点一下卡半天。
+    last_activity: AtomicU64,
+}
+
+/// 当前 Unix 秒（内存守护/活动时间共用）。
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 fn make_instance_token(root: &Path) -> String {
@@ -239,9 +251,32 @@ impl AppState {
             export_lock: Mutex::new(()),
             export_tasks: Mutex::new(HashMap::new()),
             sessions,
+            last_activity: AtomicU64::new(now_secs()),
         };
         s.ensure_dirs();
         s
+    }
+
+    /// 每个 HTTP 请求打一次点，内存守护据此判断是否空闲。
+    pub fn touch_activity(&self) {
+        self.last_activity.store(now_secs(), Ordering::Relaxed);
+    }
+
+    pub fn idle_secs(&self) -> u64 {
+        now_secs().saturating_sub(self.last_activity.load(Ordering::Relaxed))
+    }
+
+    /// 是否有重任务正在进行（导出/恢复会长时间持有这两个锁）。
+    /// 内存守护看到有人在干活就不整理，避免把正在用的缓冲换出去。
+    pub fn heavy_task_running(&self) -> bool {
+        self.export_lock.try_lock().is_err() || self.write_lock.try_lock().is_err()
+    }
+
+    /// 导出过程中的临时图片落点（程序目录内，绝不写系统临时目录）。
+    pub fn tmp_dir(&self) -> PathBuf {
+        let d = crate::runtime::tmp_dir(&self.root);
+        let _ = fs::create_dir_all(&d);
+        d
     }
 
     /// 串行化“读-改-写”操作，避免多线程请求互相覆盖。
@@ -277,6 +312,19 @@ impl AppState {
                 updated: now,
             },
         );
+        // 再兜一层硬上限：极端情况下（比如脚本反复提交任务）也不让表无限长。
+        while m.len() > 32 {
+            let oldest = m
+                .iter()
+                .min_by_key(|(_, t)| t.updated)
+                .map(|(k, _)| k.clone());
+            match oldest {
+                Some(k) => {
+                    m.remove(&k);
+                }
+                None => break,
+            }
+        }
     }
 
     /// 上报阶段与百分比。百分比只增不减，避免照片循环里出现回退。
@@ -2635,13 +2683,7 @@ mod tests {
     }
 
     fn temp_state(tag: &str) -> (AppState, PathBuf) {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("wb_store_{tag}_{}_{}", std::process::id(), stamp));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = crate::testutil::temp_dir(&format!("store-{tag}"));
         (AppState::new(dir.clone()), dir)
     }
 
@@ -2902,8 +2944,7 @@ mod tests {
 
     #[test]
     fn save_jpeg_atomic_writes_and_replaces() {
-        let dir = std::env::temp_dir().join(format!("wb_test_thumb_{}", std::process::id()));
-        let _ = fs::create_dir_all(&dir);
+        let dir = crate::testutil::temp_dir("store-thumb");
         let out = dir.join("t.jpg");
 
         let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(

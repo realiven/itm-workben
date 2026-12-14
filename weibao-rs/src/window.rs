@@ -24,7 +24,7 @@ use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoop};
 use tao::platform::windows::WindowExtWindows;
 use tao::window::{Icon, WindowBuilder};
-use wry::WebViewBuilder;
+use wry::{WebContext, WebViewBuilder, WebViewBuilderExtWindows};
 
 /// 主窗口句柄。
 ///
@@ -254,26 +254,49 @@ pub fn run(url: &str, icon: Option<Icon>, keep_in_tray: bool, root: PathBuf) -> 
         ));
     }
 
+    // WebView2 的缓存/草稿 localStorage 全部放进程序目录的 webview\，
+    // 不落 AppData，也不在 exe 旁生成 itm-workben.exe.WebView2 那种隐藏目录。
+    let mut web_context = WebContext::new(Some(crate::runtime::webview_dir(&root)));
+    let download_dir = crate::runtime::downloads_dir(&root);
+
     let webview = match WebViewBuilder::new(&window)
+        .with_web_context(&mut web_context)
         .with_url(url)
         // 调试版留 F12，发布版关掉：普通用户误按 F12 会看到一堆看不懂的东西。
         .with_devtools(cfg!(debug_assertions))
         .with_clipboard(true)
         .with_hotkeys_zoom(true)
+        // 常驻程序，窗口内核也要省资源：HTTP 缓存封顶 200MB，
+        // 关掉翻译/优化提示/投屏扫描等后台网络，避免闲置时偷偷跑流量和磁盘。
+        .with_additional_browser_args(
+            "--disk-cache-size=209715200 \
+             --disable-background-networking \
+             --disable-component-update \
+             --disable-features=Translate,OptimizationHints,MediaRouter",
+        )
         // 必须自己接管下载。WebView2 没有浏览器的下载栏，不注册这个回调时，
         // 带 Content-Disposition: attachment 的 PDF/Word 会被当成普通页面
         // 直接渲染在窗口里，工作台界面被顶掉、又没有后退按钮，用户出不来。
-        .with_download_started_handler(|_url, path| {
-            // WebView2 给的建议路径通常已是「下载」文件夹 + 原文件名，直接用。
-            // 万一是空的（少数 blob 下载），退回用户下载目录，避免保存失败。
-            if path.as_os_str().is_empty() || path.file_name().is_none() {
-                let name = "download.bin".to_string();
-                let dir = std::env::var("USERPROFILE")
-                    .map(|h| std::path::PathBuf::from(h).join("Downloads"))
-                    .unwrap_or_else(|_| std::env::temp_dir());
-                let _ = std::fs::create_dir_all(&dir);
-                *path = dir.join(name);
-            }
+        .with_download_started_handler(move |_url, path| {
+            // 默认建议路径是系统「下载」文件夹；这里强制改到程序目录下的
+            // downloads\，整个文件夹才能随时拷走、删掉即卸载。
+            // 同名文件不覆盖：用「名字 (2)」避让，避免下载两次丢前一份。
+            let _ = std::fs::create_dir_all(&download_dir);
+            let raw = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let name = if raw.trim().is_empty() {
+                format!("下载文件_{}.bin", crate::api_now_stamp())
+            } else {
+                crate::store::AppState::safe(&raw)
+            };
+            let name = if name.trim().is_empty() {
+                format!("下载文件_{}.bin", crate::api_now_stamp())
+            } else {
+                name
+            };
+            *path = crate::runtime::unique_path(&download_dir, &name);
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
@@ -288,8 +311,9 @@ pub fn run(url: &str, icon: Option<Icon>, keep_in_tray: bool, root: PathBuf) -> 
             return false;
         }
     };
-    // WebView 必须在整个消息循环期间存活，drop 掉窗口就空了。
+    // WebView 和 WebContext 都必须在整个消息循环期间存活，drop 掉窗口就空了。
     let _webview = webview;
+    let _web_context = web_context;
 
     // 记录「非最大化」时的位置和大小。最大化状态下拿到的尺寸是铺满屏幕的，
     // 不能存进去，否则下次取消最大化会得到一个和屏幕一样大的窗口。

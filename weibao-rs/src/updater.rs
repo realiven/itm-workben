@@ -941,11 +941,14 @@ fn schedule_apply(root: &Path, zip_path: &Path) -> Result<(), String> {
     let cur_s = ps_quote(&cur.to_string_lossy());
     let root_s = ps_quote(&root.to_string_lossy());
     let zip_s = ps_quote(&zip_path.to_string_lossy());
-    let dest_s = ps_quote(&format!("{}\\staging", root.to_string_lossy()));
+    let dest_s = ps_quote(&format!(
+        "{}\\updates\\staging",
+        root.to_string_lossy()
+    ));
 
     let ps = format!(
         r#"$ErrorActionPreference = 'SilentlyContinue'
-$log = Join-Path {root_s} 'data\update.log'
+$log = Join-Path {root_s} 'updates\update.log'
 function Log($m) {{ Add-Content -LiteralPath $log -Value ((Get-Date -Format 'HH:mm:ss') + '  ' + $m) -Encoding utf8 }}
 Log '=== start update ==='
 
@@ -1028,7 +1031,9 @@ Start-Process -FilePath $target -WorkingDirectory {root_s}
         zip_s = zip_s,
     );
 
-    let script_path = root.join("data").join("apply_update.ps1");
+    let updates = crate::runtime::updates_dir(root);
+    let _ = std::fs::create_dir_all(&updates);
+    let script_path = updates.join("apply_update.ps1");
     // 必须写 UTF-8 BOM：Windows PowerShell 5.1 对无 BOM 的脚本按系统 ANSI 代码页解析，
     // 脚本里的中文（日志文案）会被拆成乱码字节，直接把语法搞崩、脚本根本跑不起来。
     let mut bytes = Vec::with_capacity(ps.len() + 3);
@@ -1107,9 +1112,11 @@ fn apply_inner(root: &Path) -> Result<(String, String), String> {
         return Ok((current.clone(), latest));
     }
 
-    let data_dir = root.join("data");
-    let _ = std::fs::create_dir_all(&data_dir);
-    let zip = data_dir.join(format!("update-{latest}.zip"));
+    // 更新包放程序目录的 updates\：它不属于业务数据，不能混进 data
+    // （否则会被备份 zip 打包、被同步推给另一台电脑）。
+    let updates = crate::runtime::updates_dir(root);
+    let _ = std::fs::create_dir_all(&updates);
+    let zip = updates.join(format!("update-{latest}.zip"));
     let _ = std::fs::remove_file(&zip);
     download_package(&meta, &zip)?;
 
@@ -1184,14 +1191,8 @@ mod tests {
     #[test]
     fn sha256_matches_known_vector() {
         use std::io::Write;
-        let path = std::env::temp_dir().join(format!(
-            "itm_sha_{}_{}.txt",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
+        let dir = crate::testutil::temp_dir("updater-sha");
+        let path = dir.join("input.txt");
         {
             let mut f = std::fs::File::create(&path).unwrap();
             f.write_all(b"abc").unwrap();
@@ -1216,8 +1217,7 @@ mod tests {
         let meta = release_meta().expect("拿不到发布信息（检查网络或 ITM_UPDATE_REPO）");
         assert!(meta.digest.is_some(), "GitHub API 应返回 sha256 digest");
         status_begin();
-        let dir = std::env::temp_dir().join(format!("itm_dl_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
+        let dir = crate::testutil::temp_dir("updater-download");
         let dest = dir.join("pkg.zip");
         download_package(&meta, &dest).expect("多源下载失败");
         if let Some(details) = status_snapshot()["details"].as_array() {

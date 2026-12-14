@@ -7,7 +7,7 @@
 //! - 所有前端资源（HTML/CSS/JS）编译进 exe（include_str!）
 //! - 依赖系统 WebView2 运行时（Win10 1803+ / Win11 自带）；缺失时自动退回浏览器
 //! - exe 同目录需带 WebView2Loader.dll（构建脚本自动复制）
-//! - Windows 下隐藏控制台，常驻托盘；自动单实例与桌面快捷方式
+//! - Windows 下隐藏控制台，常驻托盘；单实例，桌面快捷方式按需创建
 
 mod api;
 mod assets;
@@ -24,10 +24,13 @@ mod ledger_xlsx;
 mod netdirect;
 mod pdf;
 mod photos;
+mod runtime;
 mod schema;
 mod store;
 mod sync2;
 mod tenant_docgen;
+#[cfg(test)]
+mod testutil;
 #[cfg(windows)]
 mod tray;
 mod updater;
@@ -48,6 +51,7 @@ fn main() {
     let mut no_browser = false;
     let mut no_tray = false;
     let mut no_shortcut = false;
+    let mut create_shortcut = false;
     let mut no_window = false;
     let mut no_sync = false;
     let mut restart_wait = false;
@@ -66,8 +70,14 @@ fn main() {
                 no_tray = true;
                 i += 1;
             }
+            // 测试/隔离实例不写桌面；正常启动仍自动创建/更新快捷方式。
             "--no-shortcut" => {
                 no_shortcut = true;
+                i += 1;
+            }
+            // 强制重建桌面快捷方式（帮助页按钮也走这条逻辑）。
+            "--shortcut" => {
+                create_shortcut = true;
                 i += 1;
             }
             // 仍用系统浏览器打开，不用内嵌窗口。给老机器和排障留的口子。
@@ -125,7 +135,23 @@ fn main() {
         }
     };
 
+    // 只有拿到单实例锁的进程才做清理，避免第二个实例把正在恢复/导出的
+    // 临时目录当成垃圾删掉。运行产物全部锁定在程序目录内。
+    runtime::ensure_layout(&root);
+    runtime::cleanup_startup(&root);
+
     let state = Arc::new(store::AppState::new(root.clone()));
+
+    if let Some((ws, private)) = runtime::memory_snapshot() {
+        api::log(
+            &state,
+            &format!(
+                "启动内存：工作集 {} MB，私有 {} MB",
+                runtime::mb(ws),
+                runtime::mb(private)
+            ),
+        );
+    }
 
     // 数据版本化：把旧数据升级到当前结构版本。失败只记日志，不阻断启动，
     // 保证用户始终能把工作台打开并自己导出/备份数据。
@@ -200,13 +226,14 @@ fn main() {
             api::log(&state, &format!("写入实例信息失败：{e}"));
         }
         let icon_path = instance::write_icon(&root);
-        // 桌面快捷方式：首次运行创建；更新版本后首次运行重建（指向新程序）。
-        // 用原生 COM 实现，不再调用 PowerShell（避免杀软误判脚本宿主行为）。
-        if !no_shortcut {
+        // 正常启动保证桌面快捷方式存在并指向当前程序；--no-shortcut 只给
+        // 隔离测试用。帮助页的「创建桌面快捷方式」随时可强制重建。
+        if !no_shortcut || create_shortcut {
             instance::ensure_desktop_shortcut(
                 &root,
                 icon_path.as_deref(),
                 env!("CARGO_PKG_VERSION"),
+                create_shortcut,
             );
         }
         if !no_tray {
@@ -232,6 +259,10 @@ fn main() {
         let st = state.clone();
         std::thread::spawn(move || web::serve(listener, st))
     };
+
+    // 常驻内存守护：这个程序本来就是长期开着的，除了各功能不攒数据，
+// 再在“确实没人用”的时候把工作集还给系统，避免任务管理器里越跑越大。
+    start_memory_guard(state.clone());
 
     // 常驻自动同步：独立端口 + 共享密钥。即使本机没开「自动拉取」，
     // 也启动监听，方便另一台电脑来拉；不配置对端就不会主动连别人。
@@ -281,6 +312,50 @@ fn main() {
 
     // 没有窗口时，主线程在这里等服务器结束（退出由 /api/admin/quit 触发）。
     let _ = server.join();
+}
+
+/// 内存守护：每 5 分钟看一次。空闲超过 15 分钟且工作集超过 200MB 时，
+/// 让 Windows 把暂时不用的页换出去；每 6 小时记一条内存日志，方便回看
+/// 长期运行到底有没有真涨。
+///
+/// 只整理“工作集”，不动正在用的数据；用户回来点一下会按需换入，
+/// 不会丢状态、不会影响草稿和正在进行的同步。
+fn start_memory_guard(st: Arc<store::AppState>) {
+    std::thread::spawn(move || {
+        let mut last_report = std::time::Instant::now();
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(5 * 60));
+            if st.idle_secs() >= 15 * 60 && !st.heavy_task_running() {
+                if let Some((ws, _)) = runtime::memory_snapshot() {
+                    if runtime::mb(ws) >= 200 {
+                        if let Some((before, after)) = runtime::trim_working_set() {
+                            api::log(
+                                &st,
+                                &format!(
+                                    "空闲整理内存：工作集 {} MB → {} MB",
+                                    runtime::mb(before),
+                                    runtime::mb(after)
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            if last_report.elapsed() >= std::time::Duration::from_secs(6 * 60 * 60) {
+                if let Some((ws, private)) = runtime::memory_snapshot() {
+                    api::log(
+                        &st,
+                        &format!(
+                            "运行内存：工作集 {} MB，私有 {} MB",
+                            runtime::mb(ws),
+                            runtime::mb(private)
+                        ),
+                    );
+                }
+                last_report = std::time::Instant::now();
+            }
+        }
+    });
 }
 
 /// 程序所在目录（exe 旁边 / 开发时项目根）
