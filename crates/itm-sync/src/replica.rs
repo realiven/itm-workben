@@ -1,0 +1,1091 @@
+//! 复制引擎：交换 Heads → 拉取缺失 Op → 推送本地新 Op。
+//!
+//! 一次会话由客户端驱动；服务端只需 `serve_once` 响应。双向同步时两端各发起一次
+//! （或任一端先推后拉），最终收敛。直连场景要求 Op 的设备归属就是握手对端，
+//! 不做第三方中继（M3 范围）。
+
+use crate::noise::{PeerAuth, StaticIdentity, device_id_from_public};
+use crate::protocol::{
+    HeadEntry, MAX_BATCH_BYTES, MAX_BATCH_OPS, PROTOCOL_VERSION, SNAPSHOT_CHUNK_SIZE, Message,
+    SnapshotFile,
+};
+use crate::transport::{Connection, check_version};
+use itm_core::{DeviceId, Op};
+use itm_store::{OpSigner, Store};
+use ring::signature::{Ed25519KeyPair, UnparsedPublicKey, ED25519};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+impl OpSigner for StaticIdentity {
+    fn device(&self) -> DeviceId {
+        DeviceId::from_bytes(self.device_id())
+    }
+
+    fn sign(&self, bytes: &[u8]) -> [u8; 64] {
+        let keys =
+            Ed25519KeyPair::from_seed_unchecked(&self.ed25519_seed).expect("身份种子始终有效");
+        keys.sign(bytes)
+            .as_ref()
+            .try_into()
+            .expect("Ed25519 签名固定 64 字节")
+    }
+
+    fn ed25519_public(&self) -> [u8; 32] {
+        self.ed25519_public
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SyncStats {
+    pub pulled: usize,
+    pub pushed: usize,
+    /// 本次新落盘的照片数量（从对端拉取或按清单补齐）。
+    pub photos_pulled: usize,
+    /// 单张读不了/写不进照片目录而跳过的张数（提示「N 张未能同步」）。
+    pub photos_skipped: usize,
+    /// 单张照片失败的示例原因，供界面汇总提示。
+    pub photos_notice: Option<String>,
+}
+
+/// 同步进度快照：分阶段给界面用，能真实推进（不是按时间估算）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SyncProgress {
+    /// 当前阶段（"拉取操作" / "推送操作" / "同步照片"）。
+    pub phase: &'static str,
+    /// 当前阶段总工作量（操作条数或照片张数；未知时为 0）。
+    pub total: u64,
+    /// 当前阶段已完成量。
+    pub done: u64,
+    /// 照片阶段字节总量（其他阶段为 0）。
+    pub bytes_total: u64,
+    /// 照片阶段已完成字节。
+    pub bytes_done: u64,
+}
+
+/// 进度回调：每完成一小批调用一次。
+pub type ProgressCallback<'a> = &'a mut dyn FnMut(&SyncProgress);
+
+impl SyncStats {
+    fn add_photos(&mut self, result: crate::photosync::PhotoSyncResult) {
+        self.photos_pulled += result.pulled;
+        self.photos_skipped += result.skipped;
+        if self.photos_notice.is_none() {
+            self.photos_notice = skipped_notice(result.skipped, result.first_error.as_deref());
+        }
+    }
+}
+
+fn skipped_notice(skipped: usize, first_error: Option<&str>) -> Option<String> {
+    if skipped == 0 {
+        return None;
+    }
+    Some(match first_error {
+        Some(e) => format!("{skipped} 张照片未能同步（例如：{e}）"),
+        None => format!("{skipped} 张照片未能同步"),
+    })
+}
+
+/// 校验远端 Op 的设备归属与 Ed25519 签名。
+pub fn verify_op(op: &Op, peer: &PeerAuth) -> Result<(), String> {
+    if op.device.as_bytes() != &peer.device_id {
+        return Err(format!(
+            "操作归属不符：操作来自 {}，连接对端是 {}",
+            op.device.short(),
+            crate::transport::hex16(&peer.device_id)
+        ));
+    }
+    let sig = op.sig.ok_or("操作未签名")?;
+    UnparsedPublicKey::new(&ED25519, &peer.ed25519_public)
+        .verify(&op.signing_bytes(), &sig)
+        .map_err(|_| "操作签名无效".to_string())
+}
+
+/// 校验转发操作：本设备操作按对端公钥验证，第三方操作按已声明并缓存且与
+/// `device_id = SHA-256(公钥)[..16]` 自洽的公钥验证。
+pub fn verify_relayed_op(
+    op: &Op,
+    peer: &PeerAuth,
+    known: &BTreeMap<[u8; 16], [u8; 32]>,
+) -> Result<(), String> {
+    if op.device.as_bytes() == &peer.device_id {
+        return verify_op(op, peer);
+    }
+    let Some(pubkey) = known.get(op.device.as_bytes()).copied() else {
+        return Err(format!(
+            "操作来自未知名设备 {}，缺少公钥无法验证（拒绝中继未知来源）",
+            op.device.short()
+        ));
+    };
+    if device_id_from_public(&pubkey) != *op.device.as_bytes() {
+        return Err("转发操作的设备公钥与设备 ID 不一致".to_string());
+    }
+    let sig = op.sig.ok_or("操作未签名")?;
+    UnparsedPublicKey::new(&ED25519, &pubkey)
+        .verify(&op.signing_bytes(), &sig)
+        .map_err(|_| "转发操作签名无效".to_string())
+}
+
+fn local_device_keys(
+    store: &Store,
+    peer: &PeerAuth,
+) -> Result<Vec<([u8; 16], [u8; 32])>, String> {
+    let mut keys = store.device_keys()?;
+    if let Some(local) = store.local_device_key() {
+        if !keys.iter().any(|(d, _)| *d == local.0) {
+            keys.push(local);
+        }
+    }
+    if !keys.iter().any(|(d, _)| *d == peer.device_id) {
+        keys.push((peer.device_id, peer.ed25519_public));
+    }
+    Ok(keys)
+}
+
+fn merge_device_keys(
+    store: &mut Store,
+    peer: &PeerAuth,
+    remote: Vec<([u8; 16], [u8; 32])>,
+) -> Result<BTreeMap<[u8; 16], [u8; 32]>, String> {
+    let mut known: BTreeMap<[u8; 16], [u8; 32]> = store.device_keys()?.into_iter().collect();
+    known.insert(peer.device_id, peer.ed25519_public);
+    if let Some(local) = store.local_device_key() {
+        known.insert(local.0, local.1);
+    }
+    for (device, pubkey) in remote {
+        if device_id_from_public(&pubkey) != device {
+            return Err(format!(
+                "对端提供的设备公钥与设备 ID 不一致：{}",
+                crate::transport::hex16(&device)
+            ));
+        }
+        if let Some(existing) = known.get(&device) {
+            if existing != &pubkey {
+                return Err(format!(
+                    "对端提供的设备公钥与已记录公钥不一致：{}",
+                    crate::transport::hex16(&device)
+                ));
+            }
+        } else {
+            known.insert(device, pubkey);
+        }
+        if !store.device_keys()?.iter().any(|(d, _)| *d == device) {
+            store.upsert_device_key(&device, &pubkey)?;
+        }
+    }
+    Ok(known)
+}
+
+fn exchange_device_keys(
+    store: &mut Store,
+    conn: &mut Connection,
+) -> Result<BTreeMap<[u8; 16], [u8; 32]>, String> {
+    let local = local_device_keys(store, &conn.peer)?;
+    conn.send(&Message::DeviceKeys { keys: local })?;
+    match conn.recv()? {
+        Message::DeviceKeys { keys } => merge_device_keys(store, &conn.peer, keys),
+        Message::Error { text, .. } => Err(text),
+        _ => Err("期望交换设备公钥".into()),
+    }
+}
+
+fn hex_device(bytes: &[u8; 16]) -> String {
+    bytes.iter().map(|b| format!("{b:02X}")).collect()
+}
+
+/// 把操作按「累计字节 ≤ MAX_BATCH_BYTES」截断成一批。
+///
+/// 原来只按 500 条截断：一条很大的备注能让整批超过帧上限（2 MB），
+/// 消息永远发不出去、同步卡死。现在按累计字节截断，调用方用返回的最后一条
+/// 的 seq 作为下次起点。单条就超限则明确报错。
+/// 操作链接不上时的统一中文提示：原底层错误（序号冲突/prev 不匹配）看不出原因，
+/// 这里统一改写成「可能恢复过旧备份」。
+fn chain_diverged(device: &[u8; 16], seq: u64) -> String {
+    format!(
+        "操作链分叉：设备 {} 在序号 {seq} 上的历史与本地不一致（可能恢复过旧备份）。请恢复同一份备份或重新配对后再同步。",
+        hex_device(device)
+    )
+}
+
+/// 把 `apply_remote_op` 的链错误改写成友好提示；非链错误（如磁盘写失败）原样返回。
+fn friendly_apply_error(op: &Op, err: String) -> String {
+    if err.contains("序号冲突") || err.contains("序号不连续") || err.contains("prev") {
+        chain_diverged(op.device.as_bytes(), op.seq)
+    } else {
+        err
+    }
+}
+
+fn batch_records(ops: &[Op]) -> Result<Vec<Vec<u8>>, String> {
+    let mut records = Vec::with_capacity(ops.len().min(MAX_BATCH_OPS));
+    let mut bytes = 4usize; // records 的 u32 长度前缀
+    for op in ops.iter().take(MAX_BATCH_OPS) {
+        let record = op.encode_record();
+        let cost = 4 + record.len(); // 每条的 u32 长度前缀
+        if !records.is_empty() && bytes + cost > MAX_BATCH_BYTES {
+            break;
+        }
+        if cost > MAX_BATCH_BYTES {
+            return Err(format!(
+                "单条操作 {} 字节超过同步批次上限 {}，无法传输",
+                record.len(),
+                MAX_BATCH_BYTES
+            ));
+        }
+        bytes += cost;
+        records.push(record);
+    }
+    Ok(records)
+}
+
+fn local_heads(store: &Store) -> Result<Vec<HeadEntry>, String> {
+    Ok(store
+        .heads()?
+        .into_iter()
+        .map(|h| HeadEntry {
+            device: *h.device.as_bytes(),
+            seq: h.seq,
+            hash: h.hash,
+        })
+        .collect())
+}
+
+/// 客户端：拉取对端缺失 Op，并把本地新增推给对方。
+pub fn client_sync(
+    store: &mut Store,
+    conn: &mut Connection,
+    snapshot_import: Option<&Path>,
+) -> Result<SyncStats, String> {
+    client_sync_inner(store, conn, snapshot_import, None, None)
+}
+
+/// 客户端：在 Op 复制之外同步照片原图（按内容寻址分块传输）。
+pub fn client_sync_with_photos(
+    store: &mut Store,
+    conn: &mut Connection,
+    snapshot_import: Option<&Path>,
+    photos_root: &Path,
+    blobs: &crate::blob::BlobStore,
+) -> Result<SyncStats, String> {
+    client_sync_inner(store, conn, snapshot_import, Some((photos_root, blobs)), None)
+}
+
+/// 带真实进度回调的客户端同步：操作拉/推按条、照片按张 + 字节推进。
+pub fn client_sync_with_progress(
+    store: &mut Store,
+    conn: &mut Connection,
+    snapshot_import: Option<&Path>,
+    photos_root: &Path,
+    blobs: &crate::blob::BlobStore,
+    progress: ProgressCallback<'_>,
+) -> Result<SyncStats, String> {
+    client_sync_inner(store, conn, snapshot_import, Some((photos_root, blobs)), Some(progress))
+}
+
+fn client_sync_inner(
+    store: &mut Store,
+    conn: &mut Connection,
+    snapshot_import: Option<&Path>,
+    photos: Option<(&Path, &crate::blob::BlobStore)>,
+    mut progress: Option<ProgressCallback<'_>>,
+) -> Result<SyncStats, String> {
+    conn.send(&Message::Hello {
+        version: PROTOCOL_VERSION,
+        device: *store.device_id().as_bytes(),
+    })?;
+    match conn.recv()? {
+        Message::Hello { version, .. } => check_version(version)?,
+        Message::Error { text, .. } => return Err(text),
+        _ => return Err("握手后首条消息不是 Hello".into()),
+    }
+
+    let known = exchange_device_keys(store, conn)?;
+
+    if let Some(import_dir) = snapshot_import {
+        // 空库新设备：先拿对端快照（库 + 导入文件），再走常规 Op 复制。
+        if store.op_count()? == 0 && !import_dir.join("entities.ndjson").is_file() {
+            request_snapshot(store, conn, import_dir)?;
+        }
+    }
+
+    let heads = local_heads(store)?;
+    conn.send(&Message::Heads { entries: heads.clone() })?;
+    let remote = match conn.recv()? {
+        Message::Heads { entries } => entries,
+        Message::Error { text, .. } => return Err(text),
+        _ => return Err("期望 Heads".into()),
+    };
+    let local_map: BTreeMap<[u8; 16], u64> =
+        heads.iter().map(|h| (h.device, h.seq)).collect();
+    let remote_map: BTreeMap<[u8; 16], u64> =
+        remote.iter().map(|h| (h.device, h.seq)).collect();
+    // 同序号但链尾哈希不同 → 操作链已分叉（常见于恢复旧备份后又写入新 Op）；立即中止。
+    for r in &remote {
+        if let Some(l) = heads.iter().find(|h| h.device == r.device) {
+            if l.seq == r.seq && l.hash != r.hash {
+                return Err(chain_diverged(&r.device, r.seq));
+            }
+        }
+    }
+
+    let mut stats = SyncStats::default();
+    // 预计算本阶段总量，供进度条显示真实比例。
+    let pull_total: u64 = remote.iter()
+        .map(|h| h.seq.saturating_sub(local_map.get(&h.device).copied().unwrap_or(0)))
+        .sum();
+    let push_total: u64 = heads.iter()
+        .map(|h| h.seq.saturating_sub(remote_map.get(&h.device).copied().unwrap_or(0)))
+        .sum();
+
+    // 拉取对端比本地新的设备链。
+    for head in &remote {
+        let have = local_map.get(&head.device).copied().unwrap_or(0);
+        if head.seq <= have {
+            continue;
+        }
+        let mut after = have;
+        loop {
+            conn.send(&Message::WantOps {
+                device: head.device,
+                after,
+            })?;
+            let records = match conn.recv()? {
+                Message::OpsBatch { records } => records,
+                Message::Error { text, .. } => return Err(text),
+                _ => return Err("期望 OpsBatch".into()),
+            };
+            if records.is_empty() {
+                break;
+            }
+            for record in records {
+                let op = Op::decode_record(&record).map_err(|e| e.to_string())?;
+                verify_relayed_op(&op, &conn.peer, &known)?;
+                if store
+                    .apply_remote_op(&op)
+                    .map_err(|e| friendly_apply_error(&op, e))?
+                {
+                    stats.pulled += 1;
+                }
+                after = op.seq;
+            }
+            if let Some(cb) = progress.as_deref_mut() {
+                cb(&SyncProgress {
+                    phase: "拉取操作", total: pull_total, done: stats.pulled as u64,
+                    bytes_total: 0, bytes_done: 0,
+                });
+            }
+        }
+    }
+
+    // 推送本地比对方新的设备链。
+    for head in &heads {
+        let have = remote_map.get(&head.device).copied().unwrap_or(0);
+        if head.seq <= have {
+            continue;
+        }
+        let device = DeviceId::from_bytes(head.device);
+        let mut after = have;
+        loop {
+            let ops = store.ops_after(device, after, MAX_BATCH_OPS)?;
+            if ops.is_empty() {
+                break;
+            }
+            let records = batch_records(&ops)?;
+            let batch_len = records.len();
+            let last_seq = ops[batch_len - 1].seq;
+            conn.send(&Message::PushOps { records })?;
+            match conn.recv()? {
+                Message::Ack { .. } => {}
+                Message::Error { text, .. } => return Err(text),
+                _ => return Err("期望 Ack".into()),
+            }
+            after = last_seq;
+            stats.pushed += batch_len;
+            if let Some(cb) = progress.as_deref_mut() {
+                cb(&SyncProgress {
+                    phase: "推送操作", total: push_total, done: stats.pushed as u64,
+                    bytes_total: 0, bytes_done: 0,
+                });
+            }
+        }
+    }
+
+    if let Some((photos_root, blobs)) = photos {
+        if let Some(cb) = progress.as_deref_mut() {
+            cb(&SyncProgress { phase: "同步照片", total: 0, done: 0, bytes_total: 0, bytes_done: 0 });
+        }
+        let tombstones = store.photo_tombstones_with_path()?;
+        let photos = match progress.as_deref_mut() {
+            Some(cb) => crate::photosync::client_sync_photos_with_progress(
+                conn, photos_root, blobs, &tombstones,
+                &mut |done, total, bdone, btotal| cb(&SyncProgress {
+                    phase: "同步照片", total, done, bytes_total: btotal, bytes_done: bdone,
+                }),
+            )?,
+            None => crate::photosync::client_sync_photos(conn, photos_root, blobs, &tombstones)?,
+        };
+        stats.add_photos(photos);
+    }
+
+    conn.send(&Message::Bye)?;
+    Ok(stats)
+}
+
+/// 服务端：响应一次客户端同步会话。
+///
+/// 会话中任一处失败，都先把原因作为 `Message::Error` 发给客户端再返回，
+/// 否则客户端只会看到「连接中断」，不知道服务端为什么拒绝。
+pub fn serve_once(
+    store: &mut Store,
+    blobs: Option<&crate::blob::BlobStore>,
+    conn: &mut Connection,
+) -> Result<SyncStats, String> {
+    let result = serve_once_inner(store, blobs, conn);
+    if let Err(reason) = &result {
+        let text = reason.chars().take(2048).collect::<String>();
+        let _ = conn.send(&Message::Error { code: 1, text });
+    }
+    result
+}
+
+fn serve_once_inner(
+    store: &mut Store,
+    blobs: Option<&crate::blob::BlobStore>,
+    conn: &mut Connection,
+) -> Result<SyncStats, String> {
+    let mut stats = SyncStats::default();
+
+    match conn.recv()? {
+        Message::Hello { version, .. } => {
+            check_version(version)?;
+            conn.send(&Message::Hello {
+                version: PROTOCOL_VERSION,
+                device: *store.device_id().as_bytes(),
+            })?;
+        }
+        Message::Error { text, .. } => return Err(text),
+        _ => return Err("首条消息不是 Hello".into()),
+    }
+    let known = exchange_device_keys(store, conn)?;
+    let mut heads_sent = false;
+    loop {
+        match conn.recv()? {
+            Message::SnapshotWant => send_snapshot(store, conn)?,
+            Message::Heads { .. } => {
+                if heads_sent {
+                    return Err("重复 Heads".into());
+                }
+                conn.send(&Message::Heads {
+                    entries: local_heads(store)?,
+                })?;
+                heads_sent = true;
+            }
+            Message::WantOps { device, after } => {
+                let ops = store.ops_after(DeviceId::from_bytes(device), after, MAX_BATCH_OPS)?;
+                let records = batch_records(&ops)?;
+                conn.send(&Message::OpsBatch { records })?;
+            }
+            Message::PushOps { records } => {
+                let mut last = None;
+                for record in records {
+                    let op = Op::decode_record(&record).map_err(|e| e.to_string())?;
+                    verify_relayed_op(&op, &conn.peer, &known)?;
+                    if store
+                        .apply_remote_op(&op)
+                        .map_err(|e| friendly_apply_error(&op, e))?
+                    {
+                        stats.pulled += 1;
+                    }
+                    last = Some((op.device, op.seq));
+                }
+                if let Some((device, seq)) = last {
+                    conn.send(&Message::Ack {
+                        device: *device.as_bytes(),
+                        seq,
+                    })?;
+                }
+            }
+            Message::BlobWant { hash, chunk } => {
+                let Some(blobs) = blobs else {
+                    conn.send(&Message::Error {
+                        code: 2,
+                        text: "对端没有开启对象库".into(),
+                    })?;
+                    continue;
+                };
+                let hex = crate::blob::hex(&hash);
+                match blobs.read_chunk(&hex, chunk as u64) {
+                    Ok(data) => conn.send(&Message::BlobChunk { hash, chunk, data })?,
+                    Err(e) => conn.send(&Message::Error { code: 2, text: e })?,
+                }
+            }
+            Message::PhotoManifest { entries } => {
+                let root = store
+                    .db_path()
+                    .parent()
+                    .unwrap_or(Path::new("."))
+                    .to_path_buf();
+                let photos_root = root.join("photos");
+                let tombstones = store.photo_tombstones_with_path()?;
+                let photos =
+                    crate::photosync::serve_manifest(blobs, &photos_root, conn, entries, &tombstones)?;
+                stats.add_photos(photos);
+            }
+            Message::PhotoPhaseDone | Message::BlobDone { .. } => {}
+            Message::Ping => conn.send(&Message::Pong)?,
+            Message::Bye => break,
+            Message::Error { text, .. } => return Err(text),
+            _ => return Err("同步会话中出现意外消息".into()),
+        }
+    }
+    Ok(stats)
+}
+/// 客户端：按块拉取一个内容寻址对象，断点续传由调用方决定从哪个块开始。
+/// 返回落盘后的字节数；整文件哈希在 `commit_part` 中校验。
+pub fn fetch_blob(
+    blobs: &crate::blob::BlobStore,
+    conn: &mut Connection,
+    hash: &str,
+    chunks: u32,
+) -> Result<u64, String> {
+    let raw = crate::blob::unhex(hash)?;
+    let mut total = 0u64;
+    for index in 0..chunks {
+        conn.send(&Message::BlobWant {
+            hash: raw,
+            chunk: index,
+        })?;
+        match conn.recv()? {
+            Message::BlobChunk { data, .. } => {
+                blobs.write_part(hash, index as u64, &data)?;
+                total += data.len() as u64;
+            }
+            Message::Error { text, .. } => return Err(text),
+            _ => return Err("期望 BlobChunk".into()),
+        }
+    }
+    conn.send(&Message::BlobDone { hash: raw })?;
+    let meta = blobs.commit_part(hash)?;
+    Ok(meta.size.max(total))
+}
+
+const MAX_SNAPSHOT_DB: u64 = 64 * 1024 * 1024;
+const MAX_SNAPSHOT_FILE: u64 = 16 * 1024 * 1024;
+const MAX_SNAPSHOT_TOTAL: u64 = 64 * 1024 * 1024;
+const MAX_SNAPSHOT_FILES: usize = 512;
+
+/// 快照导入文件名白名单：只接受 `ndjson`/`json`，挡住路径穿越、备用数据流（`:`）
+/// 和 Windows 保留设备名（CON/PRN/AUX/NUL/COM1-9/LPT1-9）。
+/// 服务端与客户端共用，避免已配对设备借快照往 `data/import/` 写任意文件或 ADS。
+fn safe_snapshot_name(name: &str) -> bool {
+    if name.is_empty()
+        || name.len() > 200
+        || name.starts_with('.')
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains(':')
+        || name.contains("..")
+        || name.chars().any(|c| c.is_control())
+    {
+        return false;
+    }
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext != "ndjson" && ext != "json" {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or("");
+    let upper = stem.to_ascii_uppercase();
+    let reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (upper.len() == 4
+            && (upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper.as_bytes()[3].is_ascii_digit()
+            && upper.as_bytes()[3] != b'0');
+    !reserved
+}
+
+fn sha256_file_stream(path: &Path) -> Result<[u8; 32], String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).map_err(|e| format!("打开文件失败：{e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; SNAPSHOT_CHUNK_SIZE];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| format!("读取文件失败：{e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().into())
+}
+
+fn read_chunk(file: &mut std::fs::File, buf: &mut [u8]) -> Result<usize, String> {
+    use std::io::Read;
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        let n = file
+            .read(&mut buf[filled..])
+            .map_err(|e| format!("读取文件失败：{e}"))?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    Ok(filled)
+}
+
+/// 服务端：把当前库做一致性快照（VACUUM INTO）和导入文件分块流给对端。
+fn send_snapshot(store: &mut Store, conn: &mut Connection) -> Result<(), String> {
+    let db_path = store.db_path().to_path_buf();
+    let root = db_path.parent().unwrap_or(Path::new(".")).to_path_buf();
+    let tmp_dir = root.join("tmp");
+    std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("创建 tmp 失败：{e}"))?;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let snap = tmp_dir.join(format!("snapshot-{}-{nonce}.db", std::process::id()));
+    store.backup_snapshot(&snap)?;
+    let result = (|| -> Result<(), String> {
+        let db_size = std::fs::metadata(&snap)
+            .map_err(|e| format!("读取快照失败：{e}"))?
+            .len();
+        if db_size > MAX_SNAPSHOT_DB {
+            conn.send(&Message::Error {
+                code: 3,
+                text: "数据库超过 64 MB，暂不支持整库快照".into(),
+            })?;
+            return Ok(());
+        }
+        let db_sha256 = sha256_file_stream(&snap)?;
+        let chunk_len = SNAPSHOT_CHUNK_SIZE as u64;
+        let db_chunks = if db_size == 0 { 0 } else { db_size.div_ceil(chunk_len) as u32 };
+        let import_dir = root.join("import");
+        let mut files = Vec::new();
+        let mut paths: Vec<(String, std::path::PathBuf)> = Vec::new();
+        let mut total_import = 0u64;
+        if let Ok(entries) = std::fs::read_dir(&import_dir) {
+            let mut candidates: Vec<std::path::PathBuf> = entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.is_file())
+                .collect();
+            candidates.sort();
+            for path in candidates {
+                let Some(name) = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.to_string())
+                else {
+                    continue;
+                };
+                if !safe_snapshot_name(&name) {
+                    continue;
+                }
+                let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(u64::MAX);
+                if size > MAX_SNAPSHOT_FILE || total_import.saturating_add(size) > MAX_SNAPSHOT_TOTAL {
+                    continue;
+                }
+                if files.len() >= MAX_SNAPSHOT_FILES {
+                    break;
+                }
+                let Ok(sha256) = sha256_file_stream(&path) else {
+                    continue;
+                };
+                total_import += size;
+                files.push(SnapshotFile {
+                    name: name.clone(),
+                    size,
+                    sha256,
+                });
+                paths.push((name, path));
+            }
+        }
+        conn.send(&Message::SnapshotMeta {
+            db_size,
+            db_sha256,
+            db_chunks,
+            files,
+        })?;
+        // 数据库快照流式分块发送，不在内存里整库驻留。
+        let mut snap_file = std::fs::File::open(&snap).map_err(|e| format!("读取快照失败：{e}"))?;
+        let mut buf = vec![0u8; SNAPSHOT_CHUNK_SIZE];
+        for index in 0..db_chunks {
+            let remaining = db_size - index as u64 * chunk_len;
+            let want = remaining.min(chunk_len) as usize;
+            let got = read_chunk(&mut snap_file, &mut buf[..want])?;
+            if got != want {
+                return Err("快照文件读取不完整".into());
+            }
+            conn.send(&Message::SnapshotChunk {
+                index,
+                data: buf[..want].to_vec(),
+            })?;
+        }
+        // 导入文件同样按 1 MB 分块，单文件大于 2 MB 也能传。
+        for (name, path) in paths {
+            let mut file = std::fs::File::open(&path).map_err(|e| format!("读取导入文件失败：{e}"))?;
+            let mut chunk = 0u32;
+            loop {
+                let got = read_chunk(&mut file, &mut buf)?;
+                if got == 0 {
+                    break;
+                }
+                conn.send(&Message::SnapshotFileData {
+                    name: name.clone(),
+                    chunk,
+                    data: buf[..got].to_vec(),
+                })?;
+                chunk += 1;
+            }
+        }
+        conn.send(&Message::SnapshotDone)?;
+        Ok(())
+    })();
+    let _ = std::fs::remove_file(&snap);
+    result
+}
+
+/// 客户端：拉取快照，把对端设备的 Op 合并进本地库，并把导入文件校验后落盘。
+fn request_snapshot(
+    store: &mut Store,
+    conn: &mut Connection,
+    import_dir: &Path,
+) -> Result<usize, String> {
+    conn.send(&Message::SnapshotWant)?;
+    let (db_size, db_sha256, db_chunks, files) = match conn.recv()? {
+        Message::SnapshotMeta {
+            db_size,
+            db_sha256,
+            db_chunks,
+            files,
+        } => (db_size, db_sha256, db_chunks, files),
+        Message::Error { text, .. } => return Err(text),
+        _ => return Err("期望 SnapshotMeta".into()),
+    };
+    let chunk_len = SNAPSHOT_CHUNK_SIZE as u64;
+    let expected_chunks = if db_size == 0 { 0 } else { db_size.div_ceil(chunk_len) };
+    if db_size > MAX_SNAPSHOT_DB || db_chunks as u64 != expected_chunks {
+        return Err("快照元数据非法或超过 64 MB，拒绝拉取".into());
+    }
+    if files.len() > MAX_SNAPSHOT_FILES {
+        return Err("快照导入文件数量过多，拒绝拉取".into());
+    }
+    let mut total_import = 0u64;
+    for expected in &files {
+        if !safe_snapshot_name(&expected.name) {
+            return Err(format!(
+                "快照文件名非法（只允许 ndjson/json，不得含 : 或 Windows 保留设备名）：{}",
+                expected.name
+            ));
+        }
+        if expected.size > MAX_SNAPSHOT_FILE {
+            return Err(format!("快照导入文件过大：{}", expected.name));
+        }
+        total_import = total_import.saturating_add(expected.size);
+        if total_import > MAX_SNAPSHOT_TOTAL {
+            return Err("快照导入文件合计过大，拒绝拉取".into());
+        }
+    }
+    let root = store
+        .db_path()
+        .parent()
+        .unwrap_or(Path::new("."))
+        .to_path_buf();
+    let tmp_dir = root.join("tmp");
+    std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("创建 tmp 失败：{e}"))?;
+    let snap = tmp_dir.join(format!("incoming-snapshot-{}.db", std::process::id()));
+    let downloaded = (|| -> Result<(), String> {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&snap).map_err(|e| format!("写快照失败：{e}"))?;
+        let mut hasher = Sha256::new();
+        let mut received = 0u64;
+        for index in 0..db_chunks {
+            let remaining = db_size - index as u64 * chunk_len;
+            let want = remaining.min(chunk_len) as usize;
+            match conn.recv()? {
+                Message::SnapshotChunk { index: got, data } => {
+                    if got != index {
+                        return Err("快照分块顺序不符".into());
+                    }
+                    if data.len() != want {
+                        return Err("快照分块大小非法".into());
+                    }
+                    received += data.len() as u64;
+                    if received > db_size {
+                        return Err("快照总大小超过声明值".into());
+                    }
+                    hasher.update(&data);
+                    file.write_all(&data).map_err(|e| format!("写快照失败：{e}"))?;
+                }
+                Message::Error { text, .. } => return Err(text),
+                _ => return Err("期望 SnapshotChunk".into()),
+            }
+        }
+        if received != db_size {
+            return Err("快照大小不一致".into());
+        }
+        let digest: [u8; 32] = hasher.finalize().into();
+        if digest != db_sha256 {
+            return Err("快照哈希不一致".into());
+        }
+        file.sync_all().map_err(|e| format!("同步快照失败：{e}"))?;
+        Ok(())
+    })();
+    if let Err(e) = downloaded {
+        let _ = std::fs::remove_file(&snap);
+        return Err(e);
+    }
+
+    // 先把全部导入文件下载到 .snap.tmp 并校验，任何一步失败都不动正式文件与本地库；
+    // 这样失败重试时本地仍是「空库 + 无基线」，下次同步会重新拉快照，不会永久丢基线。
+    std::fs::create_dir_all(import_dir).map_err(|e| format!("创建导入目录失败：{e}"))?;
+    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for expected in &files {
+        let tmp = import_dir.join(format!("{}.snap.tmp", expected.name));
+        let written = (|| -> Result<(), String> {
+            use std::io::Write;
+            let mut file =
+                std::fs::File::create(&tmp).map_err(|e| format!("写导入文件失败：{e}"))?;
+            let mut hasher = Sha256::new();
+            let mut received = 0u64;
+            let mut chunk_index = 0u32;
+            while received < expected.size {
+                match conn.recv()? {
+                    Message::SnapshotFileData { name, chunk, data } => {
+                        if name != expected.name {
+                            return Err(format!(
+                                "快照文件顺序不符：期望 {}，收到 {name}",
+                                expected.name
+                            ));
+                        }
+                        if chunk != chunk_index {
+                            return Err(format!("快照文件分块顺序不符：{}", expected.name));
+                        }
+                        if data.is_empty() || data.len() > SNAPSHOT_CHUNK_SIZE {
+                            return Err(format!("快照文件分块大小非法：{}", expected.name));
+                        }
+                        if received + data.len() as u64 > expected.size {
+                            return Err(format!("快照文件大小不符：{}", expected.name));
+                        }
+                        hasher.update(&data);
+                        file.write_all(&data).map_err(|e| format!("写导入文件失败：{e}"))?;
+                        received += data.len() as u64;
+                        chunk_index += 1;
+                    }
+                    Message::Error { text, .. } => return Err(text),
+                    _ => return Err("期望 SnapshotFileData".into()),
+                }
+            }
+            if received != expected.size {
+                return Err(format!("快照文件大小不符：{}", expected.name));
+            }
+            let digest: [u8; 32] = hasher.finalize().into();
+            if digest != expected.sha256 {
+                return Err(format!("快照文件哈希不符：{}", expected.name));
+            }
+            file.sync_all().map_err(|e| format!("同步导入文件失败：{e}"))?;
+            Ok(())
+        })();
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&tmp);
+            for (old_tmp, _) in &staged {
+                let _ = std::fs::remove_file(old_tmp);
+            }
+            let _ = std::fs::remove_file(&snap);
+            return Err(e);
+        }
+        staged.push((tmp, import_dir.join(&expected.name)));
+    }
+    match conn.recv()? {
+        Message::SnapshotDone => {}
+        Message::Error { text, .. } => {
+            for (old_tmp, _) in &staged {
+                let _ = std::fs::remove_file(old_tmp);
+            }
+            let _ = std::fs::remove_file(&snap);
+            return Err(text);
+        }
+        _ => {
+            for (old_tmp, _) in &staged {
+                let _ = std::fs::remove_file(old_tmp);
+            }
+            let _ = std::fs::remove_file(&snap);
+            return Err("期望 SnapshotDone".into());
+        }
+    }
+
+    // 全部临时文件就绪后再替换正式导入文件；entities.ndjson 最后换，
+    // 中途失败时它仍缺失，下次同步会重新判定为空设备并重拉快照。
+    staged.sort_by_key(|(_, dest)| {
+        dest.file_name().and_then(|n| n.to_str()) == Some("entities.ndjson")
+    });
+    for (tmp, dest) in &staged {
+        if let Err(e) = std::fs::rename(tmp, dest) {
+            for (left_tmp, _) in &staged {
+                let _ = std::fs::remove_file(left_tmp);
+            }
+            let _ = std::fs::remove_file(&snap);
+            return Err(format!("替换导入文件失败：{e}"));
+        }
+    }
+
+    let merge = (|| -> Result<usize, String> {
+        let snap_conn =
+            rusqlite::Connection::open(&snap).map_err(|e| format!("打开快照库失败：{e}"))?;
+        let mut stmt = snap_conn
+            .prepare("SELECT record FROM op_log ORDER BY device_id, seq")
+            .map_err(|e| format!("读取快照日志失败：{e}"))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, Vec<u8>>(0))
+            .map_err(|e| e.to_string())?;
+        let mut ops: Vec<Op> = Vec::new();
+        for row in rows {
+            let bytes = row.map_err(|e| e.to_string())?;
+            ops.push(Op::decode_record(&bytes).map_err(|e| e.to_string())?);
+        }
+        drop(stmt);
+        drop(snap_conn);
+        let mut merged = 0usize;
+        for op in ops {
+            // 只合并握手对端自己的操作；其他设备的操作没有公钥，等直连时再拉。
+            if op.device.as_bytes() != &conn.peer.device_id {
+                continue;
+            }
+            verify_op(&op, &conn.peer)?;
+            if store
+                .apply_remote_op(&op)
+                .map_err(|e| friendly_apply_error(&op, e))?
+            {
+                merged += 1;
+            }
+        }
+        Ok(merged)
+    })();
+    let _ = std::fs::remove_file(&snap);
+    merge
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use itm_core::clock::Hlc;
+    use itm_core::ids::{DeviceId, EntityId};
+    use itm_core::op::{Deps, EntityKind, Op, ZERO_HASH};
+    use itm_core::value::Value;
+    use std::collections::BTreeMap;
+
+    /// 单批按累计字节截断：一条大备注不会让整批超过帧上限而永远发不出去。
+    #[test]
+    fn batch_is_capped_by_bytes_not_only_count() {
+        let device = DeviceId::from_bytes([1u8; 16]);
+        let mut ops = Vec::new();
+        for seq in 1..=20u64 {
+            let mut fields = BTreeMap::new();
+            fields.insert(
+                "remark".into(),
+                Value::text(&"备".repeat(120_000)),
+            );
+            ops.push(Op::new(
+                device,
+                seq,
+                Hlc::new(seq, 0),
+                Deps::new(),
+                EntityKind::TenantVisit,
+                EntityId::derive("t", &[&seq.to_string()]),
+                fields,
+                ZERO_HASH,
+            ));
+        }
+        let records = batch_records(&ops).unwrap();
+        assert!(!records.is_empty());
+        assert!(records.len() < ops.len(), "应该按字节截断，而不是一次全发");
+        let bytes: usize = 4 + records.iter().map(|r| 4 + r.len()).sum::<usize>();
+        assert!(bytes <= MAX_BATCH_BYTES, "批次字节数 {bytes} 超上限");
+        assert_eq!(records.len(), 2, "每条约 360KB，1MB 上限约放 2 条");
+    }
+
+    #[test]
+    fn single_oversized_op_is_reported_clearly() {
+        let mut fields = BTreeMap::new();
+        fields.insert("remark".into(), Value::text(&"x".repeat(MAX_BATCH_BYTES + 100)));
+        let op = Op::new(
+            DeviceId::from_bytes([2u8; 16]),
+            1,
+            Hlc::new(1, 0),
+            Deps::new(),
+            EntityKind::TenantVisit,
+            EntityId::derive("t", &["big"]),
+            fields,
+            ZERO_HASH,
+        );
+        let err = batch_records(&[op]).unwrap_err();
+        assert!(err.contains("单条操作"), "{err}");
+    }
+
+    #[test]
+    fn snapshot_name_whitelist_rejects_traversal_ads_and_reserved_devices() {
+        for bad in [
+            "",
+            "a.txt",
+            "a.exe",
+            "a.json:stream",
+            "../a.json",
+            "a\\b.json",
+            "a..json",
+            ".hidden.json",
+            "CON.json",
+            "nul.json",
+            "COM1.json",
+            "LPT9.json",
+            "a/b.json",
+            "a b.json.exe",
+        ] {
+            assert!(!safe_snapshot_name(bad), "应拒绝：{bad}");
+        }
+        for good in [
+            "entities.ndjson",
+            "photos.json",
+            "tenant_report_templates.json",
+            "A.Json",
+        ] {
+            assert!(safe_snapshot_name(good), "应接受：{good}");
+        }
+    }
+
+    #[test]
+    fn chain_error_is_explained_as_possible_backup_restore() {
+        let msg = friendly_apply_error(
+            &Op::new(
+                DeviceId::from_bytes([3u8; 16]),
+                7,
+                Hlc::new(7, 0),
+                Deps::new(),
+                EntityKind::TenantVisit,
+                EntityId::derive("t", &["x"]),
+                BTreeMap::new(),
+                ZERO_HASH,
+            ),
+            "序号冲突：03030303030303030303030303030303 #7".into(),
+        );
+        assert!(msg.contains("恢复过旧备份"), "{msg}");
+        assert!(msg.contains("分叉"), "{msg}");
+        let disk = friendly_apply_error(
+            &Op::new(
+                DeviceId::from_bytes([4u8; 16]),
+                1,
+                Hlc::new(1, 0),
+                Deps::new(),
+                EntityKind::TenantVisit,
+                EntityId::derive("t", &["y"]),
+                BTreeMap::new(),
+                ZERO_HASH,
+            ),
+            "写入操作日志失败：磁盘已满".into(),
+        );
+        assert!(disk.contains("磁盘已满"), "{disk}");
+    }
+}

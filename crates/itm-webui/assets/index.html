@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="color-scheme" content="light dark">
+<script>
+/* 主题在 CSS 之前确定，避免先白后黑的闪烁。
+   默认跟随 Windows“应用模式”；侧栏右上角小图标可切换 跟随系统 / 深色 / 浅色。 */
+(function () {
+  var root = document.documentElement;
+  var media = window.matchMedia('(prefers-color-scheme: light)');
+  function stored() {
+    try { return localStorage.getItem('itm-workben.theme') || 'auto'; } catch (_) { return 'auto'; }
+  }
+  function apply() {
+    var mode = stored();
+    var dark = mode === 'dark' || (mode !== 'light' && !media.matches);
+    root.setAttribute('data-theme', dark ? 'dark' : 'light');
+  }
+  apply();
+  media.addEventListener('change', function () {
+    if (stored() === 'auto') apply();
+  });
+})();
+</script>
+<title>联齐消防工作台</title>
+<!-- 图标文件名带版本：浏览器对 favicon 的缓存极顽固，
+     不带参数时换了图标用户也看不到，必须靠 URL 变化强制重新拉取。 -->
+<link rel="icon" type="image/x-icon" href="/favicon.ico?v=2">
+<link rel="icon" type="image/png" sizes="192x192" href="/logo.png?v=2">
+<link rel="apple-touch-icon" href="/logo.png?v=2">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<!-- 启动遮罩：先盖住整页，等本机会话和首屏数据就绪后再揭开。
+     本机免登录，不再显示登录页。 -->
+<div class="boot-mask" id="bootMask"><div class="boot-mask-text">正在启动工作台…</div></div>
+
+<div class="app" id="appRoot" hidden>
+  <!-- 侧边栏 -->
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-mark brand-img"><img src="/logo.png" alt="联齐消防"></div>
+      <div class="brand-text">
+        <div class="brand-title">联齐消防工作台</div>
+      </div>
+      <button class="theme-toggle" id="themeToggle" type="button" title="外观：跟随系统（点击切换）" aria-label="外观：跟随系统，点击切换">🖥️</button>
+    </div>
+
+    <div class="nav">
+      <div class="nav-label">工作流</div>
+      <a class="nav-item" data-page="home">
+        <span class="nav-ico"><svg viewBox="0 0 24 24"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M9 21v-6h6v6"/></svg></span>首页
+      </a>
+      <a class="nav-item" data-page="fire">
+        <span class="nav-ico"><svg viewBox="0 0 24 24"><path d="M12 3c1.2 2.6-.8 4-1.8 5.6-.7 1.1-.7 2.4.3 3.3 1 1 2.5.7 3.2-.4.5-.8.6-1.7.5-2.5 2 1.6 3.3 3.8 3.3 6a5.5 5.5 0 0 1-11 0c0-4 3.2-6.2 5.5-12z"/></svg></span>消防维保实测记录
+      </a>
+      <a class="nav-item" data-page="tenant">
+        <span class="nav-ico"><svg viewBox="0 0 24 24"><path d="M4 21V8l8-5 8 5v13"/><path d="M9 21v-6h6v6"/><path d="M8 10h.01M12 10h.01M16 10h.01"/></svg></span>承租单位月检查
+      </a>
+      <a class="nav-item" data-page="ledger">
+        <span class="nav-ico"><svg viewBox="0 0 24 24"><path d="M5 3h11l3 3v15H5z"/><path d="M9 3v18"/><path d="M12 8h4M12 12h4M12 16h4"/></svg></span>隐患台账
+      </a>
+      <a class="nav-item" data-page="baseinfo">
+        <span class="nav-ico"><svg viewBox="0 0 24 24"><path d="M3 7h7l2 2h9v10H3z"/><path d="M3 7V5h7l2 2"/></svg></span>基础信息管理
+      </a>
+      <a class="nav-item" data-page="rules">
+        <span class="nav-ico"><svg viewBox="0 0 24 24"><path d="M4 4h7v16H4z"/><path d="M13 4h7v16h-7z"/><path d="M6.5 8h2M6.5 12h2M15.5 8h2M15.5 12h2"/></svg></span>规则库管理
+      </a>
+      <a class="nav-item" data-page="data">
+        <span class="nav-ico"><svg viewBox="0 0 24 24"><path d="M4 4h16v6H4zM4 14h16v6H4z"/><path d="M7 7h.01M7 17h.01"/></svg></span>备份与恢复
+      </a>
+    </div>
+    <div class="nav project-nav">
+      <div class="nav-label">当前项目</div>
+      <select id="projectSelect" class="select"></select>
+    </div>
+    <!-- 场所码：仅在「亳州学院」项目显示（由 updateSidebarQr 控制显隐） -->
+    <div class="sidebar-qr" id="sidebarQr" hidden>
+      <button type="button" class="sidebar-qr-btn" id="sidebarQrBtn" title="点击放大查看场所码">
+        <img id="sidebarQrImg" src="/project-qr.png" alt="消防安全场所码">
+      </button>
+      <div class="sidebar-qr-caption">消防安全场所码·亳州学院</div>
+    </div>
+    <div class="sidebar-foot">
+      <button class="sync-bar" id="syncBar" type="button" title="点击查看同步详情">
+        <span class="sync-dot" id="syncDot"></span>
+        <span class="sync-bar-text" id="syncBarText">同步未启用</span>
+      </button>
+      <div class="version" id="versionText">⚙️ 版本获取中…</div>
+      <div class="local-note" id="zoomHint" title="按住 Ctrl 并滚动鼠标滚轮可缩放界面，Ctrl+0 恢复 100%">本机运行 · 数据在本机 · 缩放 100%</div>
+      <div class="dirty-flag hidden" id="globalDirty" role="status">● 有未保存内容</div>
+      <button class="help-btn" id="helpBtn" type="button">❓ 使用帮助</button>
+    </div>
+  </aside>
+
+  <!-- 主区 -->
+  <main class="main" id="main">
+    <div class="loading">加载中……</div>
+  </main>
+</div>
+
+<!-- 更新提示条 -->
+<div id="updateBar" class="update-bar hidden"></div>
+<!-- 全局提示 -->
+<div id="toast" class="toast hidden" aria-live="polite" aria-atomic="false"></div>
+<!-- 页面刷新反馈：保留旧内容，顶部细条提示正在刷新，不再整页闪白 -->
+<div id="pageBusy" class="page-busy hidden" role="status" aria-live="polite">
+  <span class="page-busy-bar"></span><span class="page-busy-text">正在刷新…</span>
+</div>
+<!-- 弹窗 -->
+<div id="modalMask" class="modal-mask hidden">
+  <div class="modal" id="modalBox"></div>
+</div>
+
+<script src="/pinyin.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

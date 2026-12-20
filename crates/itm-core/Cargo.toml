@@ -1,0 +1,10 @@
+[package]
+name = "itm-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "联齐消防工作台领域内核：身份、逻辑时钟、操作、合并、台账投影"
+
+[dependencies]
+sha2 = { workspace = true }

@@ -1,0 +1,16 @@
+[package]
+name = "itm-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "联齐消防工作台存储层：SQLite WAL、迁移、台账人工字段"
+
+[dependencies]
+itm-core = { workspace = true }
+rusqlite = { workspace = true }
+sha2 = { workspace = true }
+zip = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,18 @@
+[package]
+name = "itm-view"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "界面视图模型：把内核数据组装成界面行结构（界面技术无关，供原生界面与网页界面共用）"
+
+[dependencies]
+itm-core = { workspace = true }
+itm-store = { workspace = true }
+itm-sync = { workspace = true }
+serde_json = { workspace = true }
+regex = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
+rusqlite = { workspace = true }

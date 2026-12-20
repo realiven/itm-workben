@@ -1,0 +1,40 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/itm-core",
+    "crates/itm-docs",
+    "crates/itm-import",
+    "crates/itm-store",
+    "crates/itm-sync",
+    "crates/itm-view",
+    "crates/itm-webui",
+    "crates/itm-ui",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+license = "MIT"
+authors = ["realiven"]
+
+[workspace.dependencies]
+sha2 = "0.10.9"
+serde_json = "1.0.157"
+regex = "1.13.2"
+itm-core = { path = "crates/itm-core" }
+itm-docs = { path = "crates/itm-docs" }
+itm-store = { path = "crates/itm-store" }
+itm-sync = { path = "crates/itm-sync" }
+itm-view = { path = "crates/itm-view" }
+rusqlite = { version = "0.32.1", features = ["bundled"] }
+wry = "0.37"
+tao = "0.26"
+rust_xlsxwriter = "0.90.2"
+zip = { version = "2.6.1", default-features = false, features = ["deflate"] }
+ureq = "2.12.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

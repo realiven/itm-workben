@@ -1,0 +1,12 @@
+[package]
+name = "itm-import"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "联齐消防工作台 1.x 数据导入器（一次性迁移工具）"
+
+[dependencies]
+itm-core = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }

@@ -1,0 +1,19 @@
+[package]
+name = "itm-sync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "联齐消防工作台同步层：设备身份、Noise 握手、操作复制、内容寻址"
+
+[dependencies]
+itm-core = { workspace = true }
+itm-store = { workspace = true }
+sha2 = { workspace = true }
+rusqlite = { workspace = true }
+ring = "0.17.14"
+ureq = { workspace = true }
+windows = { version = "0.54", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Memory"] }
+
+[dev-dependencies]
+tempfile = "3"
