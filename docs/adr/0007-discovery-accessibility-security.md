@@ -5,8 +5,10 @@
 
 ## 决策
 
-1. **UDP 发现**：固定端口 7838，单行文本 `ITMDISC1 PROBE/RESP device_id port name`；
+1. **UDP 发现**：固定端口 7838，单行文本 `ITMDISC1 PROBE/RESP device_id port name [machine] [auto_pair]`；
    只响应已运行的同步服务，不自动信任/配对；发现结果仅用于填入地址，真正连接仍需 Noise XX 与 SAS 核对。
+   落地界面严格四步：发现设备 → 连接设备 → 逐设备勾选同步 → 开启同步总开关；
+   只有「已配对 + 两端勾选 + 已开启同步」才交换业务数据，连接阶段只建立配对关系。
 2. **对等中继**：同步协议 v2 交换已知设备 Ed25519 公钥，校验 `SHA-256(公钥)[..16] == device_id`
    后缓存到 `device_key`（schema v9），第三方 Op 按该公钥验签；不引入中继服务器。
 3. **屏幕阅读器**：主界面实现 MSAA `IAccessible`（`WM_GETOBJECT` + `LresultFromObject`），

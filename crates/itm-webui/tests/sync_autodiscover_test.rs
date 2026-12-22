@@ -85,6 +85,13 @@ fn wait_until<F: Fn() -> bool>(timeout: Duration, cond: F) -> bool {
     cond()
 }
 
+/// A 的 connect_peer 返回只代表 A 端完成配对；等 B 端 SAS 确认与 save_peer 也落库。
+fn wait_b_paired(b: &Arc<SyncService>) {
+    assert!(wait_until(Duration::from_secs(8), || {
+        b.list_peers().map(|p| !p.is_empty()).unwrap_or(false)
+    }), "对端应完成配对落库");
+}
+
 #[test]
 fn discovery_packet_carries_machine_and_auto_pair() {
     let id = [0xabu8; 16];
@@ -100,7 +107,7 @@ fn discovery_packet_carries_machine_and_auto_pair() {
     assert_eq!(parse_response_with(&no_auto).unwrap().4, false);
 }
 
-/// 模拟局域网发现结果：A 自动发起 SAS 配对、双端确认后收敛，并记入局域网优先地址簿。
+/// 发现结果经 SAS 确认完成连接；连接后不同步，勾选并开启同步后才收敛，并记入局域网优先地址簿。
 #[test]
 fn auto_discover_pairs_with_sas_and_syncs_lan_first() {
     let port_a = free_tcp_port();
@@ -110,8 +117,10 @@ fn auto_discover_pairs_with_sas_and_syncs_lan_first() {
     add_inspection(&root_b, "autodisc-i1");
 
     let identity_b = itm_sync::identity::DeviceIdentity::load_or_create(&root_b.join("sync")).unwrap();
+    let identity_a = itm_sync::identity::DeviceIdentity::load_or_create(&root_a.join("sync")).unwrap();
     let dev_b = itm_webui::sync_service::hex16(&identity_b.keys.device_id());
-    // 注入 B 的发现结果：machine 与本机不同、允许自动配对、地址是 B 的隔离端口。
+    let dev_a = itm_webui::sync_service::hex16(&identity_a.keys.device_id());
+    // 注入 B 的发现结果：machine 与本机不同、地址是 B 的隔离端口。
     *a.discovered.lock().unwrap() = vec![DiscoveredPeer {
         device_id: identity_b.keys.device_id(),
         addr: format!("127.0.0.1:{port_b}"),
@@ -120,6 +129,9 @@ fn auto_discover_pairs_with_sas_and_syncs_lan_first() {
         machine: "TEST-MACHINE-B".into(),
         auto_pair: true,
     }];
+    let discovered = a.status_json()["discovered"].clone();
+    assert_eq!(discovered[0]["device_id"], dev_b);
+    assert_eq!(discovered[0]["paired"], false, "仅发现时不应配对");
 
     let stop = Arc::new(AtomicBool::new(false));
     let a_c = a.clone();
@@ -129,12 +141,27 @@ fn auto_discover_pairs_with_sas_and_syncs_lan_first() {
     let ta = std::thread::spawn(move || confirm_loop(a_c, stop_a));
     let tb = std::thread::spawn(move || confirm_loop(b_c, stop_b));
 
-    a.auto_discover_once();
+    // 第 2 步：连接（只配对、不同步）
+    let addr_b = format!("127.0.0.1:{port_b}");
+    let a_conn = a.clone();
+    let conn_addr = addr_b.clone();
+    let tc = std::thread::spawn(move || a_conn.connect_peer(&conn_addr));
+    assert!(tc.join().unwrap().is_ok(), "连接应成功");
+    wait_b_paired(&b);
+    assert!(!has_inspection(&root_a, "autodisc-i1"), "连接阶段不应同步业务数据");
+    // 第 3 步：两端勾选同步
+    a.set_peer_sync(&dev_b, true).unwrap();
+    b.set_peer_sync(&dev_a, true).unwrap();
+    // 第 4 步：开启同步
+    let mut cfg = a.config.lock().unwrap().clone();
+    cfg.enabled = true;
+    a.apply_config(cfg).unwrap();
+    assert!(a.sync_with_peer(&dev_b).is_ok());
     let ok = wait_until(Duration::from_secs(12), || has_inspection(&root_a, "autodisc-i1"));
     stop.store(true, Ordering::SeqCst);
     ta.join().unwrap();
     tb.join().unwrap();
-    assert!(ok, "自动发现触发的配对与同步应把 B 的记录收敛到 A");
+    assert!(ok, "勾选并开启同步后应把 B 的记录收敛到 A");
     // 地址簿应记录局域网路径，界面 computers 应输出 kind=lan 的条目。
     let routes_text = std::fs::read_to_string(root_a.join("sync").join("peers.json")).unwrap();
     let routes: serde_json::Value = serde_json::from_str(&routes_text).unwrap();
@@ -173,15 +200,25 @@ fn lan_priority_and_remote_fallback() {
     let (b, root_b) = make_service("prio-b", port_b, free_udp_port());
     add_inspection(&root_b, "prio-i1");
 
-    // 先完成一次正常配对（局域网路径）。
+    // 先完成一次正常配对（第 2 步连接 + 第 3 步勾选 + 第 4 步同步）。
     let identity_b = itm_sync::identity::DeviceIdentity::load_or_create(&root_b.join("sync")).unwrap();
+    let identity_a = itm_sync::identity::DeviceIdentity::load_or_create(&root_a.join("sync")).unwrap();
     let dev_b = itm_webui::sync_service::hex16(&identity_b.keys.device_id());
+    let dev_a = itm_webui::sync_service::hex16(&identity_a.keys.device_id());
     let stop = Arc::new(AtomicBool::new(false));
     let ta = std::thread::spawn({ let a = a.clone(); let s = stop.clone(); move || confirm_loop(a, s) });
     let tb = std::thread::spawn({ let b = b.clone(); let s = stop.clone(); move || confirm_loop(b, s) });
-    let a_sync = a.clone();
+    let a_conn = a.clone();
     let addr = format!("127.0.0.1:{port_b}");
-    let t = std::thread::spawn(move || a_sync.sync_now(&addr));
+    let conn_addr = addr.clone();
+    let t = std::thread::spawn(move || a_conn.connect_peer(&conn_addr));
+    assert!(t.join().unwrap().is_ok(), "连接应成功");
+    wait_b_paired(&b);
+    a.set_peer_sync(&dev_b, true).unwrap();
+    b.set_peer_sync(&dev_a, true).unwrap();
+    let a_sync = a.clone();
+    let sync_addr = addr.clone();
+    let t = std::thread::spawn(move || a_sync.sync_now(&sync_addr));
     let res = t.join().unwrap();
     stop.store(true, Ordering::SeqCst);
     ta.join().unwrap();
@@ -212,10 +249,19 @@ fn local_change_auto_syncs_paired_peer() {
     let stop = Arc::new(AtomicBool::new(false));
     let ta = std::thread::spawn({ let a = a.clone(); let s = stop.clone(); move || confirm_loop(a, s) });
     let tb = std::thread::spawn({ let b = b.clone(); let s = stop.clone(); move || confirm_loop(b, s) });
-    let a_sync = a.clone();
+    let identity_b = itm_sync::identity::DeviceIdentity::load_or_create(&root_b.join("sync")).unwrap();
+    let identity_a = itm_sync::identity::DeviceIdentity::load_or_create(&root_a.join("sync")).unwrap();
+    let dev_b = itm_webui::sync_service::hex16(&identity_b.keys.device_id());
+    let dev_a = itm_webui::sync_service::hex16(&identity_a.keys.device_id());
     let addr = format!("127.0.0.1:{port_b}");
-    let t = std::thread::spawn(move || a_sync.sync_now(&addr));
-    assert!(t.join().unwrap().is_ok());
+    let a_conn = a.clone();
+    let conn_addr = addr.clone();
+    assert!(std::thread::spawn(move || a_conn.connect_peer(&conn_addr)).join().unwrap().is_ok());
+    wait_b_paired(&b);
+    a.set_peer_sync(&dev_b, true).unwrap();
+    b.set_peer_sync(&dev_a, true).unwrap();
+    let a_sync = a.clone();
+    assert!(std::thread::spawn(move || a_sync.sync_now(&addr)).join().unwrap().is_ok());
     stop.store(true, Ordering::SeqCst);
     ta.join().unwrap();
     tb.join().unwrap();

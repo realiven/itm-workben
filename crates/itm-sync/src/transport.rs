@@ -11,6 +11,7 @@ use std::time::Duration;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const SESSION_TIMEOUT: Duration = Duration::from_secs(90);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub struct Connection {
     stream: TcpStream,
@@ -27,8 +28,12 @@ impl Connection {
         identity: &StaticIdentity,
         expected: Option<[u8; 16]>,
     ) -> Result<Self, String> {
-        let mut stream =
-            TcpStream::connect(addr).map_err(|e| format!("连接 {addr} 失败：{e}"))?;
+        let mut stream = match addr.parse::<std::net::SocketAddr>() {
+            Ok(sock) => TcpStream::connect_timeout(&sock, CONNECT_TIMEOUT)
+                .map_err(|e| format!("连接 {addr} 失败：{e}"))?,
+            Err(_) => TcpStream::connect(addr)
+                .map_err(|e| format!("连接 {addr} 失败：{e}"))?,
+        };
         let remote_addr = stream
             .peer_addr()
             .map(|a| a.to_string())

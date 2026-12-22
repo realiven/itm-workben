@@ -54,12 +54,28 @@ pub fn parse_probe(packet: &[u8]) -> Option<[u8; 16]> {
 }
 
 fn clean_token(text: &str) -> String {
+    // 保留中文等 Unicode 名称，只去掉空白/控制字符（协议按空白分词）。
     let clean: String = text
         .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .filter(|c| !c.is_whitespace() && !c.is_control())
         .take(40)
         .collect();
     if clean.is_empty() { "ITM".to_string() } else { clean }
+}
+
+/// 机器标识：同一台电脑的多个实例必须得到完全一致的 token，
+/// 中文/超长机器名不能像 clean_token 那样被洗成 "ITM" 导致自发现过滤失效。
+/// 纯 ASCII 短名保持原样（兼容旧版协议）；其余输出稳定的短哈希。
+pub fn machine_token(raw: &str) -> String {
+    let ascii_short = raw.len() <= 40
+        && raw.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if ascii_short && !raw.is_empty() {
+        return raw.to_string();
+    }
+    use std::hash::{BuildHasher, Hash, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    raw.hash(&mut h);
+    format!("h:{:016x}", h.finish())
 }
 
 pub fn response_packet(device_id: &[u8; 16], tcp_port: u16, name: &str) -> Vec<u8> {
@@ -67,6 +83,7 @@ pub fn response_packet(device_id: &[u8; 16], tcp_port: u16, name: &str) -> Vec<u
 }
 
 /// 扩展响应：带上机器标识与是否允许局域网自动配对（仍兼容只认前 4 段的旧版）。
+/// machine 为空时用 `-` 占位，避免 split_whitespace 折叠空格导致 auto_pair 错位。
 pub fn response_packet_with(
     device_id: &[u8; 16],
     tcp_port: u16,
@@ -75,7 +92,7 @@ pub fn response_packet_with(
     auto_pair: bool,
 ) -> Vec<u8> {
     let name = clean_token(name);
-    let machine = if machine.is_empty() { String::new() } else { clean_token(machine) };
+    let machine = if machine.is_empty() { "-".to_string() } else { clean_token(machine) };
     format!(
         "{MAGIC} RESP {} {tcp_port} {name} {machine} {}",
         hex(device_id),
@@ -102,7 +119,10 @@ pub fn parse_response_with(packet: &[u8]) -> Option<([u8; 16], u16, String, Stri
         return None;
     }
     let name = parts.next().unwrap_or("ITM").to_string();
-    let machine = parts.next().unwrap_or("").to_string();
+    let machine = match parts.next() {
+        Some("-") | None => String::new(),
+        Some(m) => m.to_string(),
+    };
     let auto_pair = match parts.next() {
         Some("0") => false,
         Some("1") => true,
@@ -211,6 +231,38 @@ pub fn respond_once(
     respond_once_with(socket, self_id, tcp_port, name, "", true)
 }
 
+/// 单次处理一个发现请求（供常驻服务按配置动态决定 auto_pair 与退出）。
+/// 返回 Ok(None) 表示本次没有需要答复的探测（超时、畸形包或自己的探测）。
+pub fn respond_step_with(
+    socket: &UdpSocket,
+    self_id: [u8; 16],
+    tcp_port: u16,
+    name: &str,
+    machine: &str,
+    auto_pair: bool,
+) -> Result<Option<SocketAddr>, String> {
+    let mut buf = [0u8; 512];
+    let (n, src) = match socket.recv_from(&mut buf) {
+        Ok(v) => v,
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+            || e.kind() == std::io::ErrorKind::TimedOut =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(format!("接收发现请求失败：{e}")),
+    };
+    let Some(probe_id) = parse_probe(&buf[..n]) else {
+        return Ok(None);
+    };
+    if probe_id == self_id {
+        return Ok(None);
+    }
+    socket
+        .send_to(&response_packet_with(&self_id, tcp_port, name, machine, auto_pair), src)
+        .map_err(|e| format!("发送发现响应失败：{e}"))?;
+    Ok(Some(src))
+}
+
 pub fn respond_once_with(
     socket: &UdpSocket,
     self_id: [u8; 16],
@@ -235,41 +287,56 @@ pub fn respond_once_with(
     Ok(Some(src))
 }
 
-/// 本机各网卡 IPv4 的定向广播地址（含蒲公英/ZeroTier 等虚拟网卡）。
-/// `255.255.255.255` 只会从默认出口发出去，虚拟组网里发现不到对端；逐网卡补发定向广播。
-/// 结果缓存 5 分钟，避免每次发现都起 ipconfig 进程。
-pub fn local_broadcast_targets() -> Vec<SocketAddr> {
-    local_broadcast_targets_on_port(DISCOVERY_PORT)
+/// 本机一块网卡的 IPv4 信息（含定向广播地址）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalNet {
+    pub ip: String,
+    pub mask: String,
+    pub broadcast: String,
 }
 
-fn local_broadcast_targets_on_port(port: u16) -> Vec<SocketAddr> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<(u64, Vec<String>)>> =
+/// 本机各网卡 IPv4 与定向广播地址（含蒲公英/ZeroTier等虚拟网卡）。
+/// 成功结果缓存 300 秒；空结果只缓存 10 秒，避免 ipconfig 偶发超时后 5 分钟都不发定向广播。
+pub fn local_nets() -> Vec<LocalNet> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<(u64, Vec<LocalNet>)>> =
         std::sync::OnceLock::new();
     let slot = CACHE.get_or_init(|| std::sync::Mutex::new((0, Vec::new())));
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let nets = if let Ok(c) = slot.lock() {
-        if c.0 != 0 && now.saturating_sub(c.0) < 300 {
-            c.1.clone()
-        } else {
-            let fresh = local_broadcast_nets_now();
-            if let Ok(mut c) = slot.lock() {
-                *c = (now, fresh.clone());
-            }
-            fresh
+    if let Ok(c) = slot.lock() {
+        let ttl = if c.1.is_empty() { 10 } else { 300 };
+        if c.0 != 0 && now.saturating_sub(c.0) < ttl {
+            return c.1.clone();
         }
-    } else {
-        local_broadcast_nets_now()
-    };
-    nets.into_iter()
-        .filter_map(|b| format!("{b}:{port}").parse().ok())
+    }
+    let fresh = local_nets_now();
+    if let Ok(mut c) = slot.lock() {
+        *c = (now, fresh.clone());
+    }
+    fresh
+}
+
+/// 本机所有网卡 IPv4（不含 127.0.0.1，供排除自己/展示本机 IP 用）。
+pub fn local_ipv4s() -> Vec<std::net::Ipv4Addr> {
+    local_nets().iter()
+        .filter_map(|n| n.ip.parse::<std::net::Ipv4Addr>().ok())
+        .collect()
+}
+
+pub fn local_broadcast_targets() -> Vec<SocketAddr> {
+    local_broadcast_targets_on_port(DISCOVERY_PORT)
+}
+
+fn local_broadcast_targets_on_port(port: u16) -> Vec<SocketAddr> {
+    local_nets().into_iter()
+        .filter_map(|n| format!("{}:{port}", n.broadcast).parse().ok())
         .collect()
 }
 
 #[cfg(windows)]
-fn local_broadcast_nets_now() -> Vec<String> {
+fn local_nets_now() -> Vec<LocalNet> {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
     // ipconfig 在某些环境（无网络/权限受限）会挂起；必须限时并杀掉，
@@ -294,7 +361,7 @@ fn local_broadcast_nets_now() -> Vec<String> {
     };
     let Some(output) = output else { return Vec::new() };
     let text = String::from_utf8_lossy(&output.stdout);
-    let mut out: Vec<String> = Vec::new();
+    let mut out: Vec<LocalNet> = Vec::new();
     let mut pending: Option<String> = None;
     for line in text.lines() {
         if line.contains("IPv6") {
@@ -304,24 +371,26 @@ fn local_broadcast_nets_now() -> Vec<String> {
             pending = first_quad(line).filter(|ip| ip != "0.0.0.0" && !ip.starts_with("169.254."));
             continue;
         }
-        if pending.is_some() {
+        if let Some(ip) = pending.take() {
             if let Some(q) = first_quad(line) {
                 if is_netmask(q.as_str()) {
-                    let ip = pending.take().unwrap_or_default();
                     if let Some(b) = broadcast_of(ip.as_str(), q.as_str()) {
-                        if !out.contains(&b) {
-                            out.push(b);
+                        if !out.iter().any(|n| n.ip == ip) {
+                            out.push(LocalNet { ip, mask: q, broadcast: b });
                         }
                     }
+                    continue;
                 }
             }
+            // IPv4 行后面不是紧邻的子网掩码（例如某些本地化格式），保留 pending 继续找。
+            pending = Some(ip);
         }
     }
     out
 }
 
 #[cfg(not(windows))]
-fn local_broadcast_nets_now() -> Vec<String> {
+fn local_nets_now() -> Vec<LocalNet> {
     Vec::new()
 }
 
@@ -421,7 +490,7 @@ pub fn discover_with_targets(
     timeout: Duration,
     targets: &[SocketAddr],
 ) -> Result<Vec<DiscoveredPeer>, String> {
-    let socket = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("创建发现套接字失败：{e}"))?;
+    let mut socket = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("创建发现套接字失败：{e}"))?;
     let _ = socket.set_broadcast(true);
     let _ = socket.set_nonblocking(true);
     let probe = probe_packet(&self_id);
@@ -432,6 +501,7 @@ pub fn discover_with_targets(
     let mut next_probe = Instant::now() + Duration::from_millis(250);
     let mut out: Vec<DiscoveredPeer> = Vec::new();
     let mut buf = [0u8; 512];
+    let mut failures: u32 = 0;
     while Instant::now() < deadline {
         if Instant::now() >= next_probe {
             for target in targets {
@@ -441,6 +511,7 @@ pub fn discover_with_targets(
         }
         match socket.recv_from(&mut buf) {
             Ok((n, src)) => {
+                failures = 0;
                 let Some((device_id, tcp_port, name, machine, auto_pair)) =
                     parse_response_with(&buf[..n])
                 else {
@@ -465,7 +536,20 @@ pub fn discover_with_targets(
                 std::thread::sleep(Duration::from_millis(20));
             }
             Err(_) => {
-                // Windows 对不可达 UDP 端口可能返回 ConnectionReset（ICMP），不能中断发现。
+                // Windows 对不可达 UDP 端口可能返回 ConnectionReset（ICMP），
+                // 套接字可能因此失效，连续出错时重建，避免整个发现窗口收不到任何 RESP。
+                failures += 1;
+                if failures >= REBUILD_AFTER_FAILURES {
+                    failures = 0;
+                    if let Ok(fresh) = UdpSocket::bind("0.0.0.0:0") {
+                        let _ = fresh.set_broadcast(true);
+                        let _ = fresh.set_nonblocking(true);
+                        socket = fresh;
+                        for target in targets {
+                            let _ = socket.send_to(&probe, target);
+                        }
+                    }
+                }
                 std::thread::sleep(Duration::from_millis(10));
             }
         }

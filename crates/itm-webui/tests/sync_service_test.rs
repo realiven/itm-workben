@@ -65,7 +65,7 @@ fn two_sync_services_converge() {
         store.ensure_initial_ops().unwrap();
     }
 
-    // A 的同步放线程里；主线程同时确认 A、B 两端的 SAS 配对码。
+    // A 的连接放线程里；主线程同时确认 A、B 两端的 SAS 配对码。
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop_b = stop.clone();
     let b_conf = b.clone();
@@ -74,8 +74,22 @@ fn two_sync_services_converge() {
     let stop_a = stop.clone();
     let at = std::thread::spawn(move || confirm_loop(a_conf, stop_a));
 
+    // 第 2 步：连接（只配对）；第 3 步：两端勾选同步；第 4 步：发起同步。
+    let a_conn = a.clone();
+    let addr = format!("127.0.0.1:{port}");
+    let conn_addr = addr.clone();
+    assert!(std::thread::spawn(move || a_conn.connect_peer(&conn_addr)).join().unwrap().is_ok());
+    // 等待两端都完成配对落库（A 返回只代表 A 端完成，B 端 SAS 确认和 save_peer 可能稍后）。
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline && b.list_peers().unwrap_or_default().is_empty() {
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    let identity_a = itm_sync::identity::DeviceIdentity::load_or_create(&root_a.join("sync")).unwrap();
+    let identity_b = itm_sync::identity::DeviceIdentity::load_or_create(&root_b.join("sync")).unwrap();
+    a.set_peer_sync(&itm_webui::sync_service::hex16(&identity_b.keys.device_id()), true).unwrap();
+    b.set_peer_sync(&itm_webui::sync_service::hex16(&identity_a.keys.device_id()), true).unwrap();
     let a_sync = a.clone();
-    let sync_thread = std::thread::spawn(move || a_sync.sync_now(&format!("127.0.0.1:{port}")));
+    let sync_thread = std::thread::spawn(move || a_sync.sync_now(&addr));
     let result = sync_thread.join().unwrap();
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     bt.join().unwrap();

@@ -2241,10 +2241,20 @@ table.ledger-tbl thead th { background: var(--surface); border-bottom: 1px solid
 .sd-remote-row .inp { min-width: 0; flex: 0 0 auto; }
 .sd-remote-row .btn { flex: 0 0 auto; white-space: nowrap; }
 
-/* 同步详情：工作台列表（序号徽标 + 状态 + 远程/局域网 IP） */
+/* 同步中心 */
+.sd-near-row {
+  display: grid; grid-template-columns: minmax(80px, 1.4fr) minmax(90px, 1fr) 64px 72px;
+  gap: 8px; align-items: center; padding: 6px 0;
+  border-bottom: 1px dashed var(--border);
+}
+.sd-near-row:last-child { border-bottom: none; }
+.sd-near-row .btn { white-space: nowrap; }
+.pc-chk { display: flex; align-items: center; justify-content: center; }
+
+/* 同步详情：工作台列表（勾选 + 序号徽标 + 状态 + 远程/局域网 IP） */
 .pc-row {
   display: grid;
-  grid-template-columns: 26px minmax(80px, 1.3fr) 62px minmax(80px, 1fr) minmax(80px, 1fr) 52px;
+  grid-template-columns: 38px 26px minmax(80px, 1.3fr) 62px minmax(80px, 1fr) minmax(80px, 1fr) 52px;
   gap: 8px; align-items: center; padding: 6px 0;
   border-bottom: 1px dashed var(--border);
 }

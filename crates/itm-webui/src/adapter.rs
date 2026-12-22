@@ -142,12 +142,14 @@ impl AppState {
             // ---- 台账 ----
             "/api/ledger" => self.ledger(req.q("project")),
 
-            // ---- 数据目录 / 同步（9 端点）----
+            // ---- 数据目录 / 同步（发现 → 连接 → 勾选 → 开启）----
             "/api/data/dir" => self.data_dir_api(),
             "/api/sync2/status" => self.sync_status(),
             "/api/sync2/history" => self.sync_history(),
             "/api/sync2/config/save" => self.sync_config_save(req),
             "/api/sync2/discover" => self.sync_discover(),
+            "/api/sync2/connect" => self.sync_connect(req),
+            "/api/sync2/peer/sync" => self.sync_peer_sync(req),
             "/api/sync2/direct/connect-addrs" => self.sync_connect_addrs(req),
             "/api/sync2/run" => self.sync_run(req),
             "/api/sync2/pause" => self.sync_pause(req),
@@ -245,7 +247,8 @@ impl AppState {
         if req.method == "POST" && !matches!(path,
             "/api/export/progress" | "/api/update/status" | "/api/update/apply" | "/api/sync2/peers/probe"
             | "/api/sync2/run" | "/api/sync2/config/save" | "/api/sync2/pause"
-            | "/api/sync2/discover" | "/api/sync2/direct/connect-addrs"
+            | "/api/sync2/discover" | "/api/sync2/connect" | "/api/sync2/peer/sync"
+            | "/api/sync2/direct/connect-addrs"
             | "/api/sync2/pair/confirm" | "/api/sync2/peer/remove"
         ) {
             self.reload();
@@ -683,41 +686,58 @@ impl AppState {
 
     fn sync_config_save(&self, req: &Request) -> Value {
         let s = match self.sync() { Ok(s) => s, Err(e) => return e };
-        let enabled = req.body.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
         let mut cfg = s.config.lock().unwrap().clone();
-        cfg.enabled = enabled;
+        if let Some(v) = req.body.get("enabled").and_then(|v| v.as_bool()) { cfg.enabled = v; }
         if let Some(v) = req.body.get("auto_discover").and_then(|v| v.as_bool()) { cfg.auto_discover = v; }
         if let Some(v) = req.body.get("sync_photos").and_then(|v| v.as_bool()) { cfg.sync_photos = v; }
         if let Some(arr) = req.body.get("manual_peers").and_then(|v| v.as_array()) {
             cfg.manual_peers = arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect();
         }
-        match s.save_config(cfg) {
-            Ok(()) => {
-                if enabled {
-                    // 幂等拉起服务；启动失败必须告知用户，不能只写配置就报成功。
-                    if let Err(e) = s.start() {
-                        return err(format!("设置已保存，但同步服务启动失败：{e}"));
-                    }
-                } else {
-                    // 关掉开关必须真正停掉 accept 监听，而不是只写配置。
-                    s.stop();
-                }
-                ok_data(s.status_json())
-            }
-            Err(e) => err(e),
+        match s.apply_config(cfg) {
+            Ok(()) => ok_data(s.status_json()),
+            Err(e) => err(format!("设置已保存，但同步服务启动失败：{e}")),
         }
     }
 
+    /// 第 1 步：只广播发现附近设备，不自动连接/配对。
     fn sync_discover(&self) -> Value {
         let s = match self.sync() { Ok(s) => s, Err(e) => return e };
         match s.rediscover() {
             Ok(peers) => {
                 let arr: Vec<Value> = peers.iter().map(|p| json!({
                     "name": p.name, "addr": p.addr, "device_id": crate::sync_service::hex16(&p.device_id),
-                    "tcp_port": p.tcp_port, "machine": p.machine, "auto_pair": p.auto_pair
+                    "tcp_port": p.tcp_port, "machine": p.machine, "auto_pair": p.auto_pair,
+                    "paired": s.is_paired(&p.device_id)
                 })).collect();
                 ok_data(json!({ "names": peers.iter().map(|p| p.name.clone()).collect::<Vec<_>>(), "peers": arr }))
             }
+            Err(e) => err(e),
+        }
+    }
+
+    /// 第 2 步：连接一台设备（Noise XX 握手 + SAS 配对，不传业务数据）。
+    fn sync_connect(&self, req: &Request) -> Value {
+        let s = match self.sync() { Ok(s) => s, Err(e) => return e };
+        let addr = req.b("addr").trim().to_string();
+        if addr.is_empty() { return err("请先选择要连接的设备"); }
+        let svc = s.clone();
+        let bg_addr = addr.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = svc.connect_peer(&bg_addr) {
+                svc.push_history_text("连接失败", &e);
+            }
+        });
+        ok_data(json!({ "started": true, "addr": addr }))
+    }
+
+    /// 第 3 步：勾选/取消勾选某台已配对设备是否参与同步。
+    fn sync_peer_sync(&self, req: &Request) -> Value {
+        let s = match self.sync() { Ok(s) => s, Err(e) => return e };
+        let device = req.b("device").trim().to_string();
+        let sync = req.body.get("sync").and_then(|v| v.as_bool()).unwrap_or(false);
+        if device.is_empty() { return err("缺少设备标识"); }
+        match s.set_peer_sync(&device, sync) {
+            Ok(()) => ok_data(s.status_json()),
             Err(e) => err(e),
         }
     }

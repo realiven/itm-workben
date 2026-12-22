@@ -6721,27 +6721,125 @@ function s2ProgressMeta(d) {
   return parts.length ? ' · ' + parts.join(' · ') : '';
 }
 
-// 弹窗上半部分是一次性渲染的静态表单；轮询只更新摘要和本机信息，
-// 不重绘表单，用户填到一半的虚拟 IP 不会被清掉。
+// 四步流程的本地发现缓存与状态快照
+let _sdDiscovered = [];
+let _sdLastStatus = {};
+
+// 同步界面：只显示必要状态，出错才提示，不堆引导文案。
 function renderSyncCenterChrome(d) {
+  _sdLastStatus = d || {};
   const summary = $('#sdSummary');
   if (summary) {
     const bits = [];
-    if (d.paused) bits.push('⏸ 已暂停（正在更新程序）');
-    else if (d.running) bits.push('🔄 正在同步');
-    else if (!d.enabled) bits.push('自动同步未启用');
+    if (d.paused) bits.push('⏸ 已暂停');
+    else if (d.running) bits.push('🔄 同步中');
+    else if (!d.enabled) bits.push('未开启');
     else if ((d.online_count || 0) > 0) bits.push(`已连接 ${d.online_count} 台`);
-    else if ((d.peer_count || 0) > 0) bits.push('等待其他电脑上线');
-    else bits.push('等待连接');
+    else bits.push('已开启');
     if (d.last_error && !d.running && d.enabled) bits.push('上次失败');
     summary.textContent = bits.join(' · ');
-    summary.className = 'sync-summary ' + (d.paused ? 'is-paused' : d.running ? 'is-running' : d.last_error && d.enabled ? 'is-bad' : '');
+    summary.className = 'sync-summary ' + (d.paused ? 'is-paused' : d.running ? 'is-running' : (d.last_error && d.enabled) || d.server_failure ? 'is-bad' : '');
   }
   const local = $('#sdLocal');
   if (local) {
     const ips = Array.isArray(d.local_ips) && d.local_ips.length ? d.local_ips.join(' / ') : '未获取到本机 IP';
-    local.textContent = `本机：${d.name || '本机'} · ${ips} · 端口 ${d.port || 17878}`;
+    local.textContent = `${d.name || '本机'} · ${ips}`;
   }
+  const alert = $('#sdAlert');
+  if (alert) {
+    const msg = d.server_failure || '';
+    if (msg) { alert.textContent = msg; alert.style.display = ''; }
+    else { alert.textContent = ''; alert.style.display = 'none'; }
+  }
+  const toggle = $('#sdEnableToggle');
+  if (toggle && toggle.checked !== !!d.enabled) toggle.checked = !!d.enabled;
+}
+
+// 第 1 步：发现附近设备（只列出来，不自动连接、不自动配对）
+function renderNearbyDevices() {
+  const box = $('#sdNearbyList');
+  if (!box) return;
+  const status = _sdLastStatus || {};
+  const pairedIds = new Set((status.peers || []).map((p) => p.device));
+  const list = _sdDiscovered.filter((p) => !pairedIds.has(p.device_id));
+  if (!list.length) {
+    box.innerHTML = '<div class="muted" style="padding:6px 0">没有发现新电脑，可再点一次「发现设备」</div>';
+    return;
+  }
+  box.innerHTML = list.map((p) => `<div class="sd-near-row">
+    <span class="pc-name" title="${esc(p.name || p.addr)}">${esc(p.name || '未命名电脑')}</span>
+    <span class="pc-ip">${esc(p.addr)}</span>
+    <span class="pill pill-muted">未连接</span>
+    <button class="btn sm primary" type="button" data-connect="${esc(p.addr)}">连接</button>
+  </div>`).join('');
+  box.querySelectorAll('[data-connect]').forEach((btn) => {
+    btn.onclick = () => connectDiscoveredPeer(btn.dataset.connect, btn);
+  });
+}
+
+async function discoverDevicesInDialog(silent) {
+  const btn = $('#sdDiscover');
+  if (btn) { btn.disabled = true; btn.textContent = '正在查找…'; }
+  try {
+    const r = await api('/api/sync2/discover', {});
+    if (!r.ok) {
+      if (!silent) toast(r.error || '查找失败', true);
+      return;
+    }
+    const d = r.data || {};
+    _sdDiscovered = Array.isArray(d.peers) ? d.peers : [];
+    renderNearbyDevices();
+    if (!silent) {
+      const fresh = _sdDiscovered.filter((p) => !p.paired);
+      toast(fresh.length ? `发现 ${fresh.length} 台新电脑` : '没有发现新电脑');
+    }
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '发现设备'; }
+  }
+}
+
+// 第 2 步：连接一台附近电脑（Noise XX 握手 + 双端核对配对码，不传业务数据）
+async function connectDiscoveredPeer(addr, btn) {
+  if (btn) { btn.disabled = true; btn.textContent = '连接中…'; }
+  try {
+    const r = await api('/api/sync2/connect', { addr });
+    if (!r.ok) { toast(r.error || '连接失败', true); return; }
+    toast('已发起连接，请在两台电脑核对配对码');
+    // 等配对码出现并自动展示，用户确认后设备会进入下方列表
+    for (let i = 0; i < 20; i++) {
+      await new Promise((res) => setTimeout(res, 400));
+      if (!$('#syncDetailBody')) return;
+      const s = await api('/api/sync2/status');
+      if (s.ok && s.data && s.data.pending_pairing) break;
+    }
+    await refreshSyncDetail();
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '连接'; }
+  }
+}
+
+// 第 3 步：勾选/取消勾选某台设备是否参与同步
+async function togglePeerSync(device, checked) {
+  const r = await api('/api/sync2/peer/sync', { device, sync: checked });
+  if (!r.ok) { toast(r.error || '保存失败', true); await refreshSyncDetail(); return; }
+  if (checked && (_sdLastStatus || {}).enabled) {
+    // 总开关已开，勾选后立刻对齐，不用再点「立即同步」。
+    await api('/api/sync2/run', {});
+  }
+  await refreshSyncDetail();
+}
+
+// 第 4 步：开启/关闭同步总开关
+async function toggleSyncMaster(checked) {
+  const r = await api('/api/sync2/config/save', { enabled: checked, auto_discover: true });
+  if (!r.ok) { toast(r.error || '设置失败', true); await refreshSyncDetail(); return; }
+  if (checked) {
+    toast('同步已开启，正在与已勾选的电脑对齐…');
+    await api('/api/sync2/run', {});
+  } else {
+    toast('同步已关闭，本机数据仍安全保存在本地');
+  }
+  await refreshSyncDetail();
 }
 
 // 远程连接：一次填多个虚拟 IP，逐个配对，结果逐条显示。
@@ -6776,53 +6874,24 @@ async function connectAddrsInDialog() {
       </div>`;
     }).join('');
     if (out) out.innerHTML = rows || '<div class="muted">没有识别到地址</div>';
-    if (d.ok_count) toast(`已发起连接 ${d.ok_count} 台；首次配对请在同步窗口核对校验码`);
-    else if (d.self_count) toast('只填了本机地址，已自动跳过');
-    else toast('都没有连上，请确认对方已打开软件、地址正确', true);
+    if (d.ok_count) toast(`已发起连接 ${d.ok_count} 台，核对配对码后勾选同步`);
+    else if (d.self_count) toast('已跳过本机地址');
+    else toast('没有连上，请确认对方已打开软件、地址正确', true);
     refreshSyncDetail();
   } catch (e) {
     toast('连接失败，请稍后重试', true);
   } finally {
-    if (btn) { btn.disabled = false; btn.textContent = '连接这些电脑'; }
+    if (btn) { btn.disabled = false; btn.textContent = '连接'; }
   }
-}
-
-// 重新查找局域网设备：真正去广播/探测一次，而不是只刷显示。
-async function discoverDevicesInDialog() {
-  const r = await api('/api/sync2/discover', {});
-  if (!r.ok) {
-    toast(r.error || '查找失败', true);
-    return;
-  }
-  const d = r.data || {};
-  if (d.names && d.names.length) toast(`已找到：${d.names.join('、')}`);
-  else toast('没找到同局域网的电脑，请确认其他电脑也打开了软件并启用自动同步');
-  refreshSyncDetail();
-}
-
-// 保存自动同步开关；端口、密钥、已配对电脑由后端自动管理，不再手填。
-async function saveSyncCfgInDialog(silent) {
-  const enabled = $('#sdEnabled');
-  const r = await api('/api/sync2/config/save', {
-    enabled: enabled ? enabled.checked : true,
-  });
-  if (!r.ok) {
-    toast(r.error || '保存失败', true);
-    return null;
-  }
-  if (!silent) toast('设置已保存');
-  renderSyncCenterChrome(r.data || {});
-  return r.data || {};
 }
 
 async function runSyncFromDialog() {
-  if (!(await saveSyncCfgInDialog(true))) return;
   const r = await api('/api/sync2/run', {});
   if (!r.ok) {
     toast(r.error || '启动同步失败', true);
     return;
   }
-  toast('已开始同步，进度显示在上方');
+  toast('已开始同步');
   refreshSyncDetail();
 }
 
@@ -8328,14 +8397,14 @@ function renderSyncBar(d) {
     // 更新程序期间同步确实是停着的，直接说清楚，不要一直显示「等待连接」。
     label = '同步已暂停（更新程序）';
     cls += ' wait';
-  } else if (d.pending_pairing && d.pending_pairing.token) {
+  } else if (d.pending_pairing || (d.pending_pairings && d.pending_pairings.length)) {
     label = '发现新电脑 · 点此核对配对码';
     cls += ' wait';
   } else if (d.running) {
     label = `正在同步${d.total ? ` ${d.done}/${d.total}` : ''}`;
     cls += ' syncing';
   } else if (!d.enabled) {
-    label = '同步未启用';
+    label = '同步未开启';
     cls += ' off';
   } else if (d.sync_failed) {
     // 同步真的失败了（不是对方关机），优先于「已连接」显示，
@@ -8343,7 +8412,7 @@ function renderSyncBar(d) {
     label = '同步失败 · 点击查看';
     cls += ' error';
   } else if ((d.online_count || 0) > 0) {
-    label = `局域网同步 · 已连接 ${d.online_count} 台`;
+    label = `同步 · 已连接 ${d.online_count} 台`;
     cls += ' ok';
   } else if ((d.peer_count || 0) > 0) {
     label = '同步 · 等待其他电脑上线';
@@ -8352,8 +8421,7 @@ function renderSyncBar(d) {
     label = '同步 · 等待连接';
     cls += ' wait';
   }
-  // 只有状态真的变化才写 DOM：每 3 秒轮询、文案没变时什么都不动，
-  // 不会再出现「隔一会儿闪一下正在同步」的观感。
+  // 只有状态真的变化才写 DOM：文案没变时什么都不动，避免隔一会儿闪一下。
   if (dot.className !== cls) dot.className = cls;
   if (text.textContent !== label) text.textContent = label;
 }
@@ -8448,96 +8516,35 @@ function syncHistHtml(items, status = {}) {
 
 function syncDetailBodyHtml(d, items, part) {
   const computers = Array.isArray(d.computers) ? d.computers : [];
-
-  // 同一台电脑可能同时有远程地址和局域网地址：按“设备名 + 地址”分桶，
-  // 且恰好一条局域网 + 一条远程时才合并，避免把两台同名电脑误合成一行。
-  // 关键：两个地址是两条独立连接，必须分别看探测结果；不能因为名字对上
-  // 就把两个 IP 都当成已连接。没连上的那一路显示「无」。
-  const hostOf = (addr) => String(addr || '').split(':')[0];
-  const buckets = new Map();
-  for (const c of computers) {
-    const isSelf = c.kind === 'self';
+  // 后端已按设备合并双路径，每台电脑一行；勾选框对应第 3 步「勾选同步」。
+  const pcRows = computers.map((c, i) => {
+    const isSelf = !!c.isSelf;
     const online = isSelf ? true : (_s2ProbeOnline[c.addr] !== undefined ? _s2ProbeOnline[c.addr] : !!c.online);
-    const name = c.name || c.addr;
-    const key = name + '|' + String(c.addr || c.port || '');
-    const item = {
-      ...c,
-      online,
-      isSelf,
-      name,
-      lanAddr: '',
-      remoteAddr: '',
-      lanOnline: false,
-      remoteOnline: false,
-    };
-    if (isSelf) {
-      // 本机两个地址都是自己的网卡地址，不是“连接”，有就显示。
-      item.lanAddr = c.lan || '';
-      item.remoteAddr = c.remote || '';
-      item.lanOnline = true;
-      item.remoteOnline = true;
-    } else if (c.kind === 'remote') {
-      item.remoteAddr = c.remote || hostOf(c.addr);
-      item.remoteOnline = online;
-    } else {
-      // 没有 kind 的历史数据按局域网处理（后端默认也是 lan）
-      item.kind = 'lan';
-      item.lanAddr = c.lan || hostOf(c.addr);
-      item.lanOnline = online;
-    }
-    if (!buckets.has(key)) buckets.set(key, []);
-    buckets.get(key).push(item);
-  }
-  const merged = [];
-  for (const list of buckets.values()) {
-    const self = list.find((x) => x.isSelf);
-    if (self) { merged.push(self); continue; }
-    const lan = list.filter((x) => x.kind === 'lan');
-    const remote = list.filter((x) => x.kind === 'remote');
-    if (lan.length === 1 && remote.length === 1) {
-      const l = lan[0];
-      const r = remote[0];
-      merged.push({
-        ...l,
-        online: l.online || r.online,
-        lanOnline: l.online,
-        remoteOnline: r.online,
-        lanAddr: l.lanAddr,
-        remoteAddr: r.remoteAddr,
-        kind: l.online ? 'lan' : (r.online ? 'remote' : 'lan'),
-        extraAddrs: [r.addr],
-      });
-    } else {
-      list.forEach((x) => merged.push(x));
-    }
-  }
-  // 纯局域网且离线的设备是自动发现留下的历史，局域网里再出现会自动配上，不再展示；
-  // 有远程地址的离线设备保留，方便用户手动移除失效的异地电脑。
-  const visible = merged.filter((c) => c.isSelf || c.online || c.remoteAddr);
-  const pcRows = visible.map((c, i) => {
-    const tag = c.isSelf ? '本机' : (c.online ? (c.lanOnline ? '局域' : '远程') : '离线');
-    const tagCls = c.online ? 'pill-ok' : 'pill-bad';
-    // 只显示实际连上的那一路地址；没连上的路径留空显示「无」。
-    const remote = c.isSelf ? c.remoteAddr : (c.remoteOnline ? c.remoteAddr : '');
-    const lan = c.isSelf ? c.lanAddr : (c.lanOnline ? c.lanAddr : '');
+    const tag = isSelf ? '本机' : (online ? (c.lanOnline ? '局域' : '远程') : '离线');
+    const tagCls = isSelf ? 'pill-muted' : (online ? 'pill-ok' : 'pill-bad');
+    const remote = c.remoteOnline ? (c.remoteAddr || c.remote) : '';
+    const lan = c.lanOnline ? (c.lanAddr || c.lan) : '';
     const remoteHtml = remote ? esc(remote) : '<span class="pc-none">无</span>';
     const lanHtml = lan ? esc(lan) : '<span class="pc-none">无</span>';
-    const addrs = [c.addr, ...(c.extraAddrs || [])].filter(Boolean);
-    const del = !c.isSelf && !c.online
-      ? `<button class="peer-del-btn" type="button" data-addrs="${esc(addrs.join(' '))}" title="只是从配对列表移除，不会删除任何数据">移除</button>`
+    const checkCell = isSelf
+      ? '<span class="pc-none">—</span>'
+      : `<input type="checkbox" class="sd-sync-check" data-sync-device="${esc(c.device || '')}" ${c.sync ? 'checked' : ''} title="勾选后才会同步这台电脑的数据">`;
+    const del = !isSelf
+      ? `<button class="peer-del-btn" type="button" data-addr="${esc(c.device || c.addr || '')}" title="只是从配对列表移除，不会删除任何数据">移除</button>`
       : '';
     return `<div class="pc-row">
-      <span class="pc-no${c.online ? '' : ' is-off'}">${i + 1}</span>
+      <span class="pc-chk">${checkCell}</span>
+      <span class="pc-no${(online || isSelf) ? '' : ' is-off'}">${i + 1}</span>
       <span class="pc-name" title="${esc(c.name || c.addr)}">${esc(c.name || c.addr)}</span>
-      <span class="pill ${tagCls}" title="在线＝本机刚连上它；状态按实际连上的路径显示，没连上的 IP 不显示">${tag}</span>
+      <span class="pill ${tagCls}">${tag}</span>
       <span class="pc-ip">${remoteHtml}</span>
       <span class="pc-ip">${lanHtml}</span>
       <span class="pc-act">${del}</span>
     </div>`;
   }).join('');
-  const connected = visible.filter((c) => !c.isSelf && c.online).length;
-  const offline = visible.filter((c) => !c.isSelf && !c.online).length;
-  const summary = `已连接 ${connected} 台${offline ? ` · ${offline} 台离线` : ''}`;
+  const others = computers.filter((c) => !c.isSelf);
+  const connected = others.filter((c) => c.online).length;
+  const checkedCount = others.filter((c) => c.sync).length;
   const pct = d.total ? Math.round((d.done * 100) / d.total) : 0;
   let stateHtml;
   if (d.running) {
@@ -8546,43 +8553,25 @@ function syncDetailBodyHtml(d, items, part) {
   } else if (d.paused) {
     stateHtml = '<div class="alert info" style="margin:0">⏸ 已暂停：正在更新程序。更新完成或失败后会自动继续同步；已传完的文件不会重传，未传完的下一轮接着补。</div>';
   } else {
-    const check = d.last_check
-      ? `上次检查 ${esc(d.last_check_text || '')}：${esc(d.last_result || '没有数据变化')}`
-      : '还没有检查过；其他电脑连上后会自动检查。';
+    const check = d.last_sync
+      ? `上次有数据变化：${esc(d.last_sync_text || '')}`
+      : '还没有同步过；连接、勾选并开启同步后会自动对齐。';
     stateHtml = `<div class="muted">${check}</div>
-      ${d.last_sync ? `<div class="muted">上次有数据变化：${esc(d.last_sync_text || '')}</div>` : ''}
+      ${d.last_result ? `<div class="muted">${esc(d.last_result)}</div>` : ''}
       ${d.last_error ? `<div class="alert warn" style="margin:8px 0 0">${esc(d.last_error)}</div>` : ''}`;
   }
-  // 时间差 / 冲突留档：只做提示，不影响同步是否继续。
-  const skewSec = Math.abs(Number(d.clock_skew || 0));
-  const skewHtml = skewSec >= 120
-    ? `<div class="alert warn" style="margin-top:8px">⚠ 两台电脑时间相差约 ${Math.max(1, Math.round(skewSec / 60))} 分钟。先后判断主要靠“上次一致的底稿”，一般不影响合并；建议给两台电脑都开启自动校时。</div>`
-    : '';
-  const conflictCount = Number(d.conflict_files || 0);
-  const conflictHtml = conflictCount > 0
-    ? `<div class="muted" style="margin-top:6px">历史冲突留档 ${conflictCount} 份：发生“两边都改过”时会自动保存两个版本，不会丢掉整份数据。</div>`
-    : '';
-  // 清单上限：只在真的越界时才告警（以前是静默截断，后面的文件永远同步不过去）。
-  const manifestCount = Number(d.manifest_files || 0);
-  const manifestLimit = Number(d.manifest_limit || 0);
-  const manifestHtml = d.manifest_truncated
-    ? `<div class="alert warn" style="margin-top:8px">⚠ 本机数据文件太多（${manifestCount} 个，同步上限 ${manifestLimit} 个）：本轮只同步了排在前面的部分，靠后的照片和记录不会传过去。建议把老项目的照片归档后移出 data 目录，或按月清理。</div>`
-    : (manifestCount > 0 ? `<div class="muted" style="margin-top:6px">本机数据文件 ${manifestCount} 个${manifestLimit ? `（上限 ${manifestLimit}）` : ''}。</div>` : '');
   const listHtml = `
     <div class="card" style="margin-top:12px">
       <div class="card-row" style="align-items:baseline">
-        <div class="card-title" style="margin:0">工作台列表（${visible.length}）</div>
+        <div class="card-title" style="margin:0">已连接电脑（${others.length}）</div>
         <div class="spacer"></div>
-        <div class="muted">${summary}</div>
+        <div class="muted">在线 ${connected} · 已勾选 ${checkedCount}</div>
       </div>
       <div class="pc-row pc-head">
-        <span></span><span>设备名称</span><span>状态</span><span>远程 IP</span><span>局域网 IP</span><span></span>
+        <span>同步</span><span></span><span>设备名称</span><span>状态</span><span>远程 IP</span><span>局域网 IP</span><span></span>
       </div>
-      ${pcRows || '<div class="muted">还没有设备。同一 WiFi 下打开软件会自动发现并配对；远程在下方填一次虚拟 IP。</div>'}
-      <div class="muted" style="margin-top:6px">只显示当前实际连上的地址，没连上的路径显示「无」；同一台电脑的远程/局域网地址合并为一行。</div>
-      ${skewHtml}
-      ${conflictHtml}
-      ${manifestHtml}
+      ${pcRows || '<div class="muted">还没有已连接的电脑</div>'}
+      ${d.server_failure ? `<div class="alert warn" style="margin-top:8px">${esc(d.server_failure)}</div>` : ''}
     </div>`;
   if (part === 'list') return listHtml;
   return `
@@ -8597,37 +8586,38 @@ function syncDetailBodyHtml(d, items, part) {
     </div>`;
 }
 
-/// 首次配对必须双端核对 Noise XX 派生的校验码（不静默信任局域网设备）。
-/// 自动发现已把连接请求发过来，这里显示校验码让用户点一次确认即可永久配对。
+/// 第 2 步：首次连接必须双端核对 Noise XX 派生的校验码（不静默信任局域网设备）。
+/// 支持多槽位：同时连接多台电脑时各自显示自己的配对码，互不覆盖。
 function renderPairConfirm(d) {
   const box = $('#pairConfirmBox');
   if (!box) return;
-  const p = d && d.pending_pairing;
-  if (!p || !p.code || !p.token) {
+  const list = Array.isArray(d && d.pending_pairings) ? d.pending_pairings
+    : (d && d.pending_pairing ? [d.pending_pairing] : []);
+  const sig = list.map((p) => p.token + '|' + p.code).join(',');
+  if (!sig) {
     if (box.dataset.rendered) { box.innerHTML = ''; box.dataset.rendered = ''; }
     return;
   }
-  const sig = p.token + '|' + p.code;
   if (box.dataset.rendered === sig) return;
   box.dataset.rendered = sig;
-  box.innerHTML = `<div class="alert warn" style="margin-top:12px">
-    <div><b>🔐 发现新电脑，请核对配对码</b></div>
-    <div class="muted" style="margin-top:4px">对方：${esc(p.addr || '')} · 请在另一台电脑的同步窗口核对同一串数字</div>
-    <div style="font-size:24px;font-weight:700;letter-spacing:4px;margin:8px 0">${esc(p.code)}</div>
+  box.innerHTML = list.map((p) => `<div class="alert warn" style="margin-top:10px">
+    <div><b>🔐 核对配对码</b> <span class="muted">${esc(p.addr || '')}</span></div>
+    <div style="font-size:24px;font-weight:700;letter-spacing:4px;margin:6px 0">${esc(p.code)}</div>
     <div class="toolbar" style="gap:8px">
-      <button class="btn primary" type="button" id="pairOkBtn">✔ 确认配对</button>
-      <span class="muted">${p.expires_in || 180} 秒内有效；不是本人操作请忽略</span>
+      <button class="btn primary pair-ok-btn" type="button" data-token="${esc(p.token)}">确认配对</button>
+      <span class="muted">${p.expires_in || 180} 秒内有效</span>
     </div>
-  </div>`;
-  const btn = $('#pairOkBtn');
-  if (btn) btn.onclick = async () => {
-    btn.disabled = true;
-    const r = await api('/api/sync2/pair/confirm', { token: p.token });
-    if (!r.ok) { toast(r.error || '确认失败', true); btn.disabled = false; return; }
-    toast('已确认配对，正在同步…');
-    box.dataset.rendered = '';
-    refreshSyncDetail();
-  };
+  </div>`).join('');
+  box.querySelectorAll('.pair-ok-btn').forEach((btn) => {
+    btn.onclick = async () => {
+      btn.disabled = true;
+      const r = await api('/api/sync2/pair/confirm', { token: btn.dataset.token });
+      if (!r.ok) { toast(r.error || '确认失败', true); btn.disabled = false; return; }
+      toast('已确认配对！请回到第 3 步勾选要同步的电脑');
+      box.dataset.rendered = '';
+      refreshSyncDetail();
+    };
+  });
 }
 
 async function refreshSyncDetail() {
@@ -8642,44 +8632,40 @@ async function refreshSyncDetail() {
   const listBox = $('#syncDeviceList');
   if (!body || !listBox) { stopSyncDetailTimer(); return; }
   const d = s.ok ? (s.data || {}) : {};
+  // 同步后端最新发现结果到附近设备列表（不丢用户正在连接的按钮状态）
+  if (Array.isArray(d.discovered)) {
+    _sdDiscovered = d.discovered.map((p) => ({ ...p, paired: !!p.paired }));
+  }
   renderPairConfirm(d);
   renderSyncCenterChrome(d);
+  renderNearbyDevices();
   const items = hist.ok && Array.isArray(hist.data) ? hist.data.slice(0, 30) : [];
-  // 工作台列表单独放在静态表单上方；TABLE 内容不变就不重绘，避免闪烁。
   const nextListHtml = syncDetailBodyHtml(d, items, 'list');
   const listChanged = listBox.dataset.rendered !== nextListHtml;
   if (listChanged) {
     listBox.innerHTML = nextListHtml;
     listBox.dataset.rendered = nextListHtml;
   }
-  // 同步记录补充设备名和 IP：后端历史只存相对路径，这里结合设备列表生成“设备名称（IP）”。
-  // 内容没变化就完全不重绘：定时刷新时用户多半正在翻同步记录，
-  // 整块 innerHTML 重建会让滚动位置跳回顶部、还会闪一下。
   const nextHtml = syncDetailBodyHtml(d, items, 'body');
-  // 列表与正文都没变才 return：列表重绘后按钮是新节点，必须重新绑定「移除」事件。
   if (!listChanged && body.dataset.rendered === nextHtml) return;
-  // 确实有变化：记住用户当前看到的滚动位置，重绘后恢复，不打断阅读。
   const scroller = body.closest('.modal') || document.scrollingElement;
   const keep = scroller ? scroller.scrollTop : 0;
   body.innerHTML = nextHtml;
   body.dataset.rendered = nextHtml;
   if (scroller) scroller.scrollTop = keep;
-  // 离线电脑可以单独移除：一台设备可能同时有远程和局域网两个地址，一起删掉。
+  // 第 3 步：逐设备勾选同步
+  listBox.querySelectorAll('.sd-sync-check').forEach((chk) => {
+    chk.onchange = () => togglePeerSync(chk.dataset.syncDevice, chk.checked);
+  });
+  // 移除已配对设备（整台设备，按设备 ID 一次移除）
   listBox.querySelectorAll('.peer-del-btn').forEach((btn) => {
     btn.onclick = async () => {
-      const addrs = String(btn.dataset.addrs || '').split(/\s+/).filter(Boolean);
-      if (!addrs.length) return;
-      const ok = await askConfirm(`移除这台离线电脑：${addrs.join(' / ')}\n\n只是把它从配对列表里去掉，不会删除本机或对方的数据。以后在同一 WiFi 下再遇到会自动重新配对；异地需要重新填一次虚拟 IP。`, { okText: '移除', danger: true });
+      const addr = String(btn.dataset.addr || '');
+      if (!addr) return;
+      const ok = await askConfirm(`移除这台已配对电脑？\n\n只是把它从配对列表里去掉，不会删除本机或对方的数据。以后在同一 WiFi 下重新连接即可再次配对。`, { okText: '移除', danger: true });
       if (!ok) return;
-      let err = '';
-      for (const addr of addrs) {
-        const r = await api('/api/sync2/peer/remove', { addr });
-        if (!r.ok) err = r.error || '移除失败';
-      }
-      if (err) {
-        toast(err, true);
-        return;
-      }
+      const r = await api('/api/sync2/peer/remove', { addr });
+      if (!r.ok) { toast(r.error || '移除失败', true); return; }
       toast('已移除');
       body.dataset.rendered = '';
       listBox.dataset.rendered = '';
@@ -8690,42 +8676,44 @@ async function refreshSyncDetail() {
 
 async function showSyncDetail() {
   stopSyncDetailTimer();
-  // 先读一次状态把远程连接输入框和开关填好。
-  // 静态表单只渲染这一次；之后轮询只重绘下半的动态区，
-  // 用户填到一半的 IP 不会被定时刷新清掉。
   const s = await api('/api/sync2/status');
   const d = s.ok ? (s.data || {}) : {};
   const addrs = Array.isArray(d.manual_peers) ? d.manual_peers.join(' ') : '';
   showModal(`
-    <div class="card-row" style="align-items:flex-start">
-      <div>
-        <h3 style="margin:0">🔄 同步</h3>
-        <div class="muted" style="margin-top:4px">同一 WiFi 内自动发现并配对（首次需核对校验码），局域网优先；远程填一次虚拟 IP。这里和左下角是同一份状态。</div>
-      </div>
+    <div class="card-row" style="align-items:center">
+      <h3 style="margin:0">🔄 同步</h3>
+      <div class="spacer"></div>
+      <span id="sdSummary" class="sync-summary"></span>
     </div>
+    <div class="muted" style="margin-top:4px" id="sdLocal"></div>
+    <div class="alert warn" id="sdAlert" hidden style="margin-top:10px"></div>
     <div id="pairConfirmBox"></div>
-    <div id="syncDeviceList"><div class="muted" style="margin-top:12px">正在读取设备…</div></div>
 
-    <details class="sync-fold">
-      <summary>远程连接与同步设置</summary>
-      <div class="muted" style="margin:8px 0">同一 WiFi 内打开软件会自动发现并发起配对；异地在这里填一次对方虚拟 IP（可多个，本机自动跳过）。<br>不知道虚拟 IP 在哪看？打开蒲公英 / ZeroTier 客户端，上面显示的那串 172.16 / 10.x 地址就是。</div>
-      <div class="sd-remote-row">
-        <input id="sdAddrs" class="inp" type="text" style="width:220px;min-width:0" placeholder="对方虚拟 IP，例如 172.16.2.150；多个用逗号隔开" value="${esc(addrs)}">
-        <button class="btn primary" id="sdConnect">连接这些电脑</button>
+    <div class="card" style="margin-top:12px">
+      <div class="card-row" style="align-items:center">
+        <div class="card-title" style="margin:0">附近设备</div>
+        <div class="spacer"></div>
+        <button class="btn primary sm" id="sdDiscover" type="button">发现设备</button>
+      </div>
+      <div id="sdNearbyList" style="margin-top:6px"></div>
+    </div>
+
+    <div id="syncDeviceList"><div class="muted" style="margin-top:12px">正在读取…</div></div>
+
+    <details class="sync-fold" style="margin-top:12px">
+      <summary>远程连接（虚拟 IP）</summary>
+      <div class="sd-remote-row" style="margin-top:8px">
+        <input id="sdAddrs" class="inp" type="text" style="width:220px;min-width:0" placeholder="对方虚拟 IP，多个用逗号隔开" value="${esc(addrs)}">
+        <button class="btn primary" id="sdConnect">连接</button>
       </div>
       <div id="sdAddrResults" style="margin-top:8px"></div>
-      <div class="card-row" style="gap:14px;margin-top:10px;flex-wrap:wrap">
-        <label class="check-item"><input type="checkbox" id="sdEnabled" ${d.enabled ? 'checked' : ''}><span>启用自动同步</span></label>
-        <button class="btn sm" id="sdSaveCfg">保存设置</button>
-      </div>
-      <div class="muted" style="margin-top:6px">端口、密钥、已配对电脑都由程序自动管理。</div>
     </details>
 
-    <div id="syncDetailBody"><div class="muted" style="margin-top:12px">正在读取同步状态…</div></div>
+    <div id="syncDetailBody"></div>
 
     <div class="toolbar" style="margin-top:12px">
+      <label class="check-item"><input type="checkbox" id="sdEnableToggle" ${d.enabled ? 'checked' : ''}><span>开启同步</span></label>
       <button class="btn" id="sdSync">立即同步</button>
-      <button class="btn" id="sdDiscover">🔍 重新查找设备</button>
       <span class="spacer"></span>
       <button class="btn" id="sdClose">关闭</button>
     </div>
@@ -8736,22 +8724,23 @@ async function showSyncDetail() {
   const connectBtn = $('#sdConnect');
   if (connectBtn) connectBtn.onclick = connectAddrsInDialog;
   const discoverBtn = $('#sdDiscover');
-  if (discoverBtn) discoverBtn.onclick = discoverDevicesInDialog;
-  const saveBtn = $('#sdSaveCfg');
-  if (saveBtn) saveBtn.onclick = () => saveSyncCfgInDialog();
+  if (discoverBtn) discoverBtn.onclick = () => discoverDevicesInDialog();
   const syncBtn = $('#sdSync');
   if (syncBtn) syncBtn.onclick = runSyncFromDialog;
+  const toggle = $('#sdEnableToggle');
+  if (toggle) toggle.onchange = () => toggleSyncMaster(toggle.checked);
 
   renderSyncCenterChrome(d);
-  // 先探测每一条远程/局域网路径，再画设备列表：
-  // 避免拿后端“上次同步成功”的历史状态，把现在已经没连上的 IP 先显示出来。
-  await probePeers();
-  // 探测期间用户可能已经关掉弹窗：不要再把定时器装回去。
+  await discoverDevicesInDialog(true);
+  await refreshSyncDetail();
   if (!$('#syncDetailBody')) return;
-  // 对方连上、同步开始/结束时，弹窗自己更新，不用关掉再点左下角。
-  // 窗口在后台时跳过轮询，切回前台自动继续。
+  // 弹窗打开期间的事件驱动刷新：关闭弹窗立即停，不在后台周期轮询。
   _syncDetailTimer = setInterval(() => { if (!document.hidden) refreshSyncDetail(); }, 5000);
-  _s2ProbeTimer = setInterval(() => { if (!document.hidden) probePeers(); }, 10000);
+  _s2ProbeTimer = setInterval(() => {
+    if (document.hidden) return;
+    probePeers();
+    discoverDevicesInDialog(true);
+  }, 5000);
 }
 
 // 关标签页/刷新前提示未保存的承租检查数据
