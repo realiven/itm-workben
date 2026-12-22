@@ -998,27 +998,8 @@ pub fn system_proxy() -> Option<String> {
     None
 }
 
-/// 本机常见代理软件端口（Clash/V2Ray 等）：只做 150ms TCP 探测，开着才算候选。
-fn local_proxy_candidates(already: &[String]) -> Vec<String> {
-    use std::net::{SocketAddr, TcpStream};
-    let mut out = Vec::new();
-    for port in [7890u16, 7891, 7877, 1080, 10808, 2080] {
-        let addr_text = format!("127.0.0.1:{port}");
-        if already.iter().any(|p| p.contains(&format!(":{port}"))) {
-            continue;
-        }
-        let Ok(addr) = addr_text.parse::<SocketAddr>() else { continue };
-        if TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok() {
-            out.push(format!("http://{addr_text}"));
-            if out.len() >= 2 {
-                break;
-            }
-        }
-    }
-    out
-}
-
-/// 候选更新源：直连 → 环境/系统代理 → 本机代理端口 → 公共镜像。
+/// 候选更新源：直连 → 环境/系统代理（自动识别）→ 公共镜像。
+/// 不扫描、不写死任何本机代理端口：代理只来自环境变量或系统代理设置。
 /// 本机回环地址（测试服务器）只走直连，不套代理和镜像。
 pub fn candidate_sources(base_url: &str) -> Vec<UpdateSource> {
     let base = normalize_base(base_url);
@@ -1038,11 +1019,6 @@ pub fn candidate_sources(base_url: &str) -> Vec<UpdateSource> {
         if !proxies.iter().any(|(_, existing)| existing == &p) {
             proxies.push(("系统代理".to_string(), p));
         }
-    }
-    let existing: Vec<String> = proxies.iter().map(|(_, p)| p.clone()).collect();
-    for p in local_proxy_candidates(&existing) {
-        let port = p.rsplit(':').next().unwrap_or("").to_string();
-        proxies.push((format!("本机代理 {port}"), p));
     }
     for (label, proxy) in proxies {
         out.push(UpdateSource {
