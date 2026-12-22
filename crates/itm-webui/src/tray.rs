@@ -15,6 +15,9 @@ use crate::update_service::UpdateService;
 pub const TRAY_CLASS_NAME: &str = "ITMWebTrayClass";
 /// 第二个实例启动时发给已有实例的唤起消息。
 pub const WM_APP_TRAY_ACTIVATE: u32 = WM_APP + 2;
+/// 通知区点击由系统用 SendMessage 直接送进窗口过程，PeekMessage 循环收不到；
+/// 窗口过程把它转成这条消息投递到队列，交给唯一的消息循环统一处理。
+const WM_APP_TRAY_FORWARDED: u32 = WM_APP + 3;
 
 const CMD_OPEN: u32 = 1;
 const CMD_EXIT: u32 = 2;
@@ -198,7 +201,7 @@ fn tray_thread(stop: Arc<AtomicBool>, tx: Sender<TrayEvent>, update: Arc<UpdateS
         let mut msg = MSG::default();
         while !stop.load(Ordering::SeqCst) {
             if PeekMessageW(&mut msg, HWND(0), 0, 0, PM_REMOVE).as_bool() {
-                if msg.message == WM_APP + 1 {
+                if msg.message == WM_APP_TRAY_FORWARDED {
                     match msg.lParam.0 as u32 {
                         WM_LBUTTONUP => {
                             crate::trace("托盘左键：打开页面");
@@ -293,7 +296,21 @@ fn show_balloon(hwnd: HWND, title: &str, text: &str) {
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    // 所有消息都在 tray_thread 的 PeekMessage 循环里处理，这里只做默认处理。
+    // 通知区图标的点击/悬停由系统用 SendMessage 同步送进窗口过程，不会进入
+    // PeekMessage 队列。若在这里只做 DefWindowProc，点击就石沉大海（真人点没反应、
+    // 直接 PostMessage 却有日志，正是这个原因）。把回调消息原样转发到队列，
+    // 交给 tray_thread 里唯一的处理循环，两条投递路径统一。
+    if msg == WM_APP + 1 {
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                hwnd,
+                WM_APP_TRAY_FORWARDED,
+                wparam,
+                lparam,
+            );
+        }
+        return LRESULT(0);
+    }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
