@@ -46,6 +46,8 @@ $env:ITM_DATA_DIR = $dataRoot
 $env:ITM_OFFSCREEN = "1"
 $env:ITM_TEST_TRAY = "1"
 $env:ITM_TRACE_OUT = Join-Path $runDir "trace.txt"
+# 门槛测试绝不向真实局域网广播/自动配对，避免打扰正在使用的两台电脑。
+$env:ITM_NO_AUTODISCOVER = "1"
 
 Add-Type -TypeDefinition @"
 using System;

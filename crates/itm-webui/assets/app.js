@@ -6768,7 +6768,7 @@ async function connectAddrsInDialog() {
     const rows = (d.results || []).map((x) => {
       const label = x.self ? '本机' : (x.ok ? '已连上' : '未连上');
       const cls = x.self ? 'pill-muted' : (x.ok ? 'pill-ok' : 'pill-muted');
-      const note = x.self ? '本机地址，已跳过' : (x.ok ? '' : (x.error || ''));
+      const note = x.self ? '本机地址，已跳过' : (x.ok ? (x.note || '已发起连接') : (x.error || ''));
       return `<div class="sync-test-row">
         <span class="pill ${cls}">${label}</span>
         <b>${esc(x.addr)}</b>
@@ -6776,7 +6776,7 @@ async function connectAddrsInDialog() {
       </div>`;
     }).join('');
     if (out) out.innerHTML = rows || '<div class="muted">没有识别到地址</div>';
-    if (d.ok_count) toast(`已连接 ${d.ok_count} 台`);
+    if (d.ok_count) toast(`已发起连接 ${d.ok_count} 台；首次配对请在同步窗口核对校验码`);
     else if (d.self_count) toast('只填了本机地址，已自动跳过');
     else toast('都没有连上，请确认对方已打开软件、地址正确', true);
     refreshSyncDetail();
@@ -8328,6 +8328,9 @@ function renderSyncBar(d) {
     // 更新程序期间同步确实是停着的，直接说清楚，不要一直显示「等待连接」。
     label = '同步已暂停（更新程序）';
     cls += ' wait';
+  } else if (d.pending_pairing && d.pending_pairing.token) {
+    label = '发现新电脑 · 点此核对配对码';
+    cls += ' wait';
   } else if (d.running) {
     label = `正在同步${d.total ? ` ${d.done}/${d.total}` : ''}`;
     cls += ' syncing';
@@ -8594,6 +8597,39 @@ function syncDetailBodyHtml(d, items, part) {
     </div>`;
 }
 
+/// 首次配对必须双端核对 Noise XX 派生的校验码（不静默信任局域网设备）。
+/// 自动发现已把连接请求发过来，这里显示校验码让用户点一次确认即可永久配对。
+function renderPairConfirm(d) {
+  const box = $('#pairConfirmBox');
+  if (!box) return;
+  const p = d && d.pending_pairing;
+  if (!p || !p.code || !p.token) {
+    if (box.dataset.rendered) { box.innerHTML = ''; box.dataset.rendered = ''; }
+    return;
+  }
+  const sig = p.token + '|' + p.code;
+  if (box.dataset.rendered === sig) return;
+  box.dataset.rendered = sig;
+  box.innerHTML = `<div class="alert warn" style="margin-top:12px">
+    <div><b>🔐 发现新电脑，请核对配对码</b></div>
+    <div class="muted" style="margin-top:4px">对方：${esc(p.addr || '')} · 请在另一台电脑的同步窗口核对同一串数字</div>
+    <div style="font-size:24px;font-weight:700;letter-spacing:4px;margin:8px 0">${esc(p.code)}</div>
+    <div class="toolbar" style="gap:8px">
+      <button class="btn primary" type="button" id="pairOkBtn">✔ 确认配对</button>
+      <span class="muted">${p.expires_in || 180} 秒内有效；不是本人操作请忽略</span>
+    </div>
+  </div>`;
+  const btn = $('#pairOkBtn');
+  if (btn) btn.onclick = async () => {
+    btn.disabled = true;
+    const r = await api('/api/sync2/pair/confirm', { token: p.token });
+    if (!r.ok) { toast(r.error || '确认失败', true); btn.disabled = false; return; }
+    toast('已确认配对，正在同步…');
+    box.dataset.rendered = '';
+    refreshSyncDetail();
+  };
+}
+
 async function refreshSyncDetail() {
   const seq = ++_syncDetailSeq;
   const [s, hist] = await Promise.all([
@@ -8606,6 +8642,7 @@ async function refreshSyncDetail() {
   const listBox = $('#syncDeviceList');
   if (!body || !listBox) { stopSyncDetailTimer(); return; }
   const d = s.ok ? (s.data || {}) : {};
+  renderPairConfirm(d);
   renderSyncCenterChrome(d);
   const items = hist.ok && Array.isArray(hist.data) ? hist.data.slice(0, 30) : [];
   // 工作台列表单独放在静态表单上方；TABLE 内容不变就不重绘，避免闪烁。
@@ -8663,14 +8700,15 @@ async function showSyncDetail() {
     <div class="card-row" style="align-items:flex-start">
       <div>
         <h3 style="margin:0">🔄 同步</h3>
-        <div class="muted" style="margin-top:4px">同一 WiFi 内自动发现、自动配对、自动同步；远程填一次虚拟 IP。这里和左下角是同一份状态。</div>
+        <div class="muted" style="margin-top:4px">同一 WiFi 内自动发现并配对（首次需核对校验码），局域网优先；远程填一次虚拟 IP。这里和左下角是同一份状态。</div>
       </div>
     </div>
+    <div id="pairConfirmBox"></div>
     <div id="syncDeviceList"><div class="muted" style="margin-top:12px">正在读取设备…</div></div>
 
     <details class="sync-fold">
       <summary>远程连接与同步设置</summary>
-      <div class="muted" style="margin:8px 0">同一 WiFi 内打开软件会自动发现并配对；异地在这里填一次对方虚拟 IP（可多个，本机自动跳过）。<br>不知道虚拟 IP 在哪看？打开蒲公英 / ZeroTier 客户端，上面显示的那串 172.16 / 10.x 地址就是。</div>
+      <div class="muted" style="margin:8px 0">同一 WiFi 内打开软件会自动发现并发起配对；异地在这里填一次对方虚拟 IP（可多个，本机自动跳过）。<br>不知道虚拟 IP 在哪看？打开蒲公英 / ZeroTier 客户端，上面显示的那串 172.16 / 10.x 地址就是。</div>
       <div class="sd-remote-row">
         <input id="sdAddrs" class="inp" type="text" style="width:220px;min-width:0" placeholder="对方虚拟 IP，例如 172.16.2.150；多个用逗号隔开" value="${esc(addrs)}">
         <button class="btn primary" id="sdConnect">连接这些电脑</button>

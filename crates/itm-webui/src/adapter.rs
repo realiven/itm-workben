@@ -241,11 +241,20 @@ impl AppState {
             _ => return None,
         };
         // 所有写操作后统一刷新内存视图（投影重建）：保证下一次读能看到刚才的写入。
-        // 排除纯查询/进度类 POST（它们不构成数据变化）。
+        // 排除纯查询/进度/同步控制类 POST（它们不构成业务数据变化）。
         if req.method == "POST" && !matches!(path,
             "/api/export/progress" | "/api/update/status" | "/api/update/apply" | "/api/sync2/peers/probe"
+            | "/api/sync2/run" | "/api/sync2/config/save" | "/api/sync2/pause"
+            | "/api/sync2/discover" | "/api/sync2/direct/connect-addrs"
+            | "/api/sync2/pair/confirm" | "/api/sync2/peer/remove"
         ) {
             self.reload();
+            // 业务数据落盘后事件驱动通知对端（150ms 去抖，空闲零开销；局域网优先）。
+            if result.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                if let Some(sync) = &self.sync {
+                    sync.notify_local_change();
+                }
+            }
         }
         Some(Response::json(200, &result))
     }
@@ -701,10 +710,11 @@ impl AppState {
 
     fn sync_discover(&self) -> Value {
         let s = match self.sync() { Ok(s) => s, Err(e) => return e };
-        match s.discover() {
+        match s.rediscover() {
             Ok(peers) => {
                 let arr: Vec<Value> = peers.iter().map(|p| json!({
-                    "name": p.name, "addr": p.addr, "device_id": crate::sync_service::hex16(&p.device_id), "tcp_port": p.tcp_port
+                    "name": p.name, "addr": p.addr, "device_id": crate::sync_service::hex16(&p.device_id),
+                    "tcp_port": p.tcp_port, "machine": p.machine, "auto_pair": p.auto_pair
                 })).collect();
                 ok_data(json!({ "names": peers.iter().map(|p| p.name.clone()).collect::<Vec<_>>(), "peers": arr }))
             }
@@ -714,40 +724,21 @@ impl AppState {
 
     fn sync_connect_addrs(&self, req: &Request) -> Value {
         let s = match self.sync() { Ok(s) => s, Err(e) => return e };
-        let addrs = req.b("addrs");
-        let mut results = Vec::new();
-        let mut ok_count = 0;
-        for addr in addrs.split(|c| c == ',' || c == ';' || c == '\n') {
-            let addr = addr.trim();
-            if addr.is_empty() { continue; }
-            // 探测：连接并握手，成功即加入手动地址列表；配对确认走 status 里的 pending_pairing。
-            match s.sync_now(addr) {
-                Ok(_) => {
-                    results.push(json!({"addr": addr, "ok": true}));
-                    ok_count += 1;
-                    let mut cfg = s.config.lock().unwrap().clone();
-                    if !cfg.manual_peers.iter().any(|p| p == addr) {
-                        cfg.manual_peers.push(addr.to_string());
-                        let _ = s.save_config(cfg);
-                    }
-                }
-                Err(e) => results.push(json!({"addr": addr, "ok": false, "error": e})),
-            }
-        }
-        ok_data(json!({
-            "results": results, "manual_peers": s.config.lock().unwrap().manual_peers.clone(),
-            "ok_count": ok_count, "self_count": 0
-        }))
+        ok_data(s.connect_manual_addrs(&req.b("addrs")))
     }
 
     fn sync_run(&self, req: &Request) -> Value {
         let s = match self.sync() { Ok(s) => s, Err(e) => return e };
-        let cfg = s.config.lock().unwrap().clone();
-        let addr = if !req.b("addr").is_empty() { req.b("addr").to_string() }
-                   else { cfg.manual_peers.first().cloned().unwrap_or_else(|| "127.0.0.1:7837".into()) };
+        let addr = req.b("addr").to_string();
         // 同步可能阻塞等待配对确认，放到后台线程执行，接口立即返回。
         let svc = s.clone();
-        std::thread::spawn(move || { let _ = svc.sync_now(&addr); });
+        std::thread::spawn(move || {
+            if addr.is_empty() {
+                let _ = svc.sync_all_paired();
+            } else {
+                let _ = svc.sync_now(&addr);
+            }
+        });
         ok_data(json!({ "started": true }))
     }
 
@@ -760,16 +751,7 @@ impl AppState {
 
     fn sync_probe(&self) -> Value {
         let s = match self.sync() { Ok(s) => s, Err(e) => return e };
-        let peers = s.list_peers().unwrap_or_default();
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
-        let results: Vec<Value> = peers.iter().map(|p| json!({
-            "addr": p.get("addr").cloned().unwrap_or(json!("")),
-            // 只有最近实际通信过的设备才算在线，不能把「已配对」恒判在线。
-            "online": p.get("last_seen_at").and_then(|v| v.as_i64())
-                .is_some_and(|t| now_ms.saturating_sub(t) < 120_000)
-        })).collect();
-        ok_data(json!({ "results": results }))
+        ok_data(json!({ "results": s.probe_addrs() }))
     }
 
     fn sync_peer_remove(&self, req: &Request) -> Value {

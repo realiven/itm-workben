@@ -35,14 +35,19 @@ fn two_sync_services_converge() {
     let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = probe.local_addr().unwrap().port();
     drop(probe);
+    let dprobe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let dport = dprobe.local_addr().unwrap().port();
+    drop(dprobe);
     unsafe { std::env::set_var("ITM_SYNC_PORT", port.to_string()); }
+    unsafe { std::env::set_var("ITM_DISCOVERY_PORT", dport.to_string()); }
     let root_a = tmp_root("a");
     let root_b = tmp_root("b");
 
-    // B 启用同步并监听；A 不监听，只做客户端。
+    // B 启用同步并监听；A 不监听，只做客户端。测试关闭自动广播，绝不碰真实局域网。
     let b = SyncService::new(root_b.clone()).unwrap();
     let mut cfg_b = SyncConfig::default();
     cfg_b.enabled = true;
+    cfg_b.auto_discover = false;
     b.save_config(cfg_b).unwrap();
     b.start().unwrap();
     let a = SyncService::new(root_a.clone()).unwrap();

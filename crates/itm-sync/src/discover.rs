@@ -1,8 +1,9 @@
-//! UDP 局域网发现（仅做发现，不自动信任/配对）。
+//! UDP 局域网发现（发现结果只填地址；真正配对仍走 Noise XX + SAS 确认）。
 //!
 //! 协议是单行文本：`ITMDISC1 PROBE <device_id_hex>` 与
-//! `ITMDISC1 RESP <device_id_hex> <tcp_port> <name>`。只暴露设备 ID、同步端口和
-//! 主机名；真正连接仍走 Noise XX 握手与双端 6 位校验码确认。
+//! `ITMDISC1 RESP <device_id_hex> <tcp_port> <name> [machine_id] [auto_pair]`。
+//! 只暴露设备 ID、同步端口、主机名、机器标识和是否允许局域网自动配对；
+//! 兼容旧格式（后两段缺省时 machine 为空、auto_pair 视为 true）。
 
 use crate::blob::{hex, hex_byte};
 use std::net::{SocketAddr, UdpSocket};
@@ -19,6 +20,10 @@ pub struct DiscoveredPeer {
     pub addr: String,
     pub name: String,
     pub tcp_port: u16,
+    /// 对端机器标识（区分同一台电脑上的多个实例，不自动跟自己配对）。
+    pub machine: String,
+    /// 对端是否允许局域网自动配对（默认 true，兼容旧格式）。
+    pub auto_pair: bool,
 }
 
 /// 解析 32 个十六进制字符的设备 ID。输入来自局域网上任何人都能发的 UDP 包，
@@ -48,17 +53,44 @@ pub fn parse_probe(packet: &[u8]) -> Option<[u8; 16]> {
     parse_device_id(parts.next()?)
 }
 
-pub fn response_packet(device_id: &[u8; 16], tcp_port: u16, name: &str) -> Vec<u8> {
-    let clean: String = name
+fn clean_token(text: &str) -> String {
+    let clean: String = text
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
         .take(40)
         .collect();
-    let name = if clean.is_empty() { "ITM".to_string() } else { clean };
-    format!("{MAGIC} RESP {} {tcp_port} {name}", hex(device_id)).into_bytes()
+    if clean.is_empty() { "ITM".to_string() } else { clean }
+}
+
+pub fn response_packet(device_id: &[u8; 16], tcp_port: u16, name: &str) -> Vec<u8> {
+    response_packet_with(device_id, tcp_port, name, "", true)
+}
+
+/// 扩展响应：带上机器标识与是否允许局域网自动配对（仍兼容只认前 4 段的旧版）。
+pub fn response_packet_with(
+    device_id: &[u8; 16],
+    tcp_port: u16,
+    name: &str,
+    machine: &str,
+    auto_pair: bool,
+) -> Vec<u8> {
+    let name = clean_token(name);
+    let machine = if machine.is_empty() { String::new() } else { clean_token(machine) };
+    format!(
+        "{MAGIC} RESP {} {tcp_port} {name} {machine} {}",
+        hex(device_id),
+        if auto_pair { 1 } else { 0 }
+    )
+    .into_bytes()
 }
 
 pub fn parse_response(packet: &[u8]) -> Option<([u8; 16], u16, String)> {
+    let (id, port, name, _, _) = parse_response_with(packet)?;
+    Some((id, port, name))
+}
+
+/// 解析扩展响应：第 5/6 段缺省时兼容旧格式（machine 为空、auto_pair 默认 true）。
+pub fn parse_response_with(packet: &[u8]) -> Option<([u8; 16], u16, String, String, bool)> {
     let text = std::str::from_utf8(packet).ok()?.trim();
     let mut parts = text.split_whitespace();
     if parts.next()? != MAGIC || parts.next()? != "RESP" {
@@ -70,7 +102,14 @@ pub fn parse_response(packet: &[u8]) -> Option<([u8; 16], u16, String)> {
         return None;
     }
     let name = parts.next().unwrap_or("ITM").to_string();
-    Some((device_id, port, name))
+    let machine = parts.next().unwrap_or("").to_string();
+    let auto_pair = match parts.next() {
+        Some("0") => false,
+        Some("1") => true,
+        Some(_) => return None,
+        None => true,
+    };
+    Some((device_id, port, name, machine, auto_pair))
 }
 
 pub fn local_hostname() -> String {
@@ -98,6 +137,8 @@ fn answer_probe(
     self_id: [u8; 16],
     tcp_port: u16,
     name: &str,
+    machine: &str,
+    auto_pair: bool,
 ) -> bool {
     let Some(probe_id) = parse_probe(packet) else {
         return false;
@@ -106,7 +147,7 @@ fn answer_probe(
         return false;
     }
     socket
-        .send_to(&response_packet(&self_id, tcp_port, name), src)
+        .send_to(&response_packet_with(&self_id, tcp_port, name, machine, auto_pair), src)
         .is_ok()
 }
 
@@ -117,14 +158,25 @@ fn answer_probe(
 /// - `recv_from` 持续出错时退避等待，连续失败后重建套接字，
 ///   不空转占满一个核。
 pub fn respond_loop(mut socket: UdpSocket, self_id: [u8; 16], tcp_port: u16, name: String) {
+    respond_loop_with(socket, self_id, tcp_port, name, String::new(), true);
+}
+
+pub fn respond_loop_with(
+    mut socket: UdpSocket,
+    self_id: [u8; 16],
+    tcp_port: u16,
+    name: String,
+    machine: String,
+    auto_pair: bool,
+) {
     let port = socket.local_addr().map(|a| a.port()).ok();
     let mut buf = [0u8; 512];
     let mut failures: u32 = 0;
     loop {
         let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            socket
-                .recv_from(&mut buf)
-                .map(|(n, src)| answer_probe(&socket, &buf[..n], src, self_id, tcp_port, &name))
+            socket.recv_from(&mut buf).map(|(n, src)| {
+                answer_probe(&socket, &buf[..n], src, self_id, tcp_port, &name, &machine, auto_pair)
+            })
         }));
         match step {
             Ok(Ok(_)) => failures = 0,
@@ -156,6 +208,17 @@ pub fn respond_once(
     tcp_port: u16,
     name: &str,
 ) -> Result<Option<SocketAddr>, String> {
+    respond_once_with(socket, self_id, tcp_port, name, "", true)
+}
+
+pub fn respond_once_with(
+    socket: &UdpSocket,
+    self_id: [u8; 16],
+    tcp_port: u16,
+    name: &str,
+    machine: &str,
+    auto_pair: bool,
+) -> Result<Option<SocketAddr>, String> {
     let mut buf = [0u8; 512];
     let (n, src) = socket
         .recv_from(&mut buf)
@@ -167,17 +230,164 @@ pub fn respond_once(
         return Ok(None);
     }
     socket
-        .send_to(&response_packet(&self_id, tcp_port, name), src)
+        .send_to(&response_packet_with(&self_id, tcp_port, name, machine, auto_pair), src)
         .map_err(|e| format!("发送发现响应失败：{e}"))?;
     Ok(Some(src))
 }
 
+/// 本机各网卡 IPv4 的定向广播地址（含蒲公英/ZeroTier 等虚拟网卡）。
+/// `255.255.255.255` 只会从默认出口发出去，虚拟组网里发现不到对端；逐网卡补发定向广播。
+/// 结果缓存 5 分钟，避免每次发现都起 ipconfig 进程。
+pub fn local_broadcast_targets() -> Vec<SocketAddr> {
+    local_broadcast_targets_on_port(DISCOVERY_PORT)
+}
+
+fn local_broadcast_targets_on_port(port: u16) -> Vec<SocketAddr> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<(u64, Vec<String>)>> =
+        std::sync::OnceLock::new();
+    let slot = CACHE.get_or_init(|| std::sync::Mutex::new((0, Vec::new())));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let nets = if let Ok(c) = slot.lock() {
+        if c.0 != 0 && now.saturating_sub(c.0) < 300 {
+            c.1.clone()
+        } else {
+            let fresh = local_broadcast_nets_now();
+            if let Ok(mut c) = slot.lock() {
+                *c = (now, fresh.clone());
+            }
+            fresh
+        }
+    } else {
+        local_broadcast_nets_now()
+    };
+    nets.into_iter()
+        .filter_map(|b| format!("{b}:{port}").parse().ok())
+        .collect()
+}
+
+#[cfg(windows)]
+fn local_broadcast_nets_now() -> Vec<String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    // ipconfig 在某些环境（无网络/权限受限）会挂起；必须限时并杀掉，
+    // 否则状态查询与局域网发现都会卡死。拿不到就只走全局广播，不影响基本发现。
+    let mut cmd = Command::new("ipconfig");
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let _ = cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+    let Ok(mut child) = cmd.spawn() else {
+        return Vec::new();
+    };
+    let deadline = Instant::now() + Duration::from_millis(1200);
+    let output = loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break child.wait_with_output().ok(),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Vec::new();
+            }
+        }
+    };
+    let Some(output) = output else { return Vec::new() };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut out: Vec<String> = Vec::new();
+    let mut pending: Option<String> = None;
+    for line in text.lines() {
+        if line.contains("IPv6") {
+            continue;
+        }
+        if line.contains("IPv4") {
+            pending = first_quad(line).filter(|ip| ip != "0.0.0.0" && !ip.starts_with("169.254."));
+            continue;
+        }
+        if pending.is_some() {
+            if let Some(q) = first_quad(line) {
+                if is_netmask(q.as_str()) {
+                    let ip = pending.take().unwrap_or_default();
+                    if let Some(b) = broadcast_of(ip.as_str(), q.as_str()) {
+                        if !out.contains(&b) {
+                            out.push(b);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(not(windows))]
+fn local_broadcast_nets_now() -> Vec<String> {
+    Vec::new()
+}
+
+fn first_quad(line: &str) -> Option<String> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+            i += 1;
+        }
+        let token = &line[start..i];
+        let parts: Vec<&str> = token.split('.').collect();
+        if parts.len() == 4
+            && parts
+                .iter()
+                .all(|p| !p.is_empty() && p.parse::<u8>().is_ok())
+        {
+            return Some(token.to_string());
+        }
+    }
+    None
+}
+
+fn ipv4_u32(s: &str) -> Option<u32> {
+    let parts: Vec<u32> = s.split('.').map(|p| p.parse::<u32>().ok()).collect::<Option<Vec<_>>>()?;
+    if parts.len() != 4 || parts.iter().any(|v| *v > 255) {
+        return None;
+    }
+    Some((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3])
+}
+
+fn is_netmask(m: &str) -> bool {
+    let Some(m) = ipv4_u32(m) else { return false };
+    m != 0 && ((!m).wrapping_add(1) & !m) == 0
+}
+
+fn broadcast_of(ip: &str, mask: &str) -> Option<String> {
+    let a = ipv4_u32(ip)?;
+    let m = ipv4_u32(mask)?;
+    if m == 0 {
+        return None;
+    }
+    let b = a | !m;
+    Some(format!("{}.{}.{}.{}", (b >> 24) & 255, (b >> 16) & 255, (b >> 8) & 255, b & 255))
+}
+
 fn probe_targets(extra: &[SocketAddr]) -> Vec<SocketAddr> {
+    probe_targets_on_port(DISCOVERY_PORT, extra)
+}
+
+fn probe_targets_on_port(port: u16, extra: &[SocketAddr]) -> Vec<SocketAddr> {
     let mut targets = Vec::new();
-    let broadcast: SocketAddr = format!("255.255.255.255:{DISCOVERY_PORT}").parse().unwrap();
-    let local: SocketAddr = format!("127.0.0.1:{DISCOVERY_PORT}").parse().unwrap();
+    let broadcast: SocketAddr = format!("255.255.255.255:{port}").parse().unwrap();
+    let local: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     targets.push(broadcast);
     targets.push(local);
+    for addr in local_broadcast_targets_on_port(port) {
+        if !targets.contains(&addr) {
+            targets.push(addr);
+        }
+    }
     for addr in extra {
         if !targets.contains(addr) {
             targets.push(*addr);
@@ -192,7 +402,17 @@ pub fn discover(
     timeout: Duration,
     extra: &[SocketAddr],
 ) -> Result<Vec<DiscoveredPeer>, String> {
-    discover_with_targets(self_id, timeout, &probe_targets(extra))
+    discover_with_port(self_id, timeout, DISCOVERY_PORT, extra)
+}
+
+/// 可指定发现端口的广播发现（测试隔离用独立端口，绝不碰到在用版）。
+pub fn discover_with_port(
+    self_id: [u8; 16],
+    timeout: Duration,
+    port: u16,
+    extra: &[SocketAddr],
+) -> Result<Vec<DiscoveredPeer>, String> {
+    discover_with_targets(self_id, timeout, &probe_targets_on_port(port, extra))
 }
 
 /// 只探测给定地址：测试用，避免本机/局域网其他正在运行的工作台响应广播干扰断言。
@@ -221,7 +441,9 @@ pub fn discover_with_targets(
         }
         match socket.recv_from(&mut buf) {
             Ok((n, src)) => {
-                let Some((device_id, tcp_port, name)) = parse_response(&buf[..n]) else {
+                let Some((device_id, tcp_port, name, machine, auto_pair)) =
+                    parse_response_with(&buf[..n])
+                else {
                     continue;
                 };
                 if device_id == self_id {
@@ -234,6 +456,8 @@ pub fn discover_with_targets(
                         addr,
                         name,
                         tcp_port,
+                        machine,
+                        auto_pair,
                     });
                 }
             }
