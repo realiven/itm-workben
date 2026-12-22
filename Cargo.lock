@@ -1147,14 +1147,14 @@ dependencies = [
 
 [[package]]
 name = "itm-core"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "sha2",
 ]
 
 [[package]]
 name = "itm-docs"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "image",
  "kamadak-exif",
@@ -1165,7 +1165,7 @@ dependencies = [
 
 [[package]]
 name = "itm-import"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "itm-core",
  "serde_json",
@@ -1174,7 +1174,7 @@ dependencies = [
 
 [[package]]
 name = "itm-store"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "itm-core",
  "rusqlite",
@@ -1185,7 +1185,7 @@ dependencies = [
 
 [[package]]
 name = "itm-sync"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "itm-core",
  "itm-store",
@@ -1199,7 +1199,7 @@ dependencies = [
 
 [[package]]
 name = "itm-ui"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "itm-core",
  "itm-docs",
@@ -1215,7 +1215,7 @@ dependencies = [
 
 [[package]]
 name = "itm-view"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "itm-core",
  "itm-store",
@@ -1228,7 +1228,7 @@ dependencies = [
 
 [[package]]
 name = "itm-webui"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "itm-core",
  "itm-docs",

@@ -644,7 +644,7 @@ impl AppState {
             "data": self.data_dir.to_string_lossy(),
             "outputs": root.join("outputs").to_string_lossy(),
             "downloads": root.join("downloads").to_string_lossy(),
-            "updates": root.join("updates").to_string_lossy()
+            "updates": root.join("data").join("updates").to_string_lossy()
         }))
     }
 

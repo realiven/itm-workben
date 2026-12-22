@@ -372,6 +372,12 @@ fn rollback_commit(
     }
 }
 
+/// 更新工作目录统一放 data/updates/（与 LanSync 布局一致）；
+/// root 仍是程序根目录，仅用于替换 exe/DLL 等程序文件。
+fn updates_root(root: &Path) -> PathBuf {
+    root.join("data").join("updates")
+}
+
 fn read_marker(updates_dir: &Path, name: &str) -> Option<(String, String)> {
     let text = fs::read_to_string(updates_dir.join(name)).ok()?;
     let mut version = None;
@@ -416,7 +422,7 @@ fn valid_rollback_id(id: &str) -> bool {
 /// 任一文件替换失败都会回滚已替换的文件。
 pub fn install_update(root: &Path, pkg_dir: &Path, public: &[u8; 32]) -> Result<InstallReport, String> {
     let manifest = load_package(pkg_dir, public)?;
-    let updates_dir = root.join("updates");
+    let updates_dir = updates_root(root);
     fs::create_dir_all(&updates_dir).map_err(|e| format!("创建 updates 目录失败：{e}"))?;
     let stamp = now_nanos();
     let rollback_id = format!("{}-{stamp}", manifest.version);
@@ -567,7 +573,7 @@ fn recover_interrupted_install(root: &Path, updates_dir: &Path) -> Result<Option
 /// 启动时调用：确认新版本已成功启动并清理回滚备份；
 /// 若当前版本与待确认更新不一致，说明新版本未起来，自动回滚。
 pub fn startup_check(root: &Path, current_version: &str) -> Result<Option<String>, String> {
-    let updates_dir = root.join("updates");
+    let updates_dir = updates_root(root);
     if let Some(msg) = recover_interrupted_install(root, &updates_dir)? {
         return Ok(Some(msg));
     }
@@ -596,7 +602,7 @@ pub fn startup_check(root: &Path, current_version: &str) -> Result<Option<String
 
 /// 手动回滚尚未确认的更新；没有待确认更新时返回 None。
 pub fn rollback_pending(root: &Path) -> Result<Option<String>, String> {
-    let updates_dir = root.join("updates");
+    let updates_dir = updates_root(root);
     let Some((version, rollback_id)) = read_pending(&updates_dir) else {
         return Ok(None);
     };
@@ -615,13 +621,13 @@ pub fn rollback_pending(root: &Path) -> Result<Option<String>, String> {
 
 /// 待确认更新的 (版本号, 回滚标记)。
 pub fn pending_info(root: &Path) -> Option<(String, String)> {
-    read_pending(&root.join("updates"))
+    read_pending(&updates_root(root))
 }
 
 /// 新版本完成界面启动后调用：写确认（删除待确认标记与回滚备份）。
 /// 确认之前回滚备份一直保留，看门狗进程可在新版本异常退出时还原旧文件。
 pub fn confirm_update(root: &Path, current_version: &str) -> Result<Option<String>, String> {
-    let updates_dir = root.join("updates");
+    let updates_dir = updates_root(root);
     let Some((version, rollback_id)) = read_pending(&updates_dir) else {
         return Ok(None);
     };
@@ -641,7 +647,7 @@ pub fn confirm_update(root: &Path, current_version: &str) -> Result<Option<Strin
 
 /// 更新目录中是否有待确认的更新版本。
 pub fn pending_version(root: &Path) -> Option<String> {
-    read_pending(&root.join("updates")).map(|(version, _)| version)
+    read_pending(&updates_root(root)).map(|(version, _)| version)
 }
 
 /// 待确认更新的状态（供看门狗查询）。
@@ -655,7 +661,7 @@ pub struct PendingStatus {
 
 /// 读取标记里的安装时刻。旧标记没有 `installed_at=` 时返回 0，保持兼容。
 fn read_status(root: &Path) -> Option<PendingStatus> {
-    let updates_dir = root.join("updates");
+    let updates_dir = updates_root(root);
     // 安装中标记优先：此时还没写待确认标记，但更新已经动过文件了。
     let (file, (version, rollback_id)) = if let Some(pair) = read_marker(&updates_dir, INSTALLING_FILE)
     {
@@ -708,7 +714,7 @@ pub fn watchdog_tick(root: &Path, grace: Duration) -> Result<Option<String>, Str
         return Ok(None);
     }
     // 安装中标记还在：本次安装可能仍未完成，交给启动自愈处理，不在这里动。
-    if read_marker(&root.join("updates"), INSTALLING_FILE).is_some() {
+    if read_marker(&updates_root(root), INSTALLING_FILE).is_some() {
         return Ok(None);
     }
     let version = status.version.clone();
@@ -725,7 +731,7 @@ pub fn watchdog_tick(root: &Path, grace: Duration) -> Result<Option<String>, Str
 ///
 /// 返回清掉的条目数。
 pub fn cleanup_updates(root: &Path) -> Result<usize, String> {
-    let updates_dir = root.join("updates");
+    let updates_dir = updates_root(root);
     if !updates_dir.is_dir() {
         return Ok(0);
     }
@@ -1242,7 +1248,7 @@ where
         return Ok(None);
     }
 
-    let updates_dir = root.join("updates");
+    let updates_dir = updates_root(root);
     fs::create_dir_all(&updates_dir).map_err(|e| format!("创建 updates 目录失败：{e}"))?;
     let stage_dir = updates_dir.join(format!(".download-{}-{}", manifest.version, now_nanos()));
     let final_dir = updates_dir.join(format!("{ONLINE_DIR_PREFIX}{}", manifest.version));
@@ -1484,7 +1490,7 @@ mod tests {
         let msg = startup_check(&root, "1.0.1").unwrap().unwrap();
         assert!(msg.contains("1.0.1"));
         assert_eq!(pending_version(&root), None);
-        assert!(!root.join("updates").join(ROLLBACK_DIR).join(&report.rollback_id).exists());
+        assert!(!updates_root(&root).join(ROLLBACK_DIR).join(&report.rollback_id).exists());
 
         // 再装一次，模拟新版本未启动成功时自动回滚。
         let report2 = install_update(&root, &dir.path().join("pkg-src"), &public).unwrap();
@@ -1495,7 +1501,7 @@ mod tests {
         // 回滚恢复的是第二次安装前的文件（上一轮安装结果）。
         assert_eq!(fs::read(root.join("assets/new.txt")).unwrap(), b"added");
         assert_eq!(pending_version(&root), None);
-        assert!(!root.join("updates").join(ROLLBACK_DIR).join(&report2.rollback_id).exists());
+        assert!(!updates_root(&root).join(ROLLBACK_DIR).join(&report2.rollback_id).exists());
     }
 
     #[test]
@@ -1574,7 +1580,7 @@ mod tests {
         fs::write(root.join("app.exe"), b"old").unwrap();
         let seed = [29u8; 32];
         let public = make_package(dir.path(), "1.0.1", &[("app.exe", b"new")], &seed);
-        let updates = root.join("updates");
+        let updates = updates_root(&root);
         assert!(!updates.join(INSTALLING_FILE).exists());
         install_update(&root, &dir.path().join("pkg-src"), &public).unwrap();
         assert!(!updates.join(INSTALLING_FILE).exists(), "安装完成要撤掉安装中标记");
@@ -1591,7 +1597,7 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("app.exe"), b"old-exe").unwrap();
         fs::write(root.join("notes.txt"), b"old-notes").unwrap();
-        let updates = root.join("updates");
+        let updates = updates_root(&root);
         // 手工制造「只处理了第一个文件」的中断现场（不先跑 install，避免覆盖现场）。
         let rollback_id = "1.0.1-test";
         let rb = updates.join(ROLLBACK_DIR).join(rollback_id);
@@ -1666,7 +1672,7 @@ mod tests {
     fn cleanup_updates_removes_only_known_residue() {
         let dir = tmp();
         let root = dir.path().join("app");
-        let updates = root.join("updates");
+        let updates = updates_root(&root);
         fs::create_dir_all(updates.join(".download-1.9.9-123")).unwrap();
         fs::create_dir_all(updates.join(".stage-1.9.8-456")).unwrap();
         fs::create_dir_all(updates.join("rollback/orphan-1")).unwrap();
@@ -1798,7 +1804,7 @@ mod tests {
         let err = download_update(&root, &url, &id.ed25519_public, "1.0.0").unwrap_err();
         server.join().unwrap();
         assert!(err.contains("哈希不符") || err.contains("大小不符"), "{err}");
-        assert!(!root.join("updates").join("online-1.0.2").exists());
+        assert!(!updates_root(&root).join("online-1.0.2").exists());
     }
 
     #[test]
@@ -1843,7 +1849,7 @@ mod tests {
         let _ = id;
         let report = install_update(&root, &dir.path().join("pkg-src"), &public).unwrap();
         assert!(pending_info(&root).is_some());
-        let rollback_dir = root.join("updates").join(ROLLBACK_DIR).join(&report.rollback_id);
+        let rollback_dir = updates_root(&root).join(ROLLBACK_DIR).join(&report.rollback_id);
         assert!(rollback_dir.exists(), "确认前必须保留回滚备份");
         let msg = confirm_update(&root, "1.0.1").unwrap().unwrap();
         assert!(msg.contains("1.0.1"));

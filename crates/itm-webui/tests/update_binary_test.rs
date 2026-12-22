@@ -36,7 +36,7 @@ fn hidden(cmd: &mut Command) -> &mut Command {
 
 /// 准备一份「已安装新版本、待确认」的现场：pending + 回滚备份 + 新文件。
 fn setup_pending(root: &Path, pending_version: &str, rollback_id: &str, old: &[u8], new: &[u8]) {
-    let updates = root.join("updates");
+    let updates = root.join("data").join("updates");
     let rb = updates.join("rollback").join(rollback_id);
     fs::create_dir_all(rb.join("old")).unwrap();
     let manifest = UpdateManifest::new(
@@ -78,7 +78,7 @@ fn wait_child(child: &mut Child, timeout: Duration) -> bool {
 #[test]
 fn update_watch_rolls_back_unconfirmed_update() {
     let root = tmpdir("watch");
-    let updates = root.join("updates");
+    let updates = root.join("data").join("updates");
     let rb = updates.join("rollback").join("watch-1");
     fs::create_dir_all(rb.join("old")).unwrap();
     let old = b"old-exe";
