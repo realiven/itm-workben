@@ -4,10 +4,15 @@
 //! 全部请求走 WebView2 自定义协议 `itm://localhost/...`，不监听任何 TCP 端口。
 //!
 //! 生命周期：关窗只释放界面（drop WebView 关闭 WebView2 进程），进程与后台同步保留；
-//! 托盘"打开"重建 WebView，托盘"退出"才真正结束进程。
+//! 托盘"打开"重建 WebView，托盘"关闭"才真正结束进程。
+//! 同一数据目录只允许一个进程：单实例锁 + 托盘唤起；无控制台窗口（GUI 子系统）。
+
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 use itm_webui::adapter::AppState;
 use itm_webui::bridge::{data_dir, parse_uri, static_resource, Request, Response};
+use itm_webui::instance::{self, Acquire};
+use itm_webui::trace;
 use itm_webui::tray::{spawn_tray, TrayEvent};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -20,16 +25,6 @@ use tao::{
     window::WindowBuilder,
 };
 use wry::{WebView, WebViewBuilder};
-
-fn trace(msg: &str) {
-    if let Ok(path) = std::env::var("ITM_TRACE_OUT") {
-        use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-            let _ = writeln!(f, "{}", msg);
-        }
-    }
-    eprintln!("[webui] {}", msg);
-}
 
 /// 等指定进程退出（自动更新重启时，新进程先等旧进程释放同步端口与数据库锁）。
 #[cfg(windows)]
@@ -91,7 +86,23 @@ fn spawn_update_watch(root: &std::path::Path) {
     }
 }
 
+/// 关窗后把工作集还给系统（旧原生界面同款做法），托盘常驻只留下必要的内核与同步。
+#[cfg(windows)]
+fn trim_working_set() {
+    use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+#[cfg(not(windows))]
+fn trim_working_set() {}
+
 fn main() -> wry::Result<()> {
+    // 无控制台窗口：panic 也写运行日志，不能靠 stderr 排查。
+    std::panic::set_hook(Box::new(|info| {
+        trace(&format!("PANIC: {info}"));
+    }));
     let args: Vec<String> = std::env::args().collect();
     // 更新看门狗模式：只等目标进程退出并按需回滚，不建窗口、不初始化数据。
     if let Some(pos) = args.iter().position(|a| a == "--update-watch") {
@@ -104,6 +115,7 @@ fn main() -> wry::Result<()> {
         return Ok(());
     }
     // 自动更新重启模式：先等旧进程完全退出，再初始化界面与同步服务。
+    let has_wait_pid = args.iter().position(|a| a == "--wait-pid").is_some();
     if let Some(pos) = args.iter().position(|a| a == "--wait-pid") {
         if let Some(pid) = args.get(pos + 1).and_then(|p| p.parse::<u32>().ok()) {
             wait_process_exit(pid, std::time::Duration::from_secs(30));
@@ -113,6 +125,22 @@ fn main() -> wry::Result<()> {
     trace("启动：计算数据目录");
     let data_dir = data_dir();
     trace(&format!("数据目录：{}", data_dir.display()));
+    // 单实例互斥必须早于数据加载/更新/同步端口绑定，防止第二个进程并发写库或多开页面。
+    let _single = match if has_wait_pid {
+        instance::acquire_after_restart(&data_dir)
+    } else {
+        instance::acquire(&data_dir)
+    } {
+        Ok(Acquire::First(guard)) => guard,
+        Ok(Acquire::AlreadyRunning) => {
+            trace("已有实例在运行，本次启动退出");
+            return Ok(());
+        }
+        Err(e) => {
+            trace(&format!("单实例检查失败，为避免多开已退出：{e}"));
+            return Ok(());
+        }
+    };
     // 程序根目录：数据目录的上级（默认就是 exe 所在目录）。
     let root = data_dir
         .parent()
@@ -172,13 +200,13 @@ fn main() -> wry::Result<()> {
         .unwrap();
     if offscreen { window.set_outer_position(tao::dpi::PhysicalPosition::new(-6000, -6000)); }
 
-    // 托盘：仅非离屏实例启用。关窗只释放界面，进程与后台同步保留；托盘退出才全关。
+    // 托盘：仅非离屏实例启用。关窗只释放界面，进程与后台同步保留；托盘"关闭"才全关。
     let (tray_tx, tray_rx) = mpsc::channel::<TrayEvent>();
     // ITM_TEST_TRAY=1 允许离屏测试托盘逻辑（自动化验证用，不打扰用户）。
     let tray_enabled = (!offscreen && selftest.is_none())
         || std::env::var("ITM_TEST_TRAY").map(|v| v == "1").unwrap_or(false);
     let _tray_handle = if tray_enabled {
-        match spawn_tray(tray_tx) {
+        match spawn_tray(tray_tx, state.update.clone()) {
             Ok(h) => { trace("托盘已启动"); Some(h) }
             Err(e) => { trace(&format!("托盘启动失败：{e}")); None }
         }
@@ -304,10 +332,11 @@ fn main() -> wry::Result<()> {
             if elapsed >= 8000 { *control_flow = ControlFlow::Exit; return; }
         }
 
-        // 托盘事件：打开 / 退出
+        // 托盘事件：打开 / 关闭 / 重启（检查更新由托盘线程直接处理）
         if let Ok(ev) = tray_rx.try_recv() {
             match ev {
                 TrayEvent::Open => {
+                    // 只有一个窗口与一个 webview：无论触发多少次都不会多开页面。
                     if webview.is_none() {
                         match build_webview(&window, &state) {
                             Ok(wv) => { webview = Some(wv); trace("托盘唤起：WebView 已重建"); }
@@ -317,7 +346,21 @@ fn main() -> wry::Result<()> {
                     window.set_visible(true);
                     window.set_focus();
                 }
-                TrayEvent::Exit => { *control_flow = ControlFlow::Exit; return; }
+                TrayEvent::Exit => {
+                    trace("托盘关闭：进程退出");
+                    *control_flow = ControlFlow::Exit;
+                    return;
+                }
+                TrayEvent::Restart => {
+                    match itm_webui::update_service::spawn_restart_process() {
+                        Ok(()) => {
+                            trace("托盘重启：新进程已拉起，旧进程退出");
+                            *control_flow = ControlFlow::Exit;
+                            return;
+                        }
+                        Err(e) => trace(&format!("托盘重启失败：{e}")),
+                    }
+                }
             }
         }
 
@@ -325,6 +368,7 @@ fn main() -> wry::Result<()> {
         if let Event::WindowEvent { event: WindowEvent::CloseRequested, .. } = event {
             webview.take();               // drop → InnerWebView::drop → controller.Close()
             window.set_visible(false);    // 隐藏窗口，HWND 保留，托盘继续可用
+            trim_working_set();           // 界面内存真正还给系统，托盘常驻压到预算内
             trace("关窗：界面已释放，后台同步继续");
         }
     });

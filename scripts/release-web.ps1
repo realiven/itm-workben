@@ -76,7 +76,7 @@ $readme = @"
 联齐消防工作台 v$Version（便携版）
 
 双击 $ExeName 启动。WebView2Loader.dll 必须与 exe 同目录，不要单独移动 exe。
-数据全部保存在本目录的 data\ 下；关窗只释放界面内存，后台同步继续，托盘退出才全关。
+数据全部保存在本目录的 data\ 下；同时只能运行一个工作台，关窗只释放界面内存，后台同步继续，托盘「关闭」才全关。
 "@
 [System.IO.File]::WriteAllText((Join-Path $portableDir "使用说明.txt"), $readme, (New-Object System.Text.UTF8Encoding($true)))
 

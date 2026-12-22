@@ -18,7 +18,7 @@ pub struct AppState {
     pub exports: crate::export::ExportState,
     pub sync: Option<std::sync::Arc<crate::sync_service::SyncService>>,
     /// 程序内自动更新（检查线上版本 / 下载验签安装 / 进度状态）。
-    pub update: crate::update_service::UpdateService,
+    pub update: std::sync::Arc<crate::update_service::UpdateService>,
     /// 上次 reload 时看到的同步数据版本；GET 请求时发现版本变化就 reload，
     /// 让对端同步过来的数据即时可见。
     last_sync_version: std::sync::atomic::AtomicU64,
@@ -50,7 +50,7 @@ impl AppState {
         let ds = Dataset::load(import_dir);
         // 数据根就是 data_dir 本身（itm.db / sync / photos / blobs 都在其下）。
         let sync = crate::sync_service::SyncService::new(data_dir.clone()).ok();
-        Self { ds: Mutex::new(ds), data_dir, exports: crate::export::ExportState::new(), sync, update, last_sync_version: std::sync::atomic::AtomicU64::new(0), request_lock: Mutex::new(()), tasks: crate::tasks::TaskRegistry::new() }
+        Self { ds: Mutex::new(ds), data_dir, exports: crate::export::ExportState::new(), sync, update: std::sync::Arc::new(update), last_sync_version: std::sync::atomic::AtomicU64::new(0), request_lock: Mutex::new(()), tasks: crate::tasks::TaskRegistry::new() }
     }
 
     fn reload(&self) {
@@ -2336,21 +2336,34 @@ fn reveal_in_explorer(path: &Path) -> Result<(), String> {
     }
 }
 
-/// 用系统默认程序打开文件/文件夹。
+/// 用系统默认程序打开文件/文件夹（不用 cmd /c start，避免闪出黑色命令行窗口）。
 fn open_file_default(path: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
-        std::process::Command::new("cmd")
-            .args(["/c", "start", "", &path.to_string_lossy()])
-            .spawn()
-            .map_err(|e| format!("打开失败：{e}"))?;
+        use windows::core::HSTRING;
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let path_w = HSTRING::from(path.to_string_lossy().as_ref());
+        let rc = unsafe {
+            ShellExecuteW(
+                None,
+                windows::core::w!("open"),
+                &path_w,
+                None,
+                None,
+                SW_SHOWNORMAL,
+            )
+        };
+        if rc.0 as isize <= 32 {
+            return Err(format!("打开失败：系统返回 {}", rc.0));
+        }
         Ok(())
     }
     #[cfg(not(windows))]
     {
         std::process::Command::new("xdg-open").arg(path).spawn()
-            .map_err(|e| format!("打开失败：{e}"))?;
-        Ok(())
+            .map(|_| ())
+            .map_err(|e| format!("打开失败：{e}"))
     }
 }
 

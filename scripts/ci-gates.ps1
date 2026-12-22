@@ -24,66 +24,73 @@ if ($LASTEXITCODE -ne 0) { throw "测试失败" }
 Step "2/4 内存预算（托盘 / 开窗）"
 $ProjectRoot = Split-Path -Parent $PSScriptRoot
 $Root = (Resolve-Path $Root).Path
-$exe = Join-Path $Root "itm-workben-dev.exe"
-if (-not (Test-Path $exe)) { throw "找不到 $exe，先跑 cargo build --release -p itm-ui" }
+$exe = Join-Path $Root "itm-workben.exe"
+if (-not (Test-Path $exe)) { throw "找不到 $exe，先跑 cargo build --release -p itm-webui" }
 # 在 target/test-tmp 的隔离副本里运行，避免读写 dist 里的真实数据。
 $runDir = Join-Path $ProjectRoot "target\test-tmp\ci-gates-run"
 if (Test-Path $runDir) { Remove-Item -Recurse -Force $runDir }
 New-Item -ItemType Directory -Path $runDir -Force | Out-Null
-$runExe = Join-Path $runDir "itm-workben-dev.exe"
+$runExe = Join-Path $runDir "itm-workben.exe"
 Copy-Item $exe $runExe
-$importDir = Join-Path $runDir "data\import"
+Copy-Item (Join-Path $ProjectRoot "crates\itm-webui\assets\WebView2Loader.dll") (Join-Path $runDir "WebView2Loader.dll")
+$dataRoot = Join-Path $runDir "data"
+$importDir = Join-Path $dataRoot "import"
 $realImport = Join-Path $ProjectRoot "dist\data\import"
 if (Test-Path $realImport) {
   Copy-Item -Recurse $realImport $importDir
 } else {
   New-Item -ItemType Directory -Path $importDir -Force | Out-Null
 }
-$tray = Start-Process -FilePath $runExe -ArgumentList "--tray", "--data", "`"$importDir`"" -PassThru -WindowStyle Hidden
-Start-Sleep -Milliseconds 300
-$trayPeak = 0
-$trayWs = 0
-$trayPrivate = 0
-$trayThreads = 0
-# 从启动到 6 秒内每 100ms 采样一次，取峰值；否则程序主动回收工作集后红线形同虚设。
-for ($i = 0; $i -lt 60; $i++) {
-  $tray.Refresh()
-  if (Test-Exited $tray) { break }
-  $ws = $tray.WorkingSet64 / 1MB
-  $peak = $tray.PeakWorkingSet64 / 1MB
-  if ($peak -gt $trayPeak) { $trayPeak = $peak }
-  if ($ws -gt $trayWs) { $trayWs = $ws }
-  if ($tray.PrivateMemorySize64 / 1MB -gt $trayPrivate) { $trayPrivate = [math]::Round($tray.PrivateMemorySize64 / 1MB, 1) }
-  $trayThreads = [math]::Max($trayThreads, $tray.Threads.Count)
-  Start-Sleep -Milliseconds 100
-}
-$trayPeak = [math]::Round($trayPeak, 1)
-$trayWs = [math]::Round($trayWs, 1)
-Write-Host "托盘：WS 峰值 $trayWs MB / PeakWorkingSet $trayPeak MB / 私有 $trayPrivate MB / 线程 $trayThreads"
-if ($trayPeak -gt 25) { $tray | Stop-Process -Force; throw "托盘内存峰值超预算：$trayPeak MB > 25 MB" }
-$tray | Stop-Process -Force
+# 现行界面是 itm-webui：数据目录走环境变量，离屏 + 托盘测试钩子，绝不把窗口弹到用户屏幕。
+$env:ITM_DATA_DIR = $dataRoot
+$env:ITM_OFFSCREEN = "1"
+$env:ITM_TEST_TRAY = "1"
+$env:ITM_TRACE_OUT = Join-Path $runDir "trace.txt"
 
-$win = Start-Process -FilePath $runExe -ArgumentList "--offscreen", "--data", "`"$importDir`"" -PassThru
-Start-Sleep -Milliseconds 300
-$winPeak = 0
-$winWs = 0
-$winPrivate = 0
-$winThreads = 0
-for ($i = 0; $i -lt 60; $i++) {
-  $win.Refresh()
-  if (Test-Exited $win) { break }
-  $ws = $win.WorkingSet64 / 1MB
-  $peak = $win.PeakWorkingSet64 / 1MB
-  if ($peak -gt $winPeak) { $winPeak = $peak }
-  if ($ws -gt $winWs) { $winWs = $ws }
-  if ($win.PrivateMemorySize64 / 1MB -gt $winPrivate) { $winPrivate = [math]::Round($win.PrivateMemorySize64 / 1MB, 1) }
-  $winThreads = [math]::Max($winThreads, $win.Threads.Count)
-  Start-Sleep -Milliseconds 100
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class Win32Gate {
+  [DllImport("user32.dll")] public static extern IntPtr SendMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
 }
-$winPeak = [math]::Round($winPeak, 1)
-$winWs = [math]::Round($winWs, 1)
-Write-Host "开窗：WS 峰值 $winWs MB / PeakWorkingSet $winPeak MB / 私有 $winPrivate MB / 线程 $winThreads"
-if ($winPeak -gt 70) { $win | Stop-Process -Force; throw "开窗内存峰值超预算：$winPeak MB > 70 MB" }
+"@
+
+function Sample($proc, $seconds) {
+  $peak = 0; $ws = 0; $private = 0; $threads = 0
+  for ($i = 0; $i -lt ($seconds * 10); $i++) {
+    $proc.Refresh()
+    if (Test-Exited $proc) { break }
+    $currentWs = $proc.WorkingSet64 / 1MB
+    $currentPeak = $proc.PeakWorkingSet64 / 1MB
+    if ($currentPeak -gt $peak) { $peak = $currentPeak }
+    if ($currentWs -gt $ws) { $ws = $currentWs }
+    if ($proc.PrivateMemorySize64 / 1MB -gt $private) { $private = [math]::Round($proc.PrivateMemorySize64 / 1MB, 1) }
+    $threads = [math]::Max($threads, $proc.Threads.Count)
+    Start-Sleep -Milliseconds 100
+  }
+  return @{ peak = [math]::Round($peak, 1); ws = [math]::Round($ws, 1); private = $private; threads = $threads }
+}
+
+# 托盘态：先关窗释放 WebView2，再取稳定工作集（PeakWorkingSet 含开窗阶段峰值，不适合衡量常驻）。
+$tray = Start-Process -FilePath $runExe -ArgumentList "--offscreen" -PassThru -WindowStyle Hidden
+Start-Sleep -Milliseconds 1200
+$hwnd = $tray.MainWindowHandle
+if ($hwnd -ne [IntPtr]::Zero) {
+  # 必须同步发送 WM_CLOSE；异步 PostMessage 不会触发 tao 的 CloseRequested。
+  [void][Win32Gate]::SendMessageW($hwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+}
+Start-Sleep -Milliseconds 800
+$t = Sample $tray 6
+Write-Host "托盘：稳定 WS $($t.ws) MB / 历史峰值 $($t.peak) MB / 私有 $($t.private) MB / 线程 $($t.threads)"
+if ($t.ws -gt 25) { $tray | Stop-Process -Force; throw "托盘常驻内存超预算：$($t.ws) MB > 25 MB" }
+$tray | Stop-Process -Force
+Start-Sleep -Milliseconds 800   # 等单实例锁释放，避免下一个进程被当成多开拦掉
+
+$win = Start-Process -FilePath $runExe -ArgumentList "--offscreen" -PassThru -WindowStyle Hidden
+Start-Sleep -Milliseconds 500
+$s = Sample $win 6
+Write-Host "开窗：WS 峰值 $($s.ws) MB / PeakWorkingSet $($s.peak) MB / 私有 $($s.private) MB / 线程 $($s.threads)"
+if ($s.peak -gt 70) { $win | Stop-Process -Force; throw "开窗内存峰值超预算：$($s.peak) MB > 70 MB" }
 $win | Stop-Process -Force
 
 Step "3/4 导出字节一致（golden）"

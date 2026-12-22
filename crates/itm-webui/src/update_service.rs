@@ -105,10 +105,21 @@ impl UpdateService {
     /// 查询线上最新版本号（拉签名清单并验签）；成功结果缓存 120 秒。
     /// 失败返回 None，前端据此提示“检查失败/未取到线上版本”，而不是谎称已是最新。
     pub fn latest_version(&self) -> Option<String> {
-        if let Ok(guard) = self.check_cache.lock() {
-            if let Some((at, v)) = guard.as_ref() {
-                if at.elapsed() < CHECK_CACHE {
-                    return Some(v.clone());
+        self.latest_version_inner(false)
+    }
+
+    /// 托盘菜单「检查更新」：跳过缓存，真正联网查一次。
+    pub fn latest_version_force(&self) -> Option<String> {
+        self.latest_version_inner(true)
+    }
+
+    fn latest_version_inner(&self, force: bool) -> Option<String> {
+        if !force {
+            if let Ok(guard) = self.check_cache.lock() {
+                if let Some((at, v)) = guard.as_ref() {
+                    if at.elapsed() < CHECK_CACHE {
+                        return Some(v.clone());
+                    }
                 }
             }
         }
@@ -247,6 +258,15 @@ impl UpdateService {
 /// 拉起新版本进程：带 `--wait-pid <旧进程 PID>`，新进程会先等旧进程完全退出
 /// （释放同步端口与数据库锁）再初始化界面和同步服务。
 pub fn spawn_new_process() -> Result<(), String> {
+    spawn_child_waiting_for_current()
+}
+
+/// 托盘菜单「重启」：拉起同版本新进程，等本进程退出后再初始化（不弹控制台窗口）。
+pub fn spawn_restart_process() -> Result<(), String> {
+    spawn_child_waiting_for_current()
+}
+
+fn spawn_child_waiting_for_current() -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("找不到当前程序路径：{e}"))?;
     let old_pid = std::process::id().to_string();
     let mut cmd = std::process::Command::new(&exe);
@@ -261,7 +281,7 @@ pub fn spawn_new_process() -> Result<(), String> {
     }
     cmd.spawn()
         .map(|_| ())
-        .map_err(|e| format!("启动新版本失败：{e}"))
+        .map_err(|e| format!("启动新进程失败：{e}"))
 }
 
 /// 响应返回后退出当前进程：延迟一小会儿，让 `/api/update/apply` 的响应送达前端。

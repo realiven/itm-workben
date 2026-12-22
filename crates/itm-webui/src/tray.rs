@@ -1,19 +1,43 @@
 //! Win32 原生托盘：独立线程 + 隐藏消息窗口，通过通道通知主循环。
-//! 关窗后进程保留、后台同步继续；托盘"退出"才真正结束进程。
+//! 左键与菜单「打开」只显示唯一页面；「关闭」退出，「重启」拉起新进程，
+//! 「检查更新」在后台联网验签并把结果显示成托盘气泡（不弹任何窗口）。
 
-use std::sync::mpsc::{self, Sender};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::DefWindowProcW;
+use windows::Win32::UI::WindowsAndMessaging::{DefWindowProcW, WM_APP};
+
+use crate::update_service::UpdateService;
+
+/// 托盘隐藏消息窗口类名（单实例唤起也靠它 FindWindowW）。
+pub const TRAY_CLASS_NAME: &str = "ITMWebTrayClass";
+/// 第二个实例启动时发给已有实例的唤起消息。
+pub const WM_APP_TRAY_ACTIVATE: u32 = WM_APP + 2;
+
+const CMD_OPEN: u32 = 1;
+const CMD_EXIT: u32 = 2;
+const CMD_RESTART: u32 = 3;
+const CMD_CHECK_UPDATE: u32 = 4;
 
 /// 托盘事件。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayEvent {
-    /// 左键单击 / 菜单"打开"：重建界面
+    /// 左键单击 / 菜单"打开"：显示或重建唯一界面
     Open,
-    /// 菜单"退出"：全关
+    /// 菜单"关闭"：全关
     Exit,
+    /// 菜单"重启"：拉起新进程后退出
+    Restart,
+}
+
+fn menu_command(cmd: u32) -> Option<TrayEvent> {
+    match cmd {
+        CMD_OPEN => Some(TrayEvent::Open),
+        CMD_EXIT => Some(TrayEvent::Exit),
+        CMD_RESTART => Some(TrayEvent::Restart),
+        _ => None,
+    }
 }
 
 pub struct TrayHandle {
@@ -27,26 +51,28 @@ impl Drop for TrayHandle {
 }
 
 /// 启动托盘线程，返回句柄。句柄 drop 即通知线程退出。
-pub fn spawn_tray(tx: Sender<TrayEvent>) -> Result<TrayHandle, String> {
+pub fn spawn_tray(tx: Sender<TrayEvent>, update: Arc<UpdateService>) -> Result<TrayHandle, String> {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_thread = stop.clone();
     std::thread::Builder::new()
         .name("itm-tray".into())
-        .spawn(move || tray_thread(stop_thread, tx))
+        .spawn(move || tray_thread(stop_thread, tx, update))
         .map_err(|e| format!("启动托盘线程失败：{e}"))?;
     Ok(TrayHandle { stop })
 }
 
-fn tray_thread(stop: Arc<AtomicBool>, tx: Sender<TrayEvent>) {
+fn tray_thread(stop: Arc<AtomicBool>, tx: Sender<TrayEvent>, update: Arc<UpdateService>) {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Shell::{
-        Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+        Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD,
+        NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DestroyMenu, DestroyWindow,
-        GetCursorPos, LoadIconW, PeekMessageW, RegisterClassW, SetForegroundWindow, TrackPopupMenu,
-        TranslateMessage, UnregisterClassW, DispatchMessageW, MSG, PM_REMOVE,
-        TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE,
+        DispatchMessageW, GetCursorPos, LoadIconW, MF_STRING, PeekMessageW, PostMessageW,
+        RegisterClassW, SetForegroundWindow, TrackPopupMenu, TranslateMessage, UnregisterClassW,
+        MSG, PM_REMOVE, TPM_RIGHTBUTTON, WM_COMMAND, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
+        WNDCLASSW, WS_EX_NOACTIVATE,
     };
 
     unsafe {
@@ -54,7 +80,7 @@ fn tray_thread(stop: Arc<AtomicBool>, tx: Sender<TrayEvent>) {
         let hmod = GetModuleHandleW(None).unwrap_or_default();
         let mut wc = WNDCLASSW::default();
         wc.lpfnWndProc = Some(wnd_proc);
-         wc.hInstance = HINSTANCE(hmod.0);
+        wc.hInstance = HINSTANCE(hmod.0);
         wc.lpszClassName = class_name;
         if RegisterClassW(&wc) == 0 {
             let _ = tx.send(TrayEvent::Open); // 让主循环至少能起来
@@ -81,28 +107,53 @@ fn tray_thread(stop: Arc<AtomicBool>, tx: Sender<TrayEvent>) {
         data.szTip[..tip.len()].copy_from_slice(&tip);
         let _ = Shell_NotifyIconW(NIM_ADD, &data);
 
+        let checking = Arc::new(AtomicBool::new(false));
         let mut msg = MSG::default();
         while !stop.load(Ordering::SeqCst) {
             if PeekMessageW(&mut msg, HWND(0), 0, 0, PM_REMOVE).as_bool() {
                 if msg.message == WM_APP + 1 {
                     match msg.lParam.0 as u32 {
-                        WM_LBUTTONUP => { let _ = tx.send(TrayEvent::Open); }
+                        WM_LBUTTONUP => {
+                            crate::trace("托盘左键：打开页面");
+                            let _ = tx.send(TrayEvent::Open);
+                        }
                         WM_RBUTTONUP => {
                             let menu = CreatePopupMenu().unwrap_or_default();
-                            let _ = AppendMenuW(menu, windows::Win32::UI::WindowsAndMessaging::MF_STRING, 1, windows::core::w!("打开工作台"));
-                            let _ = AppendMenuW(menu, windows::Win32::UI::WindowsAndMessaging::MF_STRING, 2, windows::core::w!("退出"));
+                            let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN as usize, windows::core::w!("打开"));
+                            let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT as usize, windows::core::w!("关闭"));
+                            let _ = AppendMenuW(menu, MF_STRING, CMD_RESTART as usize, windows::core::w!("重启"));
+                            let _ = AppendMenuW(menu, MF_STRING, CMD_CHECK_UPDATE as usize, windows::core::w!("检查更新"));
                             let mut pt = windows::Win32::Foundation::POINT::default();
                             let _ = GetCursorPos(&mut pt);
                             let _ = SetForegroundWindow(hwnd);
                             let _ = TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, None);
                             let _ = DestroyMenu(menu);
+                            // 菜单消失需要一次空消息，否则下次右键可能不弹出。
+                            let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
                         }
                         _ => {}
                     }
+                } else if msg.message == WM_APP_TRAY_ACTIVATE {
+                    crate::trace("单实例：唤起已有页面");
+                    let _ = tx.send(TrayEvent::Open);
                 } else if msg.message == WM_COMMAND {
                     let cmd = (msg.wParam.0 as u32) & 0xffff;
-                    if cmd == 1 { let _ = tx.send(TrayEvent::Open); }
-                    else if cmd == 2 { let _ = tx.send(TrayEvent::Exit); }
+                    if let Some(ev) = menu_command(cmd) {
+                        crate::trace(&format!("托盘菜单：{:?}", ev));
+                        let _ = tx.send(ev);
+                    } else if cmd == CMD_CHECK_UPDATE {
+                        if !checking.swap(true, Ordering::SeqCst) {
+                            let update = update.clone();
+                            let tx = tx.clone();
+                            let stop = stop.clone();
+                            let checking = checking.clone();
+                            let _ = std::thread::Builder::new()
+                                .name("itm-update-check".into())
+                                .spawn(move || {
+                                    check_update_and_notify(update, hwnd, stop, checking, tx);
+                                });
+                        }
+                    }
                 }
                 let _ = TranslateMessage(&msg);
                 let _ = DispatchMessageW(&msg);
@@ -116,7 +167,68 @@ fn tray_thread(stop: Arc<AtomicBool>, tx: Sender<TrayEvent>) {
     }
 }
 
+fn check_update_and_notify(
+    update: Arc<UpdateService>,
+    hwnd: HWND,
+    stop: Arc<AtomicBool>,
+    checking: Arc<AtomicBool>,
+    tx: Sender<TrayEvent>,
+) {
+    let latest = update.latest_version_force();
+    checking.store(false, Ordering::SeqCst);
+    if stop.load(Ordering::SeqCst) {
+        return;
+    }
+    match latest {
+        Some(v) if itm_sync::update::version_newer(&v, env!("CARGO_PKG_VERSION")) => {
+            crate::trace(&format!("托盘检查更新：发现新版本 v{v}"));
+            show_balloon(hwnd, "发现新版本", &format!("发现新版本 v{v}，请在设置中更新"));
+            let _ = tx.send(TrayEvent::Open);
+        }
+        Some(v) => {
+            crate::trace(&format!("托盘检查更新：已是最新版本 v{v}"));
+            show_balloon(hwnd, "已是最新版本", &format!("当前已是最新版本 v{v}"));
+        }
+        None => {
+            crate::trace("托盘检查更新：检查失败");
+            show_balloon(hwnd, "检查更新失败", "暂时连不上更新服务器，请稍后重试");
+        }
+    }
+}
+
+fn show_balloon(hwnd: HWND, title: &str, text: &str) {
+    use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIF_INFO, NIM_MODIFY, NOTIFYICONDATAW, NIIF_INFO};
+    let mut info = NOTIFYICONDATAW::default();
+    info.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    info.hWnd = hwnd;
+    info.uID = 1;
+    info.uFlags = NIF_INFO;
+    info.Anonymous.uTimeout = 8000;
+    info.dwInfoFlags = NIIF_INFO;
+    let t: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let s: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let tn = t.len().min(info.szInfoTitle.len());
+    let sn = s.len().min(info.szInfo.len());
+    info.szInfoTitle[..tn].copy_from_slice(&t[..tn]);
+    info.szInfo[..sn].copy_from_slice(&s[..sn]);
+    unsafe { let _ = Shell_NotifyIconW(NIM_MODIFY, &info); }
+}
+
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     // 所有消息都在 tray_thread 的 PeekMessage 循环里处理，这里只做默认处理。
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menu_commands_map_to_events() {
+        assert_eq!(menu_command(CMD_OPEN), Some(TrayEvent::Open));
+        assert_eq!(menu_command(CMD_EXIT), Some(TrayEvent::Exit));
+        assert_eq!(menu_command(CMD_RESTART), Some(TrayEvent::Restart));
+        assert_eq!(menu_command(CMD_CHECK_UPDATE), None); // 由托盘线程处理
+        assert_eq!(menu_command(99), None);
+    }
 }
