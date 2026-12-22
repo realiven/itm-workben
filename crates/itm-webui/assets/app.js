@@ -7861,7 +7861,7 @@ function showHelp() {
     sc.disabled = true;
     const r = await api('/api/shortcut/create', {});
     sc.disabled = false;
-    if (r.ok) toast('桌面快捷方式已创建');
+    if (r.ok) toast('桌面快捷方式已创建/更新');
     else toast(r.error || '创建桌面快捷方式失败', true);
   };
 }

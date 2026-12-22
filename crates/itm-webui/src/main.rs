@@ -252,6 +252,17 @@ fn main() -> wry::Result<()> {
         Ok(None) => {}
         Err(e) => trace(&format!("更新确认失败：{e}")),
     }
+    // 桌面快捷方式：首次启动自检（单实例已保证每进程一次；离屏/自检不碰用户桌面）。
+    // 用户手动删掉后不再自动补建，帮助页按钮可随时显式重建。
+    // ITM_TEST_SHORTCUT=1 供离屏实测验证启动钩子，桌面由 ITM_SHORTCUT_DESKTOP 重定向。
+    let shortcut_test = std::env::var("ITM_TEST_SHORTCUT").map(|v| v == "1").unwrap_or(false);
+    if (!offscreen && selftest.is_none()) || shortcut_test {
+        if itm_webui::shortcut::ensure_desktop_shortcut(&data_dir, current_version, false) {
+            trace("桌面快捷方式已就绪");
+        } else {
+            trace("桌面快捷方式未创建（不影响启动，可在帮助页点按钮重试）");
+        }
+    }
     trace("WebView 已创建，进入事件循环");
 
     event_loop.run(move |event, _, control_flow| {

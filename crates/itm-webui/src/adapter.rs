@@ -221,7 +221,16 @@ impl AppState {
             // ---- 写操作：数据目录 / 文件 ----
             "/api/data/reveal" => self.reveal(req),
             "/api/downloads/open" => ok(),
-            "/api/shortcut/create" => ok(),
+            "/api/shortcut/create" => {
+                match crate::shortcut::ensure_desktop_shortcut(
+                    &self.data_dir,
+                    env!("CARGO_PKG_VERSION"),
+                    true,
+                ) {
+                    true => ok(),
+                    false => err("创建桌面快捷方式失败（桌面不可写或被安全软件拦截）"),
+                }
+            },
 
             _ => return None,
         };

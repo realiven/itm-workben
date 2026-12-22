@@ -12,6 +12,7 @@ pub mod photo_store;
 pub mod xlsx_reader;
 pub mod tray;
 pub mod instance;
+pub mod shortcut;
 
 /// 统一运行日志：无控制台窗口（windows_subsystem=windows），日志落程序目录 data/logs/YYYYMMDD.log。
 /// 设置 ITM_TRACE_OUT 时额外写一份到指定文件，便于离屏自动化取证。
