@@ -3,7 +3,7 @@
 //! 用 Win32 命名 Mutex 在加载数据/绑定同步端口之前抢占，避免第二个进程并发写库；
 //! 检测到已有实例时通过托盘隐藏消息窗口唤起已有页面，然后安静退出。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, LPARAM, WPARAM};
 use windows::Win32::System::Threading::CreateMutexW;
@@ -11,9 +11,12 @@ use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
 
 use crate::tray::{TRAY_CLASS_NAME, WM_APP_TRAY_ACTIVATE};
 
-/// 当前进程持有的单实例锁；drop 即释放。
+/// 当前进程持有的单实例锁；drop 即释放锁并撕掉「我在运行」标记。
 pub struct SingleInstance {
     handle: Option<HANDLE>,
+    marker: Option<PathBuf>,
+    /// 上一个进程非正常退出（崩溃/被强杀），通知区可能留有空壳图标。
+    pub abandoned: bool,
 }
 
 impl Drop for SingleInstance {
@@ -21,7 +24,15 @@ impl Drop for SingleInstance {
         if let Some(h) = self.handle.take() {
             unsafe { let _ = CloseHandle(h); }
         }
+        if let Some(p) = self.marker.take() {
+            let _ = std::fs::remove_file(p);
+        }
     }
+}
+
+/// 正常退出但走 `process::exit` 绕过 Drop 时，显式撕掉运行标记。
+pub fn clear_run_marker(data_dir: &Path) {
+    let _ = std::fs::remove_file(data_dir.join(".running"));
 }
 
 pub enum Acquire {
@@ -53,7 +64,7 @@ pub fn acquire_after_restart(data_dir: &Path) -> Result<Acquire, String> {
 fn acquire_inner(data_dir: &Path, retry: Duration) -> Result<Acquire, String> {
     // 自动化测试需要同时起多个隔离实例时显式放行；正常启动永不设置。
     if std::env::var("ITM_NO_SINGLE_INSTANCE").map(|v| v == "1").unwrap_or(false) {
-        return Ok(Acquire::First(SingleInstance { handle: None }));
+        return Ok(Acquire::First(SingleInstance { handle: None, marker: None, abandoned: false }));
     }
     let name = mutex_name(data_dir);
     let name_wide = windows::core::HSTRING::from(name);
@@ -62,7 +73,15 @@ fn acquire_inner(data_dir: &Path, retry: Duration) -> Result<Acquire, String> {
         let handle = unsafe { CreateMutexW(None, false, &name_wide) }
             .map_err(|e| format!("创建单实例互斥体失败：{e}"))?;
         if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
-            return Ok(Acquire::First(SingleInstance { handle: Some(handle) }));
+            // 标记文件在正常退出路径显式删除；下次启动还在，就说明上次是突然断的。
+            let marker = data_dir.join(".running");
+            let abandoned = marker.exists();
+            let _ = std::fs::write(&marker, std::process::id().to_string());
+            return Ok(Acquire::First(SingleInstance {
+                handle: Some(handle),
+                marker: Some(marker),
+                abandoned,
+            }));
         }
         unsafe { let _ = CloseHandle(handle); }
         if Instant::now() >= deadline {

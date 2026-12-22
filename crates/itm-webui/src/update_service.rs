@@ -291,6 +291,7 @@ pub fn schedule_exit() {
         // 先同步删掉托盘图标再退出；直接 process::exit 会跳过 NIM_DELETE，
         // 在通知区留下一个点不动的死图标。
         crate::tray::shutdown_tray();
+        crate::instance::clear_run_marker(&crate::bridge::data_dir());
         std::process::exit(0);
     });
 }

@@ -111,6 +111,49 @@ fn trim_working_set() {
 #[cfg(not(windows))]
 fn trim_working_set() {}
 
+/// 取 Windows 工作区（任务栏上方的可用矩形，物理像素），用于把窗口完整摆在屏内。
+#[cfg(windows)]
+fn primary_work_area() -> Option<(i32, i32, i32, i32)> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SPI_GETWORKAREA,
+    };
+    let mut rc = RECT::default();
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some(&mut rc as *mut RECT as *mut std::ffi::c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        ).ok()?;
+    }
+    Some((rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top))
+}
+
+#[cfg(not(windows))]
+fn primary_work_area() -> Option<(i32, i32, i32, i32)> {
+    None
+}
+
+/// 用 Win32 直接量窗口真实外框（物理像素）。tao 的 outer_size() 在窗口尚未映射时
+/// 返回的是缓存旧值，高 DPI 下会拿到放大数倍的错误尺寸，窗口就会被任务栏遮住。
+#[cfg(windows)]
+fn window_outer_rect(w: &tao::window::Window) -> Option<(i32, i32, i32, i32)> {
+    use tao::platform::windows::WindowExtWindows;
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    let mut rc = RECT::default();
+    unsafe {
+        GetWindowRect(HWND(w.hwnd()), &mut rc).ok()?;
+    }
+    Some((rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top))
+}
+
+#[cfg(not(windows))]
+fn window_outer_rect(_w: &tao::window::Window) -> Option<(i32, i32, i32, i32)> {
+    None
+}
+
 fn main() -> wry::Result<()> {
     // 无控制台窗口：panic 也写运行日志，不能靠 stderr 排查。
     std::panic::set_hook(Box::new(|info| {
@@ -144,7 +187,13 @@ fn main() -> wry::Result<()> {
     } else {
         instance::acquire(&data_dir)
     } {
-        Ok(Acquire::First(guard)) => guard,
+        Ok(Acquire::First(guard)) => {
+            // 上次进程被强杀/崩溃时，通知区可能残留点不动的空壳图标，启动时清一次。
+            if guard.abandoned {
+                itm_webui::tray::clear_stale_icons();
+            }
+            guard
+        }
         Ok(Acquire::AlreadyRunning) => {
             trace("已有实例在运行，本次启动退出");
             return Ok(());
@@ -208,31 +257,65 @@ fn main() -> wry::Result<()> {
         .with_window_icon(tao::window::Icon::from_rgba(
             include_bytes!("../assets/app-64.rgba").to_vec(), 64, 64,
         ).ok())
-        .with_inner_size(tao::dpi::LogicalSize::new(1360.0, 860.0))
+        .with_inner_size(tao::dpi::LogicalSize::new(1200.0, 760.0))
         .build(&event_loop)
         .unwrap();
-    if offscreen {
+    // ITM_TEST_GEOMETRY=1：离屏实例也计算窗口尺寸/位置（验证不被任务栏遮挡），
+    // 算完仍移回屏外，不打扰用户。
+    let geometry_test = std::env::var("ITM_TEST_GEOMETRY").map(|v| v == "1").unwrap_or(false);
+    if offscreen && !geometry_test {
         window.set_outer_position(tao::dpi::PhysicalPosition::new(-6000, -6000));
     } else {
-        // 首次打开默认在当前显示屏内居中。显示器与窗口都取物理像素，
-        // 同一坐标系计算，避免 DPI 缩放导致偏移；若窗口比屏幕大则贴左上角，保证在屏内。
+        // 首次打开默认居中，并且完整落在"任务栏以上"的可用区域内。
+        // 显示器、窗口、工作区统一用物理像素，避免 DPI 缩放导致偏移；
+        // 高 DPI 下逻辑尺寸会被放大、窄屏也可能超宽，超出可用区时按比例缩小。
         if let Some(monitor) = window.current_monitor() {
             let mp = monitor.position();
             let ms = monitor.size();
-            let ws = window.outer_size();
-            let (ww, wh) = if ws.width == 0 || ws.height == 0 {
-                let inner = window.inner_size();
-                let sf = monitor.scale_factor();
-                (
-                    (inner.width as f64 * sf) as i32,
-                    (inner.height as f64 * sf) as i32,
-                )
-            } else {
-                (ws.width as i32, ws.height as i32)
-            };
-            let x = (mp.x + ((ms.width as i32) - ww) / 2).max(mp.x);
-            let y = (mp.y + ((ms.height as i32) - wh) / 2).max(mp.y);
+            let taskbar = primary_work_area()
+                .map(|(_, _, _, h)| (ms.height as i32 - h).max(0))
+                .unwrap_or(0);
+            let avail_w = (ms.width as i32 - 40).max(400);
+            let avail_h = (ms.height as i32 - taskbar - 40).max(300);
+            // 用 Win32 量真实外框，算出标题栏/边框占用的尺寸。
+            let sf = monitor.scale_factor();
+            let inner = window.inner_size();
+            let (_, _, cur_w, cur_h) = window_outer_rect(&window)
+                .unwrap_or((0, 0, (inner.width as f64 * sf) as i32, (inner.height as f64 * sf) as i32));
+            let frame_w = (cur_w as i64 - (inner.width as f64 * sf) as i64).max(0) as u32;
+            let frame_h = (cur_h as i64 - (inner.height as f64 * sf) as i64).max(0) as u32;
+            // 期望内容区按物理像素直接设定，杜绝逻辑尺寸被 DPI 放大到屏外。
+            let want_w = ((1200.0 * sf) as u32)
+                .min(avail_w.saturating_sub(frame_w as i32) as u32)
+                .max(400);
+            let want_h = ((760.0 * sf) as u32)
+                .min(avail_h.saturating_sub(frame_h as i32) as u32)
+                .max(300);
+            window.set_inner_size(tao::dpi::PhysicalSize::new(want_w, want_h));
+            let (_, _, mut ww, mut wh) = window_outer_rect(&window)
+                .unwrap_or((0, 0, (want_w + frame_w) as i32, (want_h + frame_h) as i32));
+            // 边框估算有误差时再按比例收一次，保证完整落在可用区内。
+            if ww > avail_w || wh > avail_h {
+                let scale = (avail_w as f64 / ww as f64).min(avail_h as f64 / wh as f64);
+                let fit_w = ((want_w as f64 * scale) as u32).max(400);
+                let fit_h = ((want_h as f64 * scale) as u32).max(300);
+                window.set_inner_size(tao::dpi::PhysicalSize::new(fit_w, fit_h));
+                let (_, _, rw, rh) = window_outer_rect(&window).unwrap_or((
+                    0, 0, fit_w as i32 + frame_w as i32, fit_h as i32 + frame_h as i32,
+                ));
+                ww = rw.min(avail_w);
+                wh = rh.min(avail_h);
+            }
+            let x = (mp.x + (avail_w - ww) / 2 + 20).max(mp.x + 20);
+            let y = (mp.y + (avail_h - wh) / 2 + 20).max(mp.y + 20);
             let _ = window.set_outer_position(tao::dpi::PhysicalPosition::new(x, y));
+            trace(&format!(
+                "窗口定位：外框 {ww}x{wh}，可用区 {avail_w}x{avail_h}，任务栏 {taskbar}px"
+            ));
+            if offscreen {
+                // 测试实例：几何已算完并写入日志，移回屏外，不打扰用户。
+                window.set_outer_position(tao::dpi::PhysicalPosition::new(-6000, -6000));
+            }
         }
     }
 
@@ -400,6 +483,9 @@ fn main() -> wry::Result<()> {
                 TrayEvent::Exit => {
                     trace("托盘关闭：进程退出");
                     itm_webui::tray::shutdown_tray();
+                    // tao 在 Windows 上用 process::exit 结束事件循环，不会跑 SingleInstance::drop，
+                    // 必须在这里显式撕掉运行标记，否则下次启动会误判为异常退出。
+                    itm_webui::instance::clear_run_marker(&data_dir);
                     *control_flow = ControlFlow::Exit;
                     return;
                 }
@@ -408,6 +494,7 @@ fn main() -> wry::Result<()> {
                         Ok(()) => {
                             trace("托盘重启：新进程已拉起，旧进程退出");
                             itm_webui::tray::shutdown_tray();
+                            itm_webui::instance::clear_run_marker(&data_dir);
                             *control_flow = ControlFlow::Exit;
                             return;
                         }

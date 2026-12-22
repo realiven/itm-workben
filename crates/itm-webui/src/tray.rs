@@ -84,6 +84,32 @@ pub fn spawn_tray(tx: Sender<TrayEvent>, update: Arc<UpdateService>) -> Result<T
     Ok(TrayHandle { stop })
 }
 
+/// 只在检测到上次进程非正常退出（崩溃/被强杀）时调用一次：
+/// 通知区可能残留一个点不动的空壳图标，发一次 TaskbarCreated 让资源管理器清空通知区、
+/// 各程序重挂图标；随后本程序再挂上自己的图标。正常退出时完全不触发。
+pub fn clear_stale_icons() {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HWND_BROADCAST, RegisterWindowMessageW, SendMessageTimeoutW, SMTO_ABORTIFHUNG,
+    };
+    unsafe {
+        let msg = RegisterWindowMessageW(windows::core::w!("TaskbarCreated"));
+        if msg != 0 {
+            let mut result = 0usize;
+            let _ = SendMessageTimeoutW(
+                HWND_BROADCAST,
+                msg,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                1000,
+                Some(&mut result),
+            );
+        }
+    }
+    crate::trace("已刷新通知区，清掉上次残留的托盘空壳");
+}
+
 /// 可靠把托盘隐藏窗口置前，保证 TrackPopupMenu 弹出的菜单能收到点击。
 /// 后台线程直接 SetForegroundWindow 常被 Windows 前台锁拒绝，
 /// 临时 AttachThreadInput 到当前前台线程即可绕开该限制。
