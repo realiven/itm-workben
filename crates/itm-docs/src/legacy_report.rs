@@ -1010,8 +1010,10 @@ pub fn write_tenant_report_with_progress(
     // 缩略图会缓存在 .thumbs，正文嵌入时直接复用，所以这里压缩一次不会重复浪费时间；
     // 但它是导出里最慢的一段（每张都要解码→摆正→缩放→编码），必须逐步回报进度。
     let photos: usize = if options.include_photos {
+        // 只统计实际会进入明细的户：明细跳过未检查户，封面数字不能把它们的照片算进去。
         let all: Vec<PathBuf> = tenants
             .iter()
+            .filter(|t| tenant_status(t) != "未检查")
             .flat_map(|t| list_images(&t.photo_dir))
             .collect();
         let total = all.len();
@@ -1168,7 +1170,7 @@ pub fn write_tenant_report_with_progress(
 
     // ---- 检查内容、现场照片及整改建议 ----
     // 只有至少一家已检查时才生成明细段（对齐旧版：全未检查时不输出该章节）。
-    let has_checked = tenants.iter().any(|t| t.status != "未检查");
+    let has_checked = tenants.iter().any(|t| tenant_status(t) != "未检查");
     if has_checked {
         page_break(&mut doc);
         section_title(&mut doc, "检查内容、现场照片及整改建议");
@@ -1814,15 +1816,6 @@ fn footer_xml() -> String {
     )
 }
 
-fn placeholder_jpeg() -> Vec<u8> {
-    use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
-    use std::io::Cursor;
-    let img = DynamicImage::ImageRgb8(RgbImage::from_pixel(1, 1, Rgb([255, 255, 255])));
-    let mut buf = Cursor::new(Vec::new());
-    let _ = img.write_to(&mut buf, ImageFormat::Jpeg);
-    buf.into_inner()
-}
-
 fn write_package(
     out_path: &Path,
     doc: &Doc,
@@ -1907,7 +1900,10 @@ fn write_package(
     zip.write_all(rels.as_bytes()).map_err(|e| e.to_string())?;
 
     for (name, path) in media {
-        let data = std::fs::read(path).unwrap_or_else(|_| placeholder_jpeg());
+        // 打包阶段才真正读原图：读取失败必须明确报错，不能塞 1×1 白图蒙混过关，
+        // 否则报告里会出现「有照片框却是白图」且用户无从知道哪张丢了。
+        let data = std::fs::read(path)
+            .map_err(|e| format!("读取照片失败 {}：{e}", path.display()))?;
         zip.start_file(format!("word/media/{name}"), opts).map_err(|e| e.to_string())?;
         zip.write_all(&data).map_err(|e| e.to_string())?;
     }

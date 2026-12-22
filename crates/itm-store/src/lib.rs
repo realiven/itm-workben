@@ -4043,6 +4043,25 @@ impl Store {
             if kind != EntityKind::PhotoTombstone {
                 fields.insert("id".into(), Value::text(entity_id));
             }
+            // Building/Tenant 投影要求 name 非空、PhotoTombstone 要求 hash/path 非空，
+            // 只写冲突字段会整段 UPDATE 跳过（采纳落败值却毫无变化）。
+            // 按 loser_device + loser_seq 取回原 Op 的字段补齐身份信息，
+            // 冲突字段本身仍保留上面的落败值（entry 不覆盖）。
+            let loser_record: Option<Vec<u8>> = tx
+                .query_row(
+                    "SELECT record FROM op_log WHERE device_id = ?1 AND seq = ?2",
+                    params![loser_device, loser_seq as i64],
+                    |row| row.get::<_, Vec<u8>>(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            if let Some(bytes) = loser_record {
+                if let Ok(op) = Op::decode_record(&bytes) {
+                    for (k, v) in op.fields {
+                        fields.entry(k).or_insert(v);
+                    }
+                }
+            }
             write_op_in_tx_explicit(
                 &tx,
                 signer.as_deref(),
@@ -4063,10 +4082,14 @@ impl Store {
                 fields,
             )?;
         }
+        // write_op_in_tx 会触发投影重建、按新 Op 重新写入落败冲突；
+        // 这里必须写 'adopt' 决议记录（不能 DELETE resolution），否则冲突会立刻复活。
         tx.execute(
-            "DELETE FROM conflict_resolution
-             WHERE entity_id = ?1 AND field = ?2 AND loser_device = ?3 AND loser_seq = ?4",
-            params![entity_id, field, loser_device, loser_seq as i64],
+            "INSERT INTO conflict_resolution(entity_id, field, loser_device, loser_seq, choice, resolved_at)
+             VALUES(?1,?2,?3,?4,'adopt',?5)
+             ON CONFLICT(entity_id, field, loser_device, loser_seq)
+             DO UPDATE SET choice = excluded.choice, resolved_at = excluded.resolved_at",
+            params![entity_id, field, loser_device, loser_seq as i64, now_ms() as i64],
         )
         .map_err(db_err)?;
         tx.commit().map_err(db_err)?;
@@ -4467,8 +4490,8 @@ fn write_projection(
                     maint_people = CASE WHEN ?15 != 0 THEN excluded.maint_people ELSE project_entity.maint_people END,
                     tech_lead = CASE WHEN ?16 != 0 THEN excluded.tech_lead ELSE project_entity.tech_lead END,
                     staff = CASE WHEN ?17 != 0 THEN excluded.staff ELSE project_entity.staff END,
-                    ignored_months = CASE WHEN excluded.ignored_months != '' THEN excluded.ignored_months ELSE project_entity.ignored_months END,
-                    ignored_tenants = CASE WHEN excluded.ignored_tenants != '' THEN excluded.ignored_tenants ELSE project_entity.ignored_tenants END,
+                    ignored_months = CASE WHEN ?19 != 0 THEN excluded.ignored_months ELSE project_entity.ignored_months END,
+                    ignored_tenants = CASE WHEN ?20 != 0 THEN excluded.ignored_tenants ELSE project_entity.ignored_tenants END,
                     deleted = CASE WHEN ?12 != 0 THEN excluded.deleted ELSE project_entity.deleted END,
                     tenant_order = CASE WHEN ?18 != 0 THEN excluded.tenant_order ELSE project_entity.tenant_order END,
                     updated_at = excluded.updated_at",
@@ -4490,7 +4513,9 @@ fn write_projection(
                     if best.contains_key("maint_people") { 1i64 } else { 0i64 },
                     if best.contains_key("tech_lead") { 1i64 } else { 0i64 },
                     if best.contains_key("staff") { 1i64 } else { 0i64 },
-                    if best.contains_key("tenant_order") { 1i64 } else { 0i64 }
+                    if best.contains_key("tenant_order") { 1i64 } else { 0i64 },
+                    if best.contains_key("ignored_months") { 1i64 } else { 0i64 },
+                    if best.contains_key("ignored_tenants") { 1i64 } else { 0i64 }
                 ],
             )
             .map_err(|e| format!("保存项目信息失败：{}", db_err(e)))?;

@@ -75,30 +75,24 @@ fn unknown_task_reports_idle() {
     assert!(p["details"].as_array().unwrap().is_empty());
 }
 
-/// 一键录入：结束后任务必须是 done 且带结果，不能停在运行态。
+/// 台账批量销号：结束后任务必须是 done 且带结果，不能停在运行态。
 #[test]
-fn batch_normal_records_reports_done_with_result() {
-    let state = AppState::new(data_dir("normal"));
+fn ledger_batch_close_reports_done_with_result() {
+    let state = AppState::new(data_dir("batch-close"));
     let project = project_of(&state);
-    let month = call(&state, "GET", &format!("/api/months?project={project}"), Value::Null)["data"][0]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let buildings: Vec<String> = {
-        let v = call(&state, "GET", &format!("/api/project?name={project}"), Value::Null);
-        v["data"]["楼栋"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|b| b["名称"].as_str().unwrap().to_string())
-            .collect()
-    };
-    let task = "normal-task-1";
+    let ledger = call(&state, "GET", &format!("/api/ledger?project={project}"), Value::Null);
+    let ids: Vec<String> = ledger["data"]["记录"].as_array().unwrap()
+        .iter()
+        .filter(|r| r["来源"].as_str() == Some("手工"))
+        .take(3)
+        .filter_map(|r| r["id"].as_str().map(|s| s.to_string()))
+        .collect();
+    let task = "batch-close-task-1";
     let r = call(
         &state,
         "POST",
-        "/api/record/normal/batch",
-        json!({ "project": project, "month": month, "date": "2026-12-01", "buildings": buildings, "task": task }),
+        "/api/ledger/batch",
+        json!({ "project": project, "ids": ids, "patch": { "销号日期": "2026-12-01", "维修人员": "测试" }, "task": task }),
     );
     assert_eq!(r["ok"], true, "{r}");
     let p = progress(&state, task);
@@ -181,13 +175,13 @@ fn progress_query_does_not_wait_for_request_lock() {
     let state = Arc::new(AppState::new(data_dir("lockfree")));
     let project = project_of(&state);
 
-    // 先登记一个任务，模拟"正在跑的长任务"。
+    // 先登记一个任务（删除 0 条隐患并重建台账），模拟"正在跑的长任务"留下的进度记录。
     let task = "lock-task-1";
     call(
         &state,
         "POST",
-        "/api/record/normal/batch",
-        json!({ "project": project, "month": "2026-12", "date": "2026-12-01", "buildings": [], "task": task }),
+        "/api/ledger/delete",
+        json!({ "project": project, "ids": [], "task": task }),
     );
 
     // 在一个线程里长时间占住请求锁（直接打一个重活接口：备份打包）。

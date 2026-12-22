@@ -325,7 +325,7 @@ fn main() -> wry::Result<()> {
     let tray_enabled = (!offscreen && selftest.is_none())
         || std::env::var("ITM_TEST_TRAY").map(|v| v == "1").unwrap_or(false);
     let _tray_handle = if tray_enabled {
-        match spawn_tray(tray_tx, state.update.clone()) {
+        match spawn_tray(tray_tx) {
             Ok(h) => { trace("托盘已启动"); Some(h) }
             Err(e) => { trace(&format!("托盘启动失败：{e}")); None }
         }
@@ -587,15 +587,24 @@ fn route(
 /// 照片资源：从数据目录的 photos/ 下按路径取原图。
 /// 旧版 URL 形如 /thumb/<项目名>/<月>/<楼栋>/<文件名>?w=480
 fn serve_photo(path: &str, state: &AppState) -> Response {
-    let rel = path
-        .trim_start_matches("/photo/")
-        .trim_start_matches("/thumb/")
-        .trim_start_matches("/tphoto/")
-        .trim_start_matches("/tthumb/");
+    // 只剥一次前缀，避免 /photo/thumb/... 被连续 trim 误剥。
+    let rel = ["/photo/", "/thumb/", "/tphoto/", "/tthumb/"]
+        .iter()
+        .find_map(|p| path.strip_prefix(p))
+        .unwrap_or("");
+    let parts: Vec<&str> = rel.split(['/', '\\']).collect();
+    // 路径已做百分号解码：必须逐段拦住 ..、盘符、空段和控制字符，
+    // 不能只靠 Path::starts_with（它逐段词法比较，不解析 ..）。
+    if parts.is_empty()
+        || parts.iter().any(|p| {
+            p.is_empty() || *p == "." || *p == ".." || p.contains(':') || p.chars().any(|c| c.is_control())
+        })
+    {
+        return Response::bytes(403, "text/plain", b"forbidden".to_vec());
+    }
     let root = state.data_dir.join("photos");
-    let full = root.join(rel);
-    // 路径穿越防护：必须在 photos 根下
-    if !full.starts_with(&root) {
+    let full = parts.iter().fold(root.clone(), |acc, part| acc.join(part));
+    if !full.starts_with(&root) || full == root {
         return Response::bytes(403, "text/plain", b"forbidden".to_vec());
     }
     // 内容寻址：优先按目录索引里的哈希从 blob 取；取不到回退直接读文件（兼容旧数据）。

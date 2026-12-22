@@ -390,7 +390,9 @@ function applyTenantLibrary(items) {
     seen.add(phrase);
     clean.push([phrase, advice]);
   }
-  if (!clean.length) return false;
+  // 空数组是合法的「清空词库」：必须照样更新全局库，否则界面还显示旧词库。
+  // 只有传了内容却一条都解析不出来才算无效输入，保持原样。
+  if (!clean.length && items.length) return false;
   TENANT_PROBLEM_LIBRARY = clean;
   TENANT_PROBLEM_PRESET = clean.map((x) => x[0]);
   TENANT_ADVICE_MAP = Object.fromEntries(clean);
@@ -842,7 +844,7 @@ async function uploadPhotosWithProgress(prefix, files, endpoint, buildBody) {
       r = { ok: false, error: err && err.message ? err.message : String(err) };
     }
     if (r && r.ok) {
-      saved += (r.data && r.data.saved) || 1;
+      saved += (r.data && typeof r.data.saved === 'number') ? r.data.saved : 1;
       // 后端返回实际写入的文件名（重名会自动加序号），撤销时才删得准。
       if (r.data && Array.isArray(r.data.names)) names.push(...r.data.names);
       op.setTitle(`${prefix}：${i + 1} / ${imgs.length} 张`);
@@ -861,6 +863,9 @@ async function uploadPhotosWithProgress(prefix, files, endpoint, buildBody) {
     // 指出具体哪几张失败，用户才知道要重传哪张，而不是只看到"失败 N 张"。
     const names = failed.length > 3 ? failed.slice(0, 3).join('、') + ` 等 ${failed.length} 张` : failed.join('、');
     toast(`${prefix}：成功 ${saved} 张，失败 ${failed.length} 张（${names}）`, true);
+  } else if (!saved) {
+    // 后端都回 ok 但 saved 全是 0：别只显示"成功 0 张"就完事，明确提示没写进去。
+    toast(`${prefix}：后端未写入任何照片，请稍后重试`, true);
   }
   return { saved, failed, names, cancelled: false };
 }
@@ -1654,10 +1659,6 @@ async function renderFire(main) {
     ${leftBuildings.length ? `<div class="alert warn fire-missing-alert">
       <div class="fire-missing-head">⚠️ 还有 ${leftBuildings.length} 栋未录入<span class="muted">（点「忽略」后本月不再统计，记录和照片都保留，可随时恢复）</span></div>
       <div class="missing-bld-list">${leftBuildings.map(n => `<span class="missing-bld"><span class="missing-bld-name">${esc(n)}</span><button type="button" class="btn sm ignore-inline" data-ignorebld="${esc(n)}" title="只在 ${esc(S.month)} 月不统计这栋楼，记录和照片不受影响，可随时恢复">忽略</button></span>`).join('')}</div>
-      <div class="fire-missing-actions">
-        <button type="button" class="btn sm primary" id="fillNormalBtn">⚡ 这些楼栋都正常，一键录入</button>
-        <span class="muted">按「本栋所有系统都正常」保存，日期用今天；之后仍可逐栋点「编辑」补照片或登记异常。</span>
-      </div>
     </div>` : ''}
     ${ignoredBld.length ? `<div class="alert info ignore-panel">
       <div class="ignore-panel-head">🗂️ ${esc(S.month)} 已忽略 ${ignoredBld.length} 栋<span class="muted">（不参与进度统计和报告导出，可随时恢复）</span></div>
@@ -1758,28 +1759,6 @@ async function renderFire(main) {
     });
     if (!r.ok) { toast(r.error || '操作失败', true); return; }
     toast(ignored ? `已忽略「${name}」（仅 ${S.month} 月）` : `已恢复「${name}」`);
-    render();
-  };
-  // 一键录入：大部分楼栋都正常的月份，不用逐栋点「新增 → 保存」。
-  // 后端只补本月还没录的楼栋，已有记录一律不动（create_only 语义）。
-  const fillNormalBtn = $('#fillNormalBtn');
-  if (fillNormalBtn) fillNormalBtn.onclick = async () => {
-    const names = leftBuildings.slice();
-    const date = todayStr();
-    const ok = await askConfirm(
-      `将把 ${names.length} 栋未录楼栋按「本栋所有系统都正常」保存，日期用 ${date}。\n\n`
-      + '已有记录的楼栋不会动；保存后仍可逐栋点「编辑」补照片或登记异常。',
-      { title: '一键录入正常', okText: '一键录入' }
-    );
-    if (!ok) return;
-    const r = await runTask(`一键录入 ${names.length} 栋实测记录`, '/api/record/normal/batch',
-      (task) => ({ project: S.project, month: S.month, date, buildings: names, task }));
-    if (!r.ok) { toast(r.error || '批量录入失败', true); return; }
-    const d = r.data || {};
-    const parts = [`已录入 ${d.created || 0} 栋`];
-    if (d.skipped && d.skipped.length) parts.push(`${d.skipped.length} 栋已有记录未覆盖`);
-    if (d.unknown && d.unknown.length) parts.push(`${d.unknown.length} 栋不在项目名单已跳过`);
-    toast(parts.join('，'));
     render();
   };
   main.querySelectorAll('[data-ignorebld]').forEach(el => {
@@ -1935,7 +1914,6 @@ function openFireWordExport(project, month, months, sec) {
     title: '导出消防维保 Word 报告',
     summary: `项目：${esc(project || '')}`,
     kind: 'docx',
-    pdf: true,
     optionsHtml: `<div class="export-opts">
       <label class="field">月份
         <select class="inp" id="expMonth">${opts.map((m) => `<option value="${esc(m)}" ${m === month ? 'selected' : ''}>${esc(m)}</option>`).join('')}</select>
@@ -1950,11 +1928,11 @@ function openFireWordExport(project, month, months, sec) {
       // 没录齐时不偷偷导：先告诉用户缺哪几栋，让他自己决定「照样导出」还是「去补录」。
       const miss = await fireMissingFor(project, m);
       if (miss && miss.length) {
-        const go = await askConfirm(
+        const goAnyway = await askConfirm(
           `${m} 还有 ${miss.length} 栋没录：${miss.join('、')}。\n\n照样导出的话，报告里不会有这几栋。`,
           { title: '这个月还没录完', okText: '照样导出', cancelText: '去补录' }
         );
-        if (!go) {
+        if (!goAnyway) {
           // 选「去补录」：关掉导出弹窗，直接切到消防页这个月。
           closeModal();
           S.month = m;
@@ -2173,7 +2151,7 @@ async function renderEditor(main, proj, buildings) {
         ? (a['类型'] && a['描述'] !== a['类型'] ? `${a['类型']}：${a['描述']}` : a['描述'])
         : (a['类型'] || '');
       return `<div class="anomaly-row is-editing">
-        <input type="text" class="inp" data-edit-desc="${ai}" value="${esc(oldText)}" placeholder="异常项描述，如：3F 东侧走廊消火栓箱门无法打开">
+        <input type="text" class="inp" data-edit-desc="${si}:${ai}" value="${esc(oldText)}" placeholder="异常项描述，如：3F 东侧走廊消火栓箱门无法打开">
         <div class="toolbar" style="margin-top:6px">
           <button type="button" class="btn sm primary" data-saveabn="${si}:${ai}">✔ 保存修改</button>
           <button type="button" class="btn sm" data-canceledit="${si}:${ai}">✖ 取消</button>
@@ -2284,7 +2262,7 @@ async function renderEditor(main, proj, buildings) {
       el.onclick = () => {
         const [si, ai] = el.dataset.saveabn.split(':').map(Number);
         const s = state[si];
-        const descInp = area.querySelector(`[data-edit-desc="${ai}"]`);
+        const descInp = area.querySelector(`[data-edit-desc="${si}:${ai}"]`);
         const desc = ((descInp && descInp.value) || '').trim();
         if (!desc) { toast('异常项描述不能为空', true); return; }
         // 旧条目可能还有类型/设备字段，编辑后统一折进描述并清掉冗余字段
@@ -2443,7 +2421,7 @@ async function renderEditor(main, proj, buildings) {
             for (const fn of names) {
               await api('/api/photo/delete', { project, month, building: bname, filename: fn });
             }
-            if (S.page === 'fire' && S.month === month) refreshPhotos();
+            if (S.page === 'fire' && S.month === month && S.editing && S.editing.building === bname) refreshPhotos();
             toast('已撤销本次上传');
           },
         });
@@ -2814,7 +2792,7 @@ function openTenantEditor(idx) {
       ? problems.map((p, pi) => `<span class="tag">${esc(p)} <button type="button" data-teprobd="${pi}" title="移除" aria-label="移除问题项">×</button></span>`).join('')
       : '<span class="muted">还没有登记问题项</span>';
     $('#teProblemList').querySelectorAll('[data-teprobd]').forEach((b) => {
-      b.onclick = () => { problems.splice(+b.dataset.teprob, 1); refresh(); };
+      b.onclick = () => { problems.splice(+b.dataset.teprobd, 1); refresh(); };
     });
     $('#tePhotoWrap').innerHTML = photos.length
       ? `<div class="photo-grid detail-photos" style="margin-top:8px">${photos.map((f) => `<div class="photo-item"><img loading="lazy" src="/tthumb/${encodeURIComponent(T.project)}/${encodeURIComponent(T.month)}/${encodeURIComponent(row.name)}/${encodeURIComponent(f)}"><div class="cap"><button type="button" class="btn sm danger" data-tedelphoto="${esc(f)}" style="width:100%">删除</button></div></div>`).join('')}</div>`
@@ -3674,7 +3652,6 @@ async function openTenantWordExport(project, month, months) {
     title: '导出承租单位检查报告',
     summary: `项目：${esc(project)}`,
     kind: 'docx',
-    pdf: true,
     optionsHtml: `<div class="export-opts">
       <label class="field">月份
         <select class="inp" id="expMonth">${opts.map((m) => `<option value="${esc(m)}" ${m === month ? 'selected' : ''}>${esc(m)}</option>`).join('')}</select>
@@ -3698,7 +3675,6 @@ async function openTenantLedgerDialog(kind, project, month) {
     title: isXlsx ? '导出 Excel 版隐患台账' : '导出 Word 版隐患台账',
     summary: `项目：${esc(project)} · 12 列横版 + 隐患内容与现场照片`,
     kind: isXlsx ? 'xlsx' : 'docx',
-    pdf: !isXlsx,
     optionsHtml: `<div class="alert info">内容与 Word 版一致：按承租单位连排隐患内容，照片每行 3 张；Word/Excel 都按横版 A4 排版。</div>`,
     prepare: () => ({}),
     run: (task) => api(isXlsx ? '/api/tenant/export/ledger-xlsx' : '/api/tenant/export/ledger',
@@ -4364,7 +4340,7 @@ function wtBind(root, st, kind, refresh) {
   root.querySelectorAll('[data-wtfilter]').forEach((btn) => {
     btn.onclick = (e) => {
       e.stopPropagation();
-      wtOpenFilterPop(st, btn.dataset.wtfilter, btn, refresh);
+      wtOpenFilterPop(st, btn.dataset.wtfilter, btn, refreshAndRestore);
     };
   });
   // 表头任意位置都能打开筛选：漏斗图标只有 24px，又在 sticky 表头里，经常点不中。
@@ -4376,7 +4352,7 @@ function wtBind(root, st, kind, refresh) {
       if (e.target.closest('[data-wtfilter]')) return; // 图标自己的点击已处理
       e.stopPropagation();
       const btn = th.querySelector('[data-wtfilter]') || th;
-      wtOpenFilterPop(st, key, btn, refresh);
+      wtOpenFilterPop(st, key, btn, refreshAndRestore);
     });
   });
   root.querySelectorAll('[data-wtclear]').forEach((chip) => {
@@ -4384,13 +4360,13 @@ function wtBind(root, st, kind, refresh) {
       const [_, key] = String(chip.dataset.wtclear).split(':');
       if (key === '__search') st.search = '';
       else delete st.filters[key];
-      refresh();
+      refreshAndRestore();
     };
   });
   const clearAll = root.querySelector(`[data-wtclearall="${kind}"]`);
-  if (clearAll) clearAll.onclick = () => { st.search = ''; st.filters = {}; refresh(); };
+  if (clearAll) clearAll.onclick = () => { st.search = ''; st.filters = {}; refreshAndRestore(); };
   const clearChips = root.querySelector(`[data-wtclearallchips="${kind}"]`);
-  if (clearChips) clearChips.onclick = () => { st.search = ''; st.filters = {}; refresh(); };
+  if (clearChips) clearChips.onclick = () => { st.search = ''; st.filters = {}; refreshAndRestore(); };
   // 更新计数文本（重绘后调用）
   const count = root.querySelector(`[data-wtcount="${kind}"]`);
   if (count && st._lastCount) count.textContent = st._lastCount;
@@ -4996,14 +4972,16 @@ function openLedgerStaffPicker(initial, onDone) {
     const chips = ledgerStaffChips(chosen);
     $('#spChips').innerHTML = chips || '<span class="muted">人员库为空，可在项目设置里维护名单</span>';
     $('#spChips').querySelectorAll('[data-staff]').forEach((el) => {
-      el.onclick = () => {
+      el.onclick = async () => {
         const name = el.dataset.staff;
-        if (chosen.has(name)) chosen.delete(name);
-        else {
-          if (chosen.size >= 2) { toast('整改人最多选两个人', true); return; }
-          chosen.add(name);
-          ensureLedgerStaffInLibrary(name).then((ok) => { if (ok) render(); });
+        if (chosen.has(name)) { chosen.delete(name); render(); return; }
+        if (chosen.size >= 2) { toast('整改人最多选两个人', true); return; }
+        // 先确保写入人员库成功，再显示为已选中，避免界面与库不一致。
+        if (!(await ensureLedgerStaffInLibrary(name))) {
+          toast('加入人员库失败，请重试', true);
+          return;
         }
+        chosen.add(name);
         render();
       };
     });
@@ -5022,11 +5000,19 @@ function openLedgerStaffPicker(initial, onDone) {
   $('#spAddBtn').onclick = async () => {
     const v = ($('#spAdd').value || '').trim();
     if (!v) return;
+    // 保存时按空白拆分，姓名含空格会被拆成两个人，这里提前拦住。
+    if (/\s/.test(v) || v.length > 40) {
+      toast('整改人姓名不能含空格，且不超过 40 字', true);
+      return;
+    }
     if (chosen.size >= 2 && !chosen.has(v)) { toast('整改人最多选两个人', true); return; }
+    if (!(await ensureLedgerStaffInLibrary(v))) {
+      toast('加入人员库失败，请重试', true);
+      return;
+    }
     chosen.add(v);
     $('#spAdd').value = '';
     render();
-    if (await ensureLedgerStaffInLibrary(v)) render();
   };
   $('#spAdd').onkeydown = (e) => {
     if (e.key === 'Enter') { e.preventDefault(); $('#spAddBtn').click(); }
@@ -5322,9 +5308,10 @@ function openLedgerEditor(id) {
       saved++;
     }
     if (firstErr) {
-      btn.disabled = false;
-      btn.textContent = '保存';
-      toast(firstErr, true);
+      // 前面几条可能已经存成功：必须关弹窗并刷新，否则重试会把成功的再插一遍。
+      closeModal();
+      await reloadLedger(true);
+      toast(`${saved ? `已成功添加 ${saved} 条，` : ''}${firstErr}`, true);
       return;
     }
     if (rec['备注']) await ensureNoteInLibrary(rec['备注']);
@@ -5341,7 +5328,7 @@ function openLedgerBulkClose() {
   showModal(`<h3>批量销号（${ids.length} 条）</h3>
     <div class="alert info">只更新填写的字段；销号日期留空不会清除原值。</div>
     <div class="grid2">
-      <label class="field">销号日期<input type="date" id="lbDate" class="inp" value="${todayStr()}"></label>
+      <label class="field">销号日期<input type="date" id="lbDate" class="inp" placeholder="留空则不修改销号日期"></label>
       <label class="field">整改人（最多两人）</label>
     </div>
     <div id="lbStaffChips" class="staff-chips"></div>
@@ -5353,14 +5340,15 @@ function openLedgerBulkClose() {
   const renderStaff = () => {
     $('#lbStaffChips').innerHTML = ledgerStaffChips(chosen) || '<span class="muted">人员库为空，可在项目设置里维护名单</span>';
     $('#lbStaffChips').querySelectorAll('[data-staff]').forEach((el) => {
-      el.onclick = () => {
+      el.onclick = async () => {
         const name = el.dataset.staff;
-        if (chosen.has(name)) chosen.delete(name);
-        else {
-          if (chosen.size >= 2) { toast('整改人最多选两个人', true); return; }
-          chosen.add(name);
-          ensureLedgerStaffInLibrary(name).then((ok) => { if (ok) renderStaff(); });
+        if (chosen.has(name)) { chosen.delete(name); renderStaff(); return; }
+        if (chosen.size >= 2) { toast('整改人最多选两个人', true); return; }
+        if (!(await ensureLedgerStaffInLibrary(name))) {
+          toast('加入人员库失败，请重试', true);
+          return;
         }
+        chosen.add(name);
         renderStaff();
       };
     });
@@ -5369,11 +5357,18 @@ function openLedgerBulkClose() {
   $('#lbStaffAddBtn').onclick = async () => {
     const v = ($('#lbStaffAdd').value || '').trim();
     if (!v) return;
+    if (/\s/.test(v) || v.length > 40) {
+      toast('整改人姓名不能含空格，且不超过 40 字', true);
+      return;
+    }
     if (chosen.size >= 2 && !chosen.has(v)) { toast('整改人最多选两个人', true); return; }
+    if (!(await ensureLedgerStaffInLibrary(v))) {
+      toast('加入人员库失败，请重试', true);
+      return;
+    }
     chosen.add(v);
     $('#lbStaffAdd').value = '';
     renderStaff();
-    if (await ensureLedgerStaffInLibrary(v)) renderStaff();
   };
   $('#lbStaffAdd').onkeydown = (e) => {
     if (e.key === 'Enter') { e.preventDefault(); $('#lbStaffAddBtn').click(); }
@@ -5498,6 +5493,8 @@ function openLedgerImport() {
   $('#liFile').onchange = async (e) => {
     const file = e.target.files && e.target.files[0];
     if (!file) return;
+    // 换文件先清空上一份的解析结果并禁用导入，避免新文件解析失败时误导入旧数据。
+    raw = []; filename = ''; start.disabled = true;
     preview.innerHTML = '<div class="alert info">正在解析 Excel……</div>';
     try {
       const b64 = await fileToBase64(file);
@@ -5513,6 +5510,7 @@ function openLedgerImport() {
         preview.innerHTML = '<div class="alert err">没有读到数据行。请确认工作表里有「发现日期 / 楼宇名称 / 问题描述」表头。</div>';
         return;
       }
+      start.disabled = false;
       renderPreview();
     } catch (err) {
       preview.innerHTML = `<div class="alert err">读取文件失败：${esc(err.message || err)}</div>`;
@@ -5584,7 +5582,6 @@ async function doLedgerExport() {
     title: '导出隐患台账 Excel',
     summary: '6 列与导入模板一致：发现日期、楼宇名称、问题描述、销号日期、整改人、备注。',
     kind: 'xlsx',
-    pdf: false,
     optionsHtml: `<div class="export-scope">
       <label class="scope-item"><input type="radio" name="expScope" value="filtered" ${active ? 'checked' : ''} ${filtered.length ? '' : 'disabled'}>
         <div><b>当前筛选结果</b><span>${filtered.length} 条${active ? '（已应用搜索/筛选）' : '（当前没有筛选，等同全部）'}</span></div></label>
@@ -6060,7 +6057,8 @@ async function renderRules(main) {
 
   const initialTab = new URLSearchParams(location.search).get('tab');
   // 保存/删除后 renderRules 会整页重绘；记住当前页签，别把用户踢回「高频短语」。
-  const prefer = ['project', 'phrase', 'rules', 'notes'].includes(initialTab)
+  // 'project' 是旧版页签名，规则库只有三个页签；放行会切出全隐藏的空白页。
+  const prefer = ['phrase', 'rules', 'notes'].includes(initialTab)
     ? initialTab
     : (S.rulesTab || 'phrase');
   switchTab(prefer);
@@ -6318,9 +6316,10 @@ async function renderBaseinfo(main) {
   const renderStaffLib = () => {
     const box = $('#staffLibList');
     if (!box) return;
-    box.innerHTML = staffLib.length
+    box.innerHTML = (staffLib.length
       ? staffLib.map((n, i) => `<span class="tag">${esc(n)} <button type="button" data-stafflib="${i}" title="移出名单">×</button></span>`).join('')
-      : '<span class="muted">还没有名单；台账里仍可临时输入姓名。</span>';
+      : '<span class="muted">还没有名单；台账里仍可临时输入姓名。</span>')
+      + '<div class="muted" style="margin-top:6px">增删名单后请点「保存封面信息」才会写盘。</div>';
     box.querySelectorAll('[data-stafflib]').forEach((el) => {
       el.onclick = () => { staffLib.splice(+el.dataset.stafflib, 1); renderStaffLib(); };
     });
@@ -6463,7 +6462,6 @@ function openPhotoExportDialog(month, kind) {
     title: '导出照片包',
     summary: `项目：${esc(S.project || '')} · 月份：${esc(month)} · 类型：${esc(kindText)}`,
     kind: 'zip',
-    pdf: false,
     optionsHtml: '<div class="alert info">按「月份 → 照片类型 → 楼栋或承租单位」分目录打包；同名文件自动加序号。</div>',
     prepare: () => ({ month, kind }),
     run: (task, p) => api('/api/export/photos', { project: S.project, month: p.month, kind: p.kind, task }),
@@ -6674,9 +6672,10 @@ async function renderDataPage(main) {
       const d = await api('/api/project/delete', { name: x.name });
       if (d.ok) done += 1; else failed.push(`${x.name}：${d.error || '失败'}`);
     }
+    // 必须走 reloadProjects 同步顶部下拉，否则当前项目被清掉后下拉仍显示已删项目。
+    await reloadProjects();
     if (done) toast(`已移入回收站 ${done} 个`);
     if (failed.length) toast(`${failed.length} 个没清掉：${failed.join('；')}`, true);
-    S.projects = (await api('/api/projects')).data || [];
     render();
   };
   $('#dataMergeBtn').onclick = async () => {
@@ -7093,7 +7092,7 @@ document.addEventListener('keydown', (e) => {
 });
 
 // ==================== 统一导出弹窗 ====================
-// 所有导出都走这里：选择范围 → 真实进度 → 结果（打开位置 / 下载副本 / 转 PDF）。
+// 所有导出都走这里：选择范围 → 真实进度 → 结果（打开位置 / 下载副本）。
 let _exportDialog = null;
 
 function exportTaskId() {
@@ -7194,7 +7193,12 @@ function showExportProgress(cfg, pct, phase, details, sec) {
     stop.disabled = true;
     stop.textContent = '正在停止…';
     const p = await api('/api/export/cancel', { task: _exportDialog && _exportDialog.task });
-    if (!p.ok) toast(p.error || '停止失败', true);
+    if (!p.ok) {
+      // 失败必须把按钮恢复，否则 busy 状态下既关不掉也重试不了，弹窗永久卡死。
+      stop.disabled = false;
+      stop.textContent = '停止生成';
+      toast(p.error || '停止失败，请重试', true);
+    }
   };
 }
 
@@ -7253,7 +7257,6 @@ async function runExportDialog(cfg, prepared) {
 function showExportResult(cfg, data, sec) {
   const isDownload = cfg.kind === 'download';
   const filename = data.filename || '';
-  const canPdf = !isDownload && cfg.pdf !== false && /\.docx$/i.test(filename);
   const erIcon = isDownload ? '📦' : (cfg.kind === 'zip' ? '🗜️' : '📄');
   showModal(`${exportHeadHtml(cfg, '✅', cfg.resultTitle)}
     <div class="export-result">
@@ -7273,7 +7276,6 @@ function showExportResult(cfg, data, sec) {
         ? `<button class="btn primary" id="expOpenFolder">📂 打开所在文件夹</button>`
         : `<button class="btn primary" id="expReveal">📂 打开文件位置</button>
            <button class="btn" id="expDownload">⬇️ 下载副本</button>`}
-      ${canPdf ? `<button class="btn" id="expPdf">📄 转成 PDF</button>` : ''}
       <button class="btn" id="expAgain">↻ 再生成</button>
       <button class="btn" id="expClose">关闭</button>
     </div>
@@ -7319,19 +7321,6 @@ function showExportResult(cfg, data, sec) {
       if (!r.ok) toast(r.error || '打开所在文件夹失败', true);
     };
   }
-  if ($('#expPdf')) {
-    $('#expPdf').onclick = () => {
-      runExportDialog({
-        ...cfg,
-        summary: '文件：' + esc(filename),
-        progressTitle: '正在转换成 PDF',
-        resultTitle: 'PDF 已生成',
-        errorTitle: 'PDF 转换失败',
-        pdf: false,
-        run: (task) => api('/api/convert/pdf', { file: filename, task }),
-      });
-    };
-  }
   loadExportRecent();
   loadDownloadRecent();
 }
@@ -7350,7 +7339,6 @@ function renderExportCopy(d) {
     <div class="export-copy-path">位置：${esc(d.path || '')}</div>
     <div class="toolbar" style="margin-top:8px"><div class="spacer"></div>
       <button class="btn sm" id="expCopyReveal">📍 定位副本</button>
-      <button class="btn sm" id="expCopyFolder">📂 打开所在文件夹</button>
     </div>`;
   $('#expCopyOpen').onclick = async () => {
     const r = await api('/api/file/open', { path: d.path || '' });
@@ -7360,17 +7348,17 @@ function renderExportCopy(d) {
     const r = await api('/api/file/reveal', { path: d.path || '' });
     if (!r.ok) toast(r.error || '打开文件位置失败', true);
   };
-  $('#expCopyFolder').onclick = async () => {
-    const r = await api('/api/file/reveal', { path: d.path || '' });
-    if (!r.ok) toast(r.error || '打开所在文件夹失败', true);
-  };
 }
 
 async function loadDownloadRecent() {
   const box = $('#expDownloads');
   if (!box) return;
   const r = await api('/api/downloads/list');
-  if (!r.ok || !Array.isArray(r.data) || !r.data.length) {
+  if (!r.ok) {
+    box.textContent = '读取下载记录失败：' + (r.error || '接口错误');
+    return;
+  }
+  if (!Array.isArray(r.data) || !r.data.length) {
     box.textContent = '还没有下载过副本。';
     return;
   }
@@ -7395,13 +7383,8 @@ async function loadDownloadRecent() {
 
 function showExportError(cfg, message, sec) {
   const cancelled = /取消|已停止/.test(String(message || ''));
-  const isPdf = /pdf/i.test(String(cfg.errorTitle || ''));
-  const pdfHint = (!cancelled && isPdf)
-    ? `<div class="alert info" style="margin-top:8px">怎么办：这台电脑需要装有 Microsoft Word 或 WPS 才能转 PDF。装好后点「重新生成」再试；排查用的日志在程序目录的 <code>.convert_pdf.log</code>。</div>`
-    : '';
   showModal(`${exportHeadHtml(cfg, cancelled ? '⏹' : '⚠️', cancelled ? '已停止生成' : (cfg.errorTitle || cfg.title))}
     <div class="alert ${cancelled ? 'info' : 'err'}">${cancelled ? '你已停止生成，没有生成半成品文件。' : esc(message)}</div>
-    ${pdfHint}
     <div class="muted">已用时 ${sec} 秒。${cancelled ? '需要的话可以重新生成。' : '如需重试，点「重新生成」。'}</div>
     <div class="toolbar export-actions"><div class="spacer"></div>
       <button class="btn" id="expClose">关闭</button>
@@ -7415,7 +7398,11 @@ async function loadExportRecent() {
   const box = $('#expRecent');
   if (!box) return;
   const r = await api('/api/outputs/list');
-  if (!r.ok || !Array.isArray(r.data) || !r.data.length) {
+  if (!r.ok) {
+    box.textContent = '读取导出记录失败：' + (r.error || '接口错误');
+    return;
+  }
+  if (!Array.isArray(r.data) || !r.data.length) {
     box.textContent = '还没有导出记录。';
     return;
   }
@@ -7466,7 +7453,8 @@ function askConfirm(message, opts) {
     mask.querySelector('[data-yes]').onclick = () => done(true);
     mask.onclick = (e) => { if (e.target === mask) done(false); };
     document.body.appendChild(mask);
-    mask.querySelector('[data-yes]').focus();
+    // 危险操作默认聚焦「取消」，避免顺手回车直接删除。
+    mask.querySelector(o.danger ? '[data-no]' : '[data-yes]').focus();
   });
 }
 
@@ -7499,6 +7487,8 @@ function askPrompt(message, defaultValue, opts) {
 }
 
 async function showLog(date) {
+  // 切日期会整窗重绘，先记住关键字过滤，重绘后恢复。
+  const prevFilter = $('#logFilter') ? $('#logFilter').value : '';
   const qs = '?lines=1000' + (date ? `&date=${encodeURIComponent(date)}` : '');
   const r = await api('/api/log/tail' + qs);
   if (!r.ok) { toast(r.error || '读取日志失败', true); return; }
@@ -7528,6 +7518,12 @@ async function showLog(date) {
     if (count) count.textContent = `共 ${ta.value ? ta.value.split('\n').length : 0} 行`;
   };
   updateCount();
+  if (prevFilter) {
+    $('#logFilter').value = prevFilter;
+    const kw = prevFilter.trim().toLowerCase();
+    ta.value = kw ? original.split('\n').filter((l) => textSearchMatch(l, kw)).join('\n') : original;
+    updateCount();
+  }
   $('#logFilter').oninput = (e) => {
     const kw = e.target.value.trim().toLowerCase();
     ta.value = kw
@@ -7657,13 +7653,17 @@ function showMerge(buildings, proj) {
   $('#mrgCancel').onclick = closeModal;
   const mrgSrcCombo = attachCombo($('#mrgSrc'), { source: () => names, strict: true });
   const mrgDstCombo = attachCombo($('#mrgDst'), { source: () => names, strict: true });
+  const mrgGo = $('#mrgGo');
+  mrgGo.disabled = true; // 月份异步加载期间禁止合并，避免误报「没有月份」
   (async () => {
     const r = await api(monthApi);
     const months = (r.ok && Array.isArray(r.data)) ? r.data.slice().sort().reverse() : [];
     const sel = $('#mrgMonth');
-    if (!sel) return;
-    sel.innerHTML = months.map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join('');
-    if (months.includes(S.month)) sel.value = S.month;
+    if (sel) {
+      sel.innerHTML = months.map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join('');
+      if (months.includes(S.month)) sel.value = S.month;
+    }
+    mrgGo.disabled = false;
   })();
   $('#mrgGo').onclick = async () => {
     if (!validateRequired([
@@ -7839,10 +7839,10 @@ function showHelp() {
     <div class="alert info">按下面的顺序用，数据只保存在本机，不用联网。</div>
     <ol style="line-height:2;padding-left:22px">
       <li><b>先建项目和楼栋</b>：基础信息管理 → 新建项目 → 加楼栋 → 点「编辑」勾选系统（决定导出报告内容）。</li>
-      <li><b>录消防实测</b>：消防维保实测记录 → 新增楼栋实测 → 登记异常、传照片 → 保存。大部分楼栋都正常时，可在「还有 N 栋未录入」面板点「⚡ 这些楼栋都正常，一键录入」，一次补齐。</li>
+      <li><b>录消防实测</b>：消防维保实测记录 → 新增楼栋实测 → 登记异常、传照片 → 保存。</li>
       <li><b>承租月检</b>：承租单位月检查 → 逐户检查 → 「暂存本户」→ 再点底部「保存本月检查」才真正写盘。</li>
       <li><b>看台账、销号</b>：隐患台账 → 填销号日期和整改人 → 可导出 Excel。</li>
-      <li><b>导出报告</b>：在实测/承租页点导出，完成后可打开位置、下载副本、转 PDF。实测这边没录齐会先提醒缺哪几栋，可选「去补录」或「照样导出」。</li>
+      <li><b>导出报告</b>：在实测/承租页点导出，完成后可打开位置、下载副本。实测这边没录齐会先提醒缺哪几栋，可选「去补录」或「照样导出」。</li>
       <li><b>备份和换电脑</b>：备份与恢复 → 生成备份 zip；新电脑打开后 → 恢复备份。这一页还能看到数据目录在哪并一键打开；下面「② 恢复与维护」里的「🧹 数据体检」可列出历次测试留下的项目（只列不删，点了才进回收站）。</li>
       <li><b>多台电脑同步</b>：点左下角同步状态 → 同一 WiFi 全自动；异地填一次虚拟 IP。</li>
     </ol>
@@ -7910,6 +7910,14 @@ async function boot() {
       e.target.value = S.project;
       return;
     }
+    // 和 go() 一致：消防页有未保存录入时先确认，别切项目把数据静默丢掉。
+    if (S.page === 'fire' && S.editing && S.editorDirty
+      && !(await askConfirm('楼栋实测还没保存，切换项目会丢弃已添加的异常项，确定继续？', { okText: '离开', danger: true }))) {
+      e.target.value = S.project;
+      return;
+    }
+    // render() 开头会把 _activeDraftFlush 清掉，切换前先把防抖草稿落盘。
+    try { if (_activeDraftFlush) _activeDraftFlush(); } catch (_) { /* 忽略 */ }
     S.project = val;
     // 切换项目时退出编辑态，避免把 A 项目的楼栋/记录带到 B 项目里保存
     S.editing = null;
@@ -8099,6 +8107,9 @@ function startUpdateStatusPolling(op, onSnapshot) {
         const st = j && j.data;
         if (st) {
           op.set(st.phase || '正在更新', st.percent || 0);
+          // 更新条也要跟着阶段走，否则一直停在「正在更新…」像卡死。
+          const up = $('#upText');
+          if (up) up.textContent = st.phase || '正在更新…';
           const details = Array.isArray(st.details) ? st.details : [];
           // 只把新增的明细追加进去，避免每次轮询重复刷屏。
           for (let i = lastDetailCount; i < details.length; i += 1) op.set(undefined, undefined, details[i]);
@@ -8435,8 +8446,8 @@ function syncHistHtml(items, status = {}) {
 function syncDetailBodyHtml(d, items, part) {
   const computers = Array.isArray(d.computers) ? d.computers : [];
 
-  // 同一台电脑可能同时有远程地址和局域网地址：只在“同设备名 + 同端口，
-  // 且恰好一条局域网 + 一条远程”时合并，避免把两台同名电脑误合成一行。
+  // 同一台电脑可能同时有远程地址和局域网地址：按“设备名 + 地址”分桶，
+  // 且恰好一条局域网 + 一条远程时才合并，避免把两台同名电脑误合成一行。
   // 关键：两个地址是两条独立连接，必须分别看探测结果；不能因为名字对上
   // 就把两个 IP 都当成已连接。没连上的那一路显示「无」。
   const hostOf = (addr) => String(addr || '').split(':')[0];
@@ -8445,7 +8456,7 @@ function syncDetailBodyHtml(d, items, part) {
     const isSelf = c.kind === 'self';
     const online = isSelf ? true : (_s2ProbeOnline[c.addr] !== undefined ? _s2ProbeOnline[c.addr] : !!c.online);
     const name = c.name || c.addr;
-    const key = name + '|' + String(c.port || (c.addr || '').split(':').pop() || '');
+    const key = name + '|' + String(c.addr || c.port || '');
     const item = {
       ...c,
       online,
@@ -8599,7 +8610,8 @@ async function refreshSyncDetail() {
   const items = hist.ok && Array.isArray(hist.data) ? hist.data.slice(0, 30) : [];
   // 工作台列表单独放在静态表单上方；TABLE 内容不变就不重绘，避免闪烁。
   const nextListHtml = syncDetailBodyHtml(d, items, 'list');
-  if (listBox.dataset.rendered !== nextListHtml) {
+  const listChanged = listBox.dataset.rendered !== nextListHtml;
+  if (listChanged) {
     listBox.innerHTML = nextListHtml;
     listBox.dataset.rendered = nextListHtml;
   }
@@ -8607,7 +8619,8 @@ async function refreshSyncDetail() {
   // 内容没变化就完全不重绘：定时刷新时用户多半正在翻同步记录，
   // 整块 innerHTML 重建会让滚动位置跳回顶部、还会闪一下。
   const nextHtml = syncDetailBodyHtml(d, items, 'body');
-  if (body.dataset.rendered === nextHtml) return;
+  // 列表与正文都没变才 return：列表重绘后按钮是新节点，必须重新绑定「移除」事件。
+  if (!listChanged && body.dataset.rendered === nextHtml) return;
   // 确实有变化：记住用户当前看到的滚动位置，重绘后恢复，不打断阅读。
   const scroller = body.closest('.modal') || document.scrollingElement;
   const keep = scroller ? scroller.scrollTop : 0;

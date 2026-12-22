@@ -233,7 +233,7 @@ impl ExportState {
     }
 
     /// 照片包 zip（按 月份→类型→楼栋/单位 分目录）。
-    pub fn photos_zip(&self, ds: &Dataset, data_dir: &Path, project: &str, month: &str, kind: &str, task: &str, progress: Progress<'_>) -> Value {
+    pub fn photos_zip(&self, ds: &Dataset, data_dir: &Path, project: &str, month: &str, kind: &str, task: &str, progress: Progress<'_>, cancelled: &dyn Fn() -> bool) -> Value {
         if !matches!(kind, "" | "all" | "fire" | "tenant") {
             return json!({ "ok": false, "error": "照片类型不正确" });
         }
@@ -282,7 +282,7 @@ impl ExportState {
         let out = Self::outputs_dir(data_dir).join(&name);
         let photos = unique.len();
         progress(&format!("正在打包 {photos} 张照片"), total_units, total_units);
-        let result = write_zip_progress(&out, &unique, progress, total_units);
+        let result = write_zip_progress(&out, &unique, progress, total_units, cancelled);
         match result {
             Ok(()) => {
                 let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
@@ -445,10 +445,24 @@ fn build_tenant_ledger_rows(ds: &Dataset, month: &str, sort: &str) -> Vec<Tenant
         .filter(|v| v.month == month && is_abnormal(v) && !ds.ignored_contains(month, &v.tenant, false))
         .collect();
     let base_index = |n: &str| configured.iter().position(|x| x == n).unwrap_or(usize::MAX);
+    let rank_status = |s: &str| match (sort, normalize_status(s)) {
+        ("abnormal", "异常") => 0u8,
+        ("abnormal", "正常") => 1,
+        ("unchecked", "未检查") => 0,
+        ("unchecked", "异常") => 1,
+        _ => 2,
+    };
     if sort == "problems" {
-        visitors.sort_by(|a, b| b.issues.len().cmp(&a.issues.len()));
+        visitors.sort_by(|a, b| b.issues.len().cmp(&a.issues.len())
+            .then_with(|| rank_status(&a.status).cmp(&rank_status(&b.status)))
+            .then_with(|| base_index(&a.tenant).cmp(&base_index(&b.tenant))));
     } else if sort == "date" {
-        visitors.sort_by(|a, b| b.date.cmp(&a.date));
+        visitors.sort_by(|a, b| b.date.cmp(&a.date)
+            .then_with(|| rank_status(&a.status).cmp(&rank_status(&b.status)))
+            .then_with(|| base_index(&a.tenant).cmp(&base_index(&b.tenant))));
+    } else if sort == "abnormal" || sort == "unchecked" {
+        visitors.sort_by(|a, b| rank_status(&a.status).cmp(&rank_status(&b.status))
+            .then_with(|| base_index(&a.tenant).cmp(&base_index(&b.tenant))));
     } else if sort != "base" {
         visitors.sort_by(|a, b| base_index(&a.tenant).cmp(&base_index(&b.tenant)));
     }
@@ -714,7 +728,7 @@ fn is_image_magic(bytes: &[u8]) -> bool {
 
 fn write_zip(path: &Path, entries: &[(String, PathBuf)]) -> Result<(), String> {
     let mut skip = |_: &str, _: usize, _: usize| {};
-    write_zip_core(path, entries, &mut skip, 0)
+    write_zip_core(path, entries, &mut skip, 0, &|| false)
 }
 
 /// 带进度的打包：每写入一张照片就回报一次（照片包可能几百 MB，必须能看着它走）。
@@ -723,8 +737,9 @@ fn write_zip_progress(
     entries: &[(String, PathBuf)],
     progress: Progress<'_>,
     phase_base: usize,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<(), String> {
-    write_zip_core(path, entries, progress, phase_base)
+    write_zip_core(path, entries, progress, phase_base, cancelled)
 }
 
 fn write_zip_core(
@@ -732,6 +747,7 @@ fn write_zip_core(
     entries: &[(String, PathBuf)],
     progress: Progress<'_>,
     phase_base: usize,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<(), String> {
     use std::io::Write;
     // 先写 .tmp 再改名：中途失败或断电不会留下半个 zip 顶替好的旧文件。
@@ -745,6 +761,9 @@ fn write_zip_core(
         let opts: zip::write::SimpleFileOptions = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
         let total = entries.len();
         for (i, (name, src)) in entries.iter().enumerate() {
+            if cancelled() {
+                return Err("已取消".into());
+            }
             progress(
                 &format!("正在打包照片（{}/{total}）：{name}", i + 1),
                 phase_base + i + 1,

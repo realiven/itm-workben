@@ -40,26 +40,28 @@ impl AppState {
     }
 
     fn new_inner(data_dir: PathBuf, update: crate::update_service::UpdateService) -> Self {
-        // Dataset::load 期望的是 import 目录（含 entities.ndjson 等的 data/import/），
-        // 但也需要 data/ 根来放 itm.db / photos。旧版布局：data/ 下直接是 itm.db、photos、import/。
-        let import_dir = if data_dir.join("import").is_dir() {
-            data_dir.join("import")
-        } else {
-            data_dir.clone()
-        };
+        // Dataset::load 用 import 目录的父目录定位 itm.db / photos。
+        // 发布包不含 data/import，全新安装时若回退成 data_dir，界面会去读
+        // <程序根>/itm.db，而同步服务读 data/itm.db，两个库永久分裂。
+        // 这里保证 data/import 一定存在（空目录即可），全流程统一用 data/ 作数据根。
+        let import_dir = Self::ensure_import_dir(&data_dir);
         let ds = Dataset::load(import_dir);
         // 数据根就是 data_dir 本身（itm.db / sync / photos / blobs 都在其下）。
         let sync = crate::sync_service::SyncService::new(data_dir.clone()).ok();
         Self { ds: Mutex::new(ds), data_dir, exports: crate::export::ExportState::new(), sync, update: std::sync::Arc::new(update), last_sync_version: std::sync::atomic::AtomicU64::new(0), request_lock: Mutex::new(()), tasks: crate::tasks::TaskRegistry::new() }
     }
 
+    /// 保证 data/import 存在并返回它，避免回退到 data_dir 导致数据根错位。
+    fn ensure_import_dir(data_dir: &std::path::Path) -> PathBuf {
+        let import_dir = data_dir.join("import");
+        if !import_dir.is_dir() {
+            let _ = std::fs::create_dir_all(&import_dir);
+        }
+        import_dir
+    }
+
     fn reload(&self) {
-        let import_dir = if self.data_dir.join("import").is_dir() {
-            self.data_dir.join("import")
-        } else {
-            self.data_dir.clone()
-        };
-        let fresh = Dataset::load(import_dir);
+        let fresh = Dataset::load(Self::ensure_import_dir(&self.data_dir));
         if let Ok(mut ds) = self.ds.lock() {
             *ds = fresh;
         }
@@ -167,7 +169,6 @@ impl AppState {
             // ---- 写操作：记录（消防实测 / 承租月检）----
             "/api/record/save" => self.record_save(req),
             "/api/record/delete" => self.record_delete(req),
-            "/api/record/normal/batch" => self.record_normal_batch(req),
             "/api/tenant/records/save" => self.tenant_records_save(req),
             "/api/tenant/record/delete" => self.tenant_record_delete(req),
 
@@ -197,7 +198,12 @@ impl AppState {
             "/api/ledger/export" => self.export_ledger_xlsx(req),
             "/api/export/photos" => self.export_photos(req),
             "/api/export/progress" => self.exports.progress(req.q("task")),
-            "/api/export/cancel" => self.exports.cancel(req.b("task")),
+            "/api/export/cancel" => {
+                let id = req.b("task");
+                let _ = self.exports.cancel(&id);
+                let b = self.tasks.cancel(&id);
+                ok_data(json!({ "cancelled": b }))
+            }
             "/api/outputs/list" => self.exports.list_outputs(&self.data_dir),
             "/api/outputs/download-copy" => self.download_copy(req),
             "/api/outputs/reveal" => self.outputs_reveal(req),
@@ -678,8 +684,15 @@ impl AppState {
         }
         match s.save_config(cfg) {
             Ok(()) => {
-                // 启用时尝试拉起服务（幂等）。
-                if enabled { let _ = s.start(); }
+                if enabled {
+                    // 幂等拉起服务；启动失败必须告知用户，不能只写配置就报成功。
+                    if let Err(e) = s.start() {
+                        return err(format!("设置已保存，但同步服务启动失败：{e}"));
+                    }
+                } else {
+                    // 关掉开关必须真正停掉 accept 监听，而不是只写配置。
+                    s.stop();
+                }
                 ok_data(s.status_json())
             }
             Err(e) => err(e),
@@ -709,7 +722,15 @@ impl AppState {
             if addr.is_empty() { continue; }
             // 探测：连接并握手，成功即加入手动地址列表；配对确认走 status 里的 pending_pairing。
             match s.sync_now(addr) {
-                Ok(_) => { results.push(json!({"addr": addr, "ok": true})); ok_count += 1; }
+                Ok(_) => {
+                    results.push(json!({"addr": addr, "ok": true}));
+                    ok_count += 1;
+                    let mut cfg = s.config.lock().unwrap().clone();
+                    if !cfg.manual_peers.iter().any(|p| p == addr) {
+                        cfg.manual_peers.push(addr.to_string());
+                        let _ = s.save_config(cfg);
+                    }
+                }
                 Err(e) => results.push(json!({"addr": addr, "ok": false, "error": e})),
             }
         }
@@ -740,9 +761,13 @@ impl AppState {
     fn sync_probe(&self) -> Value {
         let s = match self.sync() { Ok(s) => s, Err(e) => return e };
         let peers = s.list_peers().unwrap_or_default();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
         let results: Vec<Value> = peers.iter().map(|p| json!({
             "addr": p.get("addr").cloned().unwrap_or(json!("")),
-            "online": p.get("status").and_then(|v| v.as_str()) == Some("已配对")
+            // 只有最近实际通信过的设备才算在线，不能把「已配对」恒判在线。
+            "online": p.get("last_seen_at").and_then(|v| v.as_i64())
+                .is_some_and(|t| now_ms.saturating_sub(t) < 120_000)
         })).collect();
         ok_data(json!({ "results": results }))
     }
@@ -846,7 +871,7 @@ impl AppState {
         let handle = self.tasks.begin(&task, "导出照片包");
         let mut progress = task_progress(&handle);
         let ds = self.ds.lock().unwrap();
-        let result = self.exports.photos_zip(&ds, &self.data_dir, &project, &month, &kind, &task, &mut progress);
+        let result = self.exports.photos_zip(&ds, &self.data_dir, &project, &month, &kind, &task, &mut progress, &|| self.tasks.is_cancelled(&task));
         settle(&handle, &result);
         result
     }
@@ -994,11 +1019,11 @@ impl AppState {
         if let Err(e) = result { return err(e); }
         // 楼栋增删：旧版前端把整个 proj（含楼栋）放进 data，必须按它同步楼栋名单。
         if let Some(buildings) = data.get("楼栋").and_then(|v| v.as_array()) {
-            let wanted: Vec<(String, Vec<String>)> = buildings.iter().map(|b| {
+            let wanted: Vec<(String, Option<Vec<String>>)> = buildings.iter().map(|b| {
                 let nm = b.get("名称").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                // 区分「没传系统字段」与「明确传了空系统清单」，后者要能清空。
                 let systems = b.get("系统").and_then(|v| v.as_array())
-                    .map(|a| a.iter().filter_map(|s| s.get("名称").and_then(|n| n.as_str()).map(|x| x.to_string())).collect())
-                    .unwrap_or_default();
+                    .map(|a| a.iter().filter_map(|s| s.get("名称").and_then(|n| n.as_str()).map(|x| x.to_string())).collect());
                 (nm, systems)
             }).filter(|(n, _)| !n.is_empty()).collect();
             let wanted_names: Vec<String> = wanted.iter().map(|(n, _)| n.clone()).collect();
@@ -1008,10 +1033,9 @@ impl AppState {
             for nm in &existing {
                 if !wanted_names.contains(nm) { let _ = ds.delete_building(nm); }
             }
-            // 新增或更新系统：目标名单里的每个楼栋
+            // 新增或更新系统：只有明确传了「系统」字段才改，空数组也会清空。
             for (nm, systems) in &wanted {
-                let cur = ds.systems_for_building(nm);
-                if cur.is_empty() || !systems.is_empty() {
+                if let Some(systems) = systems {
                     let _ = ds.save_building(nm, systems.clone());
                 }
             }
@@ -1104,9 +1128,10 @@ impl AppState {
                       r.building_id.clone(), r.systems.iter().map(|s| (s.name.clone(), s.findings.iter().map(|f| (f.id.clone(), f.system.clone(), f.desc.clone())).collect::<Vec<_>>())).collect::<Vec<_>>()))
             .collect();
         let mut moved = 0usize;
+        let mut failures: Vec<String> = Vec::new();
         let total_insp = src_inspections.len().max(1);
         let project_key = ds.project_key.clone();
-        for (idx, (id, month, date, handling, extra, bid, systems)) in src_inspections.iter().enumerate() {
+        for (idx, (id, month, date, handling, extra, _bid, systems)) in src_inspections.iter().enumerate() {
             handle.step(
                 format!("正在并入实测记录（{}/{}）：{month}", idx + 1, total_insp),
                 Some(5 + ((idx + 1) * 45 / total_insp) as u8),
@@ -1135,7 +1160,19 @@ impl AppState {
                     store.save_inspection_full(id, date, handling, &extra.join("、"), Some(&json), &findings)
                 })
             } else { Err("数据库未打开".into()) };
-            if result.is_ok() { moved += 1; } else { let _ = bid; }
+            match result {
+                Ok(()) => moved += 1,
+                Err(e) => failures.push(format!("{month}：{e}")),
+            }
+        }
+        // 有任何记录搬迁失败就中止，不搬照片、不改系统、不删源楼栋，用户可安全重试。
+        if !failures.is_empty() {
+            let msg = format!(
+                "有 {} 条巡检记录搬迁失败，已保留源楼栋「{src}」：{}",
+                failures.len(), failures.join("；")
+            );
+            handle.fail(msg.clone());
+            return err(msg);
         }
 
         // 2) 搬照片目录（源楼栋 ID → 目标楼栋 ID）
@@ -1305,18 +1342,39 @@ impl AppState {
         };
 
         // 消失的旧异常写删除墓碑：否则编辑时移除的异常仍在台账里残留。
+        // 注意：基线项改描述时 id 未变，必须走 overlay 更新文本，不能再写删除墓碑
+        // （否则 overlay 先删基线、又屏蔽同 id 的新增行，编辑后这条异常会凭空消失）。
         let old_findings: Vec<(String, String, bool)> = ds.inspections.iter()
             .find(|r| r.id == inspection_id)
             .map(|r| r.systems.iter().flat_map(|s| s.findings.iter()
                 .map(|f| (f.id.clone(), f.desc.clone(), f.base))).collect())
             .unwrap_or_default();
-        let new_descs: Vec<String> = findings.iter().map(|f| f.desc.clone()).collect();
-        for (id, desc, base) in old_findings {
-            if !new_descs.contains(&desc) {
-                findings.push(itm_store::FindingSave {
-                    id, system: String::new(), desc, deleted: true, overlay: base,
-                });
+        let base_ids: std::collections::HashSet<String> = old_findings.iter()
+            .filter(|(_, _, base)| *base)
+            .map(|(id, _, _)| id.clone())
+            .collect();
+        for f in &mut findings {
+            if base_ids.contains(&f.id) {
+                f.overlay = true;
             }
+        }
+        let new_ids: std::collections::HashSet<String> = findings.iter().map(|f| f.id.clone()).collect();
+        // 按「描述 → 剩余可保留条数」判删：有两条相同描述、只删一条时，
+        // 不能因为描述还在就漏写墓碑，否则被删的那条刷新后会复活。
+        let mut remain: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for f in &findings {
+            *remain.entry(f.desc.clone()).or_default() += 1;
+        }
+        for (id, desc, base) in old_findings {
+            if new_ids.contains(&id) { continue; }
+            let left = remain.get(&desc).copied().unwrap_or(0);
+            if left > 0 {
+                remain.insert(desc, left - 1);
+                continue;
+            }
+            findings.push(itm_store::FindingSave {
+                id, system: String::new(), desc, deleted: true, overlay: base,
+            });
         }
         let result = if let Some(store) = ds.store.as_mut() {
             store.save_inspection_full(
@@ -1346,57 +1404,6 @@ impl AppState {
             },
             None => ok(),
         }
-    }
-
-    fn record_normal_batch(&self, req: &Request) -> Value {
-        // 一键录入正常：为每个未录楼栋创建一条"全部正常"记录。
-        let project = req.b("project");
-        let month = req.b("month");
-        let date = req.b("date");
-        self.ensure_project(project);
-        let buildings: Vec<String> = req.body.get("buildings").and_then(|v| v.as_array())
-            .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
-            .unwrap_or_default();
-        let handle = self.tasks.begin(&req.b("task"), "一键录入实测记录");
-        let mut ds = self.ds.lock().unwrap();
-        let mut created = 0;
-        let mut skipped: Vec<String> = Vec::new();
-        let mut unknown: Vec<String> = Vec::new();
-        let known: Vec<String> = ds.buildings.iter().map(|b| b.name.clone()).collect();
-        let total = buildings.len().max(1);
-        for (i, b) in buildings.into_iter().enumerate() {
-            let pct = Some(((i + 1) * 90 / total) as u8);
-            if !known.contains(&b) {
-                handle.step(format!("正在录入（{}/{}）：{b}", i + 1, total), pct, Some(format!("✗ {b}：不在项目楼栋名单，已跳过")));
-                unknown.push(b);
-                continue;
-            }
-            if ds.inspections.iter().any(|r| r.building == b && r.month == month) {
-                handle.step(format!("正在录入（{}/{}）：{b}", i + 1, total), pct, Some(format!("· {b}：本月已有记录，不覆盖")));
-                skipped.push(b);
-                continue;
-            }
-            handle.step(format!("正在录入（{}/{}）：{b}", i + 1, total), pct, Some(format!("✓ {b} 已录入")));
-            let id = itm_store::new_entity_id();
-            let bid = ds.building_id_by_name(&b).unwrap_or_else(itm_store::new_entity_id);
-            let pid = ds.project_key.clone();
-            let result = if let Some(store) = ds.store.as_mut() {
-                store.add_inspection_with_refs(
-                    &itm_store::InspectionEntry {
-                        id: id.clone(), project: project.to_string(), building: b,
-                        month: month.to_string(), date: date.to_string(), handling: String::new(),
-                    }, &pid, &bid, None,
-                )
-            } else { Err("数据库未打开".into()) };
-            if result.is_ok() { created += 1; }
-        }
-        handle.step("正在刷新记录", Some(96), None);
-        let summary = json!({ "created": created, "skipped": skipped, "unknown": unknown });
-        handle.succeed(
-            Some(summary.clone()),
-            format!("✓ 已录入 {created} 栋（跳过 {} 栋、不在名单 {} 栋）", skipped.len(), unknown.len()),
-        );
-        ok_data(summary)
     }
 
     fn tenant_records_save(&self, req: &Request) -> Value {
@@ -1440,8 +1447,8 @@ impl AppState {
                         let id = itm_store::new_entity_id();
                         let tid = ds.tenant_id_by_name(tenant).unwrap_or_else(itm_store::new_entity_id);
                         let pid = ds.project_key.clone();
-                        if let Some(store) = ds.store.as_mut() {
-                            let _ = store.add_tenant_visit_refs(
+                        let res = if let Some(store) = ds.store.as_mut() {
+                            store.add_tenant_visit_refs(
                                 &itm_store::TenantVisitEntry {
                                     id: id.clone(), project: project.to_string(),
                                     tenant: tenant.clone(), month: month.to_string(),
@@ -1449,7 +1456,12 @@ impl AppState {
                                     advice: advice.to_string(),
                                 },
                                 &pid, &tid,
-                            );
+                            )
+                        } else { Err("数据库未打开".into()) };
+                        if let Err(e) = res {
+                            let msg = format!("新增「{tenant}」走访记录失败：{e}");
+                            handle.fail(msg.clone());
+                            return err(msg);
                         }
                         id
                     }
@@ -1472,21 +1484,36 @@ impl AppState {
                         },
                     });
                 }
-                // 旧项里已不在新列表中的 → 写墓碑删除
+                // 按描述计数判删：重复问题项只删一条时也要写墓碑，否则会复活。
+                let new_issue_ids: std::collections::HashSet<String> = issues.iter().map(|i| i.id.clone()).collect();
+                let mut remain: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+                for p in &problems {
+                    *remain.entry(p.clone()).or_default() += 1;
+                }
                 for (id, desc, base) in &old_issues {
-                    if !problems.contains(desc) {
-                        issues.push(itm_store::IssueSave {
-                            id: id.clone(), desc: desc.clone(), deleted: true, overlay: *base,
-                        });
+                    if new_issue_ids.contains(id) { continue; }
+                    let left = remain.get(desc).copied().unwrap_or(0);
+                    if left > 0 {
+                        remain.insert(desc.clone(), left - 1);
+                        continue;
                     }
+                    issues.push(itm_store::IssueSave {
+                        id: id.clone(), desc: desc.clone(), deleted: true, overlay: *base,
+                    });
                 }
                 let photos = ds.visits.iter()
                     .find(|v| v.tenant == *tenant && v.month == month)
                     .map(|v| list_photo_files(&ds.tenant_photo_dir(v)))
                     .unwrap_or_default();
-                if let Some(store) = ds.store.as_mut() {
-                    if store.save_tenant_visit_full(&visit_id, date, &status, advice, advice_src, &issues).is_ok() {
-                        saved += 1;
+                let save_res = if let Some(store) = ds.store.as_mut() {
+                    store.save_tenant_visit_full(&visit_id, date, &status, advice, advice_src, &issues)
+                } else { Err("数据库未打开".into()) };
+                match save_res {
+                    Ok(()) => { saved += 1; }
+                    Err(e) => {
+                        let msg = format!("保存「{tenant}」走访记录失败：{e}");
+                        handle.fail(msg.clone());
+                        return err(msg);
                     }
                 }
                 // 返回归一化后的记录，供前端回填（旧版 api.rs 返回 records: out）
@@ -1518,7 +1545,12 @@ impl AppState {
                 .find(|v| v.tenant == tenant && v.month == month)
                 .map(|v| ds.tenant_photo_dir(v));
             if let Some(d) = dir {
-                for f in list_photo_files(&d) { tombstone_and_delete(&mut ds, &d, &f); }
+                for f in list_photo_files(&d) {
+                    if let Err(e) = tombstone_and_delete(&mut ds, &d, &f) {
+                        // 照片墓碑没落库就绝不能删记录，否则对端同步会把照片复活成孤儿。
+                        return err(e);
+                    }
+                }
             }
         }
         let id = ds.visits.iter()
@@ -1553,6 +1585,7 @@ impl AppState {
         let files = req.body.get("files").and_then(|v| v.as_array()).cloned().unwrap_or_default();
         let mut saved = 0;
         let mut names = Vec::new();
+        let mut failed: Vec<String> = Vec::new();
         let blobs_root = self.data_dir.join("blobs");
         let blobs = itm_sync::blob::BlobStore::new(&blobs_root);
         {
@@ -1572,14 +1605,17 @@ impl AppState {
                     if let Ok(bytes) = base64_decode(data) {
                         if bytes.is_empty() { continue; }
                         if crate::photo_store::store_photo(&blobs, &dir, &name, &bytes).is_ok() {
-                            revive_photo(&mut ds, &dir, &name); // 撤销可能存在的删除墓碑
-                            saved += 1; names.push(name);
+                            // 撤销删除墓碑失败时不能算成功，否则同步会把刚传的照片清掉。
+                            match revive_photo(&mut ds, &dir, &name) {
+                                Ok(()) => { saved += 1; names.push(name); }
+                                Err(e) => failed.push(format!("{name}：{e}")),
+                            }
                         }
                     }
                 }
             }
         }
-        ok_data(json!({ "saved": saved, "names": names, "failed": [] }))
+        ok_data(json!({ "saved": saved, "names": names, "failed": failed }))
     }
 
     fn photo_delete(&self, req: &Request) -> Value {
@@ -1591,8 +1627,10 @@ impl AppState {
             .find(|r| r.month == month && r.building == building)
             .map(|r| ds.inspection_photo_dir(r));
         if let Some(dir) = dir {
-            // 先取内容哈希 → 删文件 → 写同步墓碑（否则同步会把照片"复活"）
-            tombstone_and_delete(&mut ds, &dir, filename);
+            // 先落库再删文件；墓碑写失败时保留原文件并把错误返回给用户。
+            if let Err(e) = tombstone_and_delete(&mut ds, &dir, filename) {
+                return err(e);
+            }
         }
         ok()
     }
@@ -1609,16 +1647,26 @@ impl AppState {
             let files: Vec<String> = list_photo_files(&dir);
             let total = files.len().max(1);
             let handle = self.tasks.begin(&req.b("task"), &format!("清空「{building}」{month} 的照片"));
+            let mut failed: Vec<String> = Vec::new();
             for (i, f) in files.iter().enumerate() {
                 handle.step(
                     format!("正在删除照片（{}/{}）：{f}", i + 1, total),
                     Some(((i + 1) * 100 / total) as u8),
                     None,
                 );
-                tombstone_and_delete(&mut ds, &dir, f);
-                deleted += 1;
+                match tombstone_and_delete(&mut ds, &dir, f) {
+                    Ok(()) => { deleted += 1; }
+                    Err(e) => failed.push(format!("{f}：{e}")),
+                }
             }
-            handle.succeed(Some(json!({ "deleted": deleted })), format!("✓ 已删除 {deleted} 张照片"));
+            if failed.is_empty() {
+                handle.succeed(Some(json!({ "deleted": deleted })), format!("✓ 已删除 {deleted} 张照片"));
+            } else {
+                handle.succeed(
+                    Some(json!({ "deleted": deleted, "failed": failed })),
+                    format!("✓ 已删除 {deleted} 张，{} 张因写入失败已保留", failed.len()),
+                );
+            }
         }
         ok_data(json!({ "deleted": deleted }))
     }
@@ -1629,6 +1677,7 @@ impl AppState {
         let files = req.body.get("files").and_then(|v| v.as_array()).cloned().unwrap_or_default();
         let mut saved = 0;
         let mut names = Vec::new();
+        let mut failed: Vec<String> = Vec::new();
         let blobs_root = self.data_dir.join("blobs");
         let blobs = itm_sync::blob::BlobStore::new(&blobs_root);
         {
@@ -1648,14 +1697,16 @@ impl AppState {
                     if let Ok(bytes) = base64_decode(data) {
                         if bytes.is_empty() { continue; }
                         if crate::photo_store::store_photo(&blobs, &dir, &name, &bytes).is_ok() {
-                            revive_photo(&mut ds, &dir, &name);
-                            saved += 1; names.push(name);
+                            match revive_photo(&mut ds, &dir, &name) {
+                                Ok(()) => { saved += 1; names.push(name); }
+                                Err(e) => failed.push(format!("{name}：{e}")),
+                            }
                         }
                     }
                 }
             }
         }
-        ok_data(json!({ "saved": saved, "names": names, "photos": names, "failed": [] }))
+        ok_data(json!({ "saved": saved, "names": names, "photos": names, "failed": failed }))
     }
 
     fn tenant_photo_delete(&self, req: &Request) -> Value {
@@ -1666,7 +1717,11 @@ impl AppState {
         let dir = ds.visits.iter()
             .find(|v| v.month == month && v.tenant == tenant)
             .map(|v| ds.tenant_photo_dir(v));
-        if let Some(d) = dir.clone() { tombstone_and_delete(&mut ds, &d, filename); }
+        if let Some(d) = dir.clone() {
+            if let Err(e) = tombstone_and_delete(&mut ds, &d, filename) {
+                return err(e);
+            }
+        }
         // 返回删除后的完整照片列表
         ok_data(json!(list_photo_files(&dir.unwrap_or_default())))
     }
@@ -1709,7 +1764,9 @@ impl AppState {
                 Ok(()) => {
                     ds.rebuild_ledger();
                     if !close.is_empty() || !remark.is_empty() || !s("维修人员").is_empty() {
-                        let _ = ds.save_edit(&id, remark, s("维修人员"), close);
+                        if let Err(e) = ds.save_edit(&id, remark, s("维修人员"), close) {
+                            return err(format!("台账已新增，但销号/备注/整改人保存失败：{e}"));
+                        }
                     }
                     ok_data(json!({ "id": id }))
                 }
@@ -1734,8 +1791,12 @@ impl AppState {
         let mut ds = self.ds.lock().unwrap();
         let total = ids.len().max(1);
         let mut n = 0;
+        let mut failed: Vec<String> = Vec::new();
         for (i, id) in ids.iter().enumerate() {
-            if ds.delete_manual_ledger(id).is_ok() { n += 1; }
+            match ds.delete_manual_ledger(id) {
+                Ok(()) => n += 1,
+                Err(e) => failed.push(format!("{id}：{e}")),
+            }
             // 条数多时（几百条）逐条报，让用户看到在往下删。
             if i % 10 == 0 || i + 1 == total {
                 handle.step(
@@ -1747,8 +1808,15 @@ impl AppState {
         }
         handle.step("正在重建台账", Some(95), Some(format!("✓ 已删除 {n} 条")));
         ds.rebuild_ledger();
-        handle.succeed(Some(json!({ "删除": n })), format!("✓ 已删除 {n} 条隐患"));
-        ok_data(json!({ "删除": n }))
+        if failed.is_empty() {
+            handle.succeed(Some(json!({ "删除": n })), format!("✓ 已删除 {n} 条隐患"));
+            ok_data(json!({ "删除": n }))
+        } else {
+            // 部分失败必须让用户知道，否则重试会误以为都要重删。
+            let msg = format!("已删除 {n} 条，{} 条删除失败：{}", failed.len(), failed.join("；"));
+            handle.succeed(Some(json!({ "删除": n, "失败": failed })), msg.clone());
+            ok_data(json!({ "删除": n, "失败": failed }))
+        }
     }
 
     fn ledger_batch(&self, req: &Request) -> Value {
@@ -1815,7 +1883,7 @@ impl AppState {
         let import_total = rows.len().max(1);
 
         // 现有台账的"精确身份"集合：发现日期|楼宇|描述
-        let existing: std::collections::HashSet<String> = ds.ledger.iter().map(|r| {
+        let mut existing: std::collections::HashSet<String> = ds.ledger.iter().map(|r| {
             format!("{}|{}|{}", normalize_text(&r.found_date), normalize_text(&r.building), normalize_text(&r.desc))
         }).collect();
 
@@ -1874,15 +1942,34 @@ impl AppState {
             let entry = itm_store::ManualLedger {
                 id: id.clone(),
                 project: ds.project_key.clone(),
-                building,
+                building: building.clone(),
                 month: format!("{}-{}", &found[0..4], &found[5..7]),
                 system: String::new(),
-                desc,
-                found_date: found,
+                desc: desc.clone(),
+                found_date: found.clone(),
             };
             let result = if let Some(store) = ds.store.as_mut() { store.add_manual_ledger(&entry) } else { Err("数据库未打开".into()) };
             match result {
-                Ok(()) => { added += 1; }
+                Ok(()) => {
+                    added += 1;
+                    // 同一次导入里的重复行也要命中去重：把新行的身份登记进 existing，
+                    // 并临时补进内存台账，供后续行合并备注/销号/整改人。
+                    existing.insert(key);
+                    ds.ledger.push(itm_view::LedgerRow {
+                        source_key: id.clone(),
+                        source_kind: itm_view::LedgerSource::Manual,
+                        source_ref: id,
+                        building: building.clone(),
+                        month: format!("{}-{}", &found[0..4], &found[5..7]),
+                        system: String::new(),
+                        desc: desc.clone(),
+                        found_date: found.clone(),
+                        remark: s("备注"),
+                        repairer: s("维修人员"),
+                        close_date: close,
+                        source_deleted: false,
+                    });
+                }
                 Err(e) => { skipped += 1; if errors.len() < 20 { errors.push(format!("第 {row_no} 行：{e}")); } }
             }
         }
@@ -1940,6 +2027,20 @@ impl AppState {
         if let Err(e) = std::fs::write(&tmp, &req.raw_body) {
             return err(format!("写入上传文件失败：{e}"));
         }
+        // 恢复会原子替换 itm.db，必须先暂停并停掉同步监听，
+        // 否则 SyncService 另开的 Store 连接会让 Windows 上 rename 失败。
+        let sync_guard = self.sync().ok().map(|s| {
+            let was_paused = s.status_json()["paused"].as_bool().unwrap_or(false);
+            s.set_paused(true);
+            s.stop();
+            (s.clone(), was_paused)
+        });
+        let resume_sync = |guard: &Option<(std::sync::Arc<crate::sync_service::SyncService>, bool)>| {
+            if let Some((s, was_paused)) = guard {
+                if s.config.lock().unwrap().enabled { let _ = s.start(); }
+                s.set_paused(*was_paused);
+            }
+        };
         // 2. 关闭本机 Store 连接（Windows 文件锁会导致 copy/替换失败），再留底。
         {
             let mut ds = self.ds.lock().unwrap();
@@ -1951,6 +2052,7 @@ impl AppState {
         if let Err(e) = copy_dir_recursive(&self.data_dir, &backup_dir) {
             let _ = std::fs::remove_file(&tmp);
             self.reload();
+            resume_sync(&sync_guard);
             return err(format!("留底旧数据失败：{e}"));
         }
         // 3. 恢复（内部校验后原子替换 data）
@@ -1977,6 +2079,7 @@ impl AppState {
                 handle.step("正在重新加载数据", Some(98), Some(format!("✓ 已恢复 {n} 个文件")));
                 drop(self.ds.lock().unwrap());
                 self.reload();
+                resume_sync(&sync_guard);
                 handle.succeed(
                     Some(json!(r"数据已恢复，旧数据保留在 backups\data_before_last_restore")),
                     "✓ 数据已恢复",
@@ -1986,6 +2089,7 @@ impl AppState {
             Err(e) => {
                 // 恢复失败时任务必须落在失败态并说明原因，不能静默消失。
                 self.reload();
+                resume_sync(&sync_guard);
                 handle.fail(e.clone());
                 err(e)
             }
@@ -2013,9 +2117,7 @@ impl AppState {
                 store.backup_snapshot(&snapshot)?;
             }
             handle.step("正在打包数据与照片", Some(5), Some("✓ 数据库快照完成".into()));
-            let import_dir = if self.data_dir.join("import").is_dir() {
-                self.data_dir.join("import")
-            } else { self.data_dir.clone() };
+            let import_dir = Self::ensure_import_dir(&self.data_dir);
             let mut progress = |phase: &str, done: usize, total: usize| {
                 let percent = if total > 0 {
                     Some((5.0 + (done.min(total) as f64 / total as f64 * 90.0).round()) as u8)
@@ -2058,6 +2160,10 @@ impl AppState {
 
     fn trash_restore(&self, req: &Request) -> Value {
         let entry = req.b("entry");
+        // 已永久删除的项目写了 purge 标记、照片目录也已物理删除，不能再「恢复」成空壳。
+        if read_purged_projects(&self.data_dir).iter().any(|p| p == entry) {
+            return err("该项目已永久删除，无法恢复");
+        }
         let mut ds = self.ds.lock().unwrap();
         let result = if let Some(store) = ds.store.as_mut() {
             store.set_project_deleted(entry, false)
@@ -2074,13 +2180,23 @@ impl AppState {
 
     fn trash_purge(&self, req: &Request) -> Value {
         let entry = req.b("entry");
-        if entry.is_empty() { return err("缺少项目标识"); }
+        // entry 必须是 photos 根下的单个目录名，绝不能含路径分隔符或 ..，
+        // 否则可借「永久删除」删掉程序目录里任意文件夹。
+        if entry.is_empty()
+            || entry == "."
+            || entry == ".."
+            || entry.contains(['/', '\\', ':', '\0'])
+            || entry.chars().any(|c| c.is_control())
+            || entry.starts_with('.')
+        {
+            return err("项目标识非法");
+        }
         // 永久删除：删照片目录 + 记 purge 标记（回收站不再显示）。
         // 数据库里的软删墓碑保留，避免同步把已删项目从对端拉回。
         let task = req.b("task");
         let handle = self.tasks.begin(&task, &format!("永久删除「{entry}」"));
         let photos = self.data_dir.join("photos").join(entry);
-        if photos.exists() && photos.starts_with(self.data_dir.join("photos")) {
+        if photos.exists() {
             // 先数清有多少文件，删除过程才有真实分母（大项目照片上千张）。
             let mut count = 0usize;
             let mut stack = vec![photos.clone()];
@@ -2196,11 +2312,10 @@ impl AppState {
 
 /// 重新加载 Dataset（用于切换项目后刷新视图）。
 fn reload_ds(data_dir: &std::path::Path) -> Dataset {
-    let import_dir = if data_dir.join("import").is_dir() {
-        data_dir.join("import")
-    } else {
-        data_dir.to_path_buf()
-    };
+    let import_dir = data_dir.join("import");
+    if !import_dir.is_dir() {
+        let _ = std::fs::create_dir_all(&import_dir);
+    }
     Dataset::load(import_dir)
 }
 
@@ -2220,7 +2335,7 @@ fn safe_photo_name(raw: &str) -> Option<String> {
 
 /// 删照片并写同步墓碑（否则对端同步会把照片"复活"）。
 /// hash 从目录索引取；rel 是相对 photos 根的路径（用 / 分隔）。
-fn tombstone_and_delete(ds: &mut Dataset, dir: &Path, filename: &str) {
+fn tombstone_and_delete(ds: &mut Dataset, dir: &Path, filename: &str) -> Result<(), String> {
     let mut hash = crate::photo_store::hashes_in(dir).get(filename).cloned();
     // 同步过来的照片可能没有索引项：按文件内容算 SHA-256（put_file 对已存在对象不重复写）。
     if hash.is_none() {
@@ -2238,13 +2353,16 @@ fn tombstone_and_delete(ds: &mut Dataset, dir: &Path, filename: &str) {
             .join(filename).to_string_lossy().replace('\\', "/")
     };
     if let Some(h) = hash {
-        let _ = ds.record_photo_tombstone_at(&rel, &h);
+        // 红线 1：必须先落库再删文件。墓碑写失败就绝不删本地文件，
+        // 否则下次同步会把照片从对端「复活」，用户的删除操作静默丢失。
+        ds.record_photo_tombstone_at(&rel, &h)
+            .map_err(|e| format!("照片删除标记写入失败，已保留原文件：{e}"))?;
     }
-    let _ = crate::photo_store::delete_photo(dir, filename);
+    crate::photo_store::delete_photo(dir, filename)
 }
 
 /// 重新上传照片时撤销墓碑（否则同步会把刚传的照片当已删除清掉）。
-fn revive_photo(ds: &mut Dataset, dir: &Path, filename: &str) {
+fn revive_photo(ds: &mut Dataset, dir: &Path, filename: &str) -> Result<(), String> {
     let hash = crate::photo_store::hashes_in(dir).get(filename).cloned();
     let rel = {
         let root = ds.photos_root.clone();
@@ -2252,8 +2370,10 @@ fn revive_photo(ds: &mut Dataset, dir: &Path, filename: &str) {
             .join(filename).to_string_lossy().replace('\\', "/")
     };
     if let Some(h) = hash {
-        let _ = ds.revive_photo_if_tombstoned_at(&rel, &h);
+        ds.revive_photo_if_tombstoned_at(&rel, &h)
+            .map_err(|e| format!("撤销照片删除标记失败：{e}"))?;
     }
+    Ok(())
 }
 
 /// 读取已永久删除的项目 key 列表。
@@ -2318,7 +2438,9 @@ fn truncate_text(s: &str, max: usize) -> String {
 /// 校验 YYYY-MM-DD（含闰年）。
 fn valid_date(s: &str) -> bool {
     let p: Vec<&str> = s.split('-').collect();
-    if p.len() != 3 || p[0].len() != 4 || p[1].len() != 2 || p[2].len() != 2 { return false; }
+    if p.len() != 3
+        || !p.iter().all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        || p[0].len() != 4 || p[1].len() != 2 || p[2].len() != 2 { return false; }
     let (Ok(y), Ok(m), Ok(d)) = (p[0].parse::<i32>(), p[1].parse::<u32>(), p[2].parse::<u32>()) else { return false; };
     if y < 1900 || y > 2100 || m < 1 || m > 12 { return false; }
     let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
@@ -2438,9 +2560,10 @@ fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
         out.push((c << 6) | d);
         i += 4;
     }
-    // 去掉 padding 产生的多余字节
-    if s.ends_with("==") { out.truncate(out.len().saturating_sub(2)); }
-    else if s.ends_with('=') { out.truncate(out.len().saturating_sub(1)); }
+    // 去掉 padding 产生的多余字节：必须用已去空白的 bytes 判断，
+    // 否则尾部带换行/空格时判断失效，照片末尾会多出 0 字节垃圾。
+    if bytes.ends_with(b"==") { out.truncate(out.len().saturating_sub(2)); }
+    else if bytes.ends_with(b"=") { out.truncate(out.len().saturating_sub(1)); }
     Ok(out)
 }
 

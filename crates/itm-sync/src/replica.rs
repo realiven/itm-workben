@@ -918,21 +918,9 @@ fn request_snapshot(
         }
     }
 
-    // 全部临时文件就绪后再替换正式导入文件；entities.ndjson 最后换，
-    // 中途失败时它仍缺失，下次同步会重新判定为空设备并重拉快照。
-    staged.sort_by_key(|(_, dest)| {
-        dest.file_name().and_then(|n| n.to_str()) == Some("entities.ndjson")
-    });
-    for (tmp, dest) in &staged {
-        if let Err(e) = std::fs::rename(tmp, dest) {
-            for (left_tmp, _) in &staged {
-                let _ = std::fs::remove_file(left_tmp);
-            }
-            let _ = std::fs::remove_file(&snap);
-            return Err(format!("替换导入文件失败：{e}"));
-        }
-    }
-
+    // 先合并数据库；只有合并成功才把 .snap.tmp 改名为正式导入文件。
+    // 若先改名后合并，合并失败会留下「空库 + 基线已存在」，下次同步误判为
+    // 非空设备而永久跳过快照，基线再也无法补回。
     let merge = (|| -> Result<usize, String> {
         let snap_conn =
             rusqlite::Connection::open(&snap).map_err(|e| format!("打开快照库失败：{e}"))?;
@@ -965,8 +953,34 @@ fn request_snapshot(
         }
         Ok(merged)
     })();
+    let merged = match merge {
+        Ok(n) => n,
+        Err(e) => {
+            // 合并失败：正式基线文件尚未改名，仍是「空库 + 无基线」，下次可重试。
+            for (tmp, _) in &staged {
+                let _ = std::fs::remove_file(tmp);
+            }
+            let _ = std::fs::remove_file(&snap);
+            return Err(e);
+        }
+    };
+
+    // 合并成功后才替换正式导入文件；entities.ndjson 最后换。
+    // 此时本地库已合并成功，改名失败只清理剩余临时文件，已落位的基线保留。
+    staged.sort_by_key(|(_, dest)| {
+        dest.file_name().and_then(|n| n.to_str()) == Some("entities.ndjson")
+    });
+    for (tmp, dest) in &staged {
+        if let Err(e) = std::fs::rename(tmp, dest) {
+            for (left_tmp, _) in &staged {
+                let _ = std::fs::remove_file(left_tmp);
+            }
+            let _ = std::fs::remove_file(&snap);
+            return Err(format!("替换导入文件失败：{e}"));
+        }
+    }
     let _ = std::fs::remove_file(&snap);
-    merge
+    Ok(merged)
 }
 
 #[cfg(test)]

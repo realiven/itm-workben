@@ -31,6 +31,11 @@ fn confirm_loop(svc: Arc<SyncService>, stop: Arc<std::sync::atomic::AtomicBool>)
 
 #[test]
 fn two_sync_services_converge() {
+    // 动态选一个空闲端口，避免与本机正在运行的发布版（默认 7837）冲突。
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    unsafe { std::env::set_var("ITM_SYNC_PORT", port.to_string()); }
     let root_a = tmp_root("a");
     let root_b = tmp_root("b");
 
@@ -65,7 +70,7 @@ fn two_sync_services_converge() {
     let at = std::thread::spawn(move || confirm_loop(a_conf, stop_a));
 
     let a_sync = a.clone();
-    let sync_thread = std::thread::spawn(move || a_sync.sync_now("127.0.0.1:7837"));
+    let sync_thread = std::thread::spawn(move || a_sync.sync_now(&format!("127.0.0.1:{port}")));
     let result = sync_thread.join().unwrap();
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     bt.join().unwrap();

@@ -917,14 +917,29 @@ impl Importer {
                     text(row, "发现日期"),
                 );
                 if !remark.is_empty() || !repairer.is_empty() || !close_date.is_empty() {
-                    self.overrides.insert(
-                        source.source_key.clone(),
-                        LedgerOverride {
-                            remark,
-                            repairer,
-                            close_date,
-                        },
-                    );
+                    // 与有来源 ID 分支一致：同一手工身份多条行的人工字段冲突要记入
+                    // problems，不能像以前那样 insert 静默覆盖、让用户不知道哪条被丢。
+                    let entry = self.overrides.entry(source.source_key.clone()).or_default();
+                    for (field, incoming) in [
+                        ("备注", &remark),
+                        ("维修人员", &repairer),
+                        ("销号日期", &close_date),
+                    ] {
+                        if incoming.is_empty() { continue; }
+                        let existing = match field {
+                            "备注" => &entry.remark,
+                            "维修人员" => &entry.repairer,
+                            _ => &entry.close_date,
+                        };
+                        if !existing.is_empty() && existing != incoming {
+                            self.problems.push(format!(
+                                "同一手工台账的多条行「{field}」冲突（保留后一条）：{project_key}/{manual_key}：{existing} / {incoming}"
+                            ));
+                        }
+                    }
+                    if !remark.is_empty() { entry.remark = remark; }
+                    if !repairer.is_empty() { entry.repairer = repairer; }
+                    if !close_date.is_empty() { entry.close_date = close_date; }
                 }
                 self.manual.push(source);
             }

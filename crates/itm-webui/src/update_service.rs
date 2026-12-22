@@ -102,24 +102,11 @@ impl UpdateService {
         }
     }
 
-    /// 查询线上最新版本号（拉签名清单并验签）；成功结果缓存 120 秒。
-    /// 失败返回 None，前端据此提示“检查失败/未取到线上版本”，而不是谎称已是最新。
     pub fn latest_version(&self) -> Option<String> {
-        self.latest_version_inner(false)
-    }
-
-    /// 托盘菜单「检查更新」：跳过缓存，真正联网查一次。
-    pub fn latest_version_force(&self) -> Option<String> {
-        self.latest_version_inner(true)
-    }
-
-    fn latest_version_inner(&self, force: bool) -> Option<String> {
-        if !force {
-            if let Ok(guard) = self.check_cache.lock() {
-                if let Some((at, v)) = guard.as_ref() {
-                    if at.elapsed() < CHECK_CACHE {
-                        return Some(v.clone());
-                    }
+        if let Ok(guard) = self.check_cache.lock() {
+            if let Some((at, v)) = guard.as_ref() {
+                if at.elapsed() < CHECK_CACHE {
+                    return Some(v.clone());
                 }
             }
         }

@@ -354,6 +354,13 @@ impl TaskRegistry {
             .and_then(|map| map.get(id).map(|t| t.snapshot()))
     }
 
+    /// 任务是否已收到取消请求，供长任务在循环检查点主动停下。
+    pub fn is_cancelled(&self, id: &str) -> bool {
+        self.tasks.lock().ok()
+            .and_then(|map| map.get(id).map(|t| t.cancelled.load(Ordering::SeqCst)))
+            .unwrap_or(false)
+    }
+
     /// 前端取消：置位取消标记，由任务自己在下一个检查点停下。
     pub fn cancel(&self, id: &str) -> bool {
         if let Ok(map) = self.tasks.lock() {

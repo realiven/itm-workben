@@ -1,6 +1,5 @@
 //! Win32 原生托盘：独立线程 + 隐藏消息窗口，通过通道通知主循环。
-//! 左键与菜单「打开」只显示唯一页面；「关闭」退出，「重启」拉起新进程，
-//! 「检查更新」在后台联网验签并把结果显示成托盘气泡（不弹任何窗口）。
+//! 左键与菜单「打开」只显示唯一页面；「关闭」退出，「重启」拉起新进程。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -8,8 +7,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{DefWindowProcW, WM_APP};
-
-use crate::update_service::UpdateService;
 
 /// 托盘隐藏消息窗口类名（单实例唤起也靠它 FindWindowW）。
 pub const TRAY_CLASS_NAME: &str = "ITMWebTrayClass";
@@ -22,7 +19,6 @@ const WM_APP_TRAY_FORWARDED: u32 = WM_APP + 3;
 const CMD_OPEN: u32 = 1;
 const CMD_EXIT: u32 = 2;
 const CMD_RESTART: u32 = 3;
-const CMD_CHECK_UPDATE: u32 = 4;
 
 /// 托盘事件。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,12 +69,12 @@ impl Drop for TrayHandle {
 }
 
 /// 启动托盘线程，返回句柄。句柄 drop 即通知线程退出。
-pub fn spawn_tray(tx: Sender<TrayEvent>, update: Arc<UpdateService>) -> Result<TrayHandle, String> {
+pub fn spawn_tray(tx: Sender<TrayEvent>) -> Result<TrayHandle, String> {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_thread = stop.clone();
     let join = std::thread::Builder::new()
         .name("itm-tray".into())
-        .spawn(move || tray_thread(stop_thread, tx, update))
+        .spawn(move || tray_thread(stop_thread, tx))
         .map_err(|e| format!("启动托盘线程失败：{e}"))?;
     let _ = TRAY_STOP.set(stop.clone());
     if let Ok(mut guard) = TRAY_JOIN.lock() {
@@ -131,11 +127,11 @@ unsafe fn bring_to_front(hwnd: HWND) {
     }
 }
 
-fn tray_thread(stop: Arc<AtomicBool>, tx: Sender<TrayEvent>, update: Arc<UpdateService>) {
+fn tray_thread(stop: Arc<AtomicBool>, tx: Sender<TrayEvent>) {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Shell::{
-        Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD,
-        NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+        Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+        NOTIFYICONDATAW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DestroyMenu, DestroyWindow,
@@ -177,25 +173,12 @@ fn tray_thread(stop: Arc<AtomicBool>, tx: Sender<TrayEvent>, update: Arc<UpdateS
         data.szTip[..tip.len()].copy_from_slice(&tip);
         let _ = Shell_NotifyIconW(NIM_ADD, &data);
 
-        let checking = Arc::new(AtomicBool::new(false));
         // 菜单命令统一处理。右键菜单改用 TPM_RETURNCMD 直接拿选中项，
         // 不再让模态菜单卡住下面这条唯一的 PeekMessage 循环（否则左键消息会一直排队）。
         let handle_cmd = |cmd: u32| {
             if let Some(ev) = menu_command(cmd) {
                 crate::trace(&format!("托盘菜单：{:?}", ev));
                 let _ = tx.send(ev);
-            } else if cmd == CMD_CHECK_UPDATE {
-                if !checking.swap(true, Ordering::SeqCst) {
-                    let update = update.clone();
-                    let tx = tx.clone();
-                    let stop = stop.clone();
-                    let checking = checking.clone();
-                    let _ = std::thread::Builder::new()
-                        .name("itm-update-check".into())
-                        .spawn(move || {
-                            check_update_and_notify(update, hwnd, stop, checking, tx);
-                        });
-                }
             }
         };
         let mut msg = MSG::default();
@@ -213,7 +196,6 @@ fn tray_thread(stop: Arc<AtomicBool>, tx: Sender<TrayEvent>, update: Arc<UpdateS
                             let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN as usize, windows::core::w!("打开"));
                             let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT as usize, windows::core::w!("关闭"));
                             let _ = AppendMenuW(menu, MF_STRING, CMD_RESTART as usize, windows::core::w!("重启"));
-                            let _ = AppendMenuW(menu, MF_STRING, CMD_CHECK_UPDATE as usize, windows::core::w!("检查更新"));
                             let mut pt = windows::Win32::Foundation::POINT::default();
                             let _ = GetCursorPos(&mut pt);
                             bring_to_front(hwnd);
@@ -248,53 +230,6 @@ fn tray_thread(stop: Arc<AtomicBool>, tx: Sender<TrayEvent>, update: Arc<UpdateS
     }
 }
 
-fn check_update_and_notify(
-    update: Arc<UpdateService>,
-    hwnd: HWND,
-    stop: Arc<AtomicBool>,
-    checking: Arc<AtomicBool>,
-    tx: Sender<TrayEvent>,
-) {
-    let latest = update.latest_version_force();
-    checking.store(false, Ordering::SeqCst);
-    if stop.load(Ordering::SeqCst) {
-        return;
-    }
-    match latest {
-        Some(v) if itm_sync::update::version_newer(&v, env!("CARGO_PKG_VERSION")) => {
-            crate::trace(&format!("托盘检查更新：发现新版本 v{v}"));
-            show_balloon(hwnd, "发现新版本", &format!("发现新版本 v{v}，请在设置中更新"));
-            let _ = tx.send(TrayEvent::Open);
-        }
-        Some(v) => {
-            crate::trace(&format!("托盘检查更新：已是最新版本 v{v}"));
-            show_balloon(hwnd, "已是最新版本", &format!("当前已是最新版本 v{v}"));
-        }
-        None => {
-            crate::trace("托盘检查更新：检查失败");
-            show_balloon(hwnd, "检查更新失败", "暂时连不上更新服务器，请稍后重试");
-        }
-    }
-}
-
-fn show_balloon(hwnd: HWND, title: &str, text: &str) {
-    use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIF_INFO, NIM_MODIFY, NOTIFYICONDATAW, NIIF_INFO};
-    let mut info = NOTIFYICONDATAW::default();
-    info.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-    info.hWnd = hwnd;
-    info.uID = 1;
-    info.uFlags = NIF_INFO;
-    info.Anonymous.uTimeout = 8000;
-    info.dwInfoFlags = NIIF_INFO;
-    let t: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
-    let s: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    let tn = t.len().min(info.szInfoTitle.len());
-    let sn = s.len().min(info.szInfo.len());
-    info.szInfoTitle[..tn].copy_from_slice(&t[..tn]);
-    info.szInfo[..sn].copy_from_slice(&s[..sn]);
-    unsafe { let _ = Shell_NotifyIconW(NIM_MODIFY, &info); }
-}
-
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     // 通知区图标的点击/悬停由系统用 SendMessage 同步送进窗口过程，不会进入
     // PeekMessage 队列。若在这里只做 DefWindowProc，点击就石沉大海（真人点没反应、
@@ -323,7 +258,7 @@ mod tests {
         assert_eq!(menu_command(CMD_OPEN), Some(TrayEvent::Open));
         assert_eq!(menu_command(CMD_EXIT), Some(TrayEvent::Exit));
         assert_eq!(menu_command(CMD_RESTART), Some(TrayEvent::Restart));
-        assert_eq!(menu_command(CMD_CHECK_UPDATE), None); // 由托盘线程处理
+        assert_eq!(menu_command(4), None); // 已移除「检查更新」，不再有该菜单命令
         assert_eq!(menu_command(99), None);
     }
 }

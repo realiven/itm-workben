@@ -22,6 +22,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const SYNC_PORT: u16 = 7837;
 pub const DISCOVERY_PORT: u16 = 7838;
 
+/// 实际监听端口：默认 7837，测试可用 ITM_SYNC_PORT 指定空闲端口避免与在用版冲突。
+pub fn sync_port() -> u16 {
+    std::env::var("ITM_SYNC_PORT")
+        .ok()
+        .and_then(|v| v.parse::<u16>().ok())
+        .filter(|p| *p != 0)
+        .unwrap_or(SYNC_PORT)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SyncConfig {
     pub enabled: bool,
@@ -77,8 +86,10 @@ pub struct SyncService {
     pub state: Mutex<SyncStatsSnapshot>,
     pub discovered: Mutex<Vec<DiscoveredPeer>>,
     pending: Mutex<Option<PendingPairing>>,
-    /// 前端确认配对后置 true，等待线程被唤醒。
-    pairing_approved: Arc<AtomicBool>,
+    /// 本次已确认的配对 token（按 token 精确放行，不能用全局布尔）。
+    approved: Mutex<Option<String>>,
+    /// 已配对设备的最后通信地址（device_hex -> addr），供同步中心列表展示。
+    peer_addrs: Mutex<HashMap<String, String>>,
     paused: AtomicBool,
     server_status: Mutex<String>,
     server_failure: Mutex<String>,
@@ -106,7 +117,8 @@ impl SyncService {
             state: Mutex::new(SyncStatsSnapshot::default()),
             discovered: Mutex::new(Vec::new()),
             pending: Mutex::new(None),
-            pairing_approved: Arc::new(AtomicBool::new(false)),
+            approved: Mutex::new(None),
+            peer_addrs: Mutex::new(HashMap::new()),
             paused: AtomicBool::new(false),
             server_status: Mutex::new(String::new()),
             server_failure: Mutex::new(String::new()),
@@ -118,9 +130,9 @@ impl SyncService {
         }))
     }
 
-    /// 启动常驻服务（TCP accept + UDP 发现响应）。幂等。
+    /// 启动常驻服务（TCP accept + UDP 发现响应）。幂等；失败后可再次调用重试。
     pub fn start(self: &Arc<Self>) -> Result<(), String> {
-        if self.started.swap(true, Ordering::SeqCst) {
+        if self.started.load(Ordering::SeqCst) {
             return Ok(());
         }
         let enabled = self.config.lock().unwrap().enabled;
@@ -128,16 +140,24 @@ impl SyncService {
             *self.server_status.lock().unwrap() = "同步未启用".into();
             return Ok(());
         }
+        if self.started.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
         // TCP 监听
-        let listener = TcpListener::bind(("0.0.0.0", SYNC_PORT))
-            .map_err(|e| format!("同步端口 {SYNC_PORT} 监听失败：{e}"))?;
-        *self.server_status.lock().unwrap() = format!("同步服务已监听 0.0.0.0:{SYNC_PORT}");
+        let listener = match TcpListener::bind(("0.0.0.0", sync_port())) {
+            Ok(l) => l,
+            Err(e) => {
+                self.started.store(false, Ordering::SeqCst);
+                return Err(format!("同步端口 {} 监听失败：{e}", sync_port()));
+            }
+        };
+        *self.server_status.lock().unwrap() = format!("同步服务已监听 0.0.0.0:{}", sync_port());
 
         // UDP 发现响应线程
         if let Ok(sock) = bind_responder(DISCOVERY_PORT) {
             let id = parse_hex16(&self.local_device_hex).unwrap_or([0; 16]);
             let name = self.local_name.clone();
-            std::thread::spawn(move || respond_loop(sock, id, SYNC_PORT, name));
+            std::thread::spawn(move || respond_loop(sock, id, sync_port(), name));
         }
 
         // TCP accept 线程
@@ -146,17 +166,38 @@ impl SyncService {
         Ok(())
     }
 
+    /// 关闭同步监听：置回未启动状态并用自连唤醒阻塞在 accept 的线程。
+    pub fn stop(&self) {
+        if !self.started.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        *self.server_status.lock().unwrap() = "同步已关闭".into();
+        *self.server_failure.lock().unwrap() = String::new();
+        let _ = std::net::TcpStream::connect(("127.0.0.1", sync_port()));
+    }
+
     fn accept_loop(self: Arc<Self>, listener: TcpListener) {
         let mut backoff = Duration::from_millis(200);
         loop {
+            if !self.config.lock().unwrap().enabled || !self.started.load(Ordering::SeqCst) {
+                break;
+            }
             let identity = match DeviceIdentity::load_or_create(&self.root.join("sync")) {
                 Ok(i) => i,
                 Err(e) => { *self.server_failure.lock().unwrap() = e; std::thread::sleep(Duration::from_secs(1)); continue; }
             };
             let conn = match Connection::accept(&listener, &identity.keys, None) {
                 Ok(c) => c,
-                Err(_) => { std::thread::sleep(backoff); backoff = (backoff * 2).min(Duration::from_secs(5)); continue; }
+                Err(_) => {
+                    if !self.config.lock().unwrap().enabled || !self.started.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    std::thread::sleep(backoff); backoff = (backoff * 2).min(Duration::from_secs(5)); continue;
+                }
             };
+            if !self.config.lock().unwrap().enabled || !self.started.load(Ordering::SeqCst) {
+                break;
+            }
             backoff = Duration::from_millis(200);
             if hex16(&conn.peer.device_id) == self.local_device_hex { continue; }
 
@@ -186,8 +227,8 @@ impl SyncService {
             }
         } else {
             // 首次配对：生成 SAS 待确认，阻塞等待前端显式确认。
-            self.begin_pairing(&conn)?;
-            self.wait_pairing_approval()?;
+            let token = self.begin_pairing(&conn)?;
+            self.wait_pairing_approval(&token)?;
         }
         let blobs = itm_sync::blob::BlobStore::new(&self.root.join("blobs"))?;
         let stats = serve_once(&mut store, Some(&blobs), &mut conn)?;
@@ -197,18 +238,25 @@ impl SyncService {
             &conn.peer.x25519_public,
             &conn.remote_addr,
         )?;
+        self.peer_addrs.lock().unwrap().insert(device_hex, conn.remote_addr.clone());
         Ok(format!("接收完成：拉取 {} 条，照片 {} 张", stats.pulled, stats.photos_pulled))
     }
 
     /// 客户端主动同步到指定地址。
     pub fn sync_now(self: &Arc<Self>, addr: &str) -> Result<String, String> {
-        if self.state.lock().unwrap().running { return Err("正在同步中".into()); }
-        if self.paused.load(Ordering::SeqCst) { return Err("同步已暂停".into()); }
         {
+            // 检查与置位必须在同一把锁内，避免两个并发请求同时通过检查。
             let mut st = self.state.lock().unwrap();
+            if st.running { return Err("正在同步中".into()); }
             st.running = true;
             st.phase = "连接中".into();
             st.started_at = now_secs();
+        }
+        if self.paused.load(Ordering::SeqCst) {
+            let mut st = self.state.lock().unwrap();
+            st.running = false;
+            st.phase.clear();
+            return Err("同步已暂停".into());
         }
         let result = self.do_sync(addr);
         {
@@ -237,8 +285,8 @@ impl SyncService {
                 return Err("对端身份密钥发生变化，请重新配对".into());
             }
         } else {
-            self.begin_pairing(&conn)?;
-            self.wait_pairing_approval()?;
+            let token = self.begin_pairing(&conn)?;
+            self.wait_pairing_approval(&token)?;
         }
         { let mut st = self.state.lock().unwrap(); st.phase = "同步中".into();
           st.total = 0; st.done = 0; st.bytes_total = 0; st.bytes_done = 0; }
@@ -264,6 +312,8 @@ impl SyncService {
             &conn.peer.x25519_public,
             &conn.remote_addr,
         )?;
+        self.peer_addrs.lock().unwrap()
+            .insert(hex16(&conn.peer.device_id), conn.remote_addr.clone());
         let mut st = self.state.lock().unwrap();
         st.pulled = stats.pulled;
         st.pushed = stats.pushed;
@@ -279,7 +329,7 @@ impl SyncService {
     }
 
     // ---- 配对确认 ----
-    fn begin_pairing(&self, conn: &Connection) -> Result<(), String> {
+    fn begin_pairing(&self, conn: &Connection) -> Result<String, String> {
         let token = format!("{:016x}", rand_u64());
         *self.pending.lock().unwrap() = Some(PendingPairing {
             code: conn.pairing_code.clone(),
@@ -287,15 +337,25 @@ impl SyncService {
             addr: conn.remote_addr.clone(),
             created: Instant::now(),
         });
-        self.pairing_approved.store(false, Ordering::SeqCst);
-        Ok(())
+        *self.approved.lock().unwrap() = None;
+        Ok(token)
     }
 
-    fn wait_pairing_approval(&self) -> Result<(), String> {
+    fn wait_pairing_approval(&self, token: &str) -> Result<(), String> {
         let deadline = Instant::now() + Duration::from_secs(180);
         while Instant::now() < deadline {
-            if self.pairing_approved.load(Ordering::SeqCst) {
-                let _ = self.pending.lock().unwrap().take();
+            // 锁顺序与 confirm_pairing 保持一致：先 pending 后 approved，避免互锁。
+            let approved = {
+                let pending = self.pending.lock().unwrap();
+                match pending.as_ref() {
+                    Some(p) if p.token == token => {}
+                    _ => return Err("配对请求已被新的对端替换，请重新确认".into()),
+                }
+                self.approved.lock().unwrap().as_deref() == Some(token)
+            };
+            if approved {
+                *self.pending.lock().unwrap() = None;
+                *self.approved.lock().unwrap() = None;
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -309,7 +369,7 @@ impl SyncService {
         let pending = self.pending.lock().unwrap();
         match pending.as_ref() {
             Some(p) if p.token == token && p.created.elapsed() < Duration::from_secs(180) => {
-                self.pairing_approved.store(true, Ordering::SeqCst);
+                *self.approved.lock().unwrap() = Some(token.to_string());
                 Ok(())
             }
             _ => Err("没有待确认的配对，或校验码已过期".into()),
@@ -347,10 +407,23 @@ impl SyncService {
     pub fn remove_peer(&self, addr: &str) -> Result<(), String> {
         let identity = DeviceIdentity::load_or_create(&self.root.join("sync"))?;
         let mut store = self.open_store(&identity)?;
-        // 按地址解析 device_id：先查 peers 表匹配 last_addr
-        if let Ok(dev) = hex16_to_bytes(addr) {
-            store.remove_peer(&dev)?;
-        }
+        // 既接受纯 32 位设备 ID，也接受同步中心传来的 IP/地址。
+        let dev = if let Ok(dev) = hex16_to_bytes(addr) {
+            dev
+        } else {
+            let found = self.list_peers().ok().and_then(|rows| {
+                rows.into_iter().find(|p| {
+                    p.get("addr").and_then(|v| v.as_str()) == Some(addr)
+                        || p.get("name").and_then(|v| v.as_str()) == Some(addr)
+                }).and_then(|p| p.get("device").and_then(|v| v.as_str()).and_then(parse_hex16))
+            });
+            match found {
+                Some(d) => d,
+                None => return Err("未找到该配对设备，请用设备 ID 或同步中心显示的地址解绑".into()),
+            }
+        };
+        store.remove_peer(&dev)?;
+        self.peer_addrs.lock().unwrap().remove(&hex16(&dev));
         Ok(())
     }
 
@@ -401,7 +474,7 @@ impl SyncService {
         let pending = self.pending_pairing_json();
         json!({
             "enabled": cfg.enabled,
-            "port": SYNC_PORT,
+            "port": sync_port(),
             "peer": "",
             "peer_list": cfg.manual_peers,
             "manual_peers": cfg.manual_peers,
@@ -469,14 +542,21 @@ impl SyncService {
     pub fn list_peers(&self) -> Result<Vec<serde_json::Value>, String> {
         let identity = DeviceIdentity::load_or_create(&self.root.join("sync"))?;
         let mut store = itm_store::Store::open(&self.root.join("itm.db"))?;
+        let addrs = self.peer_addrs.lock().unwrap().clone();
         let rows = store.peers()?;
-        Ok(rows.into_iter().map(|p| json!({
-            "name": p.name,
-            "device": hex16(&p.device),
-            "addr": "",
-            "status": "已配对",
-            "last_seen_at": p.last_seen_at
-        })).collect())
+        Ok(rows.into_iter().map(|p| {
+            let dev = hex16(&p.device);
+            // 优先用本次会话记录的地址；重启后回退到历史 name（save_peer 曾把地址写进 name）。
+            let addr = addrs.get(&dev).cloned()
+                .unwrap_or_else(|| p.name.clone());
+            json!({
+                "name": p.name,
+                "device": dev,
+                "addr": addr,
+                "status": "已配对",
+                "last_seen_at": p.last_seen_at
+            })
+        }).collect())
     }
 }
 
@@ -506,8 +586,15 @@ fn hex16_to_bytes(_addr: &str) -> Result<[u8; 16], String> {
 }
 
 fn rand_u64() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0)
-        ^ (&AtomicU64::new(1) as *const _ as u64)
+    use std::hash::{BuildHasher, Hash, Hasher};
+    // 用标准库 RandomState 的 OS 随机种子，混合进程号、时间与序号；
+    // 不再用栈地址异或（同一调用点地址固定，等于只由纳秒决定）。
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    std::process::id().hash(&mut h);
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0).hash(&mut h);
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    SEQ.fetch_add(1, Ordering::Relaxed).hash(&mut h);
+    h.finish()
 }
 
 fn now_secs() -> u64 {

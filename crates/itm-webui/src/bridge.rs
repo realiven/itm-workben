@@ -102,7 +102,9 @@ pub fn parse_uri(uri: &str) -> (String, HashMap<String, String>) {
         let v = percent_decode(kv.next().unwrap_or(""));
         query.insert(k, v);
     }
-    (path.to_string(), query)
+    // 路径同样要做百分号解码：前端对照片路径里的中文/空格用了 encodeURIComponent，
+    // WebView2 传来的原始 URI 保留 %XX，不解码就会拿字面 %E4%BA%B3... 当文件名而 404。
+    (percent_decode(path), query)
 }
 
 fn percent_decode(s: &str) -> String {

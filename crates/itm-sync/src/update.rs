@@ -173,8 +173,28 @@ fn check_safe_path(path: &str) -> Result<(), String> {
     {
         return Err(format!("更新包路径非法：{path}"));
     }
-    if path.split(['/', '\\']).any(|part| part == "..") {
-        return Err(format!("更新包路径包含上级目录：{path}"));
+    for part in path.split(['/', '\\']) {
+        if part == ".." {
+            return Err(format!("更新包路径包含上级目录：{path}"));
+        }
+        // 口径与 replica.rs 的 safe_snapshot_name 一致：拦 Windows 保留设备名
+        // （CON/PRN/AUX/NUL/COM1-9/LPT1-9，含带扩展名）与尾随点/空格。
+        if part.is_empty() {
+            continue;
+        }
+        if part.trim_end_matches(['.', ' ']).len() != part.len() {
+            return Err(format!("更新包路径段含尾随点或空格：{path}"));
+        }
+        let stem = part.split('.').next().unwrap_or("");
+        let upper = stem.to_ascii_uppercase();
+        let reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || (upper.len() == 4
+                && (upper.starts_with("COM") || upper.starts_with("LPT"))
+                && upper.as_bytes()[3].is_ascii_digit()
+                && upper.as_bytes()[3] != b'0');
+        if reserved {
+            return Err(format!("更新包路径包含 Windows 保留设备名：{path}"));
+        }
     }
     Ok(())
 }
@@ -506,6 +526,10 @@ pub fn install_update(root: &Path, pkg_dir: &Path, public: &[u8; 32]) -> Result<
                 }
                 let _ = fs::remove_file(&target);
                 let _ = fs::rename(&backup, &target);
+            } else {
+                // 新增文件已 rename 到目标位置、但写 new 标记失败：清掉它，
+                // 否则它既不在回滚清单里，中断恢复时也认不出是「新增已放置」。
+                let _ = fs::remove_file(&target);
             }
             rollback_commit(root, &rollback_dir, &processed);
             swap_error = Some(e);
@@ -524,7 +548,12 @@ pub fn install_update(root: &Path, pkg_dir: &Path, public: &[u8; 32]) -> Result<
     let pending = marker_text(&manifest.version, &rollback_id);
     if let Err(e) = write_atomic(&updates_dir.join(PENDING_FILE), pending.as_bytes()) {
         // 写不了确认标记时立刻回滚，避免留下无人负责的半更新。
-        let _ = restore_from_rollback(root, &rollback_dir);
+        // 恢复失败时保留回滚目录，下次启动还能继续恢复；并把恢复的真实错误返回。
+        if let Err(restore_err) = restore_from_rollback(root, &rollback_dir) {
+            return Err(format!(
+                "写待确认标记失败：{e}；回滚恢复也失败：{restore_err}"
+            ));
+        }
         let _ = fs::remove_dir_all(&rollback_dir);
         let _ = fs::remove_file(updates_dir.join(INSTALLING_FILE));
         return Err(e);
@@ -606,10 +635,7 @@ pub fn rollback_pending(root: &Path) -> Result<Option<String>, String> {
     let Some((version, rollback_id)) = read_pending(&updates_dir) else {
         return Ok(None);
     };
-    if !rollback_id
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-    {
+    if !valid_rollback_id(&rollback_id) {
         return Err("待确认更新的回滚标记非法".into());
     }
     let rollback_dir = updates_dir.join(ROLLBACK_DIR).join(&rollback_id);
@@ -822,20 +848,71 @@ pub fn validate_update_url(url: &str) -> Result<(), String> {
     Err("更新地址必须采用 https://（仅本机回环测试地址允许 http://）".into())
 }
 
-fn version_parts(v: &str) -> Vec<u64> {
-    v.split(|c: char| !c.is_ascii_digit())
+/// 预发布标识符：数字标识符优先级低于非数字标识符；同类内部按数值/字典序比。
+/// 变体声明顺序即优先级顺序，derive 的 Ord 正好满足 SemVer 的标识符比较规则。
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum PreId {
+    Num(u64),
+    Text(String),
+}
+
+/// 超长数字段按 u64::MAX 饱和，避免 parse 失败被当成 0 而误判为「更旧」。
+fn parse_version_num(s: &str) -> u64 {
+    s.parse::<u64>().unwrap_or(u64::MAX)
+}
+
+/// 拆成 (核心数字段, 预发布标识符)。构建元数据（+ 之后）不参与比较，直接忽略。
+fn version_key(v: &str) -> (Vec<u64>, Option<Vec<PreId>>) {
+    let core_and_pre = v.split('+').next().unwrap_or(v);
+    let mut parts = core_and_pre.splitn(2, '-');
+    let core_str = parts.next().unwrap_or("");
+    let pre_str = parts.next();
+    let core = core_str
+        .split(|c: char| !c.is_ascii_digit())
         .filter(|s| !s.is_empty())
-        .map(|s| s.parse::<u64>().unwrap_or(0))
-        .collect()
+        .map(parse_version_num)
+        .collect();
+    let pre = pre_str.map(|p| {
+        p.split('.')
+            .filter(|s| !s.is_empty())
+            .map(|id| {
+                if id.chars().all(|c| c.is_ascii_digit()) {
+                    PreId::Num(parse_version_num(id))
+                } else {
+                    PreId::Text(id.to_string())
+                }
+            })
+            .collect()
+    });
+    (core, pre)
 }
 
 pub fn version_newer(candidate: &str, current: &str) -> bool {
-    let mut a = version_parts(candidate);
-    let mut b = version_parts(current);
-    let len = a.len().max(b.len());
-    a.resize(len, 0);
-    b.resize(len, 0);
-    a > b
+    let (a_core, a_pre) = version_key(candidate);
+    let (b_core, b_pre) = version_key(current);
+    let len = a_core.len().max(b_core.len());
+    for i in 0..len {
+        let av = a_core.get(i).copied().unwrap_or(0);
+        let bv = b_core.get(i).copied().unwrap_or(0);
+        if av != bv {
+            return av > bv;
+        }
+    }
+    // 核心版本号相同：无预发布比有预发布更新；同为预发布则逐个标识符比较。
+    match (a_pre, b_pre) {
+        (None, None) => false,
+        (None, Some(_)) => true,
+        (Some(_), None) => false,
+        (Some(a), Some(b)) => {
+            for (x, y) in a.iter().zip(b.iter()) {
+                if x != y {
+                    return x > y;
+                }
+            }
+            // 前缀相同：标识符更多的那个更新（SemVer：1.0.0-rc.2 > 1.0.0-rc）。
+            a.len() > b.len()
+        }
+    }
 }
 
 // ==================== 更新源与下载通道 ====================
@@ -1288,8 +1365,22 @@ where
                 };
                 match download_file_from_source(src, &file.path, &target, file.size, &mut on_chunk) {
                     Ok(()) => {
-                        ok = true;
-                        break;
+                        // 长度对不代表内容对：权威哈希校验必须放在换源循环内。
+                        // 某个源返回长度一致但内容损坏的文件时，删掉它再换下一个镜像。
+                        match sha256_file(&target) {
+                            Ok(actual) if actual == file.sha256 => {
+                                ok = true;
+                                break;
+                            }
+                            Ok(actual) => {
+                                last_err = format!("{}：文件内容哈希不符（实际 {}）", src.label, hex(&actual));
+                                let _ = fs::remove_file(&target);
+                            }
+                            Err(e) => {
+                                last_err = format!("{}：读取文件校验失败：{e}", src.label);
+                                let _ = fs::remove_file(&target);
+                            }
+                        }
                     }
                     Err(e) => {
                         last_err = format!("{}：{e}", src.label);
@@ -1299,10 +1390,6 @@ where
             }
             if !ok {
                 return Err(format!("下载更新文件失败 {}（{last_err}）", file.path));
-            }
-            let actual = sha256_file(&target)?;
-            if actual != file.sha256 {
-                return Err(format!("更新文件哈希不符：{}", file.path));
             }
         }
         write_atomic(&stage_dir.join(MANIFEST_FILE), &manifest_bytes)?;

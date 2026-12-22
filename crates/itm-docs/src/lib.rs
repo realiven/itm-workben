@@ -623,7 +623,9 @@ fn write_tenant_ledger_xlsx_impl(
                     .map(|(_, data, w, h)| (data, w, h))
                     .collect();
             done_photos += per_group.get(gi).copied().unwrap_or(0);
-            if !list.is_empty() { thumbs.insert(g.tenant.clone(), list); }
+            if !list.is_empty() {
+                thumbs.entry(g.tenant.clone()).or_default().extend(list);
+            }
         }
         progress("正在写入台账工作表", total, total);
         let has_content = !thumbs.is_empty() || rows.iter().any(|r| !r.tenant.is_empty());
@@ -701,6 +703,7 @@ fn build_tenant_ledger_document_full(
     rows: &[TenantLedgerRow],
     thumbs: &std::collections::BTreeMap<String, Vec<(String, Vec<u8>, u32, u32)>>,
 ) -> (String, Vec<(String, Vec<u8>)>) {
+    use std::collections::BTreeMap;
     // 字号对齐旧版：标题三号(32)、副标题小四(24)、表体五号(21)、表头五号(21)。
     let header_font = 21u32;
     let body_font = 21u32;
@@ -741,23 +744,29 @@ fn build_tenant_ledger_document_full(
     // ---- 第二页：按单位连排隐患 + 照片（每行 3 张）----
     body.push_str(r#"<w:p><w:r><w:br w:type="page"/></w:r></w:p>"#);
     body.push_str(&paragraph(title, 32, true, true, None));
-    let mut idx = 0usize;
-    while idx < rows.len() {
-        let tenant = rows[idx].tenant.clone();
-        let mut end = idx;
-        while end < rows.len() && rows[end].tenant == tenant { end += 1; }
-        if idx > 0 { body.push_str(&paragraph("", 6, false, false, None)); }
+    // 先按单位聚合成有序分组（首次出现顺序），与 Excel 侧同口径：
+    // 调用方不保证按单位排序，若按相邻行切段会把同一单位拆成多段、照片重复输出。
+    let mut order: Vec<String> = Vec::new();
+    let mut by_tenant: BTreeMap<String, Vec<&TenantLedgerRow>> = BTreeMap::new();
+    for row in rows {
+        if row.tenant.is_empty() { continue; }
+        let e = by_tenant.entry(row.tenant.clone()).or_default();
+        if e.is_empty() { order.push(row.tenant.clone()); }
+        e.push(row);
+    }
+    for (gi, tenant) in order.iter().enumerate() {
+        let group = &by_tenant[tenant];
+        if gi > 0 { body.push_str(&paragraph("", 6, false, false, None)); }
         // 单位行：名称： 1.隐患 ｜ 2.隐患 …
         let mut line = format!("{}： ", tenant);
-        for (k, row) in rows[idx..end].iter().enumerate() {
+        for (k, row) in group.iter().enumerate() {
             if k > 0 { line.push_str(" ｜ "); }
             line.push_str(&format!("{}. {}", row.seq, row.hazard));
         }
         body.push_str(&paragraph_indent(&line, 24, 4 * 240));
-        if let Some(list) = thumbs.get(&tenant) {
+        if let Some(list) = thumbs.get(tenant) {
             body.push_str(&ledger_photo_table(list, &mut media));
         }
-        idx = end;
     }
     // 被忽略的单位（有照片但无隐患行）也补上？旧版只列有隐患的，跳过。
 
@@ -941,7 +950,9 @@ pub fn write_tenant_ledger_docx_with_progress(
             list.push((name, data, w, h));
         }
         done_photos += per_group.get(gi).copied().unwrap_or(0);
-        if !list.is_empty() { thumbs.insert(g.tenant.clone(), list); }
+        if !list.is_empty() {
+            thumbs.entry(g.tenant.clone()).or_default().extend(list);
+        }
     }
     progress("正在生成台账文档", total, total);
     let (document_xml, media) = build_tenant_ledger_document_full(title, subtitle, rows, &thumbs);
