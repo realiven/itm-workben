@@ -45,7 +45,7 @@ fn tray_thread(stop: Arc<AtomicBool>, tx: Sender<TrayEvent>) {
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DestroyMenu, DestroyWindow,
         GetCursorPos, LoadIconW, PeekMessageW, RegisterClassW, SetForegroundWindow, TrackPopupMenu,
-        TranslateMessage, UnregisterClassW, DispatchMessageW, IDI_APPLICATION, MSG, PM_REMOVE,
+        TranslateMessage, UnregisterClassW, DispatchMessageW, MSG, PM_REMOVE,
         TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE,
     };
 
@@ -68,7 +68,8 @@ fn tray_thread(stop: Arc<AtomicBool>, tx: Sender<TrayEvent>) {
             let _ = UnregisterClassW(class_name, hmod);
             return;
         }
-        let icon = LoadIconW(HINSTANCE(hmod.0), IDI_APPLICATION).unwrap_or_default();
+        // 资源 ID 1 = assets/app.ico（联齐消防），由 itm.rc 嵌入 exe。
+        let icon = LoadIconW(HINSTANCE(hmod.0), windows::core::PCWSTR(1usize as *const u16)).unwrap_or_default();
         let mut data = NOTIFYICONDATAW::default();
         data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
         data.hWnd = hwnd;

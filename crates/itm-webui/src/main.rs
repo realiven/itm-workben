@@ -164,6 +164,9 @@ fn main() -> wry::Result<()> {
     let event_loop = EventLoop::new();
     let window = WindowBuilder::new()
         .with_title("联齐消防工作台")
+        .with_window_icon(tao::window::Icon::from_rgba(
+            include_bytes!("../assets/app-64.rgba").to_vec(), 64, 64,
+        ).ok())
         .with_inner_size(tao::dpi::LogicalSize::new(1360.0, 860.0))
         .build(&event_loop)
         .unwrap();

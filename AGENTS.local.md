@@ -6,10 +6,10 @@
 
 ## 当前状态速览（2026-12-18 第五批后）
 
-- **项目**：`D:\Backup\Documents\agent-workspace\itm-workben-dev`，ITM 版本 1.0.1；workspace 六 crate（app → store/sync/docs → core），旧 1.x 代码只读归档、不在本仓库演化。
+- **项目**：`D:\Backup\Documents\agent-workspace\itm-workben-dev`，ITM 版本 1.0.2；workspace 六 crate（app → store/sync/docs → core），旧 1.x 代码只读归档、不在本仓库演化。
 - **数据格式**：SQLite schema **v19**（v16 `tenant_order`、v17 `manual_ledger_tombstone`、v18 `photo_tombstone`、v19 `library_edit.is_empty` 词库清空墓碑）；同步协议 **v7**（v7 新增 `EntityKind::Library` 词库同步）。
-- **测试**：`cargo test --offline --workspace` → **213 通过 / 0 失败 / 1 ignored**（core 30、store 52、sync 63、docs 11、ui 52、import 6）。
-- **未 commit、未 tag、未改版本号**：开发期间不提交不发版，只有用户明确要求才 commit/push/发布。
+- **测试**：`cargo test --offline --workspace` → **397 通过 / 1 环境性失败 / 5 ignored**（`two_sync_services_converge` 因在用版占用固定端口 7837，非代码问题）。
+- **发版状态**：v1.0.2 已提交并发布（用户明确要求方可 commit/push/发版）。
 - **构建命令**：先把 MinGW 放 PATH 最前：`export PATH="/d/tools/mingw/mingw64/bin:$HOME/.rustup/toolchains/stable-x86_64-pc-windows-gnu/lib/rustlib/x86_64-pc-windows-gnu/bin:$PATH"`，再 `cargo test --offline --workspace`。
 - **界面验证一律后台离屏**：`--offscreen` 启动 + 离屏截图；截图工具/临时数据已随 2026-12-18 的 test-tmp 清理一起删掉，下次要重新准备。绝不把窗口弹到用户屏幕。
 - **`target/test-tmp` 已清空**（2026-12-18，用户确认；清前 269 个目录 + 113 个顶层文件共约 2.1 GB）；清理清单留在 `target/test-tmp-cleanup-list.txt`。
