@@ -17,6 +17,10 @@ use std::path::{Path, PathBuf};
 use image::imageops::FilterType;
 use zip::write::SimpleFileOptions;
 
+/// 报告导出进度回调：(阶段说明, 已处理数, 总数)。
+/// 照片压缩是导出里最慢的一段（每张都要解码、摆正、缩放、重新编码），需要逐步回报。
+pub type ReportProgress<'a> = &'a mut dyn FnMut(&str, usize, usize);
+
 // ==================== 版式常量 ====================
 
 const PAGE_W: u32 = 11906;
@@ -713,10 +717,23 @@ pub fn write_fire_report_sections(
     buildings: &[ReportBuilding],
     sections: ReportSections,
 ) -> Result<(), String> {
+    let mut skip = |_: &str, _: usize, _: usize| {};
+    write_fire_report_sections_with_progress(path, meta, buildings, sections, &mut skip)
+}
+
+/// 与 `write_fire_report_sections` 相同，但回报进度（每栋楼的正文与每批照片）。
+pub fn write_fire_report_sections_with_progress(
+    path: &Path,
+    meta: &ReportMeta,
+    buildings: &[ReportBuilding],
+    sections: ReportSections,
+    progress: ReportProgress<'_>,
+) -> Result<(), String> {
     let include_summary = sections != ReportSections::DetailOnly;
     let include_detail = sections != ReportSections::SummaryOnly;
     let mut doc = Doc::new();
     let mut media = Vec::new();
+    progress("正在排版封面", 0, 0);
     cover_shell(&mut doc, meta);
     if include_summary {
     // ---- 异常汇总 ----
@@ -888,11 +905,18 @@ pub fn write_fire_report_sections(
     page_break(&mut doc);
     section_title(&mut doc, "实测记录明细");
     let mut need_gap = false;
-    for b in buildings {
+    let total_buildings = buildings.len();
+    for (bi, b) in buildings.iter().enumerate() {
         if need_gap {
             card_gap(&mut doc);
         }
         need_gap = true;
+        // 每栋楼一条：楼栋多时（几十栋）这一步也要几十秒，逐步报出来。
+        progress(
+            &format!("正在排版明细（{}/{total_buildings}）：{}", bi + 1, b.name),
+            bi,
+            total_buildings,
+        );
         let (date, computed_note) = record_date_parts(&b.date, &[]);
         let date_note = if b.date_note.is_empty() { computed_note } else { b.date_note.clone() };
         let abn_count: usize = b.systems.iter().map(|s| s.findings.len()).sum();
@@ -937,6 +961,7 @@ pub fn write_fire_report_sections(
     card_gap(&mut doc);
     }
 
+    progress("正在打包文档", buildings.len(), buildings.len());
     let header = header_xml(&format!("消防设施维保实测记录　｜　{}", meta.month_label));
     write_package(path, &doc, &media, &header)
 }
@@ -957,8 +982,21 @@ pub fn write_tenant_report_with_options(
     tenants: &[ReportTenant],
     options: &TenantReportOptions,
 ) -> Result<(), String> {
+    let mut skip = |_: &str, _: usize, _: usize| {};
+    write_tenant_report_with_progress(path, meta, tenants, options, &mut skip)
+}
+
+/// 与 `write_tenant_report_with_options` 相同，但回报进度（每家的正文与照片）。
+pub fn write_tenant_report_with_progress(
+    path: &Path,
+    meta: &ReportMeta,
+    tenants: &[ReportTenant],
+    options: &TenantReportOptions,
+    progress: ReportProgress<'_>,
+) -> Result<(), String> {
     let mut doc = Doc::new();
     let mut media = Vec::new();
+    progress("正在排版封面", 0, 0);
     let checked = tenants.iter().filter(|t| tenant_status(t) != "未检查").count();
     let normal = tenants.iter().filter(|t| tenant_status(t) == "正常").count();
     let abnormal = tenants.iter().filter(|t| tenant_status(t) == "异常").count();
@@ -968,16 +1006,28 @@ pub fn write_tenant_report_with_options(
         .filter(|t| tenant_status(t) == "异常")
         .map(|t| cleaned_problems(&t.problems).len())
         .sum();
+    // 封面「照片数」沿用旧版口径：只统计真正能生成缩略图的照片。
+    // 缩略图会缓存在 .thumbs，正文嵌入时直接复用，所以这里压缩一次不会重复浪费时间；
+    // 但它是导出里最慢的一段（每张都要解码→摆正→缩放→编码），必须逐步回报进度。
     let photos: usize = if options.include_photos {
-        tenants
+        let all: Vec<PathBuf> = tenants
             .iter()
-            .map(|t| {
-                list_images(&t.photo_dir)
-                    .iter()
-                    .filter(|p| embed_thumb(p).is_some())
-                    .count()
-            })
-            .sum()
+            .flat_map(|t| list_images(&t.photo_dir))
+            .collect();
+        let total = all.len();
+        let mut ok = 0usize;
+        for (i, p) in all.iter().enumerate() {
+            let fname = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            progress(
+                &format!("正在压缩照片（{}/{total}）：{fname}", i + 1),
+                i + 1,
+                total,
+            );
+            if embed_thumb(p).is_some() {
+                ok += 1;
+            }
+        }
+        ok
     } else {
         0
     };
@@ -1113,6 +1163,7 @@ pub fn write_tenant_report_with_options(
             }
         })
         .collect();
+    progress("正在排版汇总卡片", 0, tenants.len());
     summary_table(&mut doc, &rows, &mut media);
 
     // ---- 检查内容、现场照片及整改建议 ----
@@ -1134,7 +1185,7 @@ pub fn write_tenant_report_with_options(
             0,
             100,
         );
-        tenant_detail_section(&mut doc, tenants, options, &mut media);
+        tenant_detail_section(&mut doc, tenants, options, &mut media, progress);
     }
     if !options.closing.trim().is_empty() {
         para(
@@ -1148,6 +1199,7 @@ pub fn write_tenant_report_with_options(
             0,
         );
     }
+    progress("正在打包文档", tenants.len(), tenants.len());
     let header = header_xml(&format!("承租单位消防安全月检查　｜　{}", meta.month_label));
     write_package(path, &doc, &media, &header)
 }
@@ -1257,18 +1309,26 @@ fn tenant_detail_section(
     tenants: &[ReportTenant],
     options: &TenantReportOptions,
     media: &mut Vec<(String, PathBuf)>,
+    progress: ReportProgress<'_>,
 ) {
     const PER_ROW: usize = 4;
     let cell_w = TABLE_W / PER_ROW as u32;
     let widths = [cell_w; PER_ROW];
     let mut emitted = false;
     let mut had_photo_files = false;
+    let total_tenants = tenants.len();
 
-    for t in tenants {
+    for (ti, t) in tenants.iter().enumerate() {
         let status = if t.status.is_empty() { "未检查" } else { t.status.as_str() };
         if status == "未检查" {
             continue;
         }
+        // 每户一条：一家一家往前走，用户能看到「第几家」。
+        progress(
+            &format!("正在排版检查明细（{}/{total_tenants}）：{}", ti + 1, t.name),
+            ti + 1,
+            total_tenants,
+        );
         let photos = if options.include_photos {
             list_images(&t.photo_dir)
         } else {

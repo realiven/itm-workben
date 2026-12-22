@@ -17,16 +17,29 @@ pub struct AppState {
     pub data_dir: PathBuf,
     pub exports: crate::export::ExportState,
     pub sync: Option<std::sync::Arc<crate::sync_service::SyncService>>,
+    /// 程序内自动更新（检查线上版本 / 下载验签安装 / 进度状态）。
+    pub update: crate::update_service::UpdateService,
     /// 上次 reload 时看到的同步数据版本；GET 请求时发现版本变化就 reload，
     /// 让对端同步过来的数据即时可见。
     last_sync_version: std::sync::atomic::AtomicU64,
     /// 串行化整个请求处理：进程级 active_project 是全局状态，并发请求带不同项目时
     /// 会互相串项目写错数据。数据量小（文本 <1MB），串行无性能代价。
     request_lock: Mutex<()>,
+    /// 通用后台任务进度（耗时操作跑在后台线程，前端按任务号轮询）。
+    pub tasks: crate::tasks::TaskRegistry,
 }
 
 impl AppState {
     pub fn new(data_dir: PathBuf) -> Self {
+        Self::new_inner(data_dir, crate::update_service::UpdateService::new())
+    }
+
+    /// 指定更新源的实例（测试 / 私有部署用）。
+    pub fn new_with_update_url(data_dir: PathBuf, update_url: &str) -> Self {
+        Self::new_inner(data_dir, crate::update_service::UpdateService::with_url(update_url))
+    }
+
+    fn new_inner(data_dir: PathBuf, update: crate::update_service::UpdateService) -> Self {
         // Dataset::load 期望的是 import 目录（含 entities.ndjson 等的 data/import/），
         // 但也需要 data/ 根来放 itm.db / photos。旧版布局：data/ 下直接是 itm.db、photos、import/。
         let import_dir = if data_dir.join("import").is_dir() {
@@ -37,7 +50,7 @@ impl AppState {
         let ds = Dataset::load(import_dir);
         // 数据根就是 data_dir 本身（itm.db / sync / photos / blobs 都在其下）。
         let sync = crate::sync_service::SyncService::new(data_dir.clone()).ok();
-        Self { ds: Mutex::new(ds), data_dir, exports: crate::export::ExportState::new(), sync, last_sync_version: std::sync::atomic::AtomicU64::new(0), request_lock: Mutex::new(()) }
+        Self { ds: Mutex::new(ds), data_dir, exports: crate::export::ExportState::new(), sync, update, last_sync_version: std::sync::atomic::AtomicU64::new(0), request_lock: Mutex::new(()), tasks: crate::tasks::TaskRegistry::new() }
     }
 
     fn reload(&self) {
@@ -54,6 +67,23 @@ impl AppState {
 
     /// 主分派：返回 None 表示未知 API（交给调用方回 404）。
     pub fn dispatch(&self, req: &Request) -> Option<Response> {
+        // 进度查询要在拿到请求锁之前处理：耗时操作本身占着锁跑，
+        // 如果进度查询也排队等锁，界面就会在整段操作期间完全不动（这正是旧版看不到进度的根因）。
+        if req.method == "GET" {
+            if req.path == "/api/progress" {
+                return Some(Response::json(200, &self.progress_api(req.q("task"))));
+            }
+            if req.path == "/api/tasks/recent" {
+                return Some(Response::json(200, &ok_data(serde_json::json!(
+                    self.tasks.recent(20).iter().map(|t| t.to_json()).collect::<Vec<_>>()
+                ))));
+            }
+        }
+        if req.path == "/api/progress/cancel" || req.path == "/api/cancel" {
+            let id = if req.method == "POST" { req.b("task") } else { req.q("task") };
+            let ok_cancel = self.tasks.cancel(if id.is_empty() { req.q("task") } else { id });
+            return Some(Response::json(200, &ok_data(serde_json::json!({ "cancelled": ok_cancel }))));
+        }
         // 串行化整个请求：active_project 是进程级全局状态，并发请求必须顺序处理，
         // 否则请求 A 切到项目 A 后、handler 执行前被请求 B 切到项目 B，数据会写错项目。
         let _req_guard = self.request_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -83,9 +113,9 @@ impl AppState {
         let result = match path {
             // ---- 会话 / 版本（启动链）----
             "/api/auth/auto" => ok_data(json!({ "token": "local", "username": "本机" })),
-            "/api/version" => self.version(),
-            "/api/update/status" => ok_data(json!({ "running": false, "phase": "", "percent": 0, "details": [], "error": null, "latest": null })),
-            "/api/update/apply" => err("当前版本未配置在线更新源"),
+            "/api/version" => self.version(req),
+            "/api/update/status" => ok_data(self.update.status_snapshot()),
+            "/api/update/apply" => self.update_apply(),
 
             // ---- 项目 / 基础信息 ----
             "/api/projects" => self.projects(),
@@ -198,25 +228,111 @@ impl AppState {
         // 所有写操作后统一刷新内存视图（投影重建）：保证下一次读能看到刚才的写入。
         // 排除纯查询/进度类 POST（它们不构成数据变化）。
         if req.method == "POST" && !matches!(path,
-            "/api/export/progress" | "/api/update/status" | "/api/sync2/peers/probe"
+            "/api/export/progress" | "/api/update/status" | "/api/update/apply" | "/api/sync2/peers/probe"
         ) {
             self.reload();
         }
         Some(Response::json(200, &result))
     }
 
+    /// 进度快照：前端 200–400ms 轮询。任务不存在时返回 running=false 的空快照，
+    // 前端据此判定“还没登记”或“已结束”。
+    fn progress_api(&self, task: &str) -> Value {
+        let snapshot = if task.is_empty() {
+            None
+        } else {
+            self.tasks.snapshot(task)
+        };
+        match snapshot {
+            Some(s) => s.to_json(),
+            None => serde_json::json!({
+                "task": task,
+                "label": "",
+                "running": false,
+                "state": "idle",
+                "phase": "",
+                "percent": null,
+                "details": [],
+                "error": null,
+                "retryable": false,
+                "cancelled": false,
+                "elapsed_secs": 0,
+                "result": null,
+            }),
+        }
+    }
+
     // ===== 会话 / 版本 =====
-    fn version(&self) -> Value {
+    fn version(&self, req: &Request) -> Value {
+        let current = env!("CARGO_PKG_VERSION").to_string();
+        // 只有显式 ?check=1 才联网查线上版本（页面存活探测每 15 秒调一次不带 check）。
+        let want_check = matches!(req.q("check"), "1" | "true" | "TRUE" | "True");
+        let latest_real = if want_check {
+            self.update.latest_version()
+        } else {
+            None
+        };
+        // 查不到线上版本时不能谎称“已是最新”：单独标记 update_reachable=false。
+        let reachable = if want_check {
+            json!(latest_real.is_some())
+        } else {
+            Value::Null
+        };
+        // 线上版本不比当前新（例如本机是更新的开发版）时按“已是最新”返回，
+        // 避免前端把旧版本当成新版本提示“立即更新”。
+        let latest = match latest_real {
+            Some(l) if itm_sync::update::version_newer(&l, &current) => l,
+            _ => current.clone(),
+        };
         ok_data(json!({
-            "current": "1.0.0-web",
-            "latest": null,
+            "current": current,
+            "latest": latest,
             "channel": "stable",
-            "update_configured": false,
-            "update_reachable": null,
+            "update_configured": true,
+            "update_reachable": reachable,
             "data_version": 21,
             "data_version_supported": true,
             "isolated": false
         }))
+    }
+
+    /// 自动更新：暂停同步 → 下载并验签 → 安装 → 拉起新进程 → 响应后退出当前进程。
+    fn update_apply(&self) -> Value {
+        let current = env!("CARGO_PKG_VERSION");
+        // 兜底：即使前端没先调暂停接口，更新一开始也由后端停住自动同步，
+        // 避免替换程序与同步写 data 叠在一起。
+        if let Some(sync) = &self.sync {
+            sync.set_paused(true);
+        }
+        let root = self.data_dir.parent().unwrap_or(&self.data_dir);
+        let resume_sync = || {
+            if let Some(sync) = &self.sync {
+                sync.set_paused(false);
+            }
+        };
+        match self.update.apply(root, current) {
+            Ok((cur, latest, true)) => {
+                // 先拉起新进程（它带 --wait-pid 等本进程退出再初始化，不会抢同步端口）；
+                // 拉不起来就立刻回滚已替换的文件并恢复同步，别把用户晾在坏版本上。
+                if let Err(e) = crate::update_service::spawn_new_process() {
+                    let _ = itm_sync::update::rollback_pending(root);
+                    self.update.clear_restarting();
+                    resume_sync();
+                    return err(format!("启动新版本失败：{e}"));
+                }
+                crate::update_service::schedule_exit();
+                ok_data(json!({ "current": cur, "latest": latest, "restarting": true }))
+            }
+            Ok((cur, latest, false)) => {
+                resume_sync();
+                ok_data(json!({ "current": cur, "latest": latest, "restarting": false }))
+            }
+            Err(e) => {
+                // 更新失败必须恢复同步，否则用户之后的保存都不会再自动同步。
+                resume_sync();
+                err(e)
+            }
+        }
     }
 
     // ===== 项目 =====
@@ -650,8 +766,12 @@ impl AppState {
             Some(arr) if arr.iter().any(|v| v.as_str() == Some("detail")) => "detail",
             _ => "all",
         };
+        let handle = self.tasks.begin(&task, "导出实测记录报告");
+        let mut progress = task_progress(&handle);
         let ds = self.ds.lock().unwrap();
-        self.exports.fire_report(&ds, &self.data_dir, &project, &month, sections, &task)
+        let result = self.exports.fire_report(&ds, &self.data_dir, &project, &month, sections, &task, &mut progress);
+        settle(&handle, &result);
+        result
     }
 
     fn export_tenant_word(&self, req: &Request) -> Value {
@@ -659,8 +779,12 @@ impl AppState {
         let month = req.b("month");
         let sort = req.b("sort");
         let task = req.b("task");
+        let handle = self.tasks.begin(&task, "导出承租单位月检查报告");
+        let mut progress = task_progress(&handle);
         let ds = self.ds.lock().unwrap();
-        self.exports.tenant_report(&ds, &self.data_dir, &project, &month, sort, &task)
+        let result = self.exports.tenant_report(&ds, &self.data_dir, &project, &month, sort, &task, &mut progress);
+        settle(&handle, &result);
+        result
     }
 
     fn export_tenant_ledger_docx(&self, req: &Request) -> Value {
@@ -668,8 +792,12 @@ impl AppState {
         let month = req.b("month");
         let sort = req.b("sort");
         let task = req.b("task");
+        let handle = self.tasks.begin(&task, "导出校园隐患台账 Word");
+        let mut progress = task_progress(&handle);
         let ds = self.ds.lock().unwrap();
-        self.exports.tenant_ledger_docx(&ds, &self.data_dir, &project, &month, sort, &task)
+        let result = self.exports.tenant_ledger_docx(&ds, &self.data_dir, &project, &month, sort, &task, &mut progress);
+        settle(&handle, &result);
+        result
     }
 
     fn export_tenant_ledger_xlsx(&self, req: &Request) -> Value {
@@ -677,8 +805,12 @@ impl AppState {
         let month = req.b("month");
         let sort = req.b("sort");
         let task = req.b("task");
+        let handle = self.tasks.begin(&task, "导出校园隐患台账 Excel");
+        let mut progress = task_progress(&handle);
         let ds = self.ds.lock().unwrap();
-        self.exports.tenant_ledger_xlsx(&ds, &self.data_dir, &project, &month, sort, &task)
+        let result = self.exports.tenant_ledger_xlsx(&ds, &self.data_dir, &project, &month, sort, &task, &mut progress);
+        settle(&handle, &result);
+        result
     }
 
     fn export_ledger_xlsx(&self, req: &Request) -> Value {
@@ -689,8 +821,12 @@ impl AppState {
             a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect()
         }).unwrap_or_default();
         if ids.is_empty() { return err("当前筛选没有可导出的数据"); }
+        let handle = self.tasks.begin(&task, "导出隐患台账 Excel");
+        let mut progress = task_progress(&handle);
         let ds = self.ds.lock().unwrap();
-        self.exports.ledger_xlsx(&ds, &self.data_dir, &project, Some(&ids), &task)
+        let result = self.exports.ledger_xlsx(&ds, &self.data_dir, &project, Some(&ids), &task, &mut progress);
+        settle(&handle, &result);
+        result
     }
 
     fn export_photos(&self, req: &Request) -> Value {
@@ -698,8 +834,12 @@ impl AppState {
         let month = req.b("month");
         let kind = req.b("kind");
         let task = req.b("task");
+        let handle = self.tasks.begin(&task, "导出照片包");
+        let mut progress = task_progress(&handle);
         let ds = self.ds.lock().unwrap();
-        self.exports.photos_zip(&ds, &self.data_dir, &project, &month, &kind, &task)
+        let result = self.exports.photos_zip(&ds, &self.data_dir, &project, &month, &kind, &task, &mut progress);
+        settle(&handle, &result);
+        result
     }
 
     // ===== 文件打开 / 定位（对齐旧版白名单口径）=====
@@ -939,10 +1079,13 @@ impl AppState {
             if ms.iter().any(|m| !valid_month(m)) { return err("月份格式不正确（应为 YYYY-MM）"); }
         }
         self.ensure_project(project);
+        let task = req.b("task");
+        let handle = self.tasks.begin(&task, &format!("合并楼栋：{src} → {dst}"));
+        handle.step("正在读取楼栋记录", Some(5), None);
 
         let mut ds = self.ds.lock().unwrap();
-        let src_id = match ds.building_id_by_name(src) { Some(id) => id, None => return err("源楼栋不存在") };
-        let dst_id = match ds.building_id_by_name(dst) { Some(id) => id, None => return err("目标楼栋不存在") };
+        let src_id = match ds.building_id_by_name(src) { Some(id) => id, None => { fail_task(&handle, "源楼栋不存在"); return err("源楼栋不存在") } };
+        let dst_id = match ds.building_id_by_name(dst) { Some(id) => id, None => { fail_task(&handle, "目标楼栋不存在"); return err("目标楼栋不存在") } };
         let in_scope = |m: &str| months.as_ref().map(|ms| ms.iter().any(|x| x == m)).unwrap_or(true);
 
         // 1) 重写巡检记录归属（相同 id → Op 覆盖，保留因果链）
@@ -952,8 +1095,14 @@ impl AppState {
                       r.building_id.clone(), r.systems.iter().map(|s| (s.name.clone(), s.findings.iter().map(|f| (f.id.clone(), f.system.clone(), f.desc.clone())).collect::<Vec<_>>())).collect::<Vec<_>>()))
             .collect();
         let mut moved = 0usize;
+        let total_insp = src_inspections.len().max(1);
         let project_key = ds.project_key.clone();
-        for (id, month, date, handling, extra, bid, systems) in &src_inspections {
+        for (idx, (id, month, date, handling, extra, bid, systems)) in src_inspections.iter().enumerate() {
+            handle.step(
+                format!("正在并入实测记录（{}/{}）：{month}", idx + 1, total_insp),
+                Some(5 + ((idx + 1) * 45 / total_insp) as u8),
+                Some(format!("✓ {month} 记录已并入")),
+            );
             let result = if let Some(store) = ds.store.as_mut() {
                 store.add_inspection_with_refs(
                     &itm_store::InspectionEntry {
@@ -987,7 +1136,13 @@ impl AppState {
             let mut s: Vec<String> = src_inspections.iter().map(|(_, m, ..)| m.clone()).collect();
             s.sort(); s.dedup(); s
         };
-        for m in &months_set {
+        let total_months = months_set.len().max(1);
+        for (mi, m) in months_set.iter().enumerate() {
+            handle.step(
+                format!("正在搬移照片（{}/{}）：{m}", mi + 1, total_months),
+                Some(50 + ((mi + 1) * 35 / total_months) as u8),
+                None,
+            );
             let from = photos_root.join(&pkey).join(safe_name(m)).join(safe_name(&src_id));
             let to = photos_root.join(&pkey).join(safe_name(m)).join(safe_name(&dst_id));
             if from.exists() {
@@ -1020,8 +1175,11 @@ impl AppState {
             let _ = ds.delete_building(src);
         }
         drop(ds);
+        handle.step("正在重载数据", Some(95), Some("✓ 台账已重建".into()));
         self.reload();
-        ok_data(json!({ "moved": moved }))
+        let out = ok_data(json!({ "moved": moved }));
+        handle.succeed(Some(json!({ "moved": moved })), format!("✓ 已把「{src}」并入「{dst}」（{moved} 条记录）"));
+        out
     }
 
     fn tenant_base_save(&self, req: &Request) -> Value {
@@ -1190,14 +1348,26 @@ impl AppState {
         let buildings: Vec<String> = req.body.get("buildings").and_then(|v| v.as_array())
             .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
             .unwrap_or_default();
+        let handle = self.tasks.begin(&req.b("task"), "一键录入实测记录");
         let mut ds = self.ds.lock().unwrap();
         let mut created = 0;
         let mut skipped: Vec<String> = Vec::new();
         let mut unknown: Vec<String> = Vec::new();
         let known: Vec<String> = ds.buildings.iter().map(|b| b.name.clone()).collect();
-        for b in buildings {
-            if !known.contains(&b) { unknown.push(b); continue; }
-            if ds.inspections.iter().any(|r| r.building == b && r.month == month) { skipped.push(b); continue; }
+        let total = buildings.len().max(1);
+        for (i, b) in buildings.into_iter().enumerate() {
+            let pct = Some(((i + 1) * 90 / total) as u8);
+            if !known.contains(&b) {
+                handle.step(format!("正在录入（{}/{}）：{b}", i + 1, total), pct, Some(format!("✗ {b}：不在项目楼栋名单，已跳过")));
+                unknown.push(b);
+                continue;
+            }
+            if ds.inspections.iter().any(|r| r.building == b && r.month == month) {
+                handle.step(format!("正在录入（{}/{}）：{b}", i + 1, total), pct, Some(format!("· {b}：本月已有记录，不覆盖")));
+                skipped.push(b);
+                continue;
+            }
+            handle.step(format!("正在录入（{}/{}）：{b}", i + 1, total), pct, Some(format!("✓ {b} 已录入")));
             let id = itm_store::new_entity_id();
             let bid = ds.building_id_by_name(&b).unwrap_or_else(itm_store::new_entity_id);
             let pid = ds.project_key.clone();
@@ -1211,7 +1381,13 @@ impl AppState {
             } else { Err("数据库未打开".into()) };
             if result.is_ok() { created += 1; }
         }
-        ok_data(json!({ "created": created, "skipped": skipped, "unknown": unknown }))
+        handle.step("正在刷新记录", Some(96), None);
+        let summary = json!({ "created": created, "skipped": skipped, "unknown": unknown });
+        handle.succeed(
+            Some(summary.clone()),
+            format!("✓ 已录入 {created} 栋（跳过 {} 栋、不在名单 {} 栋）", skipped.len(), unknown.len()),
+        );
+        ok_data(summary)
     }
 
     fn tenant_records_save(&self, req: &Request) -> Value {
@@ -1223,8 +1399,15 @@ impl AppState {
         let mut ds = self.ds.lock().unwrap();
         let mut saved = 0;
         let mut out = Map::new();
+        let handle = self.tasks.begin(&req.b("task"), "保存承租单位检查记录");
         if let Some(map) = records.as_object() {
-            for (tenant, rec) in map {
+            let total = map.len().max(1);
+            for (idx, (tenant, rec)) in map.iter().enumerate() {
+                handle.step(
+                    format!("正在保存（{}/{}）：{tenant}", idx + 1, total),
+                    Some(((idx + 1) * 95 / total) as u8),
+                    Some(format!("✓ {tenant} 已保存")),
+                );
                 let date = {
                     let d = rec.get("日期").and_then(|v| v.as_str()).unwrap_or("");
                     if d.is_empty() { default_date } else { d }
@@ -1308,6 +1491,10 @@ impl AppState {
                 }));
             }
         }
+        handle.succeed(
+            Some(json!({ "saved": saved })),
+            format!("✓ 已保存 {saved} 家承租单位的检查记录"),
+        );
         ok_data(json!({ "saved": saved, "records": out }))
     }
 
@@ -1411,10 +1598,18 @@ impl AppState {
         let mut deleted = 0;
         if let Some(dir) = dir {
             let files: Vec<String> = list_photo_files(&dir);
-            for f in files {
-                tombstone_and_delete(&mut ds, &dir, &f);
+            let total = files.len().max(1);
+            let handle = self.tasks.begin(&req.b("task"), &format!("清空「{building}」{month} 的照片"));
+            for (i, f) in files.iter().enumerate() {
+                handle.step(
+                    format!("正在删除照片（{}/{}）：{f}", i + 1, total),
+                    Some(((i + 1) * 100 / total) as u8),
+                    None,
+                );
+                tombstone_and_delete(&mut ds, &dir, f);
                 deleted += 1;
             }
+            handle.succeed(Some(json!({ "deleted": deleted })), format!("✓ 已删除 {deleted} 张照片"));
         }
         ok_data(json!({ "deleted": deleted }))
     }
@@ -1526,12 +1721,24 @@ impl AppState {
         let ids: Vec<String> = req.body.get("ids").and_then(|v| v.as_array())
             .map(|a| a.iter().filter_map(|v| v.as_str()).map(|s| s.to_string()).collect())
             .unwrap_or_default();
+        let handle = self.tasks.begin(&req.b("task"), &format!("删除 {} 条隐患", ids.len()));
         let mut ds = self.ds.lock().unwrap();
+        let total = ids.len().max(1);
         let mut n = 0;
-        for id in &ids {
+        for (i, id) in ids.iter().enumerate() {
             if ds.delete_manual_ledger(id).is_ok() { n += 1; }
+            // 条数多时（几百条）逐条报，让用户看到在往下删。
+            if i % 10 == 0 || i + 1 == total {
+                handle.step(
+                    format!("正在删除隐患（{}/{}）", i + 1, total),
+                    Some(((i + 1) * 90 / total) as u8),
+                    Some(format!("✓ 已删除 {n} 条")),
+                );
+            }
         }
+        handle.step("正在重建台账", Some(95), Some(format!("✓ 已删除 {n} 条")));
         ds.rebuild_ledger();
+        handle.succeed(Some(json!({ "删除": n })), format!("✓ 已删除 {n} 条隐患"));
         ok_data(json!({ "删除": n }))
     }
 
@@ -1543,9 +1750,17 @@ impl AppState {
         let close = patch.get("销号日期").and_then(|v| v.as_str()).unwrap_or("");
         let repairer = patch.get("维修人员").and_then(|v| v.as_str()).unwrap_or("");
         if !close.is_empty() && !valid_date(close) { return err("销号日期格式不正确（应为 YYYY-MM-DD）"); }
+        let handle = self.tasks.begin(&req.b("task"), &format!("批量销号 {} 条", ids.len()));
+        handle.step(format!("正在销号 {} 条隐患", ids.len()), Some(20), Some(format!("· 本次选中 {} 条", ids.len())));
         match self.ds.lock().unwrap().batch_close(&ids, close, repairer) {
-            Ok(n) => ok_data(json!({ "更新": n })),
-            Err(e) => err(e),
+            Ok(n) => {
+                handle.succeed(Some(json!({ "更新": n })), format!("✓ 已销号 {n} 条"));
+                ok_data(json!({ "更新": n }))
+            }
+            Err(e) => {
+                handle.fail(e.clone());
+                err(e)
+            }
         }
     }
 
@@ -1557,14 +1772,21 @@ impl AppState {
             if f.is_empty() { "导入.xlsx".to_string() } else { f.to_string() }
         };
         if data.len() > 80 * 1024 * 1024 { return err("Excel 文件过大（base64 后超过 80MB）"); }
+        let handle = self.tasks.begin(&req.b("task"), "正在解析台账 Excel");
+        handle.step("正在读取 Excel 文件", Some(15), None);
         let bytes = match crate::xlsx_reader::decode_base64(data) {
             Ok(b) => b,
-            Err(e) => return err(e),
+            Err(e) => { handle.fail(e.clone()); return err(e); }
         };
+        handle.step("正在解析表格内容", Some(50), None);
         let rows = match crate::xlsx_reader::parse_ledger(&bytes) {
             Ok(r) => r,
-            Err(e) => return err(e),
+            Err(e) => { handle.fail(e.clone()); return err(e); }
         };
+        handle.succeed(
+            Some(json!({ "行数": rows.len() })),
+            format!("✓ 已解析 {} 行", rows.len()),
+        );
         ok_data(json!({ "filename": filename, "rows": rows, "行数": rows.len() }))
     }
 
@@ -1578,7 +1800,10 @@ impl AppState {
         let mut merged = 0usize;
         let mut skipped = 0usize;
         let mut errors = Vec::new();
+        let handle = self.tasks.begin(&req.b("task"), &format!("导入 {} 行台账", rows.len()));
+        handle.step(format!("正在校验 {} 行数据", rows.len()), Some(5), None);
         let mut ds = self.ds.lock().unwrap();
+        let import_total = rows.len().max(1);
 
         // 现有台账的"精确身份"集合：发现日期|楼宇|描述
         let existing: std::collections::HashSet<String> = ds.ledger.iter().map(|r| {
@@ -1586,6 +1811,14 @@ impl AppState {
         }).collect();
 
         for (i, raw) in rows.iter().enumerate() {
+            // 每 20 行报一次进度：几千行时用户能看到在推进而不是卡死。
+            if i % 20 == 0 || i + 1 == import_total {
+                handle.step(
+                    format!("正在导入（{}/{} 行）", i + 1, import_total),
+                    Some((5 + ((i + 1) * 85 / import_total) as u32) as u8),
+                    None,
+                );
+            }
             let row_no = raw.get("_行号").and_then(|v| v.as_u64()).unwrap_or((i + 1) as u64);
             let s = |k: &str| raw.get(k).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
             let found = s("发现日期");
@@ -1644,10 +1877,17 @@ impl AppState {
                 Err(e) => { skipped += 1; if errors.len() < 20 { errors.push(format!("第 {row_no} 行：{e}")); } }
             }
         }
-        ok_data(json!({
+        handle.step("正在重建台账", Some(96), None);
+        ds.rebuild_ledger();
+        let summary = json!({
             "新增": added, "合并": merged, "跳过": skipped,
             "总行数": rows.len(), "错误": errors
-        }))
+        });
+        handle.succeed(
+            Some(summary.clone()),
+            format!("✓ 导入完成：新增 {added} 条、合并 {merged} 条、跳过 {skipped} 条"),
+        );
+        ok_data(summary)
     }
 
     // ===== 写操作：词库 =====
@@ -1705,15 +1945,41 @@ impl AppState {
             return err(format!("留底旧数据失败：{e}"));
         }
         // 3. 恢复（内部校验后原子替换 data）
-        let result = itm_store::restore_backup_zip(&tmp, &self.data_dir);
+        // 恢复是 raw zip 上传，JSON body 为空，任务号只能从 query 取。
+        let task_id = { let q = req.q("task"); if q.is_empty() { req.b("task").to_string() } else { q.to_string() } };
+        let handle = self.tasks.begin(&task_id, "从备份恢复数据");
+        handle.step(
+            "正在解包并校验备份",
+            Some(35),
+            Some(r"✓ 旧数据已留底到 backups\data_before_last_restore".to_string()),
+        );
+        let mut progress = |phase: &str, done: usize, total: usize| {
+            let percent = if total > 0 {
+                Some((35.0 + (done.min(total) as f64 / total as f64 * 60.0).round()) as u8)
+            } else {
+                Some(40)
+            };
+            handle.stage(phase.to_string(), percent);
+        };
+        let result = itm_store::restore_backup_zip_with_progress(&tmp, &self.data_dir, &mut progress);
         let _ = std::fs::remove_file(&tmp);
         match result {
             Ok(n) => {
+                handle.step("正在重新加载数据", Some(98), Some(format!("✓ 已恢复 {n} 个文件")));
                 drop(self.ds.lock().unwrap());
                 self.reload();
-                ok_data(json!("数据已恢复，旧数据保留在 backups\\data_before_last_restore"))
+                handle.succeed(
+                    Some(json!(r"数据已恢复，旧数据保留在 backups\data_before_last_restore")),
+                    "✓ 数据已恢复",
+                );
+                ok_data(json!(r"数据已恢复，旧数据保留在 backups\data_before_last_restore"))
             }
-            Err(e) => err(e),
+            Err(e) => {
+                // 恢复失败时任务必须落在失败态并说明原因，不能静默消失。
+                self.reload();
+                handle.fail(e.clone());
+                err(e)
+            }
         }
     }
 
@@ -1727,26 +1993,46 @@ impl AppState {
             PathBuf::from(dir).join(&name)
         };
         // 先做 SQLite 一致性快照，再连同 import 目录打包（原子写由 write_backup_zip 保证）。
+        // 照片动辄几百 MB，打包过程必须能看着走，所以逐步回报已打包/总数。
+        let handle = self.tasks.begin(&req.b("task"), "生成数据备份");
         let snapshot = self.data_dir.join("backup-snapshot.tmp.db");
+        handle.step("正在制作数据库快照", Some(2), None);
         let result = (|| -> Result<usize, String> {
             {
                 let ds = self.ds.lock().unwrap();
                 let store = ds.store.as_ref().ok_or("数据库未打开")?;
                 store.backup_snapshot(&snapshot)?;
             }
+            handle.step("正在打包数据与照片", Some(5), Some("✓ 数据库快照完成".into()));
             let import_dir = if self.data_dir.join("import").is_dir() {
                 self.data_dir.join("import")
             } else { self.data_dir.clone() };
-            let n = itm_store::write_backup_zip(&target, &snapshot, &import_dir)?;
+            let mut progress = |phase: &str, done: usize, total: usize| {
+                let percent = if total > 0 {
+                    Some((5.0 + (done.min(total) as f64 / total as f64 * 90.0).round()) as u8)
+                } else {
+                    Some(5)
+                };
+                handle.stage(phase.to_string(), percent);
+            };
+            let n = itm_store::write_backup_zip_with_progress(&target, &snapshot, &import_dir, &mut progress)?;
             let _ = std::fs::remove_file(&snapshot);
             Ok(n)
         })();
         match result {
             Ok(n) => {
                 record_download(&self.data_dir, &name, &target, n as u64);
+                handle.succeed(
+                    Some(json!({"filename": name, "path": target.to_string_lossy(), "size": n})),
+                    format!("✓ 备份已保存：{name}"),
+                );
                 ok_data(json!({"filename": name, "path": target.to_string_lossy(), "size": n}))
             },
-            Err(e) => err(e),
+            Err(e) => {
+                let _ = std::fs::remove_file(&snapshot);
+                handle.fail(e.clone());
+                err(e)
+            }
         }
     }
 
@@ -1782,15 +2068,32 @@ impl AppState {
         if entry.is_empty() { return err("缺少项目标识"); }
         // 永久删除：删照片目录 + 记 purge 标记（回收站不再显示）。
         // 数据库里的软删墓碑保留，避免同步把已删项目从对端拉回。
+        let task = req.b("task");
+        let handle = self.tasks.begin(&task, &format!("永久删除「{entry}」"));
         let photos = self.data_dir.join("photos").join(entry);
         if photos.exists() && photos.starts_with(self.data_dir.join("photos")) {
+            // 先数清有多少文件，删除过程才有真实分母（大项目照片上千张）。
+            let mut count = 0usize;
+            let mut stack = vec![photos.clone()];
+            while let Some(dir) = stack.pop() {
+                if let Ok(entries) = std::fs::read_dir(&dir) {
+                    for e in entries.flatten() {
+                        if e.path().is_dir() { stack.push(e.path()); } else { count += 1; }
+                    }
+                }
+            }
+            handle.step(format!("正在删除照片（共 {count} 个文件）"), Some(10), None);
             let _ = std::fs::remove_dir_all(&photos);
+            handle.step("正在写入删除标记", Some(85), Some(format!("✓ 已删除 {count} 个文件")));
+        } else {
+            handle.step("正在写入删除标记", Some(50), None);
         }
         let mut purged = read_purged_projects(&self.data_dir);
         if !purged.contains(&entry.to_string()) {
             purged.push(entry.to_string());
             let _ = write_purged_projects(&self.data_dir, &purged);
         }
+        handle.succeed(Some(json!("已永久删除")), "✓ 已永久删除");
         ok_data(json!("已永久删除"))
     }
 
@@ -2144,4 +2447,53 @@ fn list_photo_files(dir: &PathBuf) -> Vec<String> {
         .collect();
     out.sort();
     out
+}
+
+// ===== 任务进度桥接（导出/备份/恢复/合并等耗时操作共用）=====
+
+/// 把内核的 `(阶段, 已完成, 总数)` 回调转成任务进度：
+/// 有总数就换算百分比，没总数只更新阶段文案（前端显示不确定态）。
+/// 同时把阶段文案作为明细追加，用户能看到"卡在哪一步"而不是只有一个百分比。
+fn task_progress(handle: &crate::tasks::TaskHandle) -> impl FnMut(&str, usize, usize) + '_ {
+    let mut last_phase = String::new();
+    move |phase: &str, done: usize, total: usize| {
+        let percent = if total > 0 {
+            Some(((done.min(total) as f64 / total as f64) * 100.0).round().min(100.0) as u8)
+        } else {
+            None
+        };
+        handle.stage(phase, percent);
+        // 阶段文案变化时追加一条明细；同一阶段反复刷新只更新百分比，不刷屏。
+        if phase != last_phase {
+            handle.detail(phase);
+            last_phase = phase.to_string();
+        }
+    }
+}
+
+/// 按接口返回结果结算任务：ok=true 记成功（结果存起来供前端取用），
+/// ok=false 记失败并保留错误原因。
+fn settle(handle: &crate::tasks::TaskHandle, result: &Value) {
+    if result.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+        let data = result.get("data").cloned().filter(|v| !v.is_null());
+        let phase = data
+            .as_ref()
+            .and_then(|d| d.get("filename"))
+            .and_then(|v| v.as_str())
+            .map(|n| format!("已完成：{n}"))
+            .unwrap_or_else(|| "已完成".to_string());
+        handle.succeed(data, phase);
+    } else {
+        let msg = result
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("操作失败")
+            .to_string();
+        handle.fail(msg);
+    }
+}
+
+/// 校验失败时把任务直接标记为失败（避免前端进度卡一直停在运行态）。
+fn fail_task(handle: &crate::tasks::TaskHandle, msg: impl Into<String>) {
+    handle.fail(msg);
 }

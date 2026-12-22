@@ -31,10 +31,111 @@ fn trace(msg: &str) {
     eprintln!("[webui] {}", msg);
 }
 
+/// 等指定进程退出（自动更新重启时，新进程先等旧进程释放同步端口与数据库锁）。
+#[cfg(windows)]
+fn wait_process_exit(pid: u32, timeout: std::time::Duration) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else {
+            return false;
+        };
+        let rc = WaitForSingleObject(handle, timeout.as_millis() as u32);
+        let _ = CloseHandle(handle);
+        rc == WAIT_OBJECT_0
+    }
+}
+
+#[cfg(not(windows))]
+fn wait_process_exit(_pid: u32, _timeout: std::time::Duration) -> bool {
+    false
+}
+
+/// 更新看门狗：等新版本进程退出；如果它到退出都没确认更新，就把旧文件回滚回来。
+fn watch_update_process(pid: u32, root: &std::path::Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE};
+        unsafe {
+            let handle = OpenProcess(PROCESS_SYNCHRONIZE, false, pid)
+                .map_err(|e| format!("打开新版本进程失败：{e}"))?;
+            WaitForSingleObject(handle, INFINITE);
+            let _ = CloseHandle(handle);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = pid;
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    if itm_sync::update::pending_version(root).is_some() {
+        let _ = itm_sync::update::rollback_pending(root);
+    }
+    Ok(())
+}
+
+/// 新版本启动时先起看门狗等待本进程退出；窗口真正显示后才确认更新。
+/// 中途崩溃没确认时，看门狗会把旧文件还原回去。
+fn spawn_update_watch(root: &std::path::Path) {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let pid = std::process::id().to_string();
+    let root_text = root.to_string_lossy().to_string();
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["--update-watch", &pid, &root_text]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    if let Err(e) = cmd.spawn() {
+        trace(&format!("更新看门狗启动失败：{e}"));
+    }
+}
+
 fn main() -> wry::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    // 更新看门狗模式：只等目标进程退出并按需回滚，不建窗口、不初始化数据。
+    if let Some(pos) = args.iter().position(|a| a == "--update-watch") {
+        if let (Some(pid), Some(root)) = (
+            args.get(pos + 1).and_then(|p| p.parse::<u32>().ok()),
+            args.get(pos + 2),
+        ) {
+            let _ = watch_update_process(pid, std::path::Path::new(root));
+        }
+        return Ok(());
+    }
+    // 自动更新重启模式：先等旧进程完全退出，再初始化界面与同步服务。
+    if let Some(pos) = args.iter().position(|a| a == "--wait-pid") {
+        if let Some(pid) = args.get(pos + 1).and_then(|p| p.parse::<u32>().ok()) {
+            wait_process_exit(pid, std::time::Duration::from_secs(30));
+        }
+    }
+
     trace("启动：计算数据目录");
     let data_dir = data_dir();
     trace(&format!("数据目录：{}", data_dir.display()));
+    // 程序根目录：数据目录的上级（默认就是 exe 所在目录）。
+    let root = data_dir
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| data_dir.clone());
+    let current_version = env!("CARGO_PKG_VERSION");
+    // 启动更新自检：待确认版本等于当前版本 → 起看门狗（窗口显示后再确认）；
+    // 否则处理上次中断安装的恢复 / 未起来的新版本回滚。
+    match itm_sync::update::pending_info(&root) {
+        Some((pending_ver, _)) if pending_ver == current_version => {
+            spawn_update_watch(&root);
+            trace(&format!("更新：v{current_version} 待确认，看门狗已启动"));
+        }
+        _ => match itm_sync::update::startup_check(&root, current_version) {
+            Ok(Some(msg)) => trace(&format!("更新启动检查：{msg}")),
+            Ok(None) => {}
+            Err(e) => trace(&format!("更新启动检查失败：{e}")),
+        },
+    }
+    match itm_sync::update::cleanup_updates(&root) {
+        Ok(n) if n > 0 => trace(&format!("清理更新残留 {n} 个")),
+        _ => {}
+    }
     let state = Arc::new(AppState::new(data_dir.clone()));
     trace("Dataset 已加载");
 
@@ -56,6 +157,8 @@ fn main() -> wry::Result<()> {
     let selftest = std::env::var("ITM_SELFTEST_MS")
         .ok().and_then(|v| v.parse::<u128>().ok()).map(|_| std::time::Instant::now());
     let selftest_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // 自定义脚本把结果写进 window.__probeResult，读到后置位并退出。
+    let selftest_result_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     trace("创建事件循环与窗口");
     let event_loop = EventLoop::new();
@@ -79,17 +182,32 @@ fn main() -> wry::Result<()> {
     } else { None };
 
     // 构建 WebView 的闭包（供首次与重建共用）。
+    //
+    // 必须用「异步」自定义协议：同步协议在 WebView2 的通信线程上就地执行，
+    // 导出/备份这类几十秒的长请求会把该线程占死，连 `/api/progress` 都进不来——
+    // 用户看到的就是"界面卡住、进度条不动"。异步版把请求丢到独立线程，
+    // 通信线程立刻返回，进度轮询才能照常进行。
     let build_webview = |window: &tao::window::Window, st: &Arc<AppState>| -> wry::Result<WebView> {
         let state_for_bridge = st.clone();
         WebViewBuilder::new(window)
-            .with_custom_protocol("itm".into(), move |request| {
-                handle_request(request, &state_for_bridge)
+            .with_asynchronous_custom_protocol("itm".into(), move |request, responder| {
+                let st = state_for_bridge.clone();
+                std::thread::spawn(move || {
+                    let resp = handle_request(request, &st);
+                    responder.respond(resp);
+                });
             })
             .with_url("itm://localhost/index.html")
             .build()
     };
 
     let mut webview: Option<WebView> = Some(build_webview(&window, &state)?);
+    // 界面已成功创建：确认新版本正常启动，清掉待确认标记与回滚备份。
+    match itm_sync::update::confirm_update(&root, current_version) {
+        Ok(Some(msg)) => trace(&format!("更新确认：{msg}")),
+        Ok(None) => {}
+        Err(e) => trace(&format!("更新确认失败：{e}")),
+    }
     trace("WebView 已创建，进入事件循环");
 
     event_loop.run(move |event, _, control_flow| {
@@ -103,6 +221,61 @@ fn main() -> wry::Result<()> {
         // 自检逻辑（离屏自动化验证用）
         if let Some(start) = selftest {
             let elapsed = start.elapsed().as_millis();
+            {
+                static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+                let prev = LAST.load(Ordering::Relaxed);
+                if prev == u64::MAX || (elapsed as u64) / 1000 != prev {
+                    LAST.store((elapsed as u64) / 1000, Ordering::Relaxed);
+                    trace(&format!("自检 tick：{elapsed} ms"));
+                }
+            }
+            let custom_js = std::env::var("ITM_SELFTEST_JS")
+                .ok()
+                .and_then(|p| std::fs::read_to_string(p).ok());
+
+            // 自定义脚本模式：每轮注入（脚本自带 __probeStarted 守卫只跑一次），
+            // 再读 window.__probeResult；读到结果就落盘并退出。
+            // 脚本是 async，evaluate 的返回值只能是 Promise（序列化成 {}），
+            // 所以结果走 window 变量而不是返回值。
+            if let Some(js) = custom_js {
+                if elapsed >= 2500 && webview.is_some() {
+                    if let Some(wv) = &webview {
+                        if elapsed < 2700 { trace("自检：注入自定义脚本"); }
+                        let _ = wv.evaluate_script(&js);
+                        let done_flag = selftest_result_done.clone();
+                        let _ = wv.evaluate_script_with_callback(
+                            "JSON.stringify(window.__probeResult || null)",
+                            move |result| {
+                                // 回调拿到的是「JS 返回值的 JSON 编码」，字符串会再被包一层引号。
+                                let text = serde_json::from_str::<serde_json::Value>(&result)
+                                    .ok()
+                                    .and_then(|v| v.as_str().map(|s| s.to_string()));
+                                if let Some(text) = text {
+                                    if !text.trim().is_empty() && text.trim() != "null" {
+                                        trace(&format!("自检：拿到结果 {} 字节", text.len()));
+                                        let path = std::env::var("ITM_SELFTEST_OUT")
+                                            .unwrap_or_else(|_| "selftest.json".into());
+                                        let _ = std::fs::write(&path, text.as_bytes());
+                                        done_flag.store(true, Ordering::SeqCst);
+                                    }
+                                }
+                            },
+                        );
+                    }
+                }
+                // 上限可用 ITM_SELFTEST_MAX_MS 放宽（大导出/大备份的长任务验证需要）。
+                let max_ms = std::env::var("ITM_SELFTEST_MAX_MS")
+                    .ok()
+                    .and_then(|v| v.parse::<u128>().ok())
+                    .unwrap_or(50_000);
+                if selftest_result_done.load(Ordering::SeqCst) || elapsed >= max_ms {
+                    *control_flow = ControlFlow::Exit;
+                    return;
+                }
+                return;
+            }
+
+            // 默认自检：确认界面加载成功即可。
             if elapsed >= 3000 && !selftest_done.swap(true, Ordering::SeqCst) {
                 if let Some(wv) = &webview {
                     let js = r#"

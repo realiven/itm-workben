@@ -276,6 +276,9 @@ fn copy_file_staged(src: &Path, dst: &Path) -> Result<(), String> {
 }
 
 /// 读取并完整校验一个更新包目录：签名、版本、文件存在、大小与 SHA-256。
+///
+/// 签名校验针对 `manifest.txt` 的原始字节（发布脚本签的就是文件字节），
+/// 而不是重新排序后的规范编码——这样清单里文件行的先后顺序不影响验签。
 pub fn load_package(pkg_dir: &Path, public: &[u8; 32]) -> Result<UpdateManifest, String> {
     let manifest_bytes = fs::read(pkg_dir.join(MANIFEST_FILE))
         .map_err(|_| format!("更新包缺少 {}", MANIFEST_FILE))?;
@@ -284,7 +287,7 @@ pub fn load_package(pkg_dir: &Path, public: &[u8; 32]) -> Result<UpdateManifest,
     let sig_text = fs::read_to_string(pkg_dir.join(SIGNATURE_FILE))
         .map_err(|_| format!("更新包缺少 {}", SIGNATURE_FILE))?;
     let sig = parse_signature(&sig_text)?;
-    manifest.verify(&sig, public)?;
+    verify_bytes(&manifest_bytes, &sig, public)?;
     verify_files(&manifest, pkg_dir)?;
     Ok(manifest)
 }
@@ -829,6 +832,301 @@ pub fn version_newer(candidate: &str, current: &str) -> bool {
     a > b
 }
 
+// ==================== 更新源与下载通道 ====================
+
+/// 一个可用的更新源：更新包目录基址 + 可选代理（None 表示直连）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateSource {
+    pub label: String,
+    pub url: String,
+    pub proxy: Option<String>,
+}
+
+/// 公共 GitHub 加速镜像。第三方镜像可能投毒，但这里所有内容都以签名清单为准：
+/// 清单签名不对直接拒绝，文件 SHA-256 不对直接拒绝，换镜像不会降低安全性。
+const UPDATE_MIRRORS: [(&str, &str); 4] = [
+    ("gh-proxy", "https://gh-proxy.com/"),
+    ("ghfast", "https://ghfast.top/"),
+    ("ghproxy.net", "https://ghproxy.net/"),
+    ("gh.ddlc", "https://gh.ddlc.top/"),
+];
+
+fn normalize_base(url: &str) -> String {
+    url.trim().trim_end_matches('/').to_string()
+}
+
+fn valid_proxy_url(p: &str) -> bool {
+    p.starts_with("http://")
+        || p.starts_with("https://")
+        || p.starts_with("socks5://")
+        || p.starts_with("socks4://")
+}
+
+/// 环境变量代理。用户机器上可能残留指向没开的端口的 HTTPS_PROXY，所以只作为候选之一。
+fn env_proxy() -> Option<String> {
+    for key in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        if let Ok(v) = std::env::var(key) {
+            let v = v.trim().to_string();
+            if v.is_empty() {
+                continue;
+            }
+            let url = if v.contains("://") {
+                v
+            } else {
+                format!("http://{v}")
+            };
+            if valid_proxy_url(&url) {
+                return Some(url);
+            }
+        }
+    }
+    None
+}
+
+/// 读取 Windows 系统代理（设置 → 网络和 Internet → 代理）；未启用或读不到返回 None。
+#[cfg(windows)]
+pub fn system_proxy() -> Option<String> {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
+        REG_SZ, REG_VALUE_TYPE,
+    };
+    unsafe {
+        let mut hkey = HKEY::default();
+        let rc = RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"),
+            0,
+            KEY_READ,
+            &mut hkey,
+        );
+        if rc.0 != 0 {
+            return None;
+        }
+        let read_dword = |name: PCWSTR| -> Option<u32> {
+            let mut ty = REG_VALUE_TYPE::default();
+            let mut val = 0u32;
+            let mut size = std::mem::size_of::<u32>() as u32;
+            let rc = RegQueryValueExW(
+                hkey,
+                name,
+                None,
+                Some(&mut ty),
+                Some(&mut val as *mut u32 as *mut u8),
+                Some(&mut size),
+            );
+            if rc.0 == 0 && ty == REG_DWORD {
+                Some(val)
+            } else {
+                None
+            }
+        };
+        let read_str = |name: PCWSTR| -> Option<String> {
+            let mut ty = REG_VALUE_TYPE::default();
+            let mut size = 0u32;
+            let rc = RegQueryValueExW(hkey, name, None, Some(&mut ty), None, Some(&mut size));
+            if rc.0 != 0 || ty != REG_SZ || size == 0 {
+                return None;
+            }
+            let mut buf = vec![0u8; size as usize];
+            let rc = RegQueryValueExW(
+                hkey,
+                name,
+                None,
+                Some(&mut ty),
+                Some(buf.as_mut_ptr()),
+                Some(&mut size),
+            );
+            if rc.0 != 0 {
+                return None;
+            }
+            let u16s: Vec<u16> = buf
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .take_while(|&c| c != 0)
+                .collect();
+            Some(String::from_utf16_lossy(&u16s))
+        };
+        let enabled = read_dword(w!("ProxyEnable")).unwrap_or(0) != 0;
+        let server = read_str(w!("ProxyServer"));
+        let _ = RegCloseKey(hkey);
+        if !enabled {
+            return None;
+        }
+        let mut s = server?;
+        // 有些配置写成 `http=host:port;https=host:port`
+        if s.contains('=') {
+            let mut chosen: Option<String> = None;
+            for part in s.split(';') {
+                let Some((k, v)) = part.split_once('=') else { continue };
+                if k.trim().eq_ignore_ascii_case("https") {
+                    chosen = Some(v.trim().to_string());
+                    break;
+                }
+                if k.trim().eq_ignore_ascii_case("http") && chosen.is_none() {
+                    chosen = Some(v.trim().to_string());
+                }
+            }
+            s = chosen?;
+        }
+        let s = s.trim().to_string();
+        if s.is_empty() {
+            return None;
+        }
+        let url = if s.contains("://") {
+            s
+        } else {
+            format!("http://{s}")
+        };
+        if valid_proxy_url(&url) {
+            Some(url)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn system_proxy() -> Option<String> {
+    None
+}
+
+/// 本机常见代理软件端口（Clash/V2Ray 等）：只做 150ms TCP 探测，开着才算候选。
+fn local_proxy_candidates(already: &[String]) -> Vec<String> {
+    use std::net::{SocketAddr, TcpStream};
+    let mut out = Vec::new();
+    for port in [7890u16, 7891, 7877, 1080, 10808, 2080] {
+        let addr_text = format!("127.0.0.1:{port}");
+        if already.iter().any(|p| p.contains(&format!(":{port}"))) {
+            continue;
+        }
+        let Ok(addr) = addr_text.parse::<SocketAddr>() else { continue };
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok() {
+            out.push(format!("http://{addr_text}"));
+            if out.len() >= 2 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// 候选更新源：直连 → 环境/系统代理 → 本机代理端口 → 公共镜像。
+/// 本机回环地址（测试服务器）只走直连，不套代理和镜像。
+pub fn candidate_sources(base_url: &str) -> Vec<UpdateSource> {
+    let base = normalize_base(base_url);
+    let mut out = vec![UpdateSource {
+        label: "GitHub 直连".into(),
+        url: base.clone(),
+        proxy: None,
+    }];
+    if base.starts_with("http://") && loopback_host(&base) {
+        return out;
+    }
+    let mut proxies: Vec<(String, String)> = Vec::new();
+    if let Some(p) = env_proxy() {
+        proxies.push(("环境代理".to_string(), p));
+    }
+    if let Some(p) = system_proxy() {
+        if !proxies.iter().any(|(_, existing)| existing == &p) {
+            proxies.push(("系统代理".to_string(), p));
+        }
+    }
+    let existing: Vec<String> = proxies.iter().map(|(_, p)| p.clone()).collect();
+    for p in local_proxy_candidates(&existing) {
+        let port = p.rsplit(':').next().unwrap_or("").to_string();
+        proxies.push((format!("本机代理 {port}"), p));
+    }
+    for (label, proxy) in proxies {
+        out.push(UpdateSource {
+            label,
+            url: base.clone(),
+            proxy: Some(proxy),
+        });
+    }
+    // 只对 GitHub 原始地址启用公共镜像（自建源不经过第三方）。
+    if base.contains("github.com/") {
+        for (name, prefix) in UPDATE_MIRRORS {
+            out.push(UpdateSource {
+                label: format!("镜像 {name}"),
+                url: format!("{prefix}{base}"),
+                proxy: None,
+            });
+        }
+    }
+    out
+}
+
+fn build_agent(proxy: Option<&str>, read_secs: u64) -> Result<ureq::Agent, String> {
+    let mut builder = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(4))
+        .timeout_read(Duration::from_secs(read_secs))
+        .timeout_write(Duration::from_secs(read_secs));
+    if let Some(p) = proxy {
+        let proxy = ureq::Proxy::new(p).map_err(|e| format!("代理地址无效 {p}：{e}"))?;
+        builder = builder.proxy(proxy);
+    }
+    Ok(builder.build())
+}
+
+struct FetchedManifest {
+    manifest: UpdateManifest,
+    signature: [u8; 64],
+    /// 下载到的清单原始字节（签名覆盖的就是它，落盘时必须原样保存）。
+    manifest_bytes: Vec<u8>,
+}
+
+/// 从单个更新源拉取清单与签名并验签。
+fn fetch_manifest_from(source: &UpdateSource, public: &[u8; 32]) -> Result<FetchedManifest, String> {
+    let agent = build_agent(source.proxy.as_deref(), 15)?;
+    let base = normalize_base(&source.url);
+    let manifest_bytes = http_get_bytes(&agent, &format!("{base}/{MANIFEST_FILE}"), 1024 * 1024)?;
+    let manifest = UpdateManifest::parse(&manifest_bytes)?;
+    validate_version(&manifest.version)?;
+    let sig_bytes = http_get_bytes(&agent, &format!("{base}/{SIGNATURE_FILE}"), 4096)?;
+    let sig_text = std::str::from_utf8(&sig_bytes).map_err(|_| "更新签名不是 UTF-8".to_string())?;
+    let sig = parse_signature(sig_text)?;
+    // 签名针对清单文件的原始字节（发布脚本签的就是文件字节），不重新排序。
+    verify_bytes(&manifest_bytes, &sig, public)?;
+    Ok(FetchedManifest {
+        manifest,
+        signature: sig,
+        manifest_bytes,
+    })
+}
+
+/// 只查询线上最新版本号（拉签名清单并验签，不下载更新包）。
+/// 依次尝试所有候选更新源（直连 / 代理 / 镜像），返回第一个验签通过的版本号。
+pub fn fetch_latest_version(base_url: &str, public: &[u8; 32]) -> Result<String, String> {
+    validate_update_url(base_url)?;
+    let sources = candidate_sources(base_url);
+    let mut errors = Vec::new();
+    for src in &sources {
+        match fetch_manifest_from(src, public) {
+            Ok(fetched) => return Ok(fetched.manifest.version),
+            Err(e) => errors.push(format!("{}：{e}", src.label)),
+        }
+    }
+    Err(format!("无法获取线上版本（{}）", errors.join("；")))
+}
+
+fn fmt_bytes(n: u64) -> String {
+    if n >= 1024 * 1024 {
+        format!("{:.1} MB", n as f64 / 1_048_576.0)
+    } else if n >= 1024 {
+        format!("{:.1} KB", n as f64 / 1024.0)
+    } else {
+        format!("{n} B")
+    }
+}
+
 fn http_error(url: &str, err: ureq::Error) -> String {
     match err {
         ureq::Error::Status(code, _) => format!("更新服务器返回 HTTP {code}（{url}）"),
@@ -857,31 +1155,52 @@ fn http_get_bytes(agent: &ureq::Agent, url: &str, limit: u64) -> Result<Vec<u8>,
     Ok(buf)
 }
 
-fn http_download_file(
-    agent: &ureq::Agent,
-    url: &str,
+/// 从单个更新源下载一个文件到 `target`，边下边回报字节数；大小不符自动删除临时文件。
+fn download_file_from_source<F: FnMut(u64)>(
+    source: &UpdateSource,
+    rel_path: &str,
     target: &Path,
     size: u64,
+    on_chunk: &mut F,
 ) -> Result<(), String> {
     if size > 1024 * 1024 * 1024 {
-        return Err(format!("更新文件过大：{}", url));
+        return Err(format!("更新文件过大：{rel_path}"));
     }
-    let resp = agent.get(url).call().map_err(|e| http_error(url, e))?;
+    let agent = build_agent(source.proxy.as_deref(), 30)?;
+    let base = normalize_base(&source.url);
+    let url = format!("{base}/{}", rel_path.trim_start_matches('/'));
+    let resp = agent.get(&url).call().map_err(|e| http_error(&url, e))?;
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建下载目录失败：{e}"))?;
     }
     let tmp = target.with_extension("tmp");
     {
         use std::io::Write;
+        let mut reader = resp.into_reader().take(size + 1);
         let mut file = fs::File::create(&tmp).map_err(|e| format!("创建下载文件失败：{e}"))?;
-        let copied = std::io::copy(&mut resp.into_reader().take(size + 1), &mut file)
-            .map_err(|e| format!("下载更新文件失败：{e}"))?;
+        let mut buf = [0u8; 64 * 1024];
+        let mut copied = 0u64;
+        loop {
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| format!("下载更新文件失败：{e}"))?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n])
+                .map_err(|e| format!("写入更新文件失败：{e}"))?;
+            copied += n as u64;
+            on_chunk(n as u64);
+            if copied > size {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("更新文件大小不符：{rel_path}（期望 {size}）"));
+            }
+        }
         file.sync_all().map_err(|e| format!("同步下载文件失败：{e}"))?;
         if copied != size {
             let _ = fs::remove_file(&tmp);
             return Err(format!(
-                "更新文件大小不符：{}（期望 {size}，实际 {copied}）",
-                target.display()
+                "更新文件大小不符：{rel_path}（期望 {size}，实际 {copied}）"
             ));
         }
     }
@@ -897,41 +1216,114 @@ pub fn download_update(
     public: &[u8; 32],
     current_version: &str,
 ) -> Result<Option<DownloadedUpdate>, String> {
+    download_update_with_progress(root, base_url, public, current_version, &mut |_, _, _| {})
+}
+
+/// 与 `download_update` 相同，但带进度回调（阶段、百分比 0–100、可选明细）。
+/// 网络层自动在直连、系统代理、本机代理端口与公共镜像之间切换；
+/// 清单必须验签、每个文件必须匹配签名清单里的 SHA-256 才会落盘。
+pub fn download_update_with_progress<F>(
+    root: &Path,
+    base_url: &str,
+    public: &[u8; 32],
+    current_version: &str,
+    progress: &mut F,
+) -> Result<Option<DownloadedUpdate>, String>
+where
+    F: FnMut(&str, u8, Option<String>),
+{
     validate_update_url(base_url)?;
-    let base = base_url.trim().trim_end_matches('/').to_string();
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(std::time::Duration::from_secs(10))
-        .timeout_read(std::time::Duration::from_secs(30))
-        .timeout_write(std::time::Duration::from_secs(30))
-        .build();
-    let manifest_bytes = http_get_bytes(&agent, &format!("{base}/{MANIFEST_FILE}"), 1024 * 1024)?;
-    let manifest = UpdateManifest::parse(&manifest_bytes)?;
-    validate_version(&manifest.version)?;
-    let sig_bytes = http_get_bytes(&agent, &format!("{base}/{SIGNATURE_FILE}"), 4096)?;
-    let sig_text = std::str::from_utf8(&sig_bytes).map_err(|_| "更新签名不是 UTF-8".to_string())?;
-    let sig = parse_signature(sig_text)?;
-    manifest.verify(&sig, public)?;
+    let sources = candidate_sources(base_url);
+    progress("正在查询线上版本", 4, Some("正在请求发布清单".into()));
+    let mut fetched: Option<(usize, FetchedManifest)> = None;
+    let mut errors = Vec::new();
+    for (idx, src) in sources.iter().enumerate() {
+        match fetch_manifest_from(src, public) {
+            Ok(f) => {
+                fetched = Some((idx, f));
+                break;
+            }
+            Err(e) => errors.push(format!("{}：{e}", src.label)),
+        }
+    }
+    let Some((primary_idx, fetched)) = fetched else {
+        return Err(format!("无法获取线上版本（{}）", errors.join("；")));
+    };
+    let manifest = fetched.manifest;
+    let sig = fetched.signature;
+    let manifest_bytes = fetched.manifest_bytes;
+    progress(
+        "已获取线上版本",
+        10,
+        Some(format!("当前 v{current_version}，线上 v{}", manifest.version)),
+    );
     if !version_newer(&manifest.version, current_version) {
+        progress(
+            "已是最新版本",
+            100,
+            Some(format!("✓ 当前已是最新版本 v{current_version}")),
+        );
         return Ok(None);
     }
 
     let updates_dir = root.join("updates");
     fs::create_dir_all(&updates_dir).map_err(|e| format!("创建 updates 目录失败：{e}"))?;
     let stage_dir = updates_dir.join(format!(".download-{}-{}", manifest.version, now_nanos()));
-    let final_dir = updates_dir.join(format!("online-{}", manifest.version));
+    let final_dir = updates_dir.join(format!("{ONLINE_DIR_PREFIX}{}", manifest.version));
+    let total_bytes: u64 = manifest.files.iter().map(|f| f.size).sum();
+    let mut done_bytes = 0u64;
     let result = (|| -> Result<(), String> {
         fs::create_dir_all(&stage_dir).map_err(|e| format!("创建下载临时目录失败：{e}"))?;
         for file in &manifest.files {
             check_safe_path(&file.path)?;
-            let url = format!("{base}/{}", file.path.trim_start_matches('/'));
             let target = stage_dir.join(&file.path);
-            http_download_file(&agent, &url, &target, file.size)?;
+            // 先试拿到清单的源，失败再依次换其它源（文件哈希以签名清单为准，换源安全）。
+            let order: Vec<usize> = std::iter::once(primary_idx)
+                .chain((0..sources.len()).filter(|i| *i != primary_idx))
+                .collect();
+            let base_done = done_bytes;
+            let mut last_err = String::new();
+            let mut ok = false;
+            for idx in order {
+                let src = &sources[idx];
+                done_bytes = base_done;
+                let mut on_chunk = |delta: u64| {
+                    done_bytes += delta;
+                    let pct = if total_bytes > 0 {
+                        (10 + (done_bytes.min(total_bytes) * 70 / total_bytes)) as u8
+                    } else {
+                        80
+                    };
+                    progress(
+                        &format!(
+                            "正在下载更新包（{} / {}）",
+                            fmt_bytes(done_bytes.min(total_bytes)),
+                            fmt_bytes(total_bytes)
+                        ),
+                        pct.min(80),
+                        None,
+                    );
+                };
+                match download_file_from_source(src, &file.path, &target, file.size, &mut on_chunk) {
+                    Ok(()) => {
+                        ok = true;
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = format!("{}：{e}", src.label);
+                        let _ = fs::remove_file(&target);
+                    }
+                }
+            }
+            if !ok {
+                return Err(format!("下载更新文件失败 {}（{last_err}）", file.path));
+            }
             let actual = sha256_file(&target)?;
             if actual != file.sha256 {
                 return Err(format!("更新文件哈希不符：{}", file.path));
             }
         }
-        write_atomic(&stage_dir.join(MANIFEST_FILE), &manifest.encode())?;
+        write_atomic(&stage_dir.join(MANIFEST_FILE), &manifest_bytes)?;
         write_atomic(
             &stage_dir.join(SIGNATURE_FILE),
             format!("{}\n", encode_signature(&sig)).as_bytes(),
@@ -946,6 +1338,11 @@ pub fn download_update(
         let _ = fs::remove_dir_all(&stage_dir);
         return Err(e);
     }
+    progress(
+        "下载完成",
+        88,
+        Some(format!("✓ 新版本 v{} 已下载并校验", manifest.version)),
+    );
     Ok(Some(DownloadedUpdate {
         version: manifest.version,
         pkg_dir: final_dir,

@@ -495,7 +495,8 @@ pub struct TenantLedgerRow {
 }
 
 pub fn write_tenant_ledger_xlsx(path: &Path, rows: &[TenantLedgerRow]) -> Result<(), String> {
-    write_tenant_ledger_xlsx_impl(path, rows, &[])
+    let mut skip = |_: &str, _: usize, _: usize| {};
+    write_tenant_ledger_xlsx_impl(path, rows, &[], &mut skip)
 }
 
 /// 承租台账 Excel（含 Sheet2「隐患内容与现场照片」：单位连排隐患 + 照片每行 3 张）。
@@ -504,14 +505,27 @@ pub fn write_tenant_ledger_xlsx_with_photos(
     rows: &[TenantLedgerRow],
     photo_groups: &[TenantPhotoGroup],
 ) -> Result<(), String> {
-    write_tenant_ledger_xlsx_impl(path, rows, photo_groups)
+    let mut skip = |_: &str, _: usize, _: usize| {};
+    write_tenant_ledger_xlsx_with_progress(path, rows, photo_groups, &mut skip)
+}
+
+/// 与 `write_tenant_ledger_xlsx_with_photos` 相同，但回报进度（逐家处理照片）。
+pub fn write_tenant_ledger_xlsx_with_progress(
+    path: &Path,
+    rows: &[TenantLedgerRow],
+    photo_groups: &[TenantPhotoGroup],
+    progress: DocProgress<'_>,
+) -> Result<(), String> {
+    write_tenant_ledger_xlsx_impl(path, rows, photo_groups, progress)
 }
 
 fn write_tenant_ledger_xlsx_impl(
     path: &Path,
     rows: &[TenantLedgerRow],
     photo_groups: &[TenantPhotoGroup],
+    progress: DocProgress<'_>,
 ) -> Result<(), String> {
+    progress("正在生成台账工作表", 0, photo_groups.len());
     let mut workbook = Workbook::new();
     let created = ExcelDateTime::from_ymd(2026, 1, 1)
         .map_err(|e| e.to_string())?
@@ -575,11 +589,43 @@ fn write_tenant_ledger_xlsx_impl(
     if !photo_groups.is_empty() {
         use std::collections::BTreeMap;
         let mut thumbs: BTreeMap<String, Vec<(Vec<u8>, u32, u32)>> = BTreeMap::new();
-        for g in photo_groups {
-            let list: Vec<(Vec<u8>, u32, u32)> = collect_ledger_thumbs(&g.dir)
-                .into_iter().map(|(_, data, w, h)| (data, w, h)).collect();
+        let per_group: Vec<usize> = photo_groups
+            .iter()
+            .map(|g| {
+                std::fs::read_dir(&g.dir)
+                    .map(|entries| {
+                        entries
+                            .flatten()
+                            .filter(|e| {
+                                let p = e.path();
+                                p.is_file()
+                                    && p.extension()
+                                        .map(|x| {
+                                            matches!(
+                                                x.to_string_lossy().to_ascii_lowercase().as_str(),
+                                                "jpg" | "jpeg" | "png" | "bmp"
+                                            )
+                                        })
+                                        .unwrap_or(false)
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0)
+            })
+            .collect();
+        let total_photos: usize = per_group.iter().sum();
+        let total = photo_groups.len();
+        let mut done_photos = 0usize;
+        for (gi, g) in photo_groups.iter().enumerate() {
+            let list: Vec<(Vec<u8>, u32, u32)> =
+                collect_ledger_thumbs_with_progress(&g.dir, done_photos, total_photos, progress)
+                    .into_iter()
+                    .map(|(_, data, w, h)| (data, w, h))
+                    .collect();
+            done_photos += per_group.get(gi).copied().unwrap_or(0);
             if !list.is_empty() { thumbs.insert(g.tenant.clone(), list); }
         }
+        progress("正在写入台账工作表", total, total);
         let has_content = !thumbs.is_empty() || rows.iter().any(|r| !r.tenant.is_empty());
         if has_content {
             let s2 = workbook.add_worksheet();
@@ -832,6 +878,9 @@ pub struct TenantPhotoGroup {
     pub dir: std::path::PathBuf,
 }
 
+/// 导出进度回调：(阶段说明, 已处理数, 总数)。照片解码/缩放/编码是主要耗时点。
+pub type DocProgress<'a> = &'a mut dyn FnMut(&str, usize, usize);
+
 /// 承租台账 Word（含第二页：按单位连排隐患 + 照片每行 3 张）。
 pub fn write_tenant_ledger_docx_with_photos(
     path: &Path,
@@ -840,16 +889,61 @@ pub fn write_tenant_ledger_docx_with_photos(
     rows: &[TenantLedgerRow],
     photo_groups: &[TenantPhotoGroup],
 ) -> Result<(), String> {
+    let mut skip = |_: &str, _: usize, _: usize| {};
+    write_tenant_ledger_docx_with_progress(path, title, subtitle, rows, photo_groups, &mut skip)
+}
+
+/// 与 `write_tenant_ledger_docx_with_photos` 相同，但回报进度（逐家处理照片）。
+pub fn write_tenant_ledger_docx_with_progress(
+    path: &Path,
+    title: &str,
+    subtitle: &str,
+    rows: &[TenantLedgerRow],
+    photo_groups: &[TenantPhotoGroup],
+    progress: DocProgress<'_>,
+) -> Result<(), String> {
     // 先把各单位的照片缩略成 JPEG（竖版），供内嵌。
     use std::collections::BTreeMap;
     let mut thumbs: BTreeMap<String, Vec<(String, Vec<u8>, u32, u32)>> = BTreeMap::new();
-    for g in photo_groups {
+    // 先数清总照片数，进度才有真实分母（按"第几张照片"推进比按"第几家"细得多）。
+    let per_group: Vec<usize> = photo_groups
+        .iter()
+        .map(|g| {
+            std::fs::read_dir(&g.dir)
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .filter(|e| {
+                            let p = e.path();
+                            p.is_file()
+                                && p.extension()
+                                    .map(|x| {
+                                        matches!(
+                                            x.to_string_lossy().to_ascii_lowercase().as_str(),
+                                            "jpg" | "jpeg" | "png" | "bmp"
+                                        )
+                                    })
+                                    .unwrap_or(false)
+                        })
+                        .count()
+                })
+                .unwrap_or(0)
+        })
+        .collect();
+    let total_photos: usize = per_group.iter().sum();
+    let total = photo_groups.len();
+    let mut done_photos = 0usize;
+    for (gi, g) in photo_groups.iter().enumerate() {
         let mut list = Vec::new();
-        for (name, data, w, h) in collect_ledger_thumbs(&g.dir) {
+        for (name, data, w, h) in
+            collect_ledger_thumbs_with_progress(&g.dir, done_photos, total_photos, progress)
+        {
             list.push((name, data, w, h));
         }
+        done_photos += per_group.get(gi).copied().unwrap_or(0);
         if !list.is_empty() { thumbs.insert(g.tenant.clone(), list); }
     }
+    progress("正在生成台账文档", total, total);
     let (document_xml, media) = build_tenant_ledger_document_full(title, subtitle, rows, &thumbs);
     let content_types = content_types_with_jpeg();
     let doc_rels = doc_rels_with_images(media.len());
@@ -885,6 +979,18 @@ pub fn write_tenant_ledger_docx_with_photos(
 
 /// 收集台账照片缩略图：按文件名自然序，转竖版 JPEG，最大边 2400 等比。
 fn collect_ledger_thumbs(dir: &Path) -> Vec<(String, Vec<u8>, u32, u32)> {
+    let mut skip = |_: &str, _: usize, _: usize| {};
+    collect_ledger_thumbs_with_progress(dir, 0, 1, &mut skip)
+}
+
+/// 收集并压缩台账照片，逐张回报进度。
+/// `base`/`total` 用于把多家的进度拼成全局进度（photo i of N overall）。
+fn collect_ledger_thumbs_with_progress(
+    dir: &Path,
+    done_base: usize,
+    total_all: usize,
+    progress: DocProgress<'_>,
+) -> Vec<(String, Vec<u8>, u32, u32)> {
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir(dir) else { return out };
     let mut names: Vec<String> = entries.flatten().filter_map(|e| {
@@ -895,8 +1001,17 @@ fn collect_ledger_thumbs(dir: &Path) -> Vec<(String, Vec<u8>, u32, u32)> {
         Some(p.file_name()?.to_string_lossy().into_owned())
     }).collect();
     names.sort_by(|a, b| natural_cmp(a, b));
-    for name in names {
-        let src = dir.join(&name);
+    let here = names.len();
+    for (i, name) in names.iter().enumerate() {
+        // 每张照片都报：一家几十张照片时，进度才会持续往前走而不是一跳一大格。
+        if total_all > 1 {
+            progress(
+                &format!("正在压缩照片（{} / {}）：{}", done_base + i + 1, total_all, name),
+                done_base + i + 1,
+                total_all,
+            );
+        }
+        let src = dir.join(name);
         let Ok(mut img) = image::open(&src) else { continue };
         // 竖版：横图向左旋转 90°（对齐旧版 portrait），不裁剪
         if img.width() > img.height() { img = img.rotate270(); }
@@ -906,8 +1021,9 @@ fn collect_ledger_thumbs(dir: &Path) -> Vec<(String, Vec<u8>, u32, u32)> {
         if (tw, th) != (w, h) { img = img.resize_exact(tw, th, image::imageops::FilterType::Triangle); }
         let mut buf = std::io::Cursor::new(Vec::new());
         if img.write_to(&mut buf, image::ImageFormat::Jpeg).is_err() { continue; }
-        out.push((name, buf.into_inner(), tw, th));
+        out.push((name.clone(), buf.into_inner(), tw, th));
     }
+    let _ = here;
     out
 }
 

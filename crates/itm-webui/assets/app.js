@@ -1772,12 +1772,8 @@ async function renderFire(main) {
       { title: '一键录入正常', okText: '一键录入' }
     );
     if (!ok) return;
-    const op = beginOperation('批量录入实测记录');
-    op.set('保存中', 40);
-    const r = await api('/api/record/normal/batch', {
-      project: S.project, month: S.month, date, buildings: names,
-    });
-    op.done();
+    const r = await runTask(`一键录入 ${names.length} 栋实测记录`, '/api/record/normal/batch',
+      (task) => ({ project: S.project, month: S.month, date, buildings: names, task }));
     if (!r.ok) { toast(r.error || '批量录入失败', true); return; }
     const d = r.data || {};
     const parts = [`已录入 ${d.created || 0} 栋`];
@@ -2413,7 +2409,8 @@ async function renderEditor(main, proj, buildings) {
       const msg = `确定删除「${bname}」在 ${S.month} 的全部 ${list.length} 张照片？只删这个楼栋、这个月份的照片，其他楼栋和其他月份不受影响；删除后不能恢复（如需保险请先做备份）。`;
       if (!(await askConfirm(msg, { okText: '删除', danger: true }))) return;
       clearAllBtn.disabled = true;
-      const r = await api('/api/photo/clear', { project: S.project, month: S.month, building: bname });
+      const r = await runTask(`清空「${bname}」${S.month} 的照片`, '/api/photo/clear',
+        (task) => ({ project: S.project, month: S.month, building: bname, task }));
       clearAllBtn.disabled = false;
       if (r.ok) {
         toast(`已删除 ${r.data.deleted} 张照片`);
@@ -5392,7 +5389,8 @@ function openLedgerBulkClose() {
     const btn = $('#lbSave');
     btn.disabled = true;
     btn.textContent = '保存中…';
-    const r = await api('/api/ledger/batch', { project: S.project, ids, patch });
+    const r = await runTask(`批量销号 ${ids.length} 条`, '/api/ledger/batch',
+      (task) => ({ project: S.project, ids, patch, task }));
     if (!r.ok) {
       btn.disabled = false;
       btn.textContent = '确定销号';
@@ -5418,7 +5416,8 @@ function openLedgerDelete(ids) {
     const btn = $('#ldOk');
     btn.disabled = true;
     btn.textContent = '删除中…';
-    const r = await api('/api/ledger/delete', { project: S.project, ids });
+    const r = await runTask(`删除 ${ids.length} 条隐患`, '/api/ledger/delete',
+      (task) => ({ project: S.project, ids, task }));
     if (!r.ok) {
       btn.disabled = false;
       btn.textContent = '确定删除';
@@ -5502,7 +5501,8 @@ function openLedgerImport() {
     preview.innerHTML = '<div class="alert info">正在解析 Excel……</div>';
     try {
       const b64 = await fileToBase64(file);
-      const r = await api('/api/ledger/import_xlsx', { filename: file.name, data: b64 });
+      const r = await runTask('解析台账 Excel', '/api/ledger/import_xlsx',
+        (task) => ({ filename: file.name, data: b64, task }));
       if (!r.ok) {
         preview.innerHTML = `<div class="alert err">解析失败：${esc(r.error || '未知错误')}</div>`;
         return;
@@ -5524,10 +5524,8 @@ function openLedgerImport() {
     if (!rows.length) return;
     start.disabled = true;
     start.textContent = '导入中…';
-    const r = await api('/api/ledger/import_rows', {
-      project: S.project,
-      rows,
-    });
+    const r = await runTask(`导入 ${rows.length} 行台账`, '/api/ledger/import_rows',
+      (task) => ({ project: S.project, rows, task }));
     if (!r.ok) {
       start.disabled = false;
       start.textContent = '开始导入';
@@ -6518,14 +6516,17 @@ async function doRestore(input, btn) {
   btn.disabled = true;
   btn.textContent = '⏳ 正在恢复……';
   const op = beginOperation('正在恢复备份');
+  const task = newTaskId('restore');
+  // 上传阶段（浏览器真实字节进度 0-35%）与服务端三段（解包/校验/替换 35-100%）
+  // 共用同一张进度卡：用户始终看得到现在走在哪一段。
   op.set('正在上传备份包', 1, '文件：' + file.name + '（' + (file.size / 1048576).toFixed(1) + ' MB）');
   let resp;
   try {
-    // 上传阶段用浏览器报的真实字节进度（0-90%）；90% 之后是服务端校验替换，
-    // 这段时间不再假爬坡，只显示阶段文案，完成后直接到 100%。
-    const up = await xhrUpload('/api/restore', file,
+    const stopPoll = watchTaskProgress(op, task, {});
+    const up = await xhrUpload('/api/restore?task=' + encodeURIComponent(task), file,
       { 'Content-Type': 'application/zip', 'X-Session': sessionToken() },
-      (pct) => op.set('正在上传备份包', Math.max(1, Math.min(90, Math.round(pct * 0.9)))));
+      (pct) => op.set('正在上传备份包', Math.max(1, Math.min(35, Math.round(pct * 0.35)))));
+    stopPoll();
     resp = { status: up.status, json: async () => JSON.parse(up.text || '{}') };
     if (resp.status === 401) { op.done(); toast('登录状态已失效，请重启工作台', true); return; }
     op.set('正在校验并替换数据', 90, '✓ 上传完成，正在校验 zip 并替换（旧数据会留底）…');
@@ -6881,6 +6882,97 @@ function beginOperation(title) {
   };
 }
 
+// ==================== 统一任务进度（后端每隔几百毫秒可查） ====================
+// 为什么要有这一层：所有"会跑几秒以上"的动作都先在界面出现进度卡，
+// 边跑边刷新阶段/百分比/明细，结束后给结果或可读失败原因。用户不会再有
+// "点了一下没反应 / 突然就完成了 / 不知道是不是卡死"的感觉。
+// 后端约定：
+//   POST 时带上 task=<id>，后端据此登记进度；
+//   GET /api/progress?task=<id> 返回 {running, phase, percent, details, error, result}。
+function newTaskId(prefix) {
+  return (prefix || 't') + '-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+}
+
+/// 把后端任务进度刷到进度卡上；只在值变化时重绘，避免每 200ms 都重排 DOM。
+function watchTaskProgress(op, taskId, opts) {
+  const o = opts || {};
+  let stopped = false;
+  let lastDetailLen = 0;
+  let lastPercent = -1;
+  let lastPhase = '';
+  let lastFile = '';
+  const tick = async () => {
+    if (stopped) return;
+    try {
+      const r = await api('/api/progress?task=' + encodeURIComponent(taskId));
+      // 后端 /api/progress 直接返回任务快照（不是 {ok,data} 包装）。
+      const st = (r && (r.state || r.running !== undefined)) ? r : (r && r.data ? r.data : null);
+      if (st && st.state !== 'idle') {
+        if (st.phase && st.phase !== lastPhase) { lastPhase = st.phase; }
+        const pct = (typeof st.percent === 'number') ? st.percent : undefined;
+        if (pct !== undefined && pct !== lastPercent) lastPercent = pct;
+        const details = Array.isArray(st.details) ? st.details : [];
+        for (let i = lastDetailLen; i < details.length; i += 1) op.set(undefined, undefined, details[i]);
+        lastDetailLen = details.length;
+        const shown = st.phase || '';
+        if (shown !== lastFile) {
+          lastFile = shown;
+          // 阶段里带"3/120"这类进度时，卡片大标题也跟着走。
+          if (o.title) op.setTitle(o.title(countFromPhase(shown)));
+        }
+        op.set(st.phase || '处理中', pct !== undefined ? pct : undefined);
+        if (o.onSnapshot) o.onSnapshot(st);
+        if (st.state === 'done' || st.state === 'failed') { stopped = true; return; }
+      }
+    } catch (e) { /* 服务重启中，继续等 */ }
+    if (!stopped) setTimeout(tick, 200);
+  };
+  tick();
+  return () => { stopped = true; };
+}
+
+/// 从「正在处理照片（3/120）」里取 "3/120"，用于大标题。
+function countFromPhase(phase) {
+  const m = String(phase || '').match(/\((\d+)\s*\/\s*(\d+)\)/) || String(phase || '').match(/(\d+)\s*\/\s*(\d+)/);
+  return m ? `${m[1]} / ${m[2]}` : '';
+}
+
+/// 跑一个带进度的写操作：立刻显示进度卡 → 发请求（带 taskId）→ 请求返回后收尾。
+/// 返回后端原始响应（{ok,error,data}）。
+/// @param {string} title 进度卡大标题
+/// @param {string} path  接口路径
+/// @param {object|function} bodyOrFn 请求体，或 (taskId)=>({...}) 生成函数
+async function runTask(title, path, bodyOrFn, opts) {
+  const o = opts || {};
+  const taskId = newTaskId(o.prefix || 'op');
+  const op = beginOperation(title);
+  op.set(o.firstPhase || '准备中', 1);
+  op.setTitle(title);
+  const body = (typeof bodyOrFn === 'function') ? bodyOrFn(taskId) : Object.assign({}, bodyOrFn || {}, { task: taskId });
+  const stop = watchTaskProgress(op, taskId, {
+    title: (count) => count ? `${title}：${count}` : title,
+    onSnapshot: o.onSnapshot,
+  });
+  let r;
+  try {
+    r = await api(path, body, 0, o.timeoutMs);
+  } catch (e) {
+    r = { ok: false, error: String((e && e.message) || e) };
+  }
+  // 让最后一批明细有机会刷上屏（后端可能刚写完进度就返回了）。
+  await new Promise((res) => setTimeout(res, 60));
+  stop();
+  if (r && r.ok) {
+    op.set('已完成', 100, o.doneDetail ? o.doneDetail(r) : '✓ 完成');
+    setTimeout(() => op.done(), o.holdMs || 500);
+  } else {
+    const msg = (r && r.error) || '操作失败';
+    op.set('失败', 100, '✗ ' + msg);
+    setTimeout(() => op.done(), 900);
+  }
+  return r;
+}
+
 async function renderBldConfig(bname, buildings, proj, target) {
   const b = buildings.find(x => x['名称'] === bname);
   if (!b) return;
@@ -7129,16 +7221,22 @@ async function runExportDialog(cfg, prepared) {
   if (_exportDialog) _exportDialog.task = task;
   const t0 = Date.now();
   showExportProgress(cfg, 1, '准备中…', [], 0);
+  // 改为查统一任务进度接口：后端把每个阶段（排版/压缩照片/打包）都写进同一个任务，
+  // 导出期间进度真实推进，不再是一条只会停在 1% 的假进度。
   const poll = setInterval(async () => {
     try {
-      const p = await api('/api/export/progress?task=' + encodeURIComponent(task));
-      // 任务刚提交时可能还没登记，或已结束被清理；这两种情况静默跳过，
-      // 导出本身的返回结果才是最终依据。
-      if (p.ok && p.data) {
-        updateExportProgress(p.data.percent, p.data.phase, p.data.detail, p.data.elapsed_secs);
+      const p = await api('/api/progress?task=' + encodeURIComponent(task));
+      const st = (p && p.state) ? p : (p && p.data ? p.data : null);
+      if (st) {
+        updateExportProgress(
+          typeof st.percent === 'number' ? st.percent : 1,
+          st.phase || '正在导出…',
+          Array.isArray(st.details) ? st.details : [],
+          st.elapsed_secs || Math.round((Date.now() - t0) / 1000)
+        );
       }
     } catch (_) { /* 轮询失败不影响导出本身 */ }
-  }, 400);
+  }, 300);
   let r;
   try {
     r = await cfg.run(task, prepared);
@@ -7518,7 +7616,8 @@ async function showTrash() {
       if (!(await askConfirm(`永久删除「${label}」？\n\n这会真正删除磁盘上的项目数据（含照片），无法恢复。\n如果还不确定，先关掉这个窗口，到「备份与恢复」生成一份备份再删。`, { okText: '永久删除', danger: true }))) return;
       btn.disabled = true;
       btn.textContent = '删除中…';
-      const res = await api('/api/trash/purge', { entry });
+      const res = await runTask(`永久删除「${label}」`, '/api/trash/purge',
+        (task) => ({ entry, task }));
       if (!res.ok) {
         btn.disabled = false;
         btn.textContent = '永久删除';
@@ -7585,7 +7684,8 @@ function showMerge(buildings, proj) {
       msg = `确定把「${src}」在 ${month} 的记录和照片并入「${dst}」？\n\n只动这一个月；源楼栋和其他月份都不受影响。目标楼栋本月已有的内容会保留并与源楼栋的合并。`;
     }
     if (!(await askConfirm(msg.replace(/\n+/g, ' '), { okText: '合并', danger: true }))) return;
-    const r = await api('/api/merge', body);
+    const r = await runTask(`合并楼栋：${src} → ${dst}`, '/api/merge',
+      (task) => Object.assign({}, body, { task }));
     if (r.ok) { flash('已合并'); closeModal(); render(); }
     else toast(r.error, true);
   };

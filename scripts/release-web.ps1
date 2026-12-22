@@ -47,13 +47,17 @@ Copy-Item $icon (Join-Path $installDir "itm-workbench.ico") -Force
 Copy-Item $icon (Join-Path $pkgDir "itm-workbench.ico") -Force
 
 Write-Host "3/5 生成并签名更新清单..." -ForegroundColor Cyan
-$files = Get-ChildItem -Path $pkgDir -File |
-  Where-Object { $_.Name -notin @("manifest.txt", "manifest.sig") } | Sort-Object Name
-if ($files.Count -eq 0) { throw "更新包没有文件" }
+# 按文件名字节序（Ordinal）排序，与 Rust 端 UpdateManifest::encode 的规范顺序一致。
+$fileNames = @([System.IO.Directory]::GetFiles($pkgDir) |
+  ForEach-Object { [System.IO.Path]::GetFileName($_) } |
+  Where-Object { $_ -notin @("manifest.txt", "manifest.sig") })
+[Array]::Sort($fileNames, [System.StringComparer]::Ordinal)
+if ($fileNames.Count -eq 0) { throw "更新包没有文件" }
 $lines = @("ITMUPDATE1", "version $Version", "channel stable")
-foreach ($f in $files) {
+foreach ($name in $fileNames) {
+  $f = Get-Item -LiteralPath (Join-Path $pkgDir $name)
   $hash = (Get-FileHash -Algorithm SHA256 -Path $f.FullName).Hash.ToLowerInvariant()
-  $rel = $f.Name.Replace('\', '/')
+  $rel = $name.Replace('\', '/')
   $lines += "file $($f.Length) $hash $rel"
 }
 $manifestPath = Join-Path $pkgDir "manifest.txt"
@@ -85,3 +89,6 @@ Write-Host "完成" -ForegroundColor Green
 Write-Host "便携 zip： $zipPath"
 Write-Host "安装目录：$installDir"
 Write-Host "更新包：  $pkgDir"
+Write-Host "Release 必须上传的文件（缺一个在线更新就会失败）：" -ForegroundColor Yellow
+Get-ChildItem -Path $pkgDir -File | Sort-Object Name | ForEach-Object { Write-Host ("  " + $_.FullName) }
+Write-Host "  $zipPath"

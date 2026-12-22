@@ -6,6 +6,8 @@ pub mod adapter;
 pub mod bridge;
 pub mod export;
 pub mod sync_service;
+pub mod tasks;
+pub mod update_service;
 pub mod photo_store;
 pub mod xlsx_reader;
 pub mod tray;

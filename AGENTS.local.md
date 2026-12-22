@@ -6,7 +6,7 @@
 
 ## 当前状态速览（2026-12-18 第五批后）
 
-- **项目**：`D:\Backup\Documents\agent-workspace\itm-workben-dev`，ITM 版本 1.0.0；workspace 六 crate（app → store/sync/docs → core），旧 1.x 代码只读归档、不在本仓库演化。
+- **项目**：`D:\Backup\Documents\agent-workspace\itm-workben-dev`，ITM 版本 1.0.1；workspace 六 crate（app → store/sync/docs → core），旧 1.x 代码只读归档、不在本仓库演化。
 - **数据格式**：SQLite schema **v19**（v16 `tenant_order`、v17 `manual_ledger_tombstone`、v18 `photo_tombstone`、v19 `library_edit.is_empty` 词库清空墓碑）；同步协议 **v7**（v7 新增 `EntityKind::Library` 词库同步）。
 - **测试**：`cargo test --offline --workspace` → **213 通过 / 0 失败 / 1 ignored**（core 30、store 52、sync 63、docs 11、ui 52、import 6）。
 - **未 commit、未 tag、未改版本号**：开发期间不提交不发版，只有用户明确要求才 commit/push/发布。

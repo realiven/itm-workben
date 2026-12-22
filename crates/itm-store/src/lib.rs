@@ -5144,11 +5144,24 @@ fn collect_files_recursive(
     Ok(())
 }
 
+/// 备份打包进度回调：(阶段说明, 已完成条目数, 总条目数)。总数为 0 表示尚不可估算。
+pub type BackupProgress<'a> = &'a mut dyn FnMut(&str, usize, usize);
+
 /// 把数据库快照、导入数据（import/*）与照片（photos/*）打成 zip，先写 .tmp 落盘再改名；失败自动清理 .tmp。
 pub fn write_backup_zip(
     zip_path: &Path,
     snapshot: &Path,
     import_dir: &Path,
+) -> Result<usize, String> {
+    write_backup_zip_with_progress(zip_path, snapshot, import_dir, &mut |_, _, _| {})
+}
+
+/// 与 `write_backup_zip` 相同，但每处理一批文件就回报进度（照片动辄几百 MB，需要进度）。
+pub fn write_backup_zip_with_progress(
+    zip_path: &Path,
+    snapshot: &Path,
+    import_dir: &Path,
+    progress: BackupProgress<'_>,
 ) -> Result<usize, String> {
     if let Some(dir) = zip_path.parent() {
         if !dir.as_os_str().is_empty() {
@@ -5161,6 +5174,7 @@ pub fn write_backup_zip(
     }
     let write_res = (|| -> Result<usize, String> {
         let mut entries = 0usize;
+        progress("正在写入数据库快照", 0, 0);
         let file = std::fs::File::create(&tmp).map_err(|e| format!("创建备份失败：{e}"))?;
         let mut zip = ZipWriter::new(file);
         let options =
@@ -5170,8 +5184,9 @@ pub fn write_backup_zip(
         let mut db = std::fs::File::open(snapshot).map_err(|e| format!("读取快照失败：{e}"))?;
         std::io::copy(&mut db, &mut zip).map_err(|e| format!("写入数据库失败：{e}"))?;
         entries += 1;
+        // 先数清总共要打包多少个文件，进度才有真实分母。
+        let mut import_files: Vec<(std::path::PathBuf, std::ffi::OsString)> = Vec::new();
         if import_dir.is_dir() {
-            let mut files = Vec::new();
             for entry in std::fs::read_dir(import_dir)
                 .map_err(|e| format!("读取导入目录失败：{e}"))?
                 .filter_map(Result::ok)
@@ -5186,44 +5201,57 @@ pub fn write_backup_zip(
                 if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
                     continue;
                 }
-                files.push((path, entry.file_name()));
+                import_files.push((path, entry.file_name()));
             }
-            files.sort_by_key(|(_, name)| name.clone());
-            for (path, file_name) in files {
-                let name = file_name.to_string_lossy().replace('\\', "/");
-                zip.start_file(format!("import/{name}"), options)
-                    .map_err(|e| format!("写入导入文件失败：{e}"))?;
-                let mut f = std::fs::File::open(&path)
-                    .map_err(|e| format!("读取导入文件失败：{e}"))?;
-                std::io::copy(&mut f, &mut zip)
-                    .map_err(|e| format!("写入导入文件失败：{e}"))?;
-                entries += 1;
-            }
+            import_files.sort_by_key(|(_, name)| name.clone());
         }
+        let mut photo_files: Vec<(std::path::PathBuf, String)> = Vec::new();
+        let mut photos_root: Option<std::path::PathBuf> = None;
         if let Some(root) = import_dir.parent() {
             // 设备身份（sync/identity.bin）属于本机密钥，不进备份：
             // 备份复制到另一台机器恢复时不应克隆设备身份，换机后重新配对即可。
             let photos_dir = root.join("photos");
             if let Ok(meta) = std::fs::symlink_metadata(&photos_dir) {
                 if !is_symlink_or_reparse(&meta) && meta.file_type().is_dir() {
-                    let mut photo_files = Vec::new();
                     collect_files_recursive(&photos_dir, &photos_dir, &mut photo_files)?;
-                    let photo_options = SimpleFileOptions::default()
-                        .compression_method(CompressionMethod::Stored);
-                    for (path, rel) in photo_files {
-                        zip.start_file(format!("photos/{rel}"), photo_options)
-                            .map_err(|e| format!("写入照片失败：{e}"))?;
-                        let mut f = std::fs::File::open(&path)
-                            .map_err(|e| format!("读取照片失败：{e}"))?;
-                        std::io::copy(&mut f, &mut zip)
-                            .map_err(|e| format!("写入照片失败：{e}"))?;
-                        entries += 1;
-                    }
+                    photos_root = Some(photos_dir);
                 }
+            }
+        }
+        let total = 1 + import_files.len() + photo_files.len();
+        let mut done = 1usize;
+        progress("正在打包导入数据", done, total);
+        for (path, file_name) in import_files {
+            let name = file_name.to_string_lossy().replace('\\', "/");
+            zip.start_file(format!("import/{name}"), options)
+                .map_err(|e| format!("写入导入文件失败：{e}"))?;
+            let mut f = std::fs::File::open(&path)
+                .map_err(|e| format!("读取导入文件失败：{e}"))?;
+            std::io::copy(&mut f, &mut zip)
+                .map_err(|e| format!("写入导入文件失败：{e}"))?;
+            entries += 1;
+            done += 1;
+            progress("正在打包导入数据", done, total);
+        }
+        if let Some(_root) = photos_root {
+            let photo_options = SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Stored);
+            for (path, rel) in photo_files {
+                // 照片是体积大头：每张都回报一次，界面能一张一张往前走。
+                progress(&format!("正在打包照片（{done} / {total}）"), done, total);
+                zip.start_file(format!("photos/{rel}"), photo_options)
+                    .map_err(|e| format!("写入照片失败：{e}"))?;
+                let mut f = std::fs::File::open(&path)
+                    .map_err(|e| format!("读取照片失败：{e}"))?;
+                std::io::copy(&mut f, &mut zip)
+                    .map_err(|e| format!("写入照片失败：{e}"))?;
+                entries += 1;
+                done += 1;
             }
         }
         // 同步配置（开关/手动地址/自动发现）：小文件，随备份走，换机恢复后同步设置不丢。
         // 设备身份 identity.bin 刻意不打包（换机应重新配对）。
+        progress("正在写入同步配置", total, total);
         if let Some(root) = import_dir.parent() {
             let cfg = root.join("sync").join("config.json");
             if let Ok(bytes) = std::fs::read(&cfg) {
@@ -5234,6 +5262,7 @@ pub fn write_backup_zip(
                 entries += 1;
             }
         }
+        progress("正在收尾写入磁盘", total, total);
         let _file = zip.finish().map_err(|e| format!("完成备份失败：{e}"))?;
         // 先落盘再改名：断电时最多留下 .zip.tmp，不会留下半个正式备份。
         let file = std::fs::OpenOptions::new()
@@ -5297,12 +5326,46 @@ pub fn restore_backup_zip(zip_path: &Path, data_dir: &Path) -> Result<usize, Str
     )
 }
 
+/// 与 `restore_backup_zip` 相同，但回报恢复进度（解包 + 校验 + 替换三段）。
+pub fn restore_backup_zip_with_progress(
+    zip_path: &Path,
+    data_dir: &Path,
+    progress: BackupProgress<'_>,
+) -> Result<usize, String> {
+    restore_backup_zip_inner(
+        zip_path,
+        data_dir,
+        MAX_RESTORE_FILES,
+        MAX_RESTORE_FILE_BYTES,
+        MAX_RESTORE_TOTAL_BYTES,
+        progress,
+    )
+}
+
 fn restore_backup_zip_with_limits(
     zip_path: &Path,
     data_dir: &Path,
     max_files: usize,
     max_file_bytes: u64,
     max_total_bytes: u64,
+) -> Result<usize, String> {
+    restore_backup_zip_inner(
+        zip_path,
+        data_dir,
+        max_files,
+        max_file_bytes,
+        max_total_bytes,
+        &mut |_, _, _| {},
+    )
+}
+
+fn restore_backup_zip_inner(
+    zip_path: &Path,
+    data_dir: &Path,
+    max_files: usize,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+    progress: BackupProgress<'_>,
 ) -> Result<usize, String> {
     use std::path::PathBuf;
     let file = std::fs::File::open(zip_path).map_err(|e| format!("打开备份失败：{e}"))?;
@@ -5321,11 +5384,15 @@ fn restore_backup_zip_with_limits(
     let mut total_extracted = 0u64;
     let mut has_photos = false;
     let mut has_import = false;
+    let archive_len = archive.len();
+    progress("正在解包备份文件", 0, archive_len);
     let extracted = (|| -> Result<(), String> {
         use std::io::Read;
         for i in 0..archive.len() {
             let entry = archive.by_index(i).map_err(|e| e.to_string())?;
             let name = entry.name().to_string();
+            // 每解一个条目就推进度：照片多时这一步占大多数时间。
+            progress(&format!("正在解包备份文件（{} / {archive_len}）", i + 1), i + 1, archive_len);
             // 标准压缩工具重打包备份常含纯目录条目：合法前缀内的目录条目直接跳过。
             if entry.is_dir() || name.ends_with('/') {
                 if name == "import/" || name == "sync/" {
@@ -5422,6 +5489,7 @@ fn restore_backup_zip_with_limits(
         return Err("备份缺少 itm.db".to_string());
     }
     // 坏快照、高版本库、空库或缺少核心表必须在替换前拦下；任一校验失败统一清理 staging。
+    progress("正在校验备份数据库", archive_len, archive_len);
     let validate = (|| -> Result<(), String> {
         let candidate = staging.join("itm.db");
         let conn = rusqlite::Connection::open(&candidate)
@@ -5507,6 +5575,7 @@ fn restore_backup_zip_with_limits(
     let mut placed_new: Vec<PathBuf> = Vec::new();
 
     let swap = (|| -> Result<(), String> {
+        progress("正在替换为本机数据（旧数据先留底）", archive_len, archive_len);
         // 1. 把所有将被替换的当前数据挪到回滚目录（同盘 rename，瞬间完成）。
         let move_old = |original: PathBuf, backup: PathBuf, moved: &mut Vec<(PathBuf, PathBuf)>| -> Result<(), String> {
             if original.exists() {
@@ -5574,6 +5643,7 @@ fn restore_backup_zip_with_limits(
             }
         }
     }
+    progress("正在清理临时文件", archive_len, archive_len);
     let _ = std::fs::remove_dir_all(&old_dir);
     let _ = std::fs::remove_dir_all(&staging);
     Ok(count)
