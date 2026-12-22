@@ -211,7 +211,30 @@ fn main() -> wry::Result<()> {
         .with_inner_size(tao::dpi::LogicalSize::new(1360.0, 860.0))
         .build(&event_loop)
         .unwrap();
-    if offscreen { window.set_outer_position(tao::dpi::PhysicalPosition::new(-6000, -6000)); }
+    if offscreen {
+        window.set_outer_position(tao::dpi::PhysicalPosition::new(-6000, -6000));
+    } else {
+        // 首次打开默认在当前显示屏内居中。显示器与窗口都取物理像素，
+        // 同一坐标系计算，避免 DPI 缩放导致偏移；若窗口比屏幕大则贴左上角，保证在屏内。
+        if let Some(monitor) = window.current_monitor() {
+            let mp = monitor.position();
+            let ms = monitor.size();
+            let ws = window.outer_size();
+            let (ww, wh) = if ws.width == 0 || ws.height == 0 {
+                let inner = window.inner_size();
+                let sf = monitor.scale_factor();
+                (
+                    (inner.width as f64 * sf) as i32,
+                    (inner.height as f64 * sf) as i32,
+                )
+            } else {
+                (ws.width as i32, ws.height as i32)
+            };
+            let x = (mp.x + ((ms.width as i32) - ww) / 2).max(mp.x);
+            let y = (mp.y + ((ms.height as i32) - wh) / 2).max(mp.y);
+            let _ = window.set_outer_position(tao::dpi::PhysicalPosition::new(x, y));
+        }
+    }
 
     // 托盘：仅非离屏实例启用。关窗只释放界面，进程与后台同步保留；托盘"关闭"才全关。
     let (tray_tx, tray_rx) = mpsc::channel::<TrayEvent>();
@@ -231,9 +254,13 @@ fn main() -> wry::Result<()> {
     // 导出/备份这类几十秒的长请求会把该线程占死，连 `/api/progress` 都进不来——
     // 用户看到的就是"界面卡住、进度条不动"。异步版把请求丢到独立线程，
     // 通信线程立刻返回，进度轮询才能照常进行。
-    let build_webview = |window: &tao::window::Window, st: &Arc<AppState>| -> wry::Result<WebView> {
+    // WebView2 用户数据统一放 data/webview/，程序根目录不再散落 itm-workben.exe.WebView2/。
+    let build_webview_data_dir = data_dir.join("webview");
+    let build_webview = move |window: &tao::window::Window, st: &Arc<AppState>| -> wry::Result<WebView> {
         let state_for_bridge = st.clone();
+        let mut web_context = wry::WebContext::new(Some(build_webview_data_dir.clone()));
         WebViewBuilder::new(window)
+            .with_web_context(&mut web_context)
             .with_asynchronous_custom_protocol("itm".into(), move |request, responder| {
                 let st = state_for_bridge.clone();
                 std::thread::spawn(move || {

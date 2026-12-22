@@ -84,6 +84,24 @@ pub fn spawn_tray(tx: Sender<TrayEvent>, update: Arc<UpdateService>) -> Result<T
     Ok(TrayHandle { stop })
 }
 
+/// 可靠把托盘隐藏窗口置前，保证 TrackPopupMenu 弹出的菜单能收到点击。
+/// 后台线程直接 SetForegroundWindow 常被 Windows 前台锁拒绝，
+/// 临时 AttachThreadInput 到当前前台线程即可绕开该限制。
+unsafe fn bring_to_front(hwnd: HWND) {
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow,
+    };
+    let fg = GetForegroundWindow();
+    let cur = GetCurrentThreadId();
+    let fg_tid = if fg.0 != 0 { GetWindowThreadProcessId(fg, None) } else { 0 };
+    let attached = fg_tid != 0 && fg_tid != cur && AttachThreadInput(cur, fg_tid, true).as_bool();
+    let _ = SetForegroundWindow(hwnd);
+    if attached {
+        let _ = AttachThreadInput(cur, fg_tid, false);
+    }
+}
+
 fn tray_thread(stop: Arc<AtomicBool>, tx: Sender<TrayEvent>, update: Arc<UpdateService>) {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Shell::{
@@ -93,9 +111,9 @@ fn tray_thread(stop: Arc<AtomicBool>, tx: Sender<TrayEvent>, update: Arc<UpdateS
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DestroyMenu, DestroyWindow,
         DispatchMessageW, GetCursorPos, LoadIconW, MF_STRING, PeekMessageW, PostMessageW,
-        RegisterClassW, SetForegroundWindow, TrackPopupMenu, TranslateMessage, UnregisterClassW,
+        RegisterClassW, TrackPopupMenu, TranslateMessage, UnregisterClassW,
         MSG, PM_REMOVE, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_COMMAND, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
-        WNDCLASSW, WS_EX_NOACTIVATE,
+        WNDCLASSW,
     };
 
     unsafe {
@@ -110,7 +128,7 @@ fn tray_thread(stop: Arc<AtomicBool>, tx: Sender<TrayEvent>, update: Arc<UpdateS
             return;
         }
         let hwnd = CreateWindowExW(
-            WS_EX_NOACTIVATE, class_name, windows::core::w!(""), Default::default(),
+            Default::default(), class_name, windows::core::w!(""), Default::default(),
             0, 0, 0, 0, HWND(0), None, HINSTANCE(hmod.0), None,
         );
         if hwnd.0 == 0 {
@@ -161,6 +179,7 @@ fn tray_thread(stop: Arc<AtomicBool>, tx: Sender<TrayEvent>, update: Arc<UpdateS
                             let _ = tx.send(TrayEvent::Open);
                         }
                         WM_RBUTTONUP => {
+                            crate::trace("托盘右键：弹出菜单");
                             let menu = CreatePopupMenu().unwrap_or_default();
                             let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN as usize, windows::core::w!("打开"));
                             let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT as usize, windows::core::w!("关闭"));
@@ -168,13 +187,14 @@ fn tray_thread(stop: Arc<AtomicBool>, tx: Sender<TrayEvent>, update: Arc<UpdateS
                             let _ = AppendMenuW(menu, MF_STRING, CMD_CHECK_UPDATE as usize, windows::core::w!("检查更新"));
                             let mut pt = windows::Win32::Foundation::POINT::default();
                             let _ = GetCursorPos(&mut pt);
-                            let _ = SetForegroundWindow(hwnd);
+                            bring_to_front(hwnd);
                             // TPM_RETURNCMD：菜单不跑自己的模态循环，选中命令直接返回，
                             // 本线程的消息循环不中断，左键消息不会被卡在队列里。
                             let cmd = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD, pt.x, pt.y, 0, hwnd, None);
                             let _ = DestroyMenu(menu);
                             // 菜单消失需要一次空消息，否则下次右键可能不弹出。
                             let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+                            crate::trace(&format!("托盘菜单返回：cmd={}", cmd.0));
                             if cmd.as_bool() {
                                 handle_cmd((cmd.0 as u32) & 0xffff);
                             }
