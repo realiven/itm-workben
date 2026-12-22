@@ -9,7 +9,8 @@
 use itm_sync::update::{self, RELEASE_PUBLIC_KEY};
 use serde_json::{json, Value};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// 默认更新源：每次发版把 manifest.txt / manifest.sig / exe / ico / dll 上传到 Release。
@@ -18,6 +19,8 @@ pub const DEFAULT_UPDATE_URL: &str =
 
 /// 检查版本结果缓存时长：避免手动连点反复打网络（旧版曾把 GitHub 限流打满）。
 const CHECK_CACHE: Duration = Duration::from_secs(120);
+/// 刚查完的失败结论保留一小会儿，让前端轮询能拿到“失败”而不是立刻又触发新一轮联网。
+const CHECK_RESULT_GRACE: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 struct UpdateStatus {
@@ -42,12 +45,23 @@ impl UpdateStatus {
     }
 }
 
+/// 联网查版本的即时结果：要么已有结果（Some=可达版本，None=不可达），
+/// 要么已丢到后台线程继续查（界面先返回，之后轮询取结果）。
+pub enum VersionCheck {
+    Ready(Option<String>),
+    Pending,
+}
+
 pub struct UpdateService {
     status: Mutex<Option<UpdateStatus>>,
-    check_cache: Mutex<Option<(Instant, String)>>,
+    check_cache: Arc<Mutex<Option<(Instant, String)>>>,
+    /// 最近一次后台检查完成的结果（None=失败）与完成时间。
+    last_check: Arc<Mutex<Option<(Instant, Option<String>)>>>,
+    /// 后台联网检查是否正在进行：防止轮询期间重复起线程。
+    checking: Arc<AtomicBool>,
     update_url: String,
     /// 已经安装完成、正在等进程退出重启：防止重复点击再次下载/拉起第二个新进程。
-    restarting: std::sync::atomic::AtomicBool,
+    restarting: AtomicBool,
 }
 
 impl Default for UpdateService {
@@ -70,9 +84,11 @@ impl UpdateService {
     pub fn with_url(update_url: &str) -> Self {
         Self {
             status: Mutex::new(None),
-            check_cache: Mutex::new(None),
+            check_cache: Arc::new(Mutex::new(None)),
+            last_check: Arc::new(Mutex::new(None)),
+            checking: Arc::new(AtomicBool::new(false)),
             update_url: update_url.trim().to_string(),
-            restarting: std::sync::atomic::AtomicBool::new(false),
+            restarting: AtomicBool::new(false),
         }
     }
 
@@ -102,19 +118,49 @@ impl UpdateService {
         }
     }
 
-    pub fn latest_version(&self) -> Option<String> {
+    /// 异步查线上版本：绝不阻塞请求线程。
+    /// 有未过期的成功缓存直接返回结果；否则丢到后台线程联网，立即返回 Pending，
+    /// 前端稍后再调本接口取结果（后台线程完成后写入缓存与最近结果）。
+    pub fn latest_version_async(&self) -> VersionCheck {
         if let Ok(guard) = self.check_cache.lock() {
             if let Some((at, v)) = guard.as_ref() {
                 if at.elapsed() < CHECK_CACHE {
-                    return Some(v.clone());
+                    return VersionCheck::Ready(Some(v.clone()));
                 }
             }
         }
-        let v = update::fetch_latest_version(&self.update_url, &RELEASE_PUBLIC_KEY).ok()?;
-        if let Ok(mut guard) = self.check_cache.lock() {
-            *guard = Some((Instant::now(), v.clone()));
+        // 已有后台检查在跑：等它完成即可，不要重复联网。
+        if self.checking.load(Ordering::SeqCst) {
+            return VersionCheck::Pending;
         }
-        Some(v)
+        // 刚查完（含失败）：短窗口内直接返回结论，避免轮询或重试立刻又触发联网。
+        if let Ok(guard) = self.last_check.lock() {
+            if let Some((at, res)) = guard.as_ref() {
+                if at.elapsed() < CHECK_RESULT_GRACE {
+                    return VersionCheck::Ready(res.clone());
+                }
+            }
+        }
+        if self.checking.swap(true, Ordering::SeqCst) {
+            return VersionCheck::Pending;
+        }
+        let url = self.update_url.clone();
+        let cache = self.check_cache.clone();
+        let last_check = self.last_check.clone();
+        let checking = self.checking.clone();
+        std::thread::spawn(move || {
+            let result = update::fetch_latest_version(&url, &RELEASE_PUBLIC_KEY).ok();
+            if let Some(v) = &result {
+                if let Ok(mut guard) = cache.lock() {
+                    *guard = Some((Instant::now(), v.clone()));
+                }
+            }
+            if let Ok(mut guard) = last_check.lock() {
+                *guard = Some((Instant::now(), result));
+            }
+            checking.store(false, Ordering::SeqCst);
+        });
+        VersionCheck::Pending
     }
 
     fn status_begin(&self) {

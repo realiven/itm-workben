@@ -86,6 +86,31 @@ impl AppState {
             let ok_cancel = self.tasks.cancel(if id.is_empty() { req.q("task") } else { id });
             return Some(Response::json(200, &ok_data(serde_json::json!({ "cancelled": ok_cancel }))));
         }
+        // 同步状态/发现/探测与更新进度：只依赖各自内部的锁，不碰 Dataset 与 active_project。
+        // 必须放在请求锁之外处理：发现设备要广播等 1.8 秒、探测要连 TCP、更新下载期间
+        // 进度查询每 500ms 一次，放在锁内会把整个界面的请求全部堵住。
+        if req.method == "GET" {
+            match req.path.as_str() {
+                "/api/sync2/status" => return Some(Response::json(200, &self.sync_status())),
+                "/api/sync2/history" => return Some(Response::json(200, &self.sync_history())),
+                "/api/sync2/peers/probe" => return Some(Response::json(200, &self.sync_probe())),
+                "/api/update/status" => {
+                    return Some(Response::json(200, &ok_data(self.update.status_snapshot())))
+                }
+                _ => {}
+            }
+        }
+        if req.method == "POST" && req.path == "/api/sync2/discover" {
+            return Some(Response::json(200, &self.sync_discover()));
+        }
+        if req.method == "POST" && req.path == "/api/sync2/direct/connect-addrs" {
+            return Some(Response::json(200, &self.sync_connect_addrs(req)));
+        }
+        if req.method == "POST" && req.path == "/api/update/apply" {
+            // 下载/验签/安装可能持续几十秒，放到请求锁外，避免界面其它请求排队；
+            // 进度查询 /api/update/status 同样在锁外，能实时刷新。
+            return Some(Response::json(200, &self.update_apply()));
+        }
         // 串行化整个请求：active_project 是进程级全局状态，并发请求必须顺序处理，
         // 否则请求 A 切到项目 A 后、handler 执行前被请求 B 切到项目 B，数据会写错项目。
         let _req_guard = self.request_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -251,9 +276,10 @@ impl AppState {
             | "/api/sync2/direct/connect-addrs"
             | "/api/sync2/pair/confirm" | "/api/sync2/peer/remove"
         ) {
-            self.reload();
-            // 业务数据落盘后事件驱动通知对端（150ms 去抖，空闲零开销；局域网优先）。
+            // 只有写入成功才重建内存视图：失败（校验不通过等）没有改动数据，省掉一次全量加载。
             if result.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                self.reload();
+                // 业务数据落盘后事件驱动通知对端（150ms 去抖，空闲零开销；局域网优先）。
                 if let Some(sync) = &self.sync {
                     sync.notify_local_change();
                 }
@@ -293,14 +319,23 @@ impl AppState {
     fn version(&self, req: &Request) -> Value {
         let current = env!("CARGO_PKG_VERSION").to_string();
         // 只有显式 ?check=1 才联网查线上版本（页面存活探测每 15 秒调一次不带 check）。
+        // 联网放到后台线程：绝不能占着 request_lock 等网络，否则界面所有请求都会排队转圈。
         let want_check = matches!(req.q("check"), "1" | "true" | "TRUE" | "True");
+        let mut checking = false;
         let latest_real = if want_check {
-            self.update.latest_version()
+            match self.update.latest_version_async() {
+                crate::update_service::VersionCheck::Ready(v) => v,
+                crate::update_service::VersionCheck::Pending => {
+                    checking = true;
+                    None
+                }
+            }
         } else {
             None
         };
         // 查不到线上版本时不能谎称“已是最新”：单独标记 update_reachable=false。
-        let reachable = if want_check {
+        // 后台还在查时保持 null，前端看到 checking=true 会继续轮询直到有结果。
+        let reachable = if want_check && !checking {
             json!(latest_real.is_some())
         } else {
             Value::Null
@@ -317,6 +352,7 @@ impl AppState {
             "channel": "stable",
             "update_configured": true,
             "update_reachable": reachable,
+            "checking": checking,
             "data_version": 21,
             "data_version_supported": true,
             "isolated": false

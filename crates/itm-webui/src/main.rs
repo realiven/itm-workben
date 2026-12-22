@@ -538,9 +538,15 @@ fn handle_request(
 
     let resp = route(&method, &path, &query, &body, &raw_body, state);
 
+    // 照片内容按文件名/内容稳定，允许浏览器缓存，避免每次切页/重开都重新下载原图。
+    let cache = if resp.content_type.starts_with("image/") {
+        "private, max-age=86400"
+    } else {
+        "no-cache"
+    };
     let mut builder = wry::http::Response::builder().status(resp.status);
     builder = builder.header("Content-Type", resp.content_type);
-    builder = builder.header("Cache-Control", "no-cache");
+    builder = builder.header("Cache-Control", cache);
     builder.body(std::borrow::Cow::Owned(resp.body)).unwrap()
 }
 
@@ -563,7 +569,7 @@ fn route(
         || path.starts_with("/tphoto/")
         || path.starts_with("/tthumb/")
     {
-        return serve_photo(path, state);
+        return serve_photo(path, &query, state);
     }
 
     // API
@@ -584,9 +590,13 @@ fn route(
     Response::bytes(404, "text/plain; charset=utf-8", b"not found".to_vec())
 }
 
-/// 照片资源：从数据目录的 photos/ 下按路径取原图。
-/// 旧版 URL 形如 /thumb/<项目名>/<月>/<楼栋>/<文件名>?w=480
-fn serve_photo(path: &str, state: &AppState) -> Response {
+/// 照片资源：从数据目录的 photos/ 下按路径取照片。
+/// 旧版 URL 形如 /thumb/<项目名>/<月>/<楼栋名>/<文件名>?w=480
+/// `/thumb/`、`/tthumb/` 优先返回缩略图（复用旧缓存 + 按需生成到 .thumbs/），
+/// `/photo/`、`/tphoto/` 返回原图。
+fn serve_photo(path: &str, query: &HashMap<String, String>, state: &AppState) -> Response {
+    let tenant = path.starts_with("/tphoto/") || path.starts_with("/tthumb/");
+    let want_thumb = path.starts_with("/thumb/") || path.starts_with("/tthumb/");
     // 只剥一次前缀，避免 /photo/thumb/... 被连续 trim 误剥。
     let rel = ["/photo/", "/thumb/", "/tphoto/", "/tthumb/"]
         .iter()
@@ -603,27 +613,167 @@ fn serve_photo(path: &str, state: &AppState) -> Response {
         return Response::bytes(403, "text/plain", b"forbidden".to_vec());
     }
     let root = state.data_dir.join("photos");
-    let full = parts.iter().fold(root.clone(), |acc, part| acc.join(part));
-    if !full.starts_with(&root) || full == root {
+    let direct = parts.iter().fold(root.clone(), |acc, part| acc.join(part));
+    if !direct.starts_with(&root) || direct == root {
         return Response::bytes(403, "text/plain", b"forbidden".to_vec());
     }
-    // 内容寻址：优先按目录索引里的哈希从 blob 取；取不到回退直接读文件（兼容旧数据）。
-    let blobs_root = state.data_dir.join("blobs");
-    let bytes = if let Ok(blobs) = itm_sync::blob::BlobStore::new(&blobs_root) {
-        let name = full.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        itm_webui::photo_store::read_photo(&blobs, full.parent().unwrap_or(&root), name)
-    } else { None }
-    .or_else(|| std::fs::read(&full).ok());
+    // 现行目录布局是 photos/<项目ID>/<月>/<楼栋ID或单位ID>/<文件>，而界面 URL 用项目名/楼栋名。
+    // 先按 Dataset 把名字映射回稳定 ID 目录，找不到再回退直接路径（兼容旧布局/无索引目录）。
+    let mapped = resolve_photo_path(state, &parts, tenant);
+    let read_photo_at = |full: &std::path::Path| -> Option<Vec<u8>> {
+        let blobs_root = state.data_dir.join("blobs");
+        let bytes = if let Ok(blobs) = itm_sync::blob::BlobStore::new(&blobs_root) {
+            let name = full.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            itm_webui::photo_store::read_photo(&blobs, full.parent().unwrap_or(&root), name)
+        } else { None };
+        bytes.or_else(|| std::fs::read(full).ok())
+    };
+    let (full, bytes) = match mapped {
+        Some(m) if m != direct => match read_photo_at(&m) {
+            Some(bytes) => (m, Some(bytes)),
+            None => (direct.clone(), read_photo_at(&direct)),
+        },
+        _ => (direct.clone(), read_photo_at(&direct)),
+    };
 
     match bytes {
         Some(bytes) => {
-            let ct = match full.extension().and_then(|e| e.to_str()) {
+            let mut out = bytes;
+            let mut ct = match full.extension().and_then(|e| e.to_str()) {
                 Some("png") => "image/png",
                 Some("bmp") => "image/bmp",
                 _ => "image/jpeg",
             };
-            Response::bytes(200, ct, bytes)
+            if want_thumb {
+                let want_w = query
+                    .get("w")
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .filter(|w| (64..=2400).contains(w))
+                    .unwrap_or(900);
+                if let Some(thumb) = photo_thumb(&full, want_w) {
+                    out = thumb;
+                    ct = "image/jpeg";
+                }
+            }
+            Response::bytes(200, ct, out)
         }
         None => Response::bytes(404, "text/plain", b"not found".to_vec()),
     }
+}
+
+/// 照片缩略图：优先复用旧版已生成的 .thumbs 缓存；没有则按需生成并写回缓存。
+/// 口径与导出/照片包一致：一律竖版，横图向左旋转 90°，不裁剪。
+fn photo_thumb(full: &std::path::Path, want_w: u32) -> Option<Vec<u8>> {
+    let dir = full.parent()?.join(".thumbs");
+    let stem = full.file_stem()?.to_string_lossy().to_string();
+    let prefix = format!("{stem}_");
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        let mut fit: Option<std::path::PathBuf> = None;
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if !name.starts_with(&prefix) || !name.to_lowercase().ends_with(".jpg") {
+                continue;
+            }
+            if name.contains("_w450") || name.contains(&format!("_w{want_w}")) {
+                if let Ok(b) = std::fs::read(e.path()) {
+                    return Some(b);
+                }
+            } else if name.contains("_fit2400") {
+                fit = Some(e.path());
+            }
+        }
+        if let Some(p) = fit {
+            if let Ok(b) = std::fs::read(p) {
+                return Some(b);
+            }
+        }
+    }
+    let out_path = dir.join(format!("{stem}_w{want_w}.jpg"));
+    if let Ok(b) = std::fs::read(&out_path) {
+        return Some(b);
+    }
+    let Ok(mut img) = image::open(full) else { return None };
+    if img.width() > img.height() {
+        img = img.rotate270();
+    }
+    let (w, h) = (img.width(), img.height());
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let scale = (want_w as f64 / w as f64).min(1.0);
+    let (tw, th) = (
+        ((w as f64 * scale).round().max(1.0)) as u32,
+        ((h as f64 * scale).round().max(1.0)) as u32,
+    );
+    if (tw, th) != (w, h) {
+        img = img.resize_exact(tw, th, image::imageops::FilterType::Triangle);
+    }
+    let mut buf = std::io::Cursor::new(Vec::new());
+    if img.write_to(&mut buf, image::ImageFormat::Jpeg).is_err() {
+        return None;
+    }
+    let bytes = buf.into_inner();
+    let _ = std::fs::create_dir_all(&dir);
+    let tmp = dir.join(format!("{stem}_w{want_w}.tmp"));
+    if std::fs::write(&tmp, &bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, &out_path);
+    }
+    Some(bytes)
+}
+
+/// 把界面照片 URL 里的「项目名 / 月 / 楼栋名或承租单位名 / 文件」映射到磁盘稳定 ID 目录。
+/// 找不到对应实体时返回 None，由调用方回退直接路径。
+fn resolve_photo_path(
+    state: &AppState,
+    parts: &[&str],
+    tenant: bool,
+) -> Option<std::path::PathBuf> {
+    if parts.len() < 4 {
+        return None;
+    }
+    let (proj, month, name, file) = (parts[0], parts[1], parts[2], parts[3]);
+    let ds = state.ds.lock().ok()?;
+    let pkey = ds
+        .projects
+        .iter()
+        .find(|(k, n)| n == proj || k == proj)
+        .map(|(k, _)| k.clone())
+        .or_else(|| {
+            if ds.project_name == proj || ds.project_key == proj {
+                Some(ds.project_key.clone())
+            } else {
+                None
+            }
+        })?;
+    let fire_id = || {
+        ds.inspections
+            .iter()
+            .find(|r| {
+                r.project_key == pkey
+                    && r.month == month
+                    && (r.building == name || r.building_id == name)
+            })
+            .map(|r| r.building_id.clone())
+    };
+    let tenant_id = || {
+        ds.visits
+            .iter()
+            .find(|v| {
+                v.project_key == pkey
+                    && v.month == month
+                    && (v.tenant == name || v.tenant_id == name)
+            })
+            .map(|v| v.tenant_id.clone())
+    };
+    let dir_id = if tenant {
+        tenant_id().or_else(fire_id)?
+    } else {
+        fire_id().or_else(tenant_id)?
+    };
+    let root = state.data_dir.join("photos");
+    let full = root.join(&pkey).join(month).join(&dir_id).join(file);
+    if !full.starts_with(&root) {
+        return None;
+    }
+    Some(full)
 }

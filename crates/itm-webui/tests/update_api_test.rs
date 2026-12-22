@@ -56,10 +56,17 @@ fn version_reports_package_version_and_configured_source() {
     assert!(v["data"]["update_reachable"].is_null(), "未显式 check 时不该下结论");
     assert_eq!(v["data"]["channel"], "stable");
 
-    // 显式检查：更新源不可达 → update_reachable=false，latest 回落为当前版本，
+    // 显式检查：联网查版本在后台线程执行，接口立即返回（checking=true），
+    // 轮询到有结果后：更新源不可达 → update_reachable=false，latest 回落为当前版本，
     // 前端据此提示“检查失败”，不会谎称已是最新。
-    let v = call(&state, "GET", "/api/version", &[("check", "1")]);
+    let mut v = call(&state, "GET", "/api/version", &[("check", "1")]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while v["data"]["checking"] == true && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        v = call(&state, "GET", "/api/version", &[("check", "1")]);
+    }
     assert_eq!(v["ok"], true);
+    assert_eq!(v["data"]["checking"], false, "后台检查应在超时前结束");
     assert_eq!(v["data"]["update_reachable"], false);
     assert_eq!(v["data"]["latest"], env!("CARGO_PKG_VERSION"));
 }

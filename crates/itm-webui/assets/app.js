@@ -4441,6 +4441,7 @@ function ledgerState(project, data) {
     search: '',
     selected: new Set(),
     focusSearch: false,
+    limit: 100,
   };
   wtLoadState('ledger', st);
   return st;
@@ -4479,6 +4480,24 @@ function ledgerFilteredRows() {
   if (!L) return [];
   // 台账行参与全局搜索的字段 = 全部列字段。
   return wtFilterRows(L.rows.map((r) => ({ ...r, _wtText: LEDGER_FIELDS.map((f) => String(r[f] || '')).join(' ') })), ledgerWtState());
+}
+
+/// 台账分页：筛选/排序/搜索变化时回到第一页，其余时候只渲染前 limit 行，
+/// 避免一次性把几千行拼进 DOM 拖慢切页与搜索。
+function ledgerVisibleRows() {
+  const all = ledgerFilteredRows();
+  const sig = JSON.stringify([L.filters, L.sort, L.search]);
+  if (L._sig !== sig) {
+    L._sig = sig;
+    L.limit = 100;
+  }
+  const limit = L.limit || 100;
+  return { all, rows: all.slice(0, limit), hasMore: all.length > limit };
+}
+
+function ledgerMoreHtml(shown, total) {
+  if (total <= shown) return '';
+  return `<div class="ledger-more" style="text-align:center;padding:10px 0"><button type="button" class="btn sm" id="ledgerMoreBtn">加载更多（还有 ${total - shown} 条）</button></div>`;
 }
 
 function ledgerSortRows(rows) {
@@ -4731,7 +4750,7 @@ function ledgerBulkBarHtml() {
 }
 
 function ledgerHtml() {
-  const rows = ledgerFilteredRows();
+  const { rows, all } = ledgerVisibleRows();
   return `<div class="page-head ledger-head">
     <div>
       <h1 class="page-title">📒 隐患台账</h1>
@@ -4751,16 +4770,16 @@ function ledgerHtml() {
         <input id="ledgerSearch" class="ledger-search" placeholder="搜索楼宇、问题、整改人、备注…（可用首字母）" value="${esc(L.search)}">
         <button type="button" class="ledger-search-clear" id="ledgerSearchClear" title="清空搜索" aria-label="清空搜索" ${L.search ? '' : 'hidden'}>✕</button>
       </div>
-      <span class="ledger-count" id="ledgerCount">显示 ${rows.length} / ${L.rows.length} 条</span>
+      <span class="ledger-count" id="ledgerCount">显示 ${rows.length} / ${all.length} 条</span>
       <button type="button" class="btn sm" id="ledgerClear">清除全部筛选</button>
       <span class="spacer"></span>
         <span class="ledger-hint">点列名旁的漏斗图标：可筛选，也可对该列升/降序排序</span>
     </div>
     <div id="ledgerChipsHost">${ledgerChipsHtml()}</div>
     <div id="ledgerBulkHost">${ledgerBulkBarHtml()}</div>
-    <div id="ledgerTableHost">${ledgerTableHtml(rows)}</div>
+    <div id="ledgerTableHost">${ledgerTableHtml(rows)}${ledgerMoreHtml(rows.length, all.length)}</div>
   </div>
-  <div class="ledger-foot">${ledgerFootText(rows.length)}</div>
+  <div class="ledger-foot">${ledgerFootText(all.length)}</div>
   ${ledgerDatalistsHtml()}`;
 }
 
@@ -4777,17 +4796,17 @@ function ledgerFootText(shown) {
 function renderLedgerBody() {
   const host = $('#ledgerTableHost');
   if (!host || !L) return;
-  const rows = ledgerFilteredRows();
+  const { rows, all } = ledgerVisibleRows();
   const wrap = host.querySelector('.ledger-table-wrap');
   const st = wrap ? wrap.scrollTop : 0;
   const sl = wrap ? wrap.scrollLeft : 0;
-  host.innerHTML = ledgerTableHtml(rows);
+  host.innerHTML = ledgerTableHtml(rows) + ledgerMoreHtml(rows.length, all.length);
   const w2 = host.querySelector('.ledger-table-wrap');
   if (w2) { w2.scrollTop = st; w2.scrollLeft = sl; }
   const count = $('#ledgerCount');
-  if (count) count.textContent = `显示 ${rows.length} / ${L.rows.length} 条`;
+  if (count) count.textContent = `显示 ${rows.length} / ${all.length} 条`;
   const foot = document.querySelector('.ledger-foot');
-  if (foot) foot.textContent = ledgerFootText(rows.length);
+  if (foot) foot.textContent = ledgerFootText(all.length);
   const chips = $('#ledgerChipsHost');
   if (chips) chips.innerHTML = ledgerChipsHtml();
   const bulk = $('#ledgerBulkHost');
@@ -5647,6 +5666,13 @@ function bindLedgerShellEvents(main) {
 /// 表格区域里的事件：每次重绘表格后重新绑定。
 function bindLedgerTableEvents(host) {
   if (!host) return;
+  const moreBtn = host.querySelector('#ledgerMoreBtn');
+  if (moreBtn) {
+    moreBtn.onclick = () => {
+      L.limit = (L.limit || 100) + 100;
+      renderLedgerBody();
+    };
+  }
   const checkAll = host.querySelector('#ledgerCheckAll');
   if (checkAll) {
     const visible = ledgerFilteredRows().map((r) => r.id);
@@ -8036,6 +8062,22 @@ let updateChecking = false;
 
 /// 检查更新时的阶段进度：阶段 + 明细，而不是一条空转的进度条。
 /// 网络查版本没有真实百分比，用阶段推进 + 明细把每一步交代清楚。
+// 后端把联网查版本放到了后台线程（接口立即返回 checking=true）：
+// 这里轮询到有结果为止，期间界面其它请求照常处理，不会转圈。
+async function waitVersionCheck(maxMs) {
+  const deadline = Date.now() + (maxMs || 30000);
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 800));
+    try {
+      const r = await fetch('/api/version?check=1', { headers: { 'X-Session': sessionToken() }, cache: 'no-store' });
+      if (!r.ok) continue;
+      const j = await r.json();
+      if (j && j.data && !j.data.checking) return j;
+    } catch (e) { /* 网络抖动继续等，超时按不可达处理 */ }
+  }
+  return null;
+}
+
 async function checkUpdate(manual) {
   const bar = $('#updateBar');
   if (updateChecking) {
@@ -8090,6 +8132,16 @@ async function checkUpdate(manual) {
         lastReason = 'neterr';
         if (op) op.set('解析失败', 30, '✗ 返回内容为空，准备重试');
         continue;
+      }
+      if (v.data.checking) {
+        // 联网检查在后台线程进行，接口已立即返回；轮询等结果，期间页面其它请求不受影响。
+        if (op) op.set('正在查询线上版本', 22, '正在请求 GitHub 发布信息');
+        v = await waitVersionCheck(manual ? 60000 : 30000);
+        if (!v) {
+          lastReason = 'unreachable';
+          if (op) op.set('未取到线上版本', 35, '✗ 线上版本查询超时，准备重试');
+          continue;
+        }
       }
       const cur = v.data.current, latest = v.data.latest;
       if (v.data.update_configured === false) {
@@ -8731,15 +8783,17 @@ async function showSyncDetail() {
   if (toggle) toggle.onchange = () => toggleSyncMaster(toggle.checked);
 
   renderSyncCenterChrome(d);
-  await discoverDevicesInDialog(true);
+  // 附近设备发现要广播等 1.8 秒，后台进行，不阻塞弹窗先显示出来。
+  discoverDevicesInDialog(true);
   await refreshSyncDetail();
   if (!$('#syncDetailBody')) return;
   // 弹窗打开期间的事件驱动刷新：关闭弹窗立即停，不在后台周期轮询。
   _syncDetailTimer = setInterval(() => { if (!document.hidden) refreshSyncDetail(); }, 5000);
+  // 已配对设备的在线状态每 5 秒刷新；附近设备只在打开弹窗时发现一次（或用户手动点「发现设备」），
+  // 不再每 5 秒重复广播 1.8 秒。
   _s2ProbeTimer = setInterval(() => {
     if (document.hidden) return;
     probePeers();
-    discoverDevicesInDialog(true);
   }, 5000);
 }
 
