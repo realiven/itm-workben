@@ -22,7 +22,7 @@ fn tmpdir(tag: &str) -> PathBuf {
 }
 
 fn bin() -> &'static str {
-    env!("CARGO_BIN_EXE_itm-workbench-web")
+    env!("CARGO_BIN_EXE_itm-workben")
 }
 
 fn hidden(cmd: &mut Command) -> &mut Command {
@@ -87,14 +87,14 @@ fn update_watch_rolls_back_unconfirmed_update() {
         "9.9.9",
         "stable",
         vec![UpdateFile {
-            path: "itm-workbench-web.exe".into(),
+            path: "itm-workben.exe".into(),
             size: new.len() as u64,
             sha256: Sha256::digest(new).into(),
         }],
     );
     fs::write(rb.join(MANIFEST_FILE), manifest.encode()).unwrap();
-    fs::write(rb.join("old/itm-workbench-web.exe"), old).unwrap();
-    fs::write(root.join("itm-workbench-web.exe"), new).unwrap();
+    fs::write(rb.join("old/itm-workben.exe"), old).unwrap();
+    fs::write(root.join("itm-workben.exe"), new).unwrap();
     fs::write(
         updates.join("pending.txt"),
         "version=9.9.9\nrollback_id=watch-1\ninstalled_at=1\n",
@@ -120,7 +120,7 @@ fn update_watch_rolls_back_unconfirmed_update() {
     let _ = wait_child(&mut target, Duration::from_secs(5));
 
     assert_eq!(
-        fs::read(root.join("itm-workbench-web.exe")).unwrap(),
+        fs::read(root.join("itm-workben.exe")).unwrap(),
         old,
         "未确认的更新应回滚到旧文件"
     );

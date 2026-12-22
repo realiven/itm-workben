@@ -7,7 +7,7 @@
 
 - display_name: 联齐消防工作台（界面/文档使用）
 - package: workspace 六个 crate：`itm-core` / `itm-import` / `itm-store` / `itm-sync` / `itm-docs` / `itm-ui`
-- exe: `itm-workbench.exe`（发布版）；本地开发版 `itm-workbench-dev.exe`
+- exe: `itm-workben.exe`（发布版）；本地开发版 `itm-workben-dev.exe`
 - repo: `realiven/itm-workben`
 - conversation: `itm-workben vX.Y.Z`
 

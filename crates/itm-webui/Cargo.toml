@@ -7,7 +7,7 @@ authors.workspace = true
 description = "联齐消防工作台网页界面（旧版 v1.5.10 前端 + 天花板内核）"
 
 [[bin]]
-name = "itm-workbench-web"
+name = "itm-workben"
 path = "src/main.rs"
 
 [dependencies]

@@ -24,13 +24,13 @@ if ($LASTEXITCODE -ne 0) { throw "测试失败" }
 Step "2/4 内存预算（托盘 / 开窗）"
 $ProjectRoot = Split-Path -Parent $PSScriptRoot
 $Root = (Resolve-Path $Root).Path
-$exe = Join-Path $Root "itm-workbench-dev.exe"
+$exe = Join-Path $Root "itm-workben-dev.exe"
 if (-not (Test-Path $exe)) { throw "找不到 $exe，先跑 cargo build --release -p itm-ui" }
 # 在 target/test-tmp 的隔离副本里运行，避免读写 dist 里的真实数据。
 $runDir = Join-Path $ProjectRoot "target\test-tmp\ci-gates-run"
 if (Test-Path $runDir) { Remove-Item -Recurse -Force $runDir }
 New-Item -ItemType Directory -Path $runDir -Force | Out-Null
-$runExe = Join-Path $runDir "itm-workbench-dev.exe"
+$runExe = Join-Path $runDir "itm-workben-dev.exe"
 Copy-Item $exe $runExe
 $importDir = Join-Path $runDir "data\import"
 $realImport = Join-Path $ProjectRoot "dist\data\import"

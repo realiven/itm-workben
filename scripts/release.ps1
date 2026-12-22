@@ -1,10 +1,10 @@
 ﻿# 发布打包脚本：构建 release、生成安装目录与已签名更新包。
-# 用法：powershell -ExecutionPolicy Bypass -File scripts\release.ps1 [-Version 1.0.0] [-Key build\keys\update-signing.key] [-ExeName itm-workbench.exe]
+# 用法：powershell -ExecutionPolicy Bypass -File scripts\release.ps1 [-Version 1.0.0] [-Key build\keys\update-signing.key] [-ExeName itm-workben.exe]
 # 私钥默认在 build\keys\update-signing.key（build/ 被 git 忽略，请离线备份，勿提交）。
 param(
   [string]$Version = "",
   [string]$Key = "build\keys\update-signing.key",
-  [string]$ExeName = "itm-workbench.exe",
+  [string]$ExeName = "itm-workben.exe",
   [string]$OutRoot = "build\release"
 )
 
@@ -30,20 +30,20 @@ Write-Host "1/4 构建 release ($Version)..." -ForegroundColor Cyan
 cargo build --offline --release -p itm-ui
 if ($LASTEXITCODE -ne 0) { throw "release 构建失败" }
 
-$builtExe = "target\release\itm-workbench-dev.exe"
+$builtExe = "target\release\itm-workben-dev.exe"
 if (-not (Test-Path $builtExe)) { throw "找不到 $builtExe" }
 
-$installDir = Join-Path (Join-Path $OutRoot "install") "itm-workbench-$Version"
+$installDir = Join-Path (Join-Path $OutRoot "install") "itm-workben-$Version"
 $pkgDir = Join-Path (Join-Path $OutRoot "updates") "itm-update-$Version"
 New-Item -ItemType Directory -Force -Path $installDir, $pkgDir | Out-Null
 
 Write-Host "2/4 复制安装文件..." -ForegroundColor Cyan
 Copy-Item $builtExe (Join-Path $installDir $ExeName) -Force
 Copy-Item $builtExe (Join-Path $pkgDir $ExeName) -Force
-$icon = "assets\icons\itm-workbench.ico"
+$icon = "assets\icons\itm-workben.ico"
 if (-not (Test-Path $icon)) { throw "找不到程序图标 $icon" }
-Copy-Item $icon (Join-Path $installDir "itm-workbench.ico") -Force
-Copy-Item $icon (Join-Path $pkgDir "itm-workbench.ico") -Force
+Copy-Item $icon (Join-Path $installDir "itm-workben.ico") -Force
+Copy-Item $icon (Join-Path $pkgDir "itm-workben.ico") -Force
 
 Write-Host "3/4 生成并签名更新清单..." -ForegroundColor Cyan
 $files = Get-ChildItem -Path $pkgDir -File |

@@ -1486,9 +1486,9 @@ fn app_icon() -> HICON {
     }
 
     let candidates = [
-        exe_dir().join("itm-workbench.ico"),
-        exe_dir().join("..").join("..").join("dist").join("itm-workbench.ico"),
-        exe_dir().join("..").join("itm-workbench.ico"),
+        exe_dir().join("itm-workben.ico"),
+        exe_dir().join("..").join("..").join("dist").join("itm-workben.ico"),
+        exe_dir().join("..").join("itm-workben.ico"),
     ];
     for path in candidates {
         if !path.is_file() {

@@ -4,7 +4,7 @@
 param(
   [string]$Version = "",
   [string]$Key = "build\keys\update-signing.key",
-  [string]$ExeName = "itm-workbench-web.exe",
+  [string]$ExeName = "itm-workben.exe",
   [string]$OutRoot = "build\release"
 )
 
@@ -27,10 +27,10 @@ if (-not (Get-Command python -ErrorAction SilentlyContinue)) { throw "需要 pyt
 Write-Host "1/5 构建 release ($Version)..." -ForegroundColor Cyan
 cargo build --offline --release -p itm-webui
 if ($LASTEXITCODE -ne 0) { throw "release 构建失败" }
-$builtExe = "target\release\itm-workbench-web.exe"
+$builtExe = "target\release\itm-workben.exe"
 if (-not (Test-Path $builtExe)) { throw "找不到 $builtExe" }
 
-$installDir = Join-Path (Join-Path $OutRoot "install") "itm-workbench-$Version"
+$installDir = Join-Path (Join-Path $OutRoot "install") "itm-workben-$Version"
 $pkgDir = Join-Path (Join-Path $OutRoot "updates") "itm-update-$Version"
 New-Item -ItemType Directory -Force -Path $installDir, $pkgDir | Out-Null
 
@@ -41,10 +41,10 @@ $wv2 = "crates\itm-webui\assets\WebView2Loader.dll"
 if (-not (Test-Path $wv2)) { throw "找不到 $wv2" }
 Copy-Item $wv2 (Join-Path $installDir "WebView2Loader.dll") -Force
 Copy-Item $wv2 (Join-Path $pkgDir "WebView2Loader.dll") -Force
-$icon = "assets\icons\itm-workbench.ico"
+$icon = "assets\icons\itm-workben.ico"
 if (-not (Test-Path $icon)) { throw "找不到程序图标 $icon" }
-Copy-Item $icon (Join-Path $installDir "itm-workbench.ico") -Force
-Copy-Item $icon (Join-Path $pkgDir "itm-workbench.ico") -Force
+Copy-Item $icon (Join-Path $installDir "itm-workben.ico") -Force
+Copy-Item $icon (Join-Path $pkgDir "itm-workben.ico") -Force
 
 Write-Host "3/5 生成并签名更新清单..." -ForegroundColor Cyan
 # 按文件名字节序（Ordinal）排序，与 Rust 端 UpdateManifest::encode 的规范顺序一致。
@@ -67,11 +67,11 @@ python scripts\sign_manifest.py $manifestPath $Key $sigPath
 if ($LASTEXITCODE -ne 0) { throw "更新清单签名失败" }
 
 Write-Host "4/5 生成便携目录..." -ForegroundColor Cyan
-$portableDir = Join-Path (Join-Path $OutRoot "portable") "itm-workbench-$Version"
+$portableDir = Join-Path (Join-Path $OutRoot "portable") "itm-workben-$Version"
 New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
 Copy-Item $builtExe (Join-Path $portableDir $ExeName) -Force
 Copy-Item $wv2 (Join-Path $portableDir "WebView2Loader.dll") -Force
-Copy-Item $icon (Join-Path $portableDir "itm-workbench.ico") -Force
+Copy-Item $icon (Join-Path $portableDir "itm-workben.ico") -Force
 $readme = @"
 联齐消防工作台 v$Version（便携版）
 
@@ -81,7 +81,7 @@ $readme = @"
 [System.IO.File]::WriteAllText((Join-Path $portableDir "使用说明.txt"), $readme, (New-Object System.Text.UTF8Encoding($true)))
 
 Write-Host "5/5 打包便携 zip..." -ForegroundColor Cyan
-$zipPath = Join-Path $OutRoot "itm-workbench-v$Version-portable.zip"
+$zipPath = Join-Path $OutRoot "itm-workben-portable-$Version.zip"
 if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
 Compress-Archive -Path (Join-Path $portableDir "*") -DestinationPath $zipPath -CompressionLevel Optimal
 

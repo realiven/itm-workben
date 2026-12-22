@@ -9,14 +9,14 @@ param(
 $ErrorActionPreference = "Stop"
 $ProjectRoot = Split-Path -Parent $PSScriptRoot
 $Root = (Resolve-Path $Root).Path
-$exe = Join-Path $Root "itm-workbench-dev.exe"
+$exe = Join-Path $Root "itm-workben-dev.exe"
 if (-not (Test-Path $exe)) { throw "找不到 $exe，先跑 cargo build --release -p itm-ui" }
 
 # 长跑在 target/test-tmp 的隔离副本里跑，避免写 dist 的真实数据、触发同步端口占用。
 $runDir = Join-Path $ProjectRoot "target\test-tmp\soak-run"
 if (Test-Path $runDir) { Remove-Item -Recurse -Force $runDir }
 New-Item -ItemType Directory -Path $runDir -Force | Out-Null
-$runExe = Join-Path $runDir "itm-workbench-dev.exe"
+$runExe = Join-Path $runDir "itm-workben-dev.exe"
 Copy-Item $exe $runExe
 $importDir = Join-Path $runDir "data\import"
 $realImport = Join-Path $ProjectRoot "dist\data\import"

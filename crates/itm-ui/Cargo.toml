@@ -7,7 +7,7 @@ authors.workspace = true
 description = "联齐消防工作台原生界面（Win32 + Direct2D）"
 
 [[bin]]
-name = "itm-workbench-dev"
+name = "itm-workben-dev"
 path = "src/main.rs"
 
 [dependencies]

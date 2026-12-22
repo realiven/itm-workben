@@ -85,7 +85,7 @@ pub fn data_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("ITM_DATA_DIR") {
         return PathBuf::from(dir);
     }
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("itm-workbench-web.exe"));
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("itm-workben.exe"));
     exe.parent().unwrap_or(Path::new(".")).join("data")
 }
 
