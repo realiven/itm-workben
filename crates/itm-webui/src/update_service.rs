@@ -288,6 +288,9 @@ fn spawn_child_waiting_for_current() -> Result<(), String> {
 pub fn schedule_exit() {
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_millis(900));
+        // 先同步删掉托盘图标再退出；直接 process::exit 会跳过 NIM_DELETE，
+        // 在通知区留下一个点不动的死图标。
+        crate::tray::shutdown_tray();
         std::process::exit(0);
     });
 }

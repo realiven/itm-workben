@@ -46,23 +46,36 @@ fn wait_process_exit(_pid: u32, _timeout: std::time::Duration) -> bool {
     false
 }
 
-/// 更新看门狗：等新版本进程退出；如果它到退出都没确认更新，就把旧文件回滚回来。
+/// 更新看门狗：盯到新版本确认更新就自行退出；只有它在确认前崩溃才回滚。
+/// 不再用 INFINITE 一直陪着主进程——那会让任务管理器里永远多出一个同名进程。
 fn watch_update_process(pid: u32, root: &std::path::Path) -> Result<(), String> {
     #[cfg(windows)]
+    let mut target_gone = false;
+    #[cfg(windows)]
     {
-        use windows::Win32::Foundation::CloseHandle;
-        use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE};
+        use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
         unsafe {
             let handle = OpenProcess(PROCESS_SYNCHRONIZE, false, pid)
                 .map_err(|e| format!("打开新版本进程失败：{e}"))?;
-            WaitForSingleObject(handle, INFINITE);
+            loop {
+                let rc = WaitForSingleObject(handle, 500);
+                if rc == WAIT_OBJECT_0 {
+                    target_gone = true; // 主进程已终止，下面按 pending 决定是否回滚
+                    break;
+                }
+                // 主进程建好界面后会删掉 pending；看到它消失就说明更新成功，看门狗立即收工。
+                if itm_sync::update::pending_version(root).is_none() {
+                    break;
+                }
+            }
             let _ = CloseHandle(handle);
         }
     }
     #[cfg(not(windows))]
-    let _ = pid;
+    let target_gone = false;
     std::thread::sleep(std::time::Duration::from_millis(300));
-    if itm_sync::update::pending_version(root).is_some() {
+    if target_gone && itm_sync::update::pending_version(root).is_some() {
         let _ = itm_sync::update::rollback_pending(root);
     }
     Ok(())
@@ -348,6 +361,7 @@ fn main() -> wry::Result<()> {
                 }
                 TrayEvent::Exit => {
                     trace("托盘关闭：进程退出");
+                    itm_webui::tray::shutdown_tray();
                     *control_flow = ControlFlow::Exit;
                     return;
                 }
@@ -355,6 +369,7 @@ fn main() -> wry::Result<()> {
                     match itm_webui::update_service::spawn_restart_process() {
                         Ok(()) => {
                             trace("托盘重启：新进程已拉起，旧进程退出");
+                            itm_webui::tray::shutdown_tray();
                             *control_flow = ControlFlow::Exit;
                             return;
                         }

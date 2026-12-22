@@ -4,7 +4,8 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{DefWindowProcW, WM_APP};
 
@@ -44,6 +45,24 @@ pub struct TrayHandle {
     stop: Arc<AtomicBool>,
 }
 
+// 退出路径（托盘关闭/重启、自动更新重启）必须同步等托盘线程删掉图标，
+// 否则 process::exit 会抢在 NIM_DELETE 前执行，通知区留下点不动的死图标。
+static TRAY_STOP: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+static TRAY_JOIN: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+
+/// 同步停掉托盘：置停止信号并 join 线程，确保 NIM_DELETE 执行完再退出进程。
+/// 可在任意线程调用，重复调用安全。
+pub fn shutdown_tray() {
+    if let Some(stop) = TRAY_STOP.get() {
+        stop.store(true, Ordering::SeqCst);
+    }
+    if let Ok(mut guard) = TRAY_JOIN.lock() {
+        if let Some(join) = guard.take() {
+            let _ = join.join();
+        }
+    }
+}
+
 impl Drop for TrayHandle {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
@@ -54,10 +73,14 @@ impl Drop for TrayHandle {
 pub fn spawn_tray(tx: Sender<TrayEvent>, update: Arc<UpdateService>) -> Result<TrayHandle, String> {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_thread = stop.clone();
-    std::thread::Builder::new()
+    let join = std::thread::Builder::new()
         .name("itm-tray".into())
         .spawn(move || tray_thread(stop_thread, tx, update))
         .map_err(|e| format!("启动托盘线程失败：{e}"))?;
+    let _ = TRAY_STOP.set(stop.clone());
+    if let Ok(mut guard) = TRAY_JOIN.lock() {
+        *guard = Some(join);
+    }
     Ok(TrayHandle { stop })
 }
 
@@ -71,7 +94,7 @@ fn tray_thread(stop: Arc<AtomicBool>, tx: Sender<TrayEvent>, update: Arc<UpdateS
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DestroyMenu, DestroyWindow,
         DispatchMessageW, GetCursorPos, LoadIconW, MF_STRING, PeekMessageW, PostMessageW,
         RegisterClassW, SetForegroundWindow, TrackPopupMenu, TranslateMessage, UnregisterClassW,
-        MSG, PM_REMOVE, TPM_RIGHTBUTTON, WM_COMMAND, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
+        MSG, PM_REMOVE, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_COMMAND, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
         WNDCLASSW, WS_EX_NOACTIVATE,
     };
 
@@ -108,6 +131,26 @@ fn tray_thread(stop: Arc<AtomicBool>, tx: Sender<TrayEvent>, update: Arc<UpdateS
         let _ = Shell_NotifyIconW(NIM_ADD, &data);
 
         let checking = Arc::new(AtomicBool::new(false));
+        // 菜单命令统一处理。右键菜单改用 TPM_RETURNCMD 直接拿选中项，
+        // 不再让模态菜单卡住下面这条唯一的 PeekMessage 循环（否则左键消息会一直排队）。
+        let handle_cmd = |cmd: u32| {
+            if let Some(ev) = menu_command(cmd) {
+                crate::trace(&format!("托盘菜单：{:?}", ev));
+                let _ = tx.send(ev);
+            } else if cmd == CMD_CHECK_UPDATE {
+                if !checking.swap(true, Ordering::SeqCst) {
+                    let update = update.clone();
+                    let tx = tx.clone();
+                    let stop = stop.clone();
+                    let checking = checking.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("itm-update-check".into())
+                        .spawn(move || {
+                            check_update_and_notify(update, hwnd, stop, checking, tx);
+                        });
+                }
+            }
+        };
         let mut msg = MSG::default();
         while !stop.load(Ordering::SeqCst) {
             if PeekMessageW(&mut msg, HWND(0), 0, 0, PM_REMOVE).as_bool() {
@@ -126,10 +169,15 @@ fn tray_thread(stop: Arc<AtomicBool>, tx: Sender<TrayEvent>, update: Arc<UpdateS
                             let mut pt = windows::Win32::Foundation::POINT::default();
                             let _ = GetCursorPos(&mut pt);
                             let _ = SetForegroundWindow(hwnd);
-                            let _ = TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, None);
+                            // TPM_RETURNCMD：菜单不跑自己的模态循环，选中命令直接返回，
+                            // 本线程的消息循环不中断，左键消息不会被卡在队列里。
+                            let cmd = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD, pt.x, pt.y, 0, hwnd, None);
                             let _ = DestroyMenu(menu);
                             // 菜单消失需要一次空消息，否则下次右键可能不弹出。
                             let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+                            if cmd.as_bool() {
+                                handle_cmd((cmd.0 as u32) & 0xffff);
+                            }
                         }
                         _ => {}
                     }
@@ -137,23 +185,7 @@ fn tray_thread(stop: Arc<AtomicBool>, tx: Sender<TrayEvent>, update: Arc<UpdateS
                     crate::trace("单实例：唤起已有页面");
                     let _ = tx.send(TrayEvent::Open);
                 } else if msg.message == WM_COMMAND {
-                    let cmd = (msg.wParam.0 as u32) & 0xffff;
-                    if let Some(ev) = menu_command(cmd) {
-                        crate::trace(&format!("托盘菜单：{:?}", ev));
-                        let _ = tx.send(ev);
-                    } else if cmd == CMD_CHECK_UPDATE {
-                        if !checking.swap(true, Ordering::SeqCst) {
-                            let update = update.clone();
-                            let tx = tx.clone();
-                            let stop = stop.clone();
-                            let checking = checking.clone();
-                            let _ = std::thread::Builder::new()
-                                .name("itm-update-check".into())
-                                .spawn(move || {
-                                    check_update_and_notify(update, hwnd, stop, checking, tx);
-                                });
-                        }
-                    }
+                    handle_cmd((msg.wParam.0 as u32) & 0xffff);
                 }
                 let _ = TranslateMessage(&msg);
                 let _ = DispatchMessageW(&msg);
