@@ -20,7 +20,7 @@ pub const DEFAULT_UPDATE_URL: &str =
 /// 检查版本结果缓存时长：避免手动连点反复打网络（旧版曾把 GitHub 限流打满）。
 const CHECK_CACHE: Duration = Duration::from_secs(120);
 /// 刚查完的失败结论保留一小会儿，让前端轮询能拿到“失败”而不是立刻又触发新一轮联网。
-const CHECK_RESULT_GRACE: Duration = Duration::from_secs(1);
+const CHECK_RESULT_GRACE: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 struct UpdateStatus {
@@ -62,6 +62,8 @@ pub struct UpdateService {
     update_url: String,
     /// 已经安装完成、正在等进程退出重启：防止重复点击再次下载/拉起第二个新进程。
     restarting: AtomicBool,
+    /// 用户点击「取消下载」：下载循环/子进程看门立即中止并清理未完成临时文件。
+    cancel: Arc<AtomicBool>,
 }
 
 impl Default for UpdateService {
@@ -89,7 +91,13 @@ impl UpdateService {
             checking: Arc::new(AtomicBool::new(false)),
             update_url: update_url.trim().to_string(),
             restarting: AtomicBool::new(false),
+            cancel: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// 请求取消正在进行的更新下载（不中断已校验文件的保留；若已进入安装替换阶段则无法取消）。
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
     }
 
     /// 拉起新进程失败时调用：清掉“正在重启”标记，允许用户重试。
@@ -225,6 +233,7 @@ impl UpdateService {
                 return Err("更新正在进行中，请稍候".into());
             }
         }
+        self.cancel.store(false, Ordering::SeqCst);
         self.status_begin();
         let current = current_version.to_string();
         let result = (|| -> Result<(String, String, bool), String> {
@@ -236,11 +245,12 @@ impl UpdateService {
             let mut on_progress = |phase: &str, percent: u8, detail: Option<String>| {
                 self.status_set(phase, percent, detail);
             };
-            let downloaded = update::download_update_with_progress(
+            let downloaded = update::download_update_with_cancel(
                 root,
                 &self.update_url,
                 &RELEASE_PUBLIC_KEY,
                 current_version,
+                &|| self.cancel.load(Ordering::SeqCst),
                 &mut on_progress,
             )?;
             let Some(downloaded) = downloaded else {
@@ -282,7 +292,20 @@ impl UpdateService {
                 );
                 self.status_ok(latest);
             }
-            Err(e) => self.status_fail(e),
+            Err(e) => {
+                if self.cancel.load(Ordering::SeqCst) || e.contains("已取消") {
+                    // 取消属于用户主动操作：清空 error 字段，避免前端轮询把「取消」当成「更新失败」弹红框。
+                    let mut guard = self.status.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(st) = guard.as_mut() {
+                        st.running = false;
+                        st.phase = "已取消更新".into();
+                        st.error.clear();
+                        st.details.push("已取消更新下载；已下载并校验的文件已保留，下次更新直接复用".into());
+                    }
+                } else {
+                    self.status_fail(e);
+                }
+            }
         }
         result
     }

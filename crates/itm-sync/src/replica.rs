@@ -400,7 +400,12 @@ fn client_sync_inner(
     if let Some(import_dir) = snapshot_import {
         // 本地尚无正式导入基线（含空库或先录了本地操作的新设备）：先拉对端快照补齐基线。
         // 快照 Op 只合并对端本人签名操作且幂等，本地已有 Op 不会丢；落位成功后下次不再拉。
-        if !import_dir.join("entities.ndjson").is_file() {
+        // 仅在「本地从未导入旧基线、且尚未成功落位过一次对端快照」时拉初始快照；
+        // 对纯新建库（两端都没有旧基线 entities.ndjson）首次接管后写 .snapshot-applied 标记，
+        // 之后一律走增量 Heads/op 同步，不再每次连接都重拉全量数据库快照。
+        if !import_dir.join("entities.ndjson").is_file()
+            && !import_dir.join(".snapshot-applied").is_file()
+        {
             if let Some(cb) = progress.as_deref_mut() {
                 let cb: &mut dyn FnMut(&SyncProgress) = &mut *cb;
                 snapshot_merged = request_snapshot(store, conn, import_dir, cancel, Some(cb))?;
@@ -438,12 +443,14 @@ fn client_sync_inner(
         .map(|h| h.seq.saturating_sub(remote_map.get(&h.device).copied().unwrap_or(0)))
         .sum();
 
-    // 固定顺序第 2 步：拉取对端比本地新的设备链。
-    if let Some(cb) = progress.as_deref_mut() {
-        cb(&SyncProgress {
-            phase: "拉取记录", total: pull_total, done: 0,
-            bytes_total: 0, bytes_done: 0,
-        });
+    // 固定顺序第 2 步：拉取对端比本地新的设备链（仅确有增量记录才推进度，空核对不推假阶段）。
+    if pull_total > 0 {
+        if let Some(cb) = progress.as_deref_mut() {
+            cb(&SyncProgress {
+                phase: "拉取记录", total: pull_total, done: 0,
+                bytes_total: 0, bytes_done: 0,
+            });
+        }
     }
     for head in &remote {
         let have = local_map.get(&head.device).copied().unwrap_or(0);
@@ -484,19 +491,23 @@ fn client_sync_inner(
             }
         }
     }
-    if let Some(cb) = progress.as_deref_mut() {
-        cb(&SyncProgress {
-            phase: "拉取记录", total: pull_total, done: pull_total,
-            bytes_total: 0, bytes_done: 0,
-        });
+    if pull_total > 0 {
+        if let Some(cb) = progress.as_deref_mut() {
+            cb(&SyncProgress {
+                phase: "拉取记录", total: pull_total, done: pull_total,
+                bytes_total: 0, bytes_done: 0,
+            });
+        }
     }
 
-    // 固定顺序第 3 步：推送本地比对方新的设备链。
-    if let Some(cb) = progress.as_deref_mut() {
-        cb(&SyncProgress {
-            phase: "推送记录", total: push_total, done: 0,
-            bytes_total: 0, bytes_done: 0,
-        });
+    // 固定顺序第 3 步：推送本地比对方新的设备链（仅确有增量记录才推进度）。
+    if push_total > 0 {
+        if let Some(cb) = progress.as_deref_mut() {
+            cb(&SyncProgress {
+                phase: "推送记录", total: push_total, done: 0,
+                bytes_total: 0, bytes_done: 0,
+            });
+        }
     }
     for head in &heads {
         let have = remote_map.get(&head.device).copied().unwrap_or(0);
@@ -530,11 +541,13 @@ fn client_sync_inner(
             }
         }
     }
-    if let Some(cb) = progress.as_deref_mut() {
-        cb(&SyncProgress {
-            phase: "推送记录", total: push_total, done: push_total,
-            bytes_total: 0, bytes_done: 0,
-        });
+    if push_total > 0 {
+        if let Some(cb) = progress.as_deref_mut() {
+            cb(&SyncProgress {
+                phase: "推送记录", total: push_total, done: push_total,
+                bytes_total: 0, bytes_done: 0,
+            });
+        }
     }
 
     // 快照合并的操作也计入本次拉取，否则空设备首次同步会显示「拉取 0 条」且不触发界面刷新。
@@ -714,11 +727,13 @@ fn serve_once_inner(
                 let records = batch_records(&ops)?;
                 conn.send(&Message::OpsBatch { records })?;
                 send_done += count;
-                if let Some(cb) = progress.as_deref_mut() {
-                    cb(&SyncProgress {
-                        phase: "发送记录", total: 0, done: send_done,
-                        bytes_total: 0, bytes_done: 0,
-                    });
+                if count > 0 {
+                    if let Some(cb) = progress.as_deref_mut() {
+                        cb(&SyncProgress {
+                            phase: "发送记录", total: 0, done: send_done,
+                            bytes_total: 0, bytes_done: 0,
+                        });
+                    }
                 }
             }
             Message::PushOps { records } => {
@@ -1339,6 +1354,9 @@ fn request_snapshot(
         }
     }
     let _ = std::fs::remove_file(&snap);
+    // 快照数据已合并进本地库且导入文件落位完成：写入落位标记（点开头、非 ndjson/json，不会被当基线发送）。
+    std::fs::write(import_dir.join(".snapshot-applied"), b"1")
+        .map_err(|e| format!("写入快照落位标记失败：{e}"))?;
     if let Some(cb) = progress.as_deref_mut() {
         cb(&SyncProgress {
             phase: "拉取初始数据", total: merged as u64, done: merged as u64,

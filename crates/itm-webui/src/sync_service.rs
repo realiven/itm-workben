@@ -132,6 +132,9 @@ pub struct SyncStatsSnapshot {
     pub user_initiated: bool,
     /// 本次会话是否真的收到了对端的新数据（决定是否需要刷新页面）。
     pub data_changed: bool,
+    /// 本轮是否确有业务数据传输（有增量记录或需走网络的差集照片）。
+    /// 空核对（只握手、比对哈希但零增量）始终为 false，前端据此完全静默、不弹进度卡。
+    pub has_work: bool,
     /// 最近 40 条进度明细（带时间）。
     pub details: Vec<String>,
 }
@@ -166,6 +169,7 @@ impl SyncStatsSnapshot {
         self.peer_device.clear();
         self.user_initiated = user_initiated;
         self.data_changed = false;
+        self.has_work = false;
         self.details.clear();
     }
 
@@ -220,6 +224,10 @@ pub struct SyncService {
     /// 连不上的设备自动重试冷却表：device_hex -> (连续失败次数, 冷却截止 unix 秒)。
     /// 防止对方广播/本地保存反复触发对同一不可达地址的高频握手；手动同步与用户开启开关不受限。
     peer_cooldown: Mutex<HashMap<String, (u32, u64)>>,
+    /// 每台设备最近一次成功完成双向同步的时刻（毫秒）：用于合并 4 秒内由双向同时启动互连、
+    /// 对端忙短退避重试引起的紧接重复空连接；打开开关、恢复暂停、本地新数据写入与用户手动同步
+    /// 都会清空本窗口立即真连，保证该同步时绝不被延迟。
+    peer_last_ok_ms: Mutex<HashMap<String, u64>>,
     change_seq: AtomicU64,
     retry_seq: AtomicU64,
     local_machine: String,
@@ -285,6 +293,7 @@ impl SyncService {
             peer_routes: Mutex::new(peer_routes),
             online_cache: Mutex::new(HashMap::new()),
             peer_cooldown: Mutex::new(HashMap::new()),
+            peer_last_ok_ms: Mutex::new(HashMap::new()),
             change_seq: AtomicU64::new(0),
             retry_seq: AtomicU64::new(0),
             local_machine: name.clone(),
@@ -449,10 +458,12 @@ impl SyncService {
         self.refresh_cancel_flag();
         if cfg.enabled {
             *self.server_failure.lock().unwrap() = String::new();
+            self.peer_last_ok_ms.lock().unwrap().clear();
             self.start()?;
             let svc = self.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(120));
+                svc.peer_last_ok_ms.lock().unwrap().clear();
                 svc.auto_sync_now();
             });
         } else {
@@ -751,6 +762,7 @@ impl SyncService {
                         st.push_detail(notice);
                     }
                 }
+                self.peer_last_ok_ms.lock().unwrap().insert(device_hex.clone(), now_millis());
                 if stats.pulled > 0 || stats.photos_pulled > 0 {
                     self.data_version.fetch_add(1, Ordering::SeqCst);
                 }
@@ -850,6 +862,10 @@ impl SyncService {
                         let notice = st.photos_notice.clone();
                         st.push_detail(&notice);
                     }
+                }
+                let done_dev = self.state.lock().unwrap().peer_device.clone();
+                if !done_dev.is_empty() {
+                    self.peer_last_ok_ms.lock().unwrap().insert(done_dev, now_millis());
                 }
                 self.retry_seq.fetch_add(1, Ordering::SeqCst);
                 *self.server_failure.lock().unwrap() = String::new();
@@ -1284,6 +1300,14 @@ impl SyncService {
             {
                 break;
             }
+            if !user_initiated {
+                let last_ok = self.peer_last_ok_ms.lock().unwrap().get(dev).copied().unwrap_or(0);
+                if now_millis().saturating_sub(last_ok) < 4_000 {
+                    // 4 秒内刚与该设备成功双向同步过（同一波启动互连/忙退避紧接重连）：
+                    // 跳过这次重复自动空连接；本地有改动、开关重开或手动同步均已清窗口不受此限。
+                    continue;
+                }
+            }
             if self.sync_with_peer_mode(dev, user_initiated).is_ok() {
                 ok += 1;
             }
@@ -1335,6 +1359,8 @@ impl SyncService {
                 }
                 return;
             }
+            // 本地确有新写入数据：立即推送，不受 4 秒重复连接合并窗口限制。
+            svc.peer_last_ok_ms.lock().unwrap().clear();
             if svc.sync_all_paired() == 0 && svc.has_known_peers() {
                 svc.schedule_retry(1);
             }
@@ -1529,9 +1555,11 @@ impl SyncService {
         self.paused.store(paused, Ordering::SeqCst);
         self.refresh_cancel_flag();
         if !paused {
+            self.peer_last_ok_ms.lock().unwrap().clear();
             let svc = self.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(300));
+                svc.peer_last_ok_ms.lock().unwrap().clear();
                 svc.auto_sync_now();
             });
         } else {
@@ -1778,6 +1806,7 @@ impl SyncService {
             "cancelled": st.cancelled,
             "user_initiated": st.user_initiated,
             "data_changed": st.data_changed,
+            "has_work": st.has_work,
             "total": st.total,
             "done": st.done,
             "bytes_total": st.bytes_total,
@@ -1868,6 +1897,24 @@ fn apply_progress(state: &Mutex<SyncStatsSnapshot>, p: &SyncProgress) {
     let mut st = state.lock().unwrap();
     if !st.running {
         return;
+    }
+    // 照片网络差集为空时（含旧版对端发来的空照片阶段回调）不进入「同步照片」假阶段，
+    // 让步骤从「同步记录」直接进入「完成」，不闪现「同步照片 95%」。
+    if p.phase == "同步照片" && p.bytes_total == 0 && p.bytes_done == 0 && p.total == 0 {
+        return;
+    }
+    // 记录是否有真实业务传输：拉取/推送按待传总量，接收/发送按已处理条数（空回调已在源头剔除），
+    // 照片按网络字节或差集张数判断。只握手/哈希比对而无增量时 has_work 保持 false。
+    let work_here = match p.phase {
+        "拉取记录" | "推送记录" => p.total > 0 || p.done > 0,
+        "接收记录" | "发送记录" => p.done > 0 || p.total > 0,
+        // 快照/初始数据按合并条数（最终回调 done=merged）判断是否真有数据：空库互连拉空快照 merged=0 不算有工作。
+        "拉取初始数据" => p.total > 0 || p.done > 0,
+        "同步照片" => p.bytes_total > 0 || p.bytes_done > 0 || p.total > 0,
+        _ => false,
+    };
+    if work_here {
+        st.has_work = true;
     }
     let step = phase_step(p.phase);
     if st.phase != p.phase {

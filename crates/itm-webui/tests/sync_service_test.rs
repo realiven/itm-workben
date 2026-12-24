@@ -127,6 +127,11 @@ fn auto_pair_bidirectional_sync_and_real_listen_port() {
 fn progress_is_ordered_and_monotonic() {
     let (a, root_a, _) = make_service("prog-a");
     let (b, root_b, port_b) = make_service("prog-b");
+    // 预置空导入基线文件，使两端同步直接走增量 op（而非每次快照接管），再完成初始配对与各写增量，专测「先拉后推」。
+    std::fs::write(root_a.join("import/entities.ndjson"), b"").unwrap();
+    std::fs::write(root_b.join("import/entities.ndjson"), b"").unwrap();
+    assert!(a.sync_now(&format!("127.0.0.1:{port_b}")).is_ok());
+    std::thread::sleep(Duration::from_millis(200));
     for i in 0..60 { add_inspection(&root_a, &format!("pa-{i}")); }
     for i in 0..40 { add_inspection(&root_b, &format!("pb-{i}")); }
 
@@ -149,7 +154,7 @@ fn progress_is_ordered_and_monotonic() {
     let st = a.status_json();
     let details = st["details"].as_array().unwrap();
     let text = details.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join("\n");
-    let pull_at = text.find("开始拉取记录").expect("应有拉取阶段明细");
+    let pull_at = text.find("开始拉取记录").unwrap_or_else(|| panic!("应有拉取阶段明细，实际 details: {text}"));
     let push_at = text.find("开始推送记录").expect("应有推送阶段明细");
     assert!(pull_at < push_at, "必须先拉取记录再推送记录:\n{text}");
     assert_eq!(st["percent"], 100);
@@ -248,6 +253,58 @@ fn simultaneous_sync_from_both_sides_still_converges() {
     assert!(wait_until(Duration::from_secs(8), || {
         has_inspection(&root_a, "both-b-i1") && has_inspection(&root_b, "both-a-i1")
     }), "两端应最终双向收敛");
+
+    a.stop();
+    b.stop();
+    let _ = std::fs::remove_dir_all(&root_a);
+    let _ = std::fs::remove_dir_all(&root_b);
+}
+
+/// 无更新空同步 has_work/data_changed 均为 false（前端据此完全不弹进度）；紧接的重复自动空连被合并；
+/// 本地确有新数据写入时立即推送不受合并窗口延迟。
+#[test]
+fn quiet_sync_no_work_and_repeat_auto_round_merged_but_local_write_pushes_now() {
+    let (a, root_a, port_a) = make_service("quiet-a");
+    let (b, root_b, _port_b) = make_service("quiet-b");
+    let b_addr = format!("127.0.0.1:{_port_b}");
+    let a_addr = format!("127.0.0.1:{port_a}");
+
+    // 1) 首轮有真实增量数据同步：接收方 has_work 应为 true。
+    add_inspection(&root_a, "quiet-first");
+    a.sync_now(&b_addr).expect("首轮同步应成功");
+    assert!(wait_until(Duration::from_secs(5), || has_inspection(&root_b, "quiet-first")));
+    let b_after_first = b.status_json();
+    assert_eq!(b_after_first["has_work"], true, "本轮拉到了真实增量记录，has_work 必须为 true: {b_after_first}");
+
+    assert!(wait_until(Duration::from_secs(5), || !a.status_json()["running"].as_bool().unwrap_or(false)
+        && !b.status_json()["running"].as_bool().unwrap_or(false)));
+    std::thread::sleep(Duration::from_millis(200));
+
+    // 2) 无数据更新时的空同步：两端已一致，b 主动连 a 空跑一轮，双方 has_work / data_changed 必须都是 false。
+    let b_empty = b.sync_now(&a_addr).expect("空同步本身应正常完成");
+    assert!(b_empty.contains("同步完成"), "{b_empty}");
+    let b_st = b.status_json();
+    assert_eq!(b_st["has_work"], false, "无增量记录无照片差集时空同步 has_work 必须为 false: {b_st}");
+    assert_eq!(b_st["data_changed"], false, "空同步不应报 data_changed: {b_st}");
+    let a_st = a.status_json();
+    if a_st["direction"] == "in" {
+        assert_eq!(a_st["has_work"], false, "入站空同步 has_work 必须为 false: {a_st}");
+        assert_eq!(a_st["data_changed"], false, "入站空同步 data_changed 必须为 false: {a_st}");
+    }
+
+    // 3) 紧接成功后的重复自动空连合并：立刻以自动模式（user_initiated=false）再次同步全部已配对设备，
+    //    距上次成功仅零点几秒（远小于 4 秒合并窗口），应直接跳过返回 0，不产生新连接与接收历史。
+    let a_hist_before = a.history_json().as_array().map(|v| v.len()).unwrap_or(0);
+    let merged_count = b.sync_all_paired();
+    assert_eq!(merged_count, 0, "刚成功同步完的设备紧接自动轮重复连接必须被合并跳过");
+    let a_hist_after = a.history_json().as_array().map(|v| v.len()).unwrap_or(0);
+    assert_eq!(a_hist_before, a_hist_after, "被合并的重复自动空连不应在接收方产生新同步记录");
+
+    // 4) 本地确有新数据写入时：notify_local_change 应立即推送，不被合并窗口卡住。
+    add_inspection(&root_a, "quiet-local-new");
+    a.notify_local_change();
+    assert!(wait_until(Duration::from_secs(6), || has_inspection(&root_b, "quiet-local-new")),
+        "本地新写入数据应立即自动推送到对端，不能被重复连接合并窗口延迟");
 
     a.stop();
     b.stop();

@@ -117,6 +117,11 @@ impl AppState {
         if req.method == "POST" && req.path == "/api/sync2/direct/connect-addrs" {
             return Some(Response::json(200, &self.sync_connect_addrs(req)));
         }
+        if req.method == "POST" && req.path == "/api/update/cancel" {
+            // 取消必须放在请求锁外：update/apply 正在下载时锁外立即生效。
+            self.update.cancel();
+            return Some(Response::json(200, &ok()));
+        }
         if req.method == "POST" && req.path == "/api/update/apply" {
             // 下载/验签/安装可能持续几十秒，放到请求锁外，避免界面其它请求排队；
             // 进度查询 /api/update/status 同样在锁外，能实时刷新。

@@ -821,7 +821,7 @@ fn bare_problem(row: &TenantLedgerRow) -> String {
 
 pub fn write_tenant_ledger_xlsx(path: &Path, rows: &[TenantLedgerRow]) -> Result<(), String> {
     let mut skip = |_: &str, _: usize, _: usize| {};
-    write_tenant_ledger_xlsx_impl(path, rows, &[], &mut skip, &|| false)
+    write_tenant_ledger_xlsx_impl(path, "", "", rows, &[], &mut skip, &|| false)
 }
 
 /// 承租台账 Excel（含 Sheet2「隐患内容与现场照片」：单位连排隐患 + 照片每行 3 张）。
@@ -841,7 +841,7 @@ pub fn write_tenant_ledger_xlsx_with_progress(
     photo_groups: &[TenantPhotoGroup],
     progress: DocProgress<'_>,
 ) -> Result<(), String> {
-    write_tenant_ledger_xlsx_impl(path, rows, photo_groups, progress, &|| false)
+    write_tenant_ledger_xlsx_impl(path, "", "", rows, photo_groups, progress, &|| false)
 }
 
 /// 校园隐患台账 Excel 导出（带取消检查点）。
@@ -852,11 +852,117 @@ pub fn write_tenant_ledger_xlsx_cancel(
     progress: DocProgress<'_>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(), String> {
-    write_tenant_ledger_xlsx_impl(path, rows, photo_groups, progress, cancelled)
+    write_tenant_ledger_xlsx_impl(path, "", "", rows, photo_groups, progress, cancelled)
+}
+
+/// 可打印排版的校园隐患台账 Excel（与 Word 版同一抬头、同一 A4 横向版心、同套仿宋字号）。
+/// `title`/`subtitle` 传空时退化为无标题行纯表格（供底层纯表格测试使用）。
+/// 排版要点：A4 横向 + 强制缩放为 1 页宽（高度按内容自动分页）+ 与 Word 相同的左右 2cm 版心、
+/// 每页重复打印抬头与表头、全表仿宋自动换行、按列像素宽与文本长度计算行高（不截断、不超单页），
+/// 页脚「第 X 页 / 共 Y 页」，打开打印预览即可直接打印，不会把 12 列横向切成两三页。
+pub fn write_tenant_ledger_xlsx_titled_cancel(
+    path: &Path,
+    title: &str,
+    subtitle: &str,
+    rows: &[TenantLedgerRow],
+    photo_groups: &[TenantPhotoGroup],
+    progress: DocProgress<'_>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    write_tenant_ledger_xlsx_impl(path, title, subtitle, rows, photo_groups, progress, cancelled)
+}
+
+/// Excel 打印版 12 列列宽（像素）：按 Word 版 `tenant_ledger_widths()` 的版心比例微调窄列，
+/// 总宽严格 971px（≈14570 twips = 25.7cm），正好等于 A4 横向减去左右各 2cm 页边距后的版心宽。
+const TENANT_LEDGER_XLSX_COL_PX: [u16; 12] =
+    [48, 88, 84, 80, 117, 56, 117, 85, 64, 62, 84, 86];
+
+/// 估算一段文本在指定像素宽度内的折行数（中文/全角按全宽，ASCII 按半宽，保守略放大避免截断）。
+fn excel_text_lines(text: &str, avail_px: f64, font_pt: f64) -> usize {
+    let full_px = font_pt * 96.0 / 72.0 * 1.05;
+    let half_px = full_px * 0.55;
+    let mut max_lines = 1usize;
+    for seg in text.split('\n') {
+        let mut w = 0.0;
+        for ch in seg.chars() {
+            w += if ch.is_ascii() { half_px } else { full_px };
+        }
+        let lines = if avail_px <= 1.0 { 1 } else { (w / avail_px).ceil().max(1.0) as usize };
+        max_lines = max_lines.max(lines);
+    }
+    max_lines
+}
+
+/// 按行内各单元格内容估算行高（磅）：上下各留 4 磅余量，最小 `min_h`，上限 360 磅
+/// （A4 横向可打印高度扣掉重复标题表头后仍放得下，防止单行超一页被 Excel 裁掉打不出）。
+fn excel_est_row_height(values: &[&str], col_px: &[u16], font_pt: f64, min_h: f64) -> f64 {
+    let mut lines = 1usize;
+    for (i, v) in values.iter().enumerate() {
+        let w = col_px.get(i).copied().unwrap_or(80) as f64 - 12.0;
+        lines = lines.max(excel_text_lines(v, w, font_pt));
+    }
+    (lines as f64 * (font_pt * 1.45) + 8.0).clamp(min_h, 360.0)
+}
+
+/// 统一的 A4 横向可打印页面设置：1 页宽、水平居中、左右 2cm（与 Word 一致）、重复打印抬头与表头、页脚页码。
+fn setup_printable_sheet(sheet: &mut rust_xlsxwriter::Worksheet, hdr_row: u32) -> Result<(), String> {
+    sheet.set_landscape();
+    sheet.set_paper_size(9); // A4
+    sheet.set_print_fit_to_pages(1, 0);
+    sheet.set_print_center_horizontally(true);
+    let cm = |v: f64| v / 2.54;
+    sheet.set_margins(cm(2.0), cm(2.0), cm(1.8), cm(1.8), cm(0.8), cm(0.9));
+    sheet.set_footer(r#"&C&"仿宋"第 &P 页 / 共 &N 页"#);
+    sheet.set_repeat_rows(0, hdr_row).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// 写入与 Word 版一致的抬头（16pt 加粗居中大标题 + 左单位右日期副标题）与表头行，返回表头所在行号。
+fn write_ledger_title_header(
+    sheet: &mut rust_xlsxwriter::Worksheet,
+    title: &str,
+    subtitle: &str,
+    headers: &[&str],
+    title_fmt: &Format,
+    sub_left_fmt: &Format,
+    sub_right_fmt: &Format,
+    header_fmt: &Format,
+) -> Result<u32, String> {
+    if title.trim().is_empty() {
+        for (col, h) in headers.iter().enumerate() {
+            sheet.write_string_with_format(0, col as u16, *h, header_fmt).map_err(|e| e.to_string())?;
+        }
+        sheet.set_row_height(0, 36.0).map_err(|e| e.to_string())?;
+        return Ok(0);
+    }
+    sheet.merge_range(0, 0, 0, (headers.len() - 1) as u16, title, title_fmt).map_err(|e| e.to_string())?;
+    sheet.set_row_height(0, 36.0).map_err(|e| e.to_string())?;
+    let s = subtitle.trim();
+    if let Some((l, r)) = s.split_once('\t') {
+        let right = if r.trim().is_empty() || r.trim() == "—" {
+            "日期：—".to_string()
+        } else if r.trim().starts_with("日期：") {
+            r.trim().to_string()
+        } else {
+            format!("日期：{}", r.trim())
+        };
+        sheet.merge_range(1, 0, 1, 7, l.trim(), sub_left_fmt).map_err(|e| e.to_string())?;
+        sheet.merge_range(1, 8, 1, 11, &right, sub_right_fmt).map_err(|e| e.to_string())?;
+    } else if !s.is_empty() {
+        sheet.merge_range(1, 0, 1, 11, s, sub_left_fmt).map_err(|e| e.to_string())?;
+    }
+    sheet.set_row_height(1, 28.0).map_err(|e| e.to_string())?;
+    for (col, h) in headers.iter().enumerate() {
+        sheet.write_string_with_format(2, col as u16, *h, header_fmt).map_err(|e| e.to_string())?;
+    }
+    sheet.set_row_height(2, 38.0).map_err(|e| e.to_string())?;
+    Ok(2)
 }
 
 fn write_tenant_ledger_xlsx_impl(
     path: &Path,
+    title: &str,
+    subtitle: &str,
     rows: &[TenantLedgerRow],
     photo_groups: &[TenantPhotoGroup],
     progress: DocProgress<'_>,
@@ -875,33 +981,49 @@ fn write_tenant_ledger_xlsx_impl(
         .set_company("联齐消防")
         .set_creation_datetime(&created);
     workbook.set_properties(&properties);
-    let sheet = workbook.add_worksheet();
-    sheet.set_name("隐患排查整改台账").map_err(|e| e.to_string())?;
-    sheet.set_landscape();
-    sheet.set_paper_size(9);
+
+    // 字体字号严格对齐 Word 版台账：大标题 16pt（三号）加粗、副标题与表头 12pt（小四）、正文 10.5pt（五号）仿宋，
+    // 边框色与 Word 一致 D0D4DA，全表垂直居中并自动换行。
+    let title_fmt = Format::new().set_font_name("仿宋").set_font_size(16.0).set_bold()
+        .set_align(rust_xlsxwriter::FormatAlign::Center)
+        .set_align(rust_xlsxwriter::FormatAlign::VerticalCenter);
+    let sub_left_fmt = Format::new().set_font_name("仿宋").set_font_size(12.0)
+        .set_align(rust_xlsxwriter::FormatAlign::Left)
+        .set_align(rust_xlsxwriter::FormatAlign::VerticalCenter);
+    let sub_right_fmt = Format::new().set_font_name("仿宋").set_font_size(12.0)
+        .set_align(rust_xlsxwriter::FormatAlign::Right)
+        .set_align(rust_xlsxwriter::FormatAlign::VerticalCenter);
     let header = Format::new()
+        .set_font_name("仿宋").set_font_size(12.0)
         .set_bold()
         .set_align(rust_xlsxwriter::FormatAlign::Center)
+        .set_align(rust_xlsxwriter::FormatAlign::VerticalCenter)
+        .set_text_wrap()
         .set_border(rust_xlsxwriter::FormatBorder::Thin)
         .set_border_color(Color::RGB(0xD0D4DA));
     let body = Format::new()
+        .set_font_name("仿宋").set_font_size(10.5)
         .set_align(rust_xlsxwriter::FormatAlign::Center)
+        .set_align(rust_xlsxwriter::FormatAlign::VerticalCenter)
+        .set_text_wrap()
         .set_border(rust_xlsxwriter::FormatBorder::Thin)
         .set_border_color(Color::RGB(0xD0D4DA));
+
+    let sheet = workbook.add_worksheet();
+    sheet.set_name("隐患排查整改台账").map_err(|e| e.to_string())?;
+    setup_printable_sheet(sheet, if title.trim().is_empty() { 0 } else { 2 })?;
     let headers = [
         "序号", "部门/院系", "排查时间", "排查项目", "存在的安全隐患", "隐患等级",
         "整改措施", "整改时限", "责任人", "整改处理结果", "销号时间", "备注",
     ];
-    let widths = [6.0, 16.0, 12.0, 16.0, 46.0, 8.0, 46.0, 10.0, 10.0, 18.0, 12.0, 18.0];
-    for (col, title) in headers.iter().enumerate() {
-        let col = col as u16;
-        sheet
-            .write_string_with_format(0, col, *title, &header)
-            .map_err(|e| e.to_string())?;
-        sheet.set_column_width(col, widths[col as usize]).map_err(|e| e.to_string())?;
+    for (col, w) in TENANT_LEDGER_XLSX_COL_PX.iter().enumerate() {
+        sheet.set_column_width_pixels(col as u16, *w).map_err(|e| e.to_string())?;
     }
+    let hdr_row = write_ledger_title_header(
+        sheet, title, subtitle, &headers, &title_fmt, &sub_left_fmt, &sub_right_fmt, &header,
+    )?;
     for (index, row) in rows.iter().enumerate() {
-        let r = (index + 1) as u32;
+        let r = (hdr_row as usize + 1 + index) as u32;
         let cells = [
             row.seq.to_string(),
             row.dept.clone(),
@@ -921,141 +1043,246 @@ fn write_tenant_ledger_xlsx_impl(
                 .write_string_with_format(r, col as u16, value.as_str(), &body)
                 .map_err(|e| e.to_string())?;
         }
+        let refs: Vec<&str> = cells.iter().map(|s| s.as_str()).collect();
+        sheet.set_row_height(r, excel_est_row_height(&refs, &TENANT_LEDGER_XLSX_COL_PX, 10.5, 24.0))
+            .map_err(|e| e.to_string())?;
     }
+    sheet.set_freeze_panes(hdr_row + 1, 0).map_err(|e| e.to_string())?;
 
-    // ---- Sheet2：隐患内容与现场照片（单位连排隐患 + 照片每行 3 张）----
-    if !photo_groups.is_empty() {
+    // ---- Sheet2：隐患内容与现场照片（与 Word 版第二页同版式）----
+    // 结构对齐用户认可的 Word 版第二页：居中大标题（+副标题） → 每户一段「单位名： 序号. 问题 ｜ …」说明
+    // + 下面整版宽无边框 3 列照片表（每行 3 张、末行靠左、图片等比最大约 250px、格内居中、单位间留小间距）。
+    // 不再有旧「部门/院系 | 存在的安全隐患 | 现场照片」三列硬表格（旧结构右侧大片空白、照片行无框、跨页拆户）。
+    let has_tenant_rows = rows.iter().any(|r| !r.tenant.is_empty());
+    if !photo_groups.is_empty() || has_tenant_rows {
         use std::collections::BTreeMap;
         let mut thumbs: BTreeMap<String, Vec<(Vec<u8>, u32, u32)>> = BTreeMap::new();
-        let per_group: Vec<usize> = photo_groups
-            .iter()
-            .map(|g| {
-                std::fs::read_dir(&g.dir)
-                    .map(|entries| {
-                        entries
-                            .flatten()
-                            .filter(|e| {
-                                let p = e.path();
-                                p.is_file()
-                                    && p.extension()
-                                        .map(|x| {
-                                            matches!(
-                                                x.to_string_lossy().to_ascii_lowercase().as_str(),
-                                                "jpg" | "jpeg" | "png" | "bmp"
-                                            )
-                                        })
-                                        .unwrap_or(false)
-                            })
-                            .count()
-                    })
-                    .unwrap_or(0)
-            })
-            .collect();
-        let total_photos: usize = per_group.iter().sum();
-        let total = photo_groups.len();
-        let mut done_photos = 0usize;
-        for (gi, g) in photo_groups.iter().enumerate() {
-            let list: Vec<(Vec<u8>, u32, u32)> =
-                collect_ledger_thumbs_with_progress(&g.dir, done_photos, total_photos, progress, cancelled)
-                    .into_iter()
-                    .map(|(_, data, w, h)| (data, w, h))
-                    .collect();
-            done_photos += per_group.get(gi).copied().unwrap_or(0);
-            if !list.is_empty() {
-                thumbs.entry(g.tenant.clone()).or_default().extend(list);
+        if !photo_groups.is_empty() {
+            let per_group: Vec<usize> = photo_groups
+                .iter()
+                .map(|g| {
+                    std::fs::read_dir(&g.dir)
+                        .map(|entries| {
+                            entries
+                                .flatten()
+                                .filter(|e| {
+                                    let p = e.path();
+                                    p.is_file()
+                                        && p.extension()
+                                            .map(|x| {
+                                                matches!(
+                                                    x.to_string_lossy().to_ascii_lowercase().as_str(),
+                                                    "jpg" | "jpeg" | "png" | "bmp"
+                                                )
+                                            })
+                                            .unwrap_or(false)
+                                })
+                                .count()
+                        })
+                        .unwrap_or(0)
+                })
+                .collect();
+            let total_photos: usize = per_group.iter().sum();
+            let total = photo_groups.len();
+            let mut done_photos = 0usize;
+            for (gi, g) in photo_groups.iter().enumerate() {
+                let list: Vec<(Vec<u8>, u32, u32)> =
+                    collect_ledger_thumbs_with_progress(&g.dir, done_photos, total_photos, progress, cancelled)
+                        .into_iter()
+                        .map(|(_, data, w, h)| (data, w, h))
+                        .collect();
+                done_photos += per_group.get(gi).copied().unwrap_or(0);
+                if !list.is_empty() {
+                    thumbs.entry(g.tenant.clone()).or_default().extend(list);
+                }
+            }
+            if cancelled() { return Err("导出已取消".into()); }
+            progress("正在写入台账工作表", total, total);
+        }
+
+        // 3 个等宽照片网格列，总宽精确 971px（=Word 版心 14570 twips ≈ 25.7cm，左右各 324/324/323）。
+        const S2_COL_PX: [u16; 3] = [324, 324, 323];
+        // 对齐 Word `ledger_photo_table` cap = 2_380_000 EMU（约 250 像素、约 6.6cm）：大图缩小、小图不放大。
+        const PHOTO_MAX_PX: f64 = 250.0;
+
+        let s2 = workbook.add_worksheet();
+        s2.set_name("隐患内容与现场照片").map_err(|e| e.to_string())?;
+        // 固定 95% 打印缩放（不用 fitToPage，确保手动分页符 100% 生效）；列宽 971px*0.95 仍远小于版心，横向绝不跨页。
+        s2.set_landscape();
+        s2.set_paper_size(9);
+        s2.set_print_scale(95);
+        s2.set_print_center_horizontally(true);
+        let cm = |v: f64| v / 2.54;
+        s2.set_margins(cm(2.0), cm(2.0), cm(1.8), cm(1.8), cm(0.8), cm(0.9));
+        s2.set_footer(r#"&C&"仿宋"第 &P 页 / 共 &N 页"#);
+
+        for (col, w) in S2_COL_PX.iter().enumerate() {
+            s2.set_column_width_pixels(col as u16, *w).map_err(|e| e.to_string())?;
+        }
+
+        // 每页重复的抬头：大标题 + 副标题（无三列表头行），占高 64pt；无标题时不写抬头。
+        let has_hdr = !title.trim().is_empty();
+        let mut r: u32 = 0;
+        if has_hdr {
+            s2.merge_range(0, 0, 0, 2, title, &title_fmt).map_err(|e| e.to_string())?;
+            s2.set_row_height(0, 36.0).map_err(|e| e.to_string())?;
+            let s = subtitle.trim();
+            if let Some((l, rr)) = s.split_once('\t') {
+                let right = if rr.trim().is_empty() || rr.trim() == "—" {
+                    "日期：—".to_string()
+                } else if rr.trim().starts_with("日期：") {
+                    rr.trim().to_string()
+                } else {
+                    format!("日期：{}", rr.trim())
+                };
+                s2.merge_range(1, 0, 1, 1, l.trim(), &sub_left_fmt).map_err(|e| e.to_string())?;
+                s2.write_string_with_format(1, 2, &right, &sub_right_fmt).map_err(|e| e.to_string())?;
+            } else if !s.is_empty() {
+                s2.merge_range(1, 0, 1, 2, s, &sub_left_fmt).map_err(|e| e.to_string())?;
+            }
+            s2.set_row_height(1, 28.0).map_err(|e| e.to_string())?;
+            s2.set_repeat_rows(0, 1).map_err(|e| e.to_string())?;
+            r = 2;
+        }
+
+        let para_fmt = Format::new().set_font_name("仿宋").set_font_size(12.0)
+            .set_align(rust_xlsxwriter::FormatAlign::Left)
+            .set_align(rust_xlsxwriter::FormatAlign::VerticalCenter)
+            .set_text_wrap()
+            .set_indent(1);
+
+        let cont_fmt = Format::new().set_font_name("仿宋").set_font_size(12.0).set_bold()
+            .set_align(rust_xlsxwriter::FormatAlign::Left)
+            .set_align(rust_xlsxwriter::FormatAlign::VerticalCenter)
+            .set_indent(1);
+
+        // 一页高度预算精确核算：A4 横向纸面高 595.3pt - 上下各 1.8cm 边距（共 102pt）= 493.2pt 纸面净高；
+        // 固定 95% 缩放时可容纳未缩放原始行高 493.2/0.95 = 519.2pt；减去每页重复抬头 64pt = 455.2pt；
+        // 取 450pt 安全预算（纸面实际占用 450*0.95+64*0.95 = 488.3pt < 493.2pt），确保 Excel 绝不提前自动插页。
+        const PAGE_BUDGET_PT: f64 = 450.0;
+        const CONT_TITLE_H: f64 = 22.0;
+
+        // 按单位聚合（保持首次出现顺序，编号用全局 row.seq 与 Word 完全一致）。
+        let mut order: Vec<String> = Vec::new();
+        let mut by_tenant: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for row in rows {
+            if row.tenant.is_empty() { continue; }
+            let e = by_tenant.entry(row.tenant.clone()).or_default();
+            if e.is_empty() { order.push(row.tenant.clone()); }
+            e.push(format!("{}. {}", row.seq, bare_problem(row)));
+        }
+
+        #[derive(Clone, Copy)]
+        struct ScaledImg<'a> { bytes: &'a [u8], w_px: f64, h_px: f64 }
+        enum FlowItem<'a> {
+            Para { text: String, h: f64, keep_with_first: bool },
+            Photos { tenant: String, h: f64, imgs: Vec<ScaledImg<'a>>, is_first: bool },
+        }
+        impl<'a> FlowItem<'a> {
+            fn h(&self) -> f64 {
+                match self { Self::Para { h, .. } | Self::Photos { h, .. } => *h }
             }
         }
-        if cancelled() { return Err("导出已取消".into()); }
-        progress("正在写入台账工作表", total, total);
-        let has_content = !thumbs.is_empty() || rows.iter().any(|r| !r.tenant.is_empty());
-        if has_content {
-            // 照片目标显示框（像素）：150×200（对齐旧版 3:4 竖图框），列宽 22 字符约 159px 宽，
-            // 保证同一张行内的 3 张图横向也互不压盖。
-            const PHOTO_BOX_W: f64 = 150.0;
-            const PHOTO_BOX_H: f64 = 200.0;
-            // 160 磅行高在 rust_xlsxwriter 中对应 (160 * 4 / 3) = 213 像素 > 200 像素图高，
-            // 每张图完整落在自己所在行内，绝不跨行压下一批图。
-            const PHOTO_ROW_HEIGHT_PT: f64 = 160.0;
-            let s2 = workbook.add_worksheet();
-            s2.set_name("隐患内容与现场照片").map_err(|e| e.to_string())?;
-            s2.set_landscape();
-            s2.set_paper_size(9);
-            let h2 = Format::new().set_font_name("仿宋").set_font_size(11.0).set_bold()
-                .set_align(rust_xlsxwriter::FormatAlign::Center)
-                .set_align(rust_xlsxwriter::FormatAlign::VerticalCenter)
-                .set_border(rust_xlsxwriter::FormatBorder::Thin);
-            let c2 = Format::new().set_font_name("仿宋").set_font_size(10.5)
-                .set_align(rust_xlsxwriter::FormatAlign::Left)
-                .set_align(rust_xlsxwriter::FormatAlign::VerticalCenter)
-                .set_text_wrap().set_border(rust_xlsxwriter::FormatBorder::Thin);
-            let unit_fmt = Format::new().set_font_name("仿宋").set_font_size(11.0).set_bold()
-                .set_align(rust_xlsxwriter::FormatAlign::Center)
-                .set_align(rust_xlsxwriter::FormatAlign::VerticalCenter)
-                .set_text_wrap().set_border(rust_xlsxwriter::FormatBorder::Thin);
-            s2.write_string_with_format(0, 0, "部门/院系", &h2).map_err(|e| e.to_string())?;
-            s2.write_string_with_format(0, 1, "存在的安全隐患", &h2).map_err(|e| e.to_string())?;
-            s2.merge_range(0, 2, 0, 4, "现场照片", &h2).map_err(|e| e.to_string())?;
-            s2.set_row_height(0, 30.0).map_err(|e| e.to_string())?;
-            s2.set_column_width(0, 20.0).map_err(|e| e.to_string())?;
-            s2.set_column_width(1, 58.0).map_err(|e| e.to_string())?;
-            for col in 2..5 { s2.set_column_width(col, 22.0).map_err(|e| e.to_string())?; }
 
-            // 按单位连排纯问题（剥离「单位：」前缀，单位名前缀只出现一次）。
-            let mut order: Vec<String> = Vec::new();
-            let mut by_tenant: BTreeMap<String, Vec<String>> = BTreeMap::new();
-            for row in rows {
-                if row.tenant.is_empty() { continue; }
-                let e = by_tenant.entry(row.tenant.clone()).or_default();
-                if e.is_empty() { order.push(row.tenant.clone()); }
-                e.push(bare_problem(row));
+        // 与 Word 第二页相同的「行级流式排布 + 说明段与首行照片不分离（keepNext）」：
+        // 连续把各户说明与照片行往下排满当前页；后续照片行若翻页，在新页先补一行加粗「单位名（续）」再排照片。
+        // 不锁整户，杜绝跨页孤行独页或「续页只 1 张照片就留白」的浪费。
+        let mut items: Vec<FlowItem<'_>> = Vec::new();
+        for tenant in &order {
+            let hazards = &by_tenant[tenant];
+            let text = format!("{}： {}", tenant, hazards.join(" ｜ "));
+            let est_lines = excel_text_lines(&text, 880.0, 12.0) as f64;
+            let para_h = (est_lines * 17.5 + 10.0).clamp(32.0, 220.0);
+
+            let mut photo_rows: Vec<(f64, Vec<ScaledImg<'_>>)> = Vec::new();
+            if let Some(list) = thumbs.get(tenant) {
+                for chunk in list.chunks(3) {
+                    let mut imgs = Vec::new();
+                    let mut max_h = 0.0f64;
+                    for (bytes, _, _) in chunk.iter() {
+                        let probe = rust_xlsxwriter::Image::new_from_buffer(bytes).map_err(|e| e.to_string())?;
+                        let iw = probe.width().max(1.0);
+                        let ih = probe.height().max(1.0);
+                        let s = (PHOTO_MAX_PX / iw).min(PHOTO_MAX_PX / ih).min(1.0);
+                        let w_px = iw * s;
+                        let h_px = ih * s;
+                        max_h = max_h.max(h_px);
+                        imgs.push(ScaledImg { bytes: bytes.as_slice(), w_px, h_px });
+                    }
+                    // 上下各 3px 边距（y_off=3，行像素高=max_h+6），图片完整落在自己行内不跨行。
+                    let row_h_pt = ((max_h + 6.0) * 0.75).max(24.0);
+                    photo_rows.push((row_h_pt, imgs));
+                }
             }
-            let mut r = 1u32;
-            for (ti, tenant) in order.iter().enumerate() {
-                let hazards = &by_tenant[tenant];
-                let start = r;
-                // 单位名 + 每条纯问题连排，用 ｜ 分隔；前缀只加一次（与 Word 第二页同格式）。
-                let text = format!("{}： {}", tenant, hazards.iter().enumerate()
-                    .map(|(i, h)| format!("{}. {}", i + 1, h)).collect::<Vec<_>>().join(" ｜ "));
-                s2.write_string_with_format(r, 1, &text, &c2).map_err(|e| e.to_string())?;
-                // 按内容长度估算折行行数，保证长隐患文本不截断。
-                let est_lines = ((text.chars().count() as f64) / 48.0).ceil().max(1.0);
-                let content_h = (est_lines * 16.0 + 12.0).clamp(46.0, 380.0);
-                s2.set_row_height(r, content_h).map_err(|e| e.to_string())?;
-                r += 1;
 
-                if let Some(p) = thumbs.get(tenant) {
-                    for chunk in p.chunks(3) {
-                        // 每张图独占一个照片行，行高足以容纳整张图。
-                        s2.set_row_height(r, PHOTO_ROW_HEIGHT_PT).map_err(|e| e.to_string())?;
-                        for (k, (bytes, _, _)) in chunk.iter().enumerate() {
-                            let img = rust_xlsxwriter::Image::new_from_buffer(bytes)
-                                .map_err(|e| e.to_string())?;
-                            // set_scale_width/height 是相对 100% 的倍率；乘以 dpi/96 抵消 JPEG DPI，
-                            // 使最终显示像素严格等于 (iw*fit, ih*fit)，用同一个 fit 保证宽高比零拉伸。
-                            let iw = img.width().max(1.0);
-                            let ih = img.height().max(1.0);
-                            let fit = (PHOTO_BOX_W / iw).min(PHOTO_BOX_H / ih);
-                            let scale_w = fit * img.width_dpi() / 96.0;
-                            let scale_h = fit * img.height_dpi() / 96.0;
-                            let img = img.set_scale_width(scale_w).set_scale_height(scale_h);
-                            s2.insert_image(r, 2 + k as u16, &img).map_err(|e| e.to_string())?;
+            let has_photos = !photo_rows.is_empty();
+            items.push(FlowItem::Para { text, h: para_h, keep_with_first: has_photos });
+            for (i, (h, imgs)) in photo_rows.into_iter().enumerate() {
+                items.push(FlowItem::Photos { tenant: tenant.clone(), h, imgs, is_first: i == 0 });
+            }
+        }
+
+        let mut page_used_pt = 0.0;
+        let mut page_breaks: Vec<u32> = Vec::new();
+
+        for (i, item) in items.iter().enumerate() {
+            match item {
+                FlowItem::Para { text: t, h, keep_with_first } => {
+                    // keepNext 预检：把「说明段 + 首行照片」作为一体判断当前页能否放下，放不下一起换页。
+                    let need_h = if *keep_with_first {
+                        *h + items.get(i + 1).map(|n| n.h()).unwrap_or(0.0)
+                    } else { *h };
+                    if page_used_pt > 0.0 && page_used_pt + need_h > PAGE_BUDGET_PT {
+                        page_breaks.push(r);
+                        page_used_pt = 0.0;
+                    }
+                    s2.merge_range(r, 0, r, 2, t, &para_fmt).map_err(|e| e.to_string())?;
+                    s2.set_row_height(r, *h).map_err(|e| e.to_string())?;
+                    page_used_pt += *h;
+                    r += 1;
+                }
+                FlowItem::Photos { tenant, h, imgs, is_first } => {
+                    if *is_first {
+                        // 首行照片已随上一行说明段做过同页预检，必定同页写出。
+                        if page_used_pt + *h > PAGE_BUDGET_PT {
+                            // 极端兜底（正常不会进入）：换页同时补「（续）」归属标题。
+                            page_breaks.push(r);
+                            page_used_pt = 0.0;
+                            let cont = format!("{tenant}（续）");
+                            s2.merge_range(r, 0, r, 2, &cont, &cont_fmt).map_err(|e| e.to_string())?;
+                            s2.set_row_height(r, CONT_TITLE_H).map_err(|e| e.to_string())?;
+                            page_used_pt += CONT_TITLE_H;
+                            r += 1;
                         }
+                    } else if page_used_pt > 0.0 && page_used_pt + *h > PAGE_BUDGET_PT {
+                        // 后续照片行跨页：在新页顶部先写「单位名（续）」标题，再写这一整行照片。
+                        page_breaks.push(r);
+                        page_used_pt = 0.0;
+                        let cont = format!("{tenant}（续）");
+                        s2.merge_range(r, 0, r, 2, &cont, &cont_fmt).map_err(|e| e.to_string())?;
+                        s2.set_row_height(r, CONT_TITLE_H).map_err(|e| e.to_string())?;
+                        page_used_pt += CONT_TITLE_H;
                         r += 1;
                     }
-                }
-                // 单位名纵向合并覆盖内容行与照片行（对齐旧版 ledger_xlsx）。
-                let last = r - 1;
-                if last > start {
-                    s2.merge_range(start, 0, last, 0, tenant.as_str(), &unit_fmt).map_err(|e| e.to_string())?;
-                } else {
-                    s2.write_string_with_format(start, 0, tenant, &unit_fmt).map_err(|e| e.to_string())?;
-                }
-                if ti + 1 < order.len() {
-                    s2.set_row_height(r, 14.0).map_err(|e| e.to_string())?;
+                    s2.set_row_height(r, *h).map_err(|e| e.to_string())?;
+                    for (k, si) in imgs.iter().enumerate() {
+                        let x_off = ((S2_COL_PX[k] as f64 - si.w_px) / 2.0).round().max(0.0) as u32;
+                        let img = rust_xlsxwriter::Image::new_from_buffer(si.bytes).map_err(|e| e.to_string())?;
+                        let scale_w = (si.w_px / img.width().max(1.0)) * img.width_dpi() / 96.0;
+                        let scale_h = (si.h_px / img.height().max(1.0)) * img.height_dpi() / 96.0;
+                        let img = img.set_scale_width(scale_w).set_scale_height(scale_h);
+                        s2.insert_image_with_offset(r, k as u16, &img, x_off, 3).map_err(|e| e.to_string())?;
+                    }
+                    page_used_pt += *h;
                     r += 1;
                 }
             }
         }
+
+        if !page_breaks.is_empty() {
+            s2.set_page_breaks(&page_breaks).map_err(|e| e.to_string())?;
+        }
+        s2.set_freeze_panes(if has_hdr { 2 } else { 0 }, 0).map_err(|e| e.to_string())?;
     }
 
     if cancelled() { return Err("导出已取消".into()); }

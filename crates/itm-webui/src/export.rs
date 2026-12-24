@@ -284,11 +284,17 @@ impl ExportState {
         if rows.is_empty() {
             return self.fail(task, "本月没有需要列入台账的隐患（没有异常承租单位）");
         }
+        let title = format!("{}校园安全隐患排查整改台账", project);
+        let latest = ds.visits.iter().filter(|v| v.month == month)
+            .map(|v| v.date.trim().to_string()).filter(|d| !d.is_empty())
+            .max().unwrap_or_default();
+        let date_text = if latest.is_empty() { "—".to_string() } else { date_cn(&latest) };
+        let subtitle = format!("单位：{project}\t{date_text}");
         let name = Self::filename(project, "校园安全隐患排查整改台账", month, "xlsx");
         let out = Self::outputs_dir(data_dir).join(&name);
         if let Err(e) = ensure_parent_dir(&out) { return self.fail(task, &e); }
         let groups = tenant_photo_groups(ds, month);
-        let result = itm_docs::write_tenant_ledger_xlsx_cancel(&out, &rows, &groups, progress, cancelled);
+        let result = itm_docs::write_tenant_ledger_xlsx_titled_cancel(&out, &title, &subtitle, &rows, &groups, progress, cancelled);
         self.finish(task, result, &out, &name, cancelled)
     }
 

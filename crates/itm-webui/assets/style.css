@@ -2607,30 +2607,35 @@ mark.wt-hit { background: var(--warn-border-strong); color: inherit; padding: 0 
 .col-resizer:hover { background: var(--primary-ring); }
 
 
-/* ===== 左下角同步进度卡（紧贴侧栏右缘，避开右侧操作列；可点击、可收起、鼠标不穿透） ===== */
+/* ===== 屏幕最下方居中的轻量同步进度条（鼠标穿透不挡操作；仅手动失败时恢复交互） ===== */
 .sync-hud {
-  position: fixed; left: var(--sync-hud-left, 252px); bottom: 16px; transform: none;
-  width: min(390px, calc(100vw - var(--sync-hud-left, 252px) - 24px));
+  position: fixed; left: 50%; bottom: 16px; transform: translateX(-50%);
+  width: min(540px, calc(100vw - 32px));
   z-index: 9000; /* 低于弹窗遮罩(9999)，弹窗打开时自然退到遮罩后，不遮挡弹窗 */
-  pointer-events: auto;
+  pointer-events: none;
   user-select: none;
   background: var(--card);
-  border: 1px solid var(--border-strong);
-  border-radius: 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
   box-shadow: var(--modal-shadow);
-  padding: 11px 14px 10px;
+  padding: 8px 14px 9px;
   color: var(--text);
 }
+.sync-hud.is-interactive { pointer-events: auto; }
 .sync-hud.hidden { display: none; }
 .sync-hud.is-done { border-color: var(--ok-border); }
 .sync-hud.is-error { border-color: var(--danger-border); }
 .sync-hud-close {
-  position: absolute; top: 8px; right: 9px; z-index: 2;
+  position: absolute; top: 6px; right: 8px; z-index: 2;
   border: 0; background: transparent; color: var(--muted);
   font-size: 18px; line-height: 1; cursor: pointer; padding: 4px 6px; border-radius: 6px;
 }
+.sync-hud-close[hidden] { display: none !important; }
 .sync-hud-close:hover { background: var(--surface-2); color: var(--text); }
-.sync-hud-head { display: flex; align-items: center; gap: 10px; padding-right: 22px; }
+.sync-hud-line { display: flex; align-items: baseline; gap: 10px; min-width: 0; padding-right: 4px; }
+.sync-hud.is-interactive .sync-hud-line { padding-right: 22px; }
+.sync-hud-line .sync-hud-sub { flex: 1; min-width: 0; margin-top: 0; font-size: 12.5px; }
+.sync-hud-line .sync-hud-pct { font-size: 13px; font-weight: 700; white-space: nowrap; }
 .sync-hud-spinner {
   width: 18px; height: 18px; border-radius: 50%; flex: none;
   border: 2px solid var(--primary-border); border-top-color: var(--primary);
@@ -2683,7 +2688,7 @@ mark.wt-hit { background: var(--warn-border-strong); color: inherit; padding: 0 
   background: linear-gradient(90deg, var(--primary), var(--primary-bright));
   transition: width .2s ease;
 }
-.sync-hud .sync-progress-track { margin-top: 8px; height: 8px; }
+.sync-hud .sync-progress-track { margin-top: 6px; height: 4px; }
 .sync-hud.is-error .sync-progress-track i { background: var(--danger-solid); }
 .sync-progress-track.is-indet i, .sync-hud.is-connecting .sync-progress-track i {
   animation: syncIndet 1.15s ease-in-out infinite; transition: none;

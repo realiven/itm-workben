@@ -60,8 +60,8 @@ struct Anchor {
     from_col: u32,
     to_row: u32,
     from_row_off_px: f64,
+    from_col_off_px: f64,
     off_y_px: f64,
-    off_x_px: f64,
     w_px: f64,
     h_px: f64,
 }
@@ -73,6 +73,7 @@ fn parse_anchors(drawing_xml: &str) -> Vec<Anchor> {
         let from_sec = block.split("<xdr:from>").nth(1).unwrap().split("</xdr:from>").next().unwrap();
         let to_sec = block.split("<xdr:to>").nth(1).unwrap().split("</xdr:to>").next().unwrap();
         let from_row_off_emu = inner_u32(from_sec, "xdr:rowOff") as f64;
+        let from_col_off_emu = inner_u32(from_sec, "xdr:colOff") as f64;
         let off_tag = block.split("<a:off").nth(1).unwrap().split('>').next().unwrap();
         let ext_tag = block.split("<a:ext").nth(1).unwrap().split('>').next().unwrap();
         out.push(Anchor {
@@ -80,8 +81,8 @@ fn parse_anchors(drawing_xml: &str) -> Vec<Anchor> {
             from_col: inner_u32(from_sec, "xdr:col"),
             to_row: inner_u32(to_sec, "xdr:row"),
             from_row_off_px: from_row_off_emu / 9525.0,
+            from_col_off_px: from_col_off_emu / 9525.0,
             off_y_px: attr_f64(off_tag, "y") / 9525.0,
-            off_x_px: attr_f64(off_tag, "x") / 9525.0,
             w_px: attr_f64(ext_tag, "cx") / 9525.0,
             h_px: attr_f64(ext_tag, "cy") / 9525.0,
         });
@@ -187,8 +188,8 @@ fn sheet2_photos_keep_aspect_and_do_not_overlap_batches() {
             "第 {idx} 张图宽高比失真：显示 {:.1}×{:.1} (比 {:.4})，期望 {:.4}（误差 {:.4}）",
             a.w_px, a.h_px, disp_ratio, exp_ratio, rel_err
         );
-        assert!(a.w_px <= 150.5 && a.h_px <= 200.5 && a.w_px >= 1.0 && a.h_px >= 1.0,
-            "第 {idx} 张图应等比缩进 150×200 框：{:.1}×{:.1}", a.w_px, a.h_px);
+        assert!(a.w_px <= 250.5 && a.h_px <= 250.5 && a.w_px >= 1.0 && a.h_px >= 1.0,
+            "第 {idx} 张图应等比缩进最大 250×250 框（对齐 Word 约 6.6cm）：{:.1}×{:.1}", a.w_px, a.h_px);
 
         // 行高充足：本图跨越的所有行累计像素高必须 ≥ 图片显示高度
         assert!(row_ht_pt.contains_key(&a.from_row), "图片所在行 {} 必须显式设置 ht", a.from_row);
@@ -196,7 +197,7 @@ fn sheet2_photos_keep_aspect_and_do_not_overlap_batches() {
         assert!(span_px + 1.0 >= a.h_px, "行跨度像素 {:.1} 小于图片高 {:.1}", span_px, a.h_px);
         // 单批照片不跨行压下一行：to.row 必须等于 from.row（图片完整落在自己的照片行内）
         assert_eq!(a.to_row, a.from_row, "照片不得跨到下一行造成叠盖风险（行 {}）", a.from_row);
-        assert!(a.from_col >= 2 && a.from_col <= 4, "照片应放在 2..4 列");
+        assert!(a.from_col <= 2, "照片应放在整版宽 3 列网格的 0..=2 列（不再有右侧三列留白表）");
         distinct_photo_rows.insert(a.from_row);
 
         // 用 from.row 累加行高得到的纵向起点应与 <a:off y> 一致（交叉验证锚点与行高口径）
@@ -207,37 +208,41 @@ fn sheet2_photos_keep_aspect_and_do_not_overlap_batches() {
     // 4 个照片批次必须落在 4 个不同的行上（旧 BUG 固定 pr+=2 且行高不足，这里直接验证批次分行）
     assert_eq!(distinct_photo_rows.len(), 4, "四个照片批次必须各占独立行，不能压在一起");
 
-    // 两两检查：任何两张图片在二维平面内都不重叠（横向区间重叠时纵向必须严格分离）
+    // 三列网格宽度（与 Sheet2 S2_COL_PX 一致）：验证每张图在所在列内居中、且二维绝对坐标互不重叠。
+    const COL_W: [f64; 3] = [324.0, 324.0, 323.0];
+    let col_left = |c: u32| -> f64 { COL_W[..(c as usize).min(3)].iter().sum() };
+    for (i, a) in anchors.iter().enumerate() {
+        let exp_off = (COL_W[a.from_col as usize] - a.w_px).max(0.0) / 2.0;
+        assert!((a.from_col_off_px - exp_off).abs() <= 2.0,
+            "第 {i} 张图应在 {w} 列内水平居中（期望偏移 {exp_off:.1}px，实际 {off:.1}px）",
+            w = a.from_col, exp_off = exp_off, off = a.from_col_off_px);
+    }
     for i in 0..anchors.len() {
         for j in (i + 1)..anchors.len() {
             let a = &anchors[i];
             let b = &anchors[j];
-            let ax1 = a.off_x_px;
-            let ax2 = a.off_x_px + a.w_px;
-            let bx1 = b.off_x_px;
-            let bx2 = b.off_x_px + b.w_px;
-            let ay1 = a.off_y_px;
-            let ay2 = a.off_y_px + a.h_px;
-            let by1 = b.off_y_px;
-            let by2 = b.off_y_px + b.h_px;
+            let ax1 = col_left(a.from_col) + a.from_col_off_px;
+            let ax2 = ax1 + a.w_px;
+            let bx1 = col_left(b.from_col) + b.from_col_off_px;
+            let bx2 = bx1 + b.w_px;
+            let ay1 = cum_row_top_px(a.from_row) + a.from_row_off_px;
+            let ay2 = ay1 + a.h_px;
+            let by1 = cum_row_top_px(b.from_row) + b.from_row_off_px;
+            let by2 = by1 + b.h_px;
             let x_overlap = ax1 < bx2 - 0.5 && bx1 < ax2 - 0.5;
             let y_overlap = ay1 < by2 - 0.5 && by1 < ay2 - 0.5;
             assert!(
                 !(x_overlap && y_overlap),
-                "照片 {i} 与 {j} 发生重叠！A=({ax1:.1},{ay1:.1})~({ax2:.1},{ay2:.1}) 行{}，B=({bx1:.1},{by1:.1})~({bx2:.1},{by2:.1}) 行{}",
-                a.from_row, b.from_row
+                "照片 {i} 与 {j} 发生重叠！A=({ax1:.1},{ay1:.1})~({ax2:.1},{ay2:.1})，B=({bx1:.1},{by1:.1})~({bx2:.1},{by2:.1})"
             );
-            // 同一列垂直相邻的两张图，纵向区间端点也不得交叉（用 from.row 累加行高再验一遍）
+            // 同一列垂直相邻的两张图，纵向区间端点不得交叉（按行高累加严格检查）
             if a.from_row != b.from_row && a.from_col == b.from_col {
-                let ay2_by_rows = cum_row_top_px(a.from_row) + a.from_row_off_px + a.h_px;
-                let by1_by_rows = cum_row_top_px(b.from_row) + b.from_row_off_px;
                 if a.from_row < b.from_row {
-                    assert!(ay2_by_rows <= by1_by_rows + 0.5,
-                        "垂直相邻图片纵向重叠（按行高累加）：图{i}底 {:.1} > 图{j}顶 {:.1}", ay2_by_rows, by1_by_rows);
+                    assert!(ay2 <= by1 + 0.5,
+                        "垂直相邻图片纵向重叠（按行高累加）：图{i}底 {ay2:.1} > 图{j}顶 {by1:.1}");
                 } else {
-                    let by2_by_rows = cum_row_top_px(b.from_row) + b.from_row_off_px + b.h_px;
-                    let ay1_by_rows = cum_row_top_px(a.from_row) + a.from_row_off_px;
-                    assert!(by2_by_rows <= ay1_by_rows + 0.5, "垂直相邻图片反向亦不得重叠");
+                    assert!(by2 <= ay1 + 0.5,
+                        "垂直相邻图片反向重叠：图{j}底 {by2:.1} > 图{i}顶 {ay1:.1}");
                 }
             }
         }

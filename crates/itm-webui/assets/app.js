@@ -2359,7 +2359,32 @@ async function renderEditor(main, proj, buildings) {
     systems: state.map((s) => ({ 名称: s.名称, 异常: s.异常.map((a) => ({ ...a })) })),
     descs: state.map((s) => s._desc || ''),
   });
-  const flushFireDraft = () => saveDraftJson(fireDraftKey, snapshotFireDraft());
+  // 刚打开时的「已保存基线」快照：草稿只有跟它不一样才算真正的未保存改动。
+  const baselineSnap = snapshotFireDraft();
+  const sameFireSnap = (a, b) => {
+    const norm = (d) => {
+      const o = d || {};
+      return {
+        date: String(o.date || '').trim(),
+        extraDates: (Array.isArray(o.extraDates) ? o.extraDates : []).map(x => String(x || '').trim()).filter(Boolean).slice().sort(),
+        systems: (Array.isArray(o.systems) ? o.systems : []).map(s => ({
+          n: String((s && s['名称']) || ''),
+          f: (Array.isArray(s && s.异常) ? s.异常 : []).map(x => String((x && (x['描述'] || x['类型'])) || '').trim()).filter(Boolean),
+        })),
+        descs: (Array.isArray(o.descs) ? o.descs : []).map(x => String(x || '').trim()),
+      };
+    };
+    return JSON.stringify(norm(a)) === JSON.stringify(norm(b));
+  };
+  const flushFireDraft = () => {
+    // 防误弹：内容与已保存记录一致（含用户改回原样、仅点取消/切页触发的自动 flush）时
+    // 主动清掉残留草稿，绝不往 localStorage 写「伪草稿」。
+    if (sameFireSnap(snapshotFireDraft(), baselineSnap)) {
+      clearDraftKey(fireDraftKey);
+      return;
+    }
+    saveDraftJson(fireDraftKey, snapshotFireDraft());
+  };
   const markFireDirty = () => {
     S.editorDirty = true;
     clearTimeout(fireDraftTimer);
@@ -2916,15 +2941,20 @@ async function renderEditor(main, proj, buildings) {
   };
   const pendingFireDraft = readDraftJson(fireDraftKey);
   if (pendingFireDraft) {
-    const when = new Date(pendingFireDraft.t).toLocaleString('zh-CN', { hour12: false });
-    askConfirm(`发现这个楼栋 ${when} 未保存的录入草稿，要恢复吗？`, {
-      okText: '恢复草稿', cancelText: '丢弃草稿',
-    }).then((ok) => {
-      // 弹确认期间可能已经离开这个楼栋/月份
-      if (!S.editing || S.editing.building !== bname || !$('#saveBtn')) return;
-      if (ok) applyFireDraft(pendingFireDraft.data);
-      else { clearDraftKey(fireDraftKey); toast('已丢弃上次的草稿'); }
-    });
+    if (sameFireSnap(pendingFireDraft.data, baselineSnap)) {
+      // 草稿与当前已保存内容一致（含旧版本遗留的伪草稿）：静默清理，不弹窗打扰。
+      clearDraftKey(fireDraftKey);
+    } else {
+      const when = new Date(pendingFireDraft.t).toLocaleString('zh-CN', { hour12: false });
+      askConfirm(`发现这个楼栋 ${when} 未保存的录入草稿，要恢复吗？`, {
+        okText: '恢复草稿', cancelText: '丢弃草稿',
+      }).then((ok) => {
+        // 弹确认期间可能已经离开这个楼栋/月份
+        if (!S.editing || S.editing.building !== bname || !$('#saveBtn')) return;
+        if (ok) applyFireDraft(pendingFireDraft.data);
+        else { clearDraftKey(fireDraftKey); toast('已丢弃上次的草稿'); }
+      });
+    }
   }
   bindFirePhotoCards();
   refreshPhotos();
@@ -7357,7 +7387,7 @@ function hideProgress() {
 // 标题可随进度更新（如「已上传 5/16」），否则大标题会一直停在开始时写的 0/N。
 // 普通进度保留最近 50 条并自动滚到底部；带 ✓ / ✗ 的行分别标色；finishManual 展示完整结果并由用户点「知道了」关闭。
 function beginOperation(title) {
-  const state = { title, phase: '准备中', percent: 0, details: [], manualDone: false, failed: false, retryFn: null, cancelFn: null, cancelRequested: false };
+  const state = { title, phase: '准备中', percent: 0, details: [], manualDone: false, failed: false, retryFn: null, cancelFn: null, cancelRequested: false, cancelHint: '正在逐张处理，可随时停止剩余部分', cancelLabel: '取消剩余' };
   const detailHtml = (d) => {
     const cls = d.startsWith('✓') ? ' progress-ok'
       : (d.startsWith('✗') ? ' progress-bad'
@@ -7427,7 +7457,7 @@ function beginOperation(title) {
       const sigKey = 'cancel:' + (state.cancelRequested ? '1' : '0');
       if (barWrap.dataset.built !== sigKey) {
         barWrap.dataset.built = sigKey;
-        barWrap.innerHTML = `<span class="muted" style="font-size:12px">正在逐张处理，可随时停止剩余部分</span><div class="spacer"></div><button type="button" class="btn" id="wbProgressCancel" ${state.cancelRequested ? 'disabled' : ''}>${state.cancelRequested ? '正在停止…' : '取消剩余'}</button>`;
+        barWrap.innerHTML = `<span class="muted" style="font-size:12px">${esc(state.cancelHint)}</span><div class="spacer"></div><button type="button" class="btn" id="wbProgressCancel" ${state.cancelRequested ? 'disabled' : ''}>${state.cancelRequested ? '正在停止…' : esc(state.cancelLabel)}</button>`;
         const cancelBtn = barWrap.querySelector('#wbProgressCancel');
         if (cancelBtn) {
           cancelBtn.onclick = () => {
@@ -7487,6 +7517,11 @@ function beginOperation(title) {
     onCancel(fn) {
       state.cancelFn = typeof fn === 'function' ? fn : null;
       state.cancelRequested = false;
+      render();
+    },
+    cancelText(hint, label) {
+      if (hint) state.cancelHint = hint;
+      if (label) state.cancelLabel = label;
       render();
     },
     isCancelRequested() { return !!state.cancelRequested; },
@@ -8959,6 +8994,17 @@ async function doUpdate() {
   bar.innerHTML = '<span id="upText">正在更新…</span>';
 
   const op = beginOperation('正在更新程序');
+  let cancelledByUser = false;
+  op.cancelText('已下载完成的文件会保留，下次更新自动复用', '取消下载');
+  op.onCancel(async () => {
+    cancelledByUser = true;
+    try { await api('/api/update/cancel', {}); } catch (_) { /* 取消请求不抛 */ }
+    setTimeout(async () => {
+      op.done();
+      await resumeSyncAfterUpdate();
+      toast('已取消更新下载；已下载的部分已保留，下次更新直接复用');
+    }, 300);
+  });
   op.set('准备更新', 2, '正在启动更新流程');
   // 更新会替换 exe 并重启，先让自动同步安全停住，避免它同时写 data。
   op.set('暂停自动同步', 4, '正在等当前一轮同步收尾');
@@ -8966,6 +9012,7 @@ async function doUpdate() {
   op.set('准备更新', 6, '同步已暂停，开始下载新版本');
   let finished = false;
   const stopPoll = startUpdateStatusPolling(op, (st) => {
+    if (cancelledByUser) return;
     if (st.error && !finished) {
       finished = true;
       stopPoll();
@@ -8977,6 +9024,7 @@ async function doUpdate() {
   try {
     const r = await fetch('/api/update/apply', { method: 'POST', headers: { 'X-Session': sessionToken() } });
     const j = await r.json().catch(() => ({ ok: false }));
+    if (cancelledByUser) { stopPoll(); return; } // 用户主动取消：忽略后台返回，不再弹错误框
     if (!j.ok && !j.data) {
       finished = true;
       stopPoll();
@@ -9037,6 +9085,7 @@ async function doUpdate() {
   } catch (e) {
     finished = true;
     stopPoll();
+    if (cancelledByUser) return;
     await resumeSyncAfterUpdate();
     op.set('更新失败', 100, '✗ ' + (e.message || '未知错误'));
     setTimeout(() => op.done(), 900);
@@ -9279,6 +9328,12 @@ function stopSyncFastPoll() {
   if (_syncFastTimer) { clearInterval(_syncFastTimer); _syncFastTimer = null; }
 }
 
+// 同步提示统一规则（简洁、不打扰、绝不弹两次）：
+// 1) 后台自动同步：只有本轮确有业务数据传输（d.has_work = true，后端按增量记录/差集照片字节判定）
+//    才在屏幕最下方居中浮出一条轻量进度条；空核对、只握手不更新、对方来读本机数据一律全程静默。
+// 2) 进度条鼠标穿透（pointer-events:none），不锁页面、不抢焦点；同一轮原地更新不重建，绝不重复弹出。
+// 3) 用户手动点「立即同步 / 重试」：立即显示同一条底部轻量进度条；完成或「已是最新」短暂提示后自动消失；
+//    仅手动触发的失败给出可点击的紧凑重试提示；后台自动同步失败绝不弹窗（侧栏状态条照常显示）。
 function handleSyncState(d) {
   if (d && typeof d.data_version === 'number') {
     if (_lastSyncDataVersion === null) {
@@ -9288,68 +9343,72 @@ function handleSyncState(d) {
       _syncDataDirty = true;
     }
   }
-  const running = !!d.running && !!d.enabled && !d.paused;
+  const running = !!(d && d.running && d.enabled && !d.paused);
   if (running) {
-    _syncManualPendingSince = 0; // 后端已真正进入同步会话，结束「查找设备」等待窗口。
     const connected = !!d.connected;
     const user = !!d.user_initiated;
-    _syncHudWasRunning = true;
-    if (user) {
-      // 用户手动触发：立即显示进度反馈；连接阶段如实显示「正在连接」，连上后才显示百分比。
-      if (_syncHudHideTimer) { clearTimeout(_syncHudHideTimer); _syncHudHideTimer = null; }
-      _syncHudDismissed = false;
-      showSyncHud(d);
-      startSyncFastPoll();
-    } else if (connected) {
-      // 后台自动同步：必须先真正连上才允许出现卡片；且持续超过 0.9 秒（说明真在传数据）才浮出，
-      // 几百毫秒就结束的空同步只在左下角状态条显示，绝不闪一下又消失。
-      const hud = $('#syncHud');
-      const visibleRunning = hud && !hud.classList.contains('hidden') && _syncHudMode === 'running';
-      if (visibleRunning) {
+    if (!connected) {
+      _syncManualPendingSince = 0;
+      if (user) {
+        // 手动发起的会话连接阶段如实显示「正在查找/连接」，后端没连上就不冒充传输进度。
+        if (_syncHudMode === 'done') { /* 覆盖上一轮已结束提示 */ }
         if (_syncHudHideTimer) { clearTimeout(_syncHudHideTimer); _syncHudHideTimer = null; }
-        showSyncHud(d);
-        startSyncFastPoll();
-      } else if (!_syncHudDismissed && (Number(d.elapsed_ms) || 0) >= 900) {
+        _syncHudWasRunning = true;
         showSyncHud(d);
         startSyncFastPoll();
       } else {
-        // 已连上但还没达到出卡阈值：不弹卡，保持常规 1 秒轮询。
+        // 后台自动连接/握手中：不弹任何进度提示。
         stopSyncFastPoll();
       }
+    } else if (user) {
+      if (_syncHudHideTimer) { clearTimeout(_syncHudHideTimer); _syncHudHideTimer = null; }
+      _syncManualPendingSince = 0;
+      _syncHudWasRunning = true;
+      _syncHudDismissed = false;
+      showSyncHud(d);
+      startSyncFastPoll();
     } else {
-      // 后台自动同步且还没连上（TCP 连接中/握手中）：绝不弹大卡，也不开 250ms 快轮询。
-      // 左下角常驻状态条会如实显示「正在连接 xxx…」。
-      stopSyncFastPoll();
+      // 后台自动同步已连上：只有确有真实业务数据在传才浮出底部轻条。
+      if (d.has_work) {
+        if (_syncHudHideTimer) { clearTimeout(_syncHudHideTimer); _syncHudHideTimer = null; }
+        _syncHudWasRunning = true;
+        _syncHudAutoShown = true;
+        showSyncHud(d);
+        startSyncFastPoll();
+      } else if (!_syncHudAutoShown) {
+        stopSyncFastPoll();
+      }
     }
   } else {
     stopSyncFastPoll();
-    // 用户点了「立即同步」后，后端要先做约 1.8 秒的局域网广播发现才开始连接：
-    // 这段时间 running=false 是「正在查找设备」，不是「已结束」，不能拿上一次旧结果关卡片。
-    if (_syncManualPendingSince && (Date.now() - _syncManualPendingSince) < 5000) {
-      if (_syncHudMode === 'running') startSyncFastPoll();
-      return;
-    }
-    if (_syncManualPendingSince && !_syncHudWasRunning) {
-      // 查找窗口结束仍未进入任何连接会话：说明附近没有发现可同步的电脑，明确告知用户。
+    // 手动点「立即同步」后后端先做局域网广播发现（约 1.8s），这段时间 running=false 是查找中而非结束。
+    if (_syncManualPendingSince) {
+      if (Date.now() - _syncManualPendingSince < 5000) {
+        if (_syncHudMode === 'running') startSyncFastPoll();
+        return;
+      }
       _syncManualPendingSince = 0;
-      finishSyncHud({
-        sync_failed: true, no_peer_found: true, error_kind: 'connect', user_initiated: true,
-        last_error: '请确认另一台电脑已打开工作台、开启自动同步并连接同一网络',
-        elapsed_ms: 0, details: [], peer_addr: '',
-      });
-      return;
+      if (!_syncHudWasRunning) {
+        _syncHudAutoShown = false;
+        finishSyncHud({
+          sync_failed: true, no_peer_found: true, error_kind: 'connect', user_initiated: true,
+          last_error: '请确认另一台电脑已打开工作台、开启自动同步并连接同一网络',
+          elapsed_ms: 0, peer_addr: '',
+        });
+        return;
+      }
     }
-    _syncManualPendingSince = 0;
     _syncHudDismissed = false;
-    if (_syncHudWasRunning) {
+    // 正在跟踪的会话结束：只收尾一次（隐藏进度条或切换短暂结果），不重复触发。
+    if (_syncHudWasRunning || _syncHudMode === 'running') {
       _syncHudWasRunning = false;
       finishSyncHud(d);
     } else if (_syncHudMode === 'running') {
-      // 手动点击后立即失败（没采到 running=true 那一帧）也要把结果交代清楚。
+      // 手动点击后立即失败（没采到 running=true 那一帧）也要交代结果。
       finishSyncHud(d);
     }
   }
-  // 一轮数据同步落库后（running 变 false）统一刷新；用户有未保存输入时保留脏标记，靠每秒状态轮询自然补刷。
+  // 一轮数据落库后统一刷新；有未保存编辑时延后刷新。
   if (_syncDataDirty && !d.running && !hasUnsavedWork()) {
     _syncDataDirty = false;
     refreshAfterSync().catch(() => { _syncDataDirty = true; });
@@ -9358,6 +9417,7 @@ function handleSyncState(d) {
 
 let _syncHudMode = 'idle'; // 'idle' | 'running' | 'done' | 'error'
 let _syncHudDismissed = false;
+let _syncHudAutoShown = false;
 let _syncManualPendingSince = 0;
 
 function ensureSyncHud() {
@@ -9367,24 +9427,13 @@ function ensureSyncHud() {
     hud.id = 'syncHud';
     hud.className = 'sync-hud hidden';
     hud.innerHTML = `
-      <button type="button" class="sync-hud-close" id="shClose" title="收起提示（不中断同步）" aria-label="收起同步提示">×</button>
-      <div class="sync-hud-head">
-        <span class="sync-hud-spinner" id="shSpinner"></span>
-        <div class="sync-hud-title-wrap">
-          <div class="sync-hud-title" id="shTitle">正在同步数据</div>
-          <div class="sync-hud-sub" id="shSub">正在连接附近电脑…</div>
-        </div>
-        <div class="sync-hud-pct" id="shPct">0%</div>
+      <button type="button" class="sync-hud-close" id="shClose" title="关闭提示" aria-label="关闭同步提示">×</button>
+      <div class="sync-hud-line">
+        <span class="sync-hud-title" id="shTitle">正在同步</span>
+        <span class="sync-hud-sub" id="shSub">准备中…</span>
+        <span class="sync-hud-pct" id="shPct">0%</span>
       </div>
-      <div class="sync-steps" id="shSteps"></div>
       <div class="sync-progress-track"><i id="shBar" style="width:0%"></i></div>
-      <div class="sync-hud-meta">
-        <span class="sync-hud-phase" id="shPhase">连接对端</span>
-        <span>已用 <b id="shElapsed">00:00</b></span>
-        <span id="shEtaWrap">剩余 <b id="shEta">估算中…</b></span>
-        <span id="shSpeedWrap" hidden>速度 <b id="shSpeed">—</b></span>
-      </div>
-      <div class="sync-hud-details" id="shDetails"></div>
       <div class="sync-hud-actions" id="shActions" hidden>
         <button type="button" class="btn sm" id="shDetailBtn">同步详情</button>
         <span class="spacer"></span>
@@ -9406,10 +9455,7 @@ function hideSyncHudByUser() {
   if (_syncHudHideTimer) { clearTimeout(_syncHudHideTimer); _syncHudHideTimer = null; }
   const hud = $('#syncHud');
   if (hud) hud.classList.add('hidden');
-  if (_syncHudMode === 'running') {
-    // 同步仍在后台跑：只收起这张卡，本轮不再自动弹出；左下角状态条继续显示实时进度。
-    _syncHudDismissed = true;
-  }
+  if (_syncHudMode === 'running') _syncHudDismissed = true;
   _syncHudMode = 'idle';
   _syncHudActive = false;
 }
@@ -9421,104 +9467,68 @@ function syncSetText(sel, text) {
 
 function showSyncHud(d) {
   const hud = ensureSyncHud();
+  // 已处于手动失败卡片展示中时，不被后台空跑的自动同步覆盖；后台真实数据传输才允许替换。
+  if (_syncHudMode === 'error' && !d.user_initiated && !d.has_work) return;
   _syncHudMode = 'running';
   _syncHudActive = true;
   const connecting = !d.connected;
   hud.classList.remove('hidden', 'is-done', 'is-error');
   hud.classList.toggle('is-connecting', connecting);
+  hud.classList.remove('is-interactive');
   const pct = Math.max(0, Math.min(100, Number(d.percent) || 0));
-  const label = syncPeerLabel(d);
   const actions = $('#shActions');
   if (actions) actions.hidden = true;
+  const closeBtn = $('#shClose');
+  if (closeBtn) closeBtn.hidden = true;
 
   if (connecting) {
-    syncSetText('#shTitle', d.direction === 'in' ? '对方正在连接本机…' : (d._finding ? '正在查找附近电脑…' : '正在连接电脑…'));
-    syncSetText('#shSub', d._finding ? '正在通过局域网寻找其他电脑' : `正在与 ${label} 建立加密连接`);
-    syncSetText('#shPct', '连接中');
-    syncSetText('#shPhase', '正在连接（尚未传输数据）');
+    syncSetText('#shTitle', '正在准备同步');
+    syncSetText('#shSub', d._finding ? '正在查找附近电脑…' : '正在连接对方电脑…');
+    syncSetText('#shPct', '');
   } else {
-    syncSetText('#shTitle', '正在同步数据');
-    syncSetText('#shSub', d.direction === 'in'
-      ? `${label} 正在向本机同步 · 可正常录入`
-      : `正在与 ${label} 同步 · 可正常录入`);
+    syncSetText('#shTitle', '正在同步');
+    syncSetText('#shSub', syncPhaseText(d));
     syncSetText('#shPct', pct + '%');
-    syncSetText('#shPhase', syncPhaseText(d));
-  }
-  syncSetText('#shElapsed', syncFmtDurationMs(d.elapsed_ms));
-  const etaWrap = $('#shEtaWrap');
-  if (etaWrap) etaWrap.hidden = connecting;
-  syncSetText('#shEta', syncEtaText(d));
-
-  const steps = $('#shSteps');
-  if (steps) {
-    steps.style.display = '';
-    const html = syncStepHtml(d.step);
-    if (steps.dataset.sig !== html) { steps.dataset.sig = html; steps.innerHTML = html; }
   }
   const bar = $('#shBar');
-  if (bar) bar.style.width = (connecting ? 30 : pct) + '%';
-  const speed = Number(d.speed_bps) || 0;
-  const speedWrap = $('#shSpeedWrap');
-  if (speedWrap) {
-    speedWrap.hidden = connecting || speed <= 0;
-    if (!connecting && speed > 0) syncSetText('#shSpeed', s2FmtBytes(speed) + '/s');
-  }
-  const detailBox = $('#shDetails');
-  if (detailBox) renderSyncHudDetails(detailBox, d);
-  const spinner = $('#shSpinner');
-  if (spinner) spinner.style.display = '';
-  const closeBtn = $('#shClose');
-  if (closeBtn) closeBtn.title = '收起提示（不中断同步）';
-}
-
-function renderSyncHudDetails(detailBox, d) {
-  const lines = Array.isArray(d && d.details) ? d.details : [];
-  const html = lines.slice(-3).map((x) => `<div>${esc(x)}</div>`).join('') || '<div class="muted">准备中…</div>';
-  if (detailBox.dataset.sig !== html) {
-    detailBox.dataset.sig = html;
-    detailBox.innerHTML = html;
-  }
+  if (bar) bar.style.width = (connecting ? 100 : pct) + '%';
 }
 
 function syncFailCopy(d) {
   const kind = d.error_kind || '';
   const err = String(d.last_error || '');
   if (d.no_peer_found) {
-    return { title: '暂未发现其他电脑', sub: err || '请确认另一台电脑已打开工作台并连接同一网络', phase: '未找到可同步电脑' };
+    return { title: '暂未发现其他电脑', sub: err || '请确认另一台电脑已打开工作台并连接同一网络' };
   }
   if (kind === 'security') {
-    return { title: '已拒绝同步（安全保护）', sub: err || '对方身份密钥发生变化，为保护数据未同步', phase: '安全校验未通过' };
+    return { title: '已拒绝同步（安全保护）', sub: err || '对方身份密钥发生变化，为保护数据未同步' };
   }
   if (kind === 'connect') {
     const peerOff = err.includes('未开启');
     const busy = err.includes('正在同步');
     return {
       title: '未能连上对方电脑',
-      sub: (peerOff || busy)
-        ? err
-        : '对方可能未开机、不在同一网络或防火墙拦截，本机数据不受影响',
-      phase: peerOff ? '对方未开启同步' : (busy ? '对方忙' : '连接未成功'),
+      sub: (peerOff || busy) ? err : '对方可能未开机、不在同一网络或防火墙拦截，本机数据不受影响',
     };
   }
-  return { title: '同步未完成', sub: err || '同步中途出错，可点击重试', phase: '未能完成同步' };
+  return { title: '同步未完成', sub: err || '同步中途出错，可点击重试' };
 }
 
 async function retrySyncFromHud(addr) {
-  // 只有带端口的 host:port 才能定向重连；入站会话记录的可能是纯 IP，统一走全量自动同步。
   const target = (addr && addr.includes(':')) ? addr : '';
   const hud = $('#syncHud');
   if (hud) hud.dataset.retryAddr = '';
   _syncHudDismissed = false;
   _syncManualPendingSince = target ? 0 : Date.now();
+  _syncHudWasRunning = true;
   showSyncHud({
-    running: true, connected: false, direction: 'out', user_initiated: true,
-    peer_name: target ? '' : '附近电脑', peer_addr: target || '', step: 1, elapsed_ms: 0,
-    details: [target ? `正在重试连接：${target}` : '正在重新查找并同步…'],
+    running: true, connected: false, direction: 'out', user_initiated: true, _finding: !target,
   });
   startSyncFastPoll();
   const r = await api('/api/sync2/run', target ? { addr: target } : {});
   if (!r.ok) {
     _syncManualPendingSince = 0;
+    _syncHudWasRunning = false;
     finishSyncHud({ sync_failed: true, error_kind: 'connect', last_error: r.error || '启动同步失败', user_initiated: true });
     return;
   }
@@ -9528,101 +9538,70 @@ async function retrySyncFromHud(addr) {
 function finishSyncHud(d) {
   const hud = ensureSyncHud();
   _syncHudWasRunning = false;
+  _syncHudAutoShown = false;
   if (_syncHudHideTimer) { clearTimeout(_syncHudHideTimer); _syncHudHideTimer = null; }
-  // 用户主动关闭同步开关/暂停：安静收起。
-  if (d.cancelled || (!d.enabled && !d.sync_failed) || d.paused) {
+
+  const hideNow = () => {
     hud.classList.add('hidden');
     _syncHudMode = 'idle';
     _syncHudActive = false;
+  };
+  // 用户主动关闭同步开关/暂停：安静收起。
+  if (d.cancelled || (!d.enabled && !d.sync_failed) || d.paused) {
+    hideNow();
     return;
   }
+
   const failed = !!d.sync_failed;
   const user = !!d.user_initiated;
   const changed = !!d.data_changed;
-  const hudVisible = !hud.classList.contains('hidden');
 
-  // 后台自动同步结束：只有「卡片本来就展示着（连上且传了 >0.9s）且真的带来了新数据」才亮一下完成结果；
-  // 其余（连接失败、空同步、把本机数据推给对方）一律安静收起，不弹卡也不弹重复 toast。
   if (!user) {
-    if (!hudVisible || _syncHudMode !== 'running' || failed || !changed) {
-      hud.classList.add('hidden');
-      _syncHudMode = 'idle';
-      _syncHudActive = false;
-      if (changed) refreshAfterSync();
+    // 后台自动同步结束：失败静默；无新数据静默收起；只有收到了对端新数据才短暂亮 1.5 秒轻提示。
+    if (failed || _syncHudMode === 'error') {
+      if (failed) hideNow();
       return;
     }
-  } else if (!hudVisible && _syncHudMode === 'idle') {
-    // 用户自己点 × 收起了卡片：不重新弹出来。
-    if (changed) refreshAfterSync();
-    if ($('#syncDetailBody')) loadSyncHistory();
-    return;
+    if (!changed) {
+      hideNow();
+      return;
+    }
   }
 
   hud.classList.remove('hidden', 'is-connecting');
   hud.classList.toggle('is-error', failed);
   hud.classList.toggle('is-done', !failed);
   const bar = $('#shBar');
-  if (bar) bar.style.width = failed ? Math.max(12, Number(d.percent) || 8) + '%' : '100%';
-  const spinner = $('#shSpinner');
-  if (spinner) spinner.style.display = 'none';
-  const speedWrap = $('#shSpeedWrap');
-  if (speedWrap) speedWrap.hidden = true;
-  const etaWrap = $('#shEtaWrap');
-  if (etaWrap) etaWrap.hidden = true;
-  syncSetText('#shElapsed', syncFmtDurationMs(d.elapsed_ms));
-
+  if (bar) bar.style.width = failed ? Math.max(8, Number(d.percent) || 12) + '%' : '100%';
   const actions = $('#shActions');
-  const retryBtn = $('#shRetryBtn');
-  if (actions) actions.hidden = false;
-  if (retryBtn) {
-    retryBtn.hidden = !failed;
-    retryBtn.textContent = '重试';
-  }
-  if (hud) hud.dataset.retryAddr = failed ? String(d.peer_addr || '') : '';
+  const closeBtn = $('#shClose');
 
   if (failed) {
+    // 只有手动触发的失败才允许停在这里（带重试按钮），避免后台网络抖动反复弹窗。
+    if (!user) { hideNow(); return; }
     _syncHudMode = 'error';
+    hud.classList.add('is-interactive');
     const copy = syncFailCopy(d);
     syncSetText('#shTitle', copy.title);
     syncSetText('#shSub', copy.sub);
-    syncSetText('#shPct', d.no_peer_found ? '未找到' : (d.error_kind === 'connect' ? '未连接' : '未完成'));
-    const steps = $('#shSteps');
-    if (steps) { steps.dataset.sig = ''; steps.innerHTML = ''; steps.style.display = 'none'; }
-    syncSetText('#shPhase', copy.phase);
-    const detailBox = $('#shDetails');
-    if (detailBox) {
-      const rawLines = (Array.isArray(d.details) ? d.details : []).filter((x) => !String(x).includes('同步失败：'));
-      if (d.last_error) rawLines.push(String(d.last_error));
-      detailBox.innerHTML = rawLines.slice(-3).map((x) => `<div>${esc(x)}</div>`).join('');
-    }
-    const closeBtn = $('#shClose');
-    if (closeBtn) closeBtn.title = '关闭提示';
-    // 手动触发的失败停在失败卡片上，不再 2.4 秒自动消失，也不再重复弹右下角错误 toast。
+    syncSetText('#shPct', '');
+    hud.dataset.retryAddr = String(d.peer_addr || '');
+    if (actions) actions.hidden = false;
+    if (closeBtn) closeBtn.hidden = false;
   } else {
     _syncHudMode = 'done';
-    syncSetText('#shTitle', '同步完成');
-    syncSetText('#shSub', d.last_result || '数据已是最新');
-    syncSetText('#shPct', '100%');
-    const steps = $('#shSteps');
-    if (steps) {
-      steps.style.display = '';
-      const html = syncStepHtml(4);
-      steps.dataset.sig = html;
-      steps.innerHTML = html;
-    }
-    syncSetText('#shPhase', '所有数据已对齐');
-    const detailBox = $('#shDetails');
-    if (detailBox) renderSyncHudDetails(detailBox, d);
-    const closeBtn = $('#shClose');
-    if (closeBtn) closeBtn.title = '关闭提示';
+    hud.classList.remove('is-interactive');
+    if (actions) actions.hidden = true;
+    if (closeBtn) closeBtn.hidden = true;
+    syncSetText('#shTitle', user ? (changed ? '同步完成' : '数据已是最新') : '已收到新数据');
+    syncSetText('#shSub', changed ? '新数据已同步到本机' : '两台电脑内容一致，无需传输');
+    syncSetText('#shPct', '');
+    const stayMs = user ? (changed ? 2000 : 1800) : 1500;
     _syncHudHideTimer = setTimeout(() => {
       _syncHudHideTimer = null;
       if (_syncHudMode !== 'done') return;
-      const el = $('#syncHud');
-      if (el) el.classList.add('hidden');
-      _syncHudMode = 'idle';
-      _syncHudActive = false;
-    }, 2600);
+      hideNow();
+    }, stayMs);
   }
   if ($('#syncDetailBody')) loadSyncHistory();
 }
