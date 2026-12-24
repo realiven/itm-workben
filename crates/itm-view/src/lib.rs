@@ -2681,10 +2681,23 @@ impl Dataset {
 
     /// 承租走访对应的照片目录（`photos/<项目ID>/<月份>/<单位ID>`）。
     pub fn tenant_photo_dir(&self, row: &TenantVisitRow) -> PathBuf {
+        self.tenant_photo_dir_for(&row.project_key, &row.month, &row.tenant_id)
+    }
+
+    /// 按稳定 ID 直接构造楼栋实测照片目录（不要求实测记录已落库，照片可先传、记录后保存）。
+    pub fn inspection_photo_dir_for(&self, project_key: &str, month: &str, building_id: &str) -> PathBuf {
         self.photos_root
-            .join(self.photo_project_dir_name(&row.project_key, &row.project))
-            .join(safe_name(&row.month))
-            .join(safe_name(&row.tenant_id))
+            .join(self.photo_project_dir_name(project_key, project_key))
+            .join(safe_name(month))
+            .join(safe_name(building_id))
+    }
+
+    /// 按稳定 ID 直接构造承租走访照片目录（不要求检查记录已落库）。
+    pub fn tenant_photo_dir_for(&self, project_key: &str, month: &str, tenant_id: &str) -> PathBuf {
+        self.photos_root
+            .join(self.photo_project_dir_name(project_key, project_key))
+            .join(safe_name(month))
+            .join(safe_name(tenant_id))
     }
 
     /// 记录照片删除墓碑（先落库再删文件，红线 1）。

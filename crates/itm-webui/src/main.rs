@@ -799,6 +799,9 @@ fn resolve_photo_path(
                 None
             }
         })?;
+    if file.is_empty() || file.contains(['/', '\\', ':']) || file.starts_with('.') {
+        return None;
+    }
     let fire_id = || {
         ds.inspections
             .iter()
@@ -808,6 +811,13 @@ fn resolve_photo_path(
                     && (r.building == name || r.building_id == name)
             })
             .map(|r| r.building_id.clone())
+            .or_else(|| {
+                // 实测记录尚未保存时按名册楼栋 ID 定位目录（仅限当前激活项目名册）。
+                if pkey != ds.project_key { return None; }
+                ds.building_id_by_name(name).or_else(|| {
+                    ds.buildings.iter().find(|b| b.id == name).map(|b| b.id.clone())
+                })
+            })
     };
     let tenant_id = || {
         ds.visits
@@ -818,6 +828,13 @@ fn resolve_photo_path(
                     && (v.tenant == name || v.tenant_id == name)
             })
             .map(|v| v.tenant_id.clone())
+            .or_else(|| {
+                // 检查记录尚未保存时按名册单位 ID 定位目录（仅限当前激活项目名册）。
+                if pkey != ds.project_key { return None; }
+                ds.tenant_id_by_name(name).or_else(|| {
+                    ds.tenant_ids.values().find(|id| id.as_str() == name).cloned()
+                })
+            })
     };
     let dir_id = if tenant {
         tenant_id().or_else(fire_id)?
@@ -825,7 +842,8 @@ fn resolve_photo_path(
         fire_id().or_else(tenant_id)?
     };
     let root = state.data_dir.join("photos");
-    let full = root.join(&pkey).join(month).join(&dir_id).join(file);
+    // 楼栋与承租目录同为 <photos_root>/<project_id>/<month>/<owner_id> 结构。
+    let full = ds.tenant_photo_dir_for(&pkey, month, &dir_id).join(file);
     if !full.starts_with(&root) {
         return None;
     }

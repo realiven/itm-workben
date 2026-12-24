@@ -396,6 +396,55 @@ pub struct ManifestScan {
     pub first_error: Option<String>,
 }
 
+/// 本地哈希缓存文件名（位于 photos_root 根、以 `.` 开头，遍历时自动跳过且不参与同步）。
+const HASH_CACHE_NAME: &str = ".photo-hash-cache";
+
+type HashCacheMap = std::collections::BTreeMap<String, (String, u64, u128)>;
+
+fn file_mtime_ns(meta: &fs::Metadata) -> u128 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+/// 读取 `路径 -> (hash_hex, size, mtime_ns)` 缓存（损坏行自动忽略，回退重算哈希）。
+fn load_hash_cache(photos_root: &Path) -> HashCacheMap {
+    let mut out = HashCacheMap::new();
+    let Ok(text) = fs::read_to_string(photos_root.join(HASH_CACHE_NAME)) else { return out };
+    for line in text.lines() {
+        let mut parts = line.splitn(4, '\t');
+        let (Some(hash), Some(size), Some(mt), Some(rel)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else { continue };
+        if hash.len() != 64 || rel.is_empty() || rel.contains(['\n', '\r', '\0']) { continue; }
+        let (Ok(size), Ok(mt)) = (size.parse::<u64>(), mt.parse::<u128>()) else { continue };
+        if mt == 0 { continue; }
+        out.insert(rel.to_string(), (hash.to_string(), size, mt));
+    }
+    out
+}
+
+fn save_hash_cache(photos_root: &Path, map: &HashCacheMap) -> Result<(), String> {
+    let mut text = String::with_capacity(map.len() * 120);
+    for (rel, (hash, size, mt)) in map {
+        if rel.contains(['\n', '\r', '\t']) { continue; }
+        text.push_str(&format!("{hash}\t{size}\t{mt}\t{rel}\n"));
+    }
+    let path = photos_root.join(HASH_CACHE_NAME);
+    let tmp = photos_root.join(format!("{HASH_CACHE_NAME}.tmp"));
+    {
+        let mut f = File::create(&tmp).map_err(|e| e.to_string())?;
+        f.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+    }
+    fs::rename(&tmp, &path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        e.to_string()
+    })
+}
+
 /// 扫描照片目录，把原图收进对象库并生成确定性排序的清单。
 /// 命中删除墓碑的照片会被当作“已删除”处理：清掉本地文件与缩略图缓存，不再进入清单。
 ///
@@ -411,6 +460,10 @@ pub fn collect_manifest(
     if !photos_root.is_dir() {
         return Ok(scan);
     }
+    // 哈希缓存：文件大小 + mtime 未变且对象库中该 blob 仍在时，直接复用哈希，
+    // 避免每次同步都把几百 MB 旧照片重新读盘算 SHA-256（改一条文字也卡照片阶段几秒）。
+    let prev_cache = load_hash_cache(photos_root);
+    let mut next_cache: HashCacheMap = HashCacheMap::new();
     // 递归遍历但不跟随目录符号链接；跳过 .thumbs/.tmp 等隐藏目录与文件。
     let mut stack: Vec<(PathBuf, String)> = vec![(photos_root.to_path_buf(), String::new())];
     while let Some((dir, prefix)) = stack.pop() {
@@ -437,33 +490,62 @@ pub fn collect_manifest(
                 if rel.len() > MAX_PATH_LEN {
                     continue;
                 }
-                let Ok(meta) = item.metadata() else { continue };
-                let size = meta.len();
-                if size == 0 || size > MAX_PHOTO_SIZE {
+                let Ok(fs_meta) = item.metadata() else { continue };
+                let fs_size = fs_meta.len();
+                if fs_size == 0 || fs_size > MAX_PHOTO_SIZE {
                     continue;
                 }
-                let meta = match blobs.put_file(&item.path()) {
-                    Ok(meta) => meta,
-                    Err(e) => {
-                        // 一张读不了不影响其它照片：跳过并计数，最后汇总提示。
-                        if scan.first_error.is_none() {
-                            scan.first_error = Some(format!("{}：{e}", item.path().display()));
+                let mtime_ns = file_mtime_ns(&fs_meta);
+                let cached_hit = if mtime_ns > 0 {
+                    prev_cache.get(&rel).and_then(|(h, s, mt)| {
+                        if *s == fs_size && *mt == mtime_ns && blobs.has(h) {
+                            Some(h.clone())
+                        } else {
+                            None
                         }
-                        scan.skipped += 1;
-                        continue;
-                    }
+                    })
+                } else {
+                    None
                 };
-                let hash = match blob::unhex(&meta.hash) {
-                    Ok(hash) => hash,
-                    Err(e) => {
-                        if scan.first_error.is_none() {
-                            scan.first_error = Some(format!("{}：{e}", item.path().display()));
+                let (hash_hex, entry_size, hash_bytes) = match cached_hit {
+                    Some(h) => match blob::unhex(&h) {
+                        Ok(hb) => (h, fs_size, hb),
+                        Err(_) => match blobs.put_file(&item.path()) {
+                            Ok(m) => match blob::unhex(&m.hash) {
+                                Ok(hb) => (m.hash, m.size, hb),
+                                Err(e) => {
+                                    if scan.first_error.is_none() { scan.first_error = Some(e); }
+                                    scan.skipped += 1;
+                                    continue;
+                                }
+                            },
+                            Err(e) => {
+                                if scan.first_error.is_none() { scan.first_error = Some(format!("{}：{e}", item.path().display())); }
+                                scan.skipped += 1;
+                                continue;
+                            }
+                        },
+                    },
+                    None => match blobs.put_file(&item.path()) {
+                        Ok(meta) => match blob::unhex(&meta.hash) {
+                            Ok(hb) => (meta.hash, meta.size, hb),
+                            Err(e) => {
+                                if scan.first_error.is_none() { scan.first_error = Some(e); }
+                                scan.skipped += 1;
+                                continue;
+                            }
+                        },
+                        Err(e) => {
+                            // 一张读不了不影响其它照片：跳过并计数，最后汇总提示。
+                            if scan.first_error.is_none() {
+                                scan.first_error = Some(format!("{}：{e}", item.path().display()));
+                            }
+                            scan.skipped += 1;
+                            continue;
                         }
-                        scan.skipped += 1;
-                        continue;
-                    }
+                    },
                 };
-                if is_tombstoned(tombstones, &rel, &meta.hash) {
+                if is_tombstoned(tombstones, &rel, &hash_hex) {
                     let path = item.path();
                     if fs::remove_file(&path).is_ok() || !path.exists() {
                         if let (Some(parent), Some(fname)) =
@@ -475,13 +557,20 @@ pub fn collect_manifest(
                     purge_thumb_cache(&path);
                     continue;
                 }
+                if mtime_ns > 0 {
+                    next_cache.insert(rel.clone(), (hash_hex, entry_size, mtime_ns));
+                }
                 entries.push(PhotoEntry {
                     path: rel,
-                    size: meta.size,
-                    hash,
+                    size: entry_size,
+                    hash: hash_bytes,
                 });
             }
         }
+    }
+    if next_cache != prev_cache {
+        // 缓存只是加速层：写失败不影响本次同步结果，下次再试。
+        let _ = save_hash_cache(photos_root, &next_cache);
     }
     entries.sort_by(|a, b| a.path.cmp(&b.path));
     if entries.len() > MAX_PHOTO_ENTRIES {
@@ -691,9 +780,50 @@ pub struct PhotoSyncResult {
     pub pulled: usize,
     pub skipped: usize,
     pub first_error: Option<String>,
-    /// 服务端自己发出的照片清单张数/字节数（供分块发送时回报真实进度）。
+    /// 服务端自己发出的照片清单张数/字节数（保留兼容字段，不再作为进度分母）。
     pub offered: usize,
     pub offered_bytes: u64,
+    /// 本次本端经网络实际拉取的照片内容数（按内容哈希去重）与字节数。
+    pub net_pulled_count: u64,
+    pub net_pulled_bytes: u64,
+}
+
+/// 服务端视角：某条客户端清单项是否必须从客户端走网络拉取字节。
+/// 与 serve_manifest_inner 循环内进入 fetch 分支的条件保持完全一致。
+fn server_entry_needs_fetch(
+    blobs: &BlobStore,
+    tombstones: &PhotoTombstones,
+    entry: &PhotoEntry,
+    server_entries: &[PhotoEntry],
+) -> bool {
+    let hash_hex = blob::hex(&entry.hash);
+    if is_tombstoned(tombstones, &entry.path, &hash_hex) {
+        return false;
+    }
+    if server_entries.iter().any(|e| e.path == entry.path && e.hash == entry.hash) {
+        return false;
+    }
+    !blobs.has(&hash_hex)
+}
+
+/// 客户端视角：某条远端清单项是否必须从对端走网络拉取字节。
+fn client_entry_needs_fetch(blobs: &BlobStore, tombstones: &PhotoTombstones, entry: &PhotoEntry) -> bool {
+    let hash_hex = blob::hex(&entry.hash);
+    !is_tombstoned(tombstones, &entry.path, &hash_hex) && !blobs.has(&hash_hex)
+}
+
+/// 按内容哈希去重汇总差集的照片张数与字节数（同内容不同路径只走一次网络）。
+fn unique_hash_totals<'a>(entries: impl Iterator<Item = &'a PhotoEntry>) -> (u64, u64) {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut count = 0u64;
+    let mut bytes = 0u64;
+    for e in entries {
+        if seen.insert(e.hash) {
+            count += 1;
+            bytes += e.size;
+        }
+    }
+    (count, bytes)
 }
 
 /// 服务端：响应客户端照片清单，先发自己的清单，再把客户端有而本地缺的照片拉过来。
@@ -763,29 +893,29 @@ fn serve_manifest_inner(
         entries: server_entries.clone(),
     })?;
     let mut received = 0usize;
-    let total = client_entries.len() as u64;
-    let bytes_total: u64 = client_entries.iter().map(|e| e.size).sum();
-    let mut bytes_done = 0u64;
+    // 进度分母只统计本次真正需要经网络从客户端拉取的照片（按内容哈希去重）；
+    // 本地已存在直接跳过 / 本地补目录文件的字节一律不计入「已传输字节」。
+    let (need_count, need_bytes_total) = unique_hash_totals(
+        client_entries
+            .iter()
+            .filter(|e| server_entry_needs_fetch(blobs, tombstones, e, &server_entries)),
+    );
+    let mut net_done_hashes = std::collections::BTreeSet::new();
+    let mut net_bytes_done = 0u64;
     for entry in &client_entries {
         check_cancel(cancel)?;
         let hash_hex = blob::hex(&entry.hash);
         if is_tombstoned(tombstones, &entry.path, &hash_hex) {
-            bytes_done += entry.size;
-            if let Some(cb) = progress.as_deref_mut() { cb(received as u64, total, bytes_done, bytes_total); }
             continue;
         }
         if server_entries
             .iter()
             .any(|e| e.path == entry.path && e.hash == entry.hash)
         {
-            bytes_done += entry.size;
-            if let Some(cb) = progress.as_deref_mut() { cb(received as u64, total, bytes_done, bytes_total); }
             continue;
         }
         // 冲突派生别名文件若字节已在本地对象库，不再为别名复制多余本地副本（防止两端别名互抄各多一份重复图）。
         if blobs.has(&hash_hex) && is_sync_alias_file(&entry.path) {
-            bytes_done += entry.size;
-            if let Some(cb) = progress.as_deref_mut() { cb(received as u64, total, bytes_done, bytes_total); }
             continue;
         }
         // 同内容在本地其它路径已有时不重复走网络下载，但仍需补齐目标路径上的文件（BUG-022）。
@@ -794,24 +924,34 @@ fn serve_manifest_inner(
                 received += 1;
             }
         } else {
-            let base = bytes_done;
-            let received_now = received as u64;
+            let base = net_bytes_done;
+            let done_now = net_done_hashes.len() as u64;
             {
                 let mut on_bytes = |got: u64| {
-                    if let Some(cb) = progress.as_deref_mut() {
-                        cb(received_now, total, base + got, bytes_total);
+                    if need_count > 0 {
+                        if let Some(cb) = progress.as_deref_mut() {
+                            cb(done_now, need_count, base + got, need_bytes_total);
+                        }
                     }
                 };
                 fetch_blob_from_peer(blobs, conn, entry, false, cancel, Some(&mut on_bytes))?;
             }
+            if net_done_hashes.insert(entry.hash) {
+                net_bytes_done += entry.size;
+            }
             if materialize_blob(blobs, photos_root, entry, tombstones)? {
                 received += 1;
             }
+            if need_count > 0 {
+                if let Some(cb) = progress.as_deref_mut() {
+                    cb(net_done_hashes.len() as u64, need_count, net_bytes_done, need_bytes_total);
+                }
+            }
         }
-        bytes_done += entry.size;
-        if let Some(cb) = progress.as_deref_mut() { cb(received as u64, total, bytes_done, bytes_total); }
     }
     result.pulled = received;
+    result.net_pulled_count = net_done_hashes.len() as u64;
+    result.net_pulled_bytes = net_bytes_done;
     conn.send(&Message::PhotoPhaseDone)?;
     Ok(result)
 }
@@ -863,13 +1003,19 @@ fn client_sync_photos_inner(
     result.skipped = scan.skipped;
     result.first_error = scan.first_error;
     let local = scan.entries;
-    let local_total = local.len() as u64;
-    let local_bytes_total: u64 = local.iter().map(|e| e.size).sum();
+    // local 内容哈希 -> 字节大小（响应对方 BlobWant 时给出真实单张大小）
+    let local_size_by_hash: std::collections::BTreeMap<[u8; 32], u64> =
+        local.iter().map(|e| (e.hash, e.size)).collect();
     check_manifest_frame(&local)?;
     conn.send(&Message::PhotoManifest { entries: local })?;
-    let mut remote = Vec::new();
-    let mut sent_entries = 0u64;
-    let mut sent_bytes = 0u64;
+    let mut remote: Vec<PhotoEntry> = Vec::new();
+    let mut need_pull_count = 0u64;
+    let mut need_pull_bytes_total = 0u64;
+    // 对方（服务端）主动向本端索要的照片：只按对方实际发来的 BlobWant 统计，绝不用本地全部照片当分母。
+    let mut wanted_hashes: std::collections::BTreeMap<[u8; 32], u64> = std::collections::BTreeMap::new();
+    let mut sent_per_hash: std::collections::BTreeMap<[u8; 32], u64> = std::collections::BTreeMap::new();
+    let mut sent_done_hashes = std::collections::BTreeSet::new();
+    let mut sent_real_bytes = 0u64;
     loop {
         check_cancel(cancel)?;
         match conn.recv()? {
@@ -877,6 +1023,11 @@ fn client_sync_photos_inner(
                 for entry in &entries {
                     validate_entry(entry)?;
                 }
+                let (nc, nb) = unique_hash_totals(
+                    entries.iter().filter(|e| client_entry_needs_fetch(blobs, tombstones, e)),
+                );
+                need_pull_count = nc;
+                need_pull_bytes_total = nb;
                 remote = entries;
             }
             Message::BlobWant { hash, chunk } => {
@@ -885,10 +1036,22 @@ fn client_sync_photos_inner(
                     Ok(data) => {
                         let len = data.len() as u64;
                         conn.send(&Message::BlobChunk { hash, chunk, data })?;
-                        sent_bytes += len;
-                        if chunk == 0 { sent_entries += 1; }
+                        let sz = local_size_by_hash.get(&hash).copied().unwrap_or(len);
+                        let entry_sz = *wanted_hashes.entry(hash).or_insert(sz);
+                        sent_real_bytes += len;
+                        let cur = sent_per_hash.entry(hash).or_insert(0);
+                        *cur += len;
+                        if entry_sz > 0 && *cur >= entry_sz {
+                            sent_done_hashes.insert(hash);
+                        }
                         if let Some(cb) = progress.as_deref_mut() {
-                            cb(sent_entries, local_total, sent_bytes, local_bytes_total);
+                            let wanted_bytes_sum: u64 = wanted_hashes.values().sum();
+                            cb(
+                                sent_done_hashes.len() as u64,
+                                wanted_hashes.len() as u64 + need_pull_count,
+                                sent_real_bytes,
+                                wanted_bytes_sum + need_pull_bytes_total,
+                            );
                         }
                     }
                     Err(e) => conn.send(&Message::Error { code: 2, text: e })?,
@@ -900,10 +1063,17 @@ fn client_sync_photos_inner(
             _ => return Err("照片同步阶段出现意外消息".into()),
         }
     }
+    // 前半段发送已收尾，分母合并「已确定的对方索要量 + 本地拉取差集」，全程固定不再变化。
+    let wanted_total_count_final = wanted_hashes.len() as u64;
+    let wanted_bytes_total_final: u64 = wanted_hashes.values().sum();
+    let grand_total_count = wanted_total_count_final + need_pull_count;
+    let grand_bytes_total = wanted_bytes_total_final + need_pull_bytes_total;
+    let sent_real_bytes_final = sent_real_bytes;
+    let sent_done_final = sent_done_hashes.len() as u64;
+
     let mut received = 0usize;
-    let photo_total = remote.len() as u64;
-    let bytes_total: u64 = remote.iter().map(|e| e.size).sum();
-    let mut bytes_done = 0u64;
+    let mut pull_done_hashes = std::collections::BTreeSet::new();
+    let mut pull_bytes_done = 0u64;
     for entry in &remote {
         check_cancel(cancel)?;
         validate_entry(entry)?;
@@ -913,19 +1083,20 @@ fn client_sync_photos_inner(
         }
         // 冲突派生别名且本地对象库已有同字节：不下载也不额外落盘别名副本。
         if blobs.has(&hash_hex) && is_sync_alias_file(&entry.path) {
-            bytes_done += entry.size;
-            if let Some(cb) = progress.as_deref_mut() { cb(received as u64, photo_total, bytes_done, bytes_total); }
             continue;
         }
         // 本地对象库已有同内容字节时不重复网络下载，但仍要把目标路径补齐，保证目录位置收敛。
         let fetched = !blobs.has(&hash_hex);
         if fetched {
-            let base = bytes_done;
-            let received_now = received as u64;
+            let base = pull_bytes_done;
+            let pull_done_now = pull_done_hashes.len() as u64;
             {
                 let mut on_bytes = |got: u64| {
-                    if let Some(cb) = progress.as_deref_mut() {
-                        cb(received_now, photo_total, base + got, bytes_total);
+                    if grand_total_count > 0 {
+                        if let Some(cb) = progress.as_deref_mut() {
+                            cb(sent_done_final + pull_done_now, grand_total_count,
+                               sent_real_bytes_final + base + got, grand_bytes_total);
+                        }
                     }
                 };
                 fetch_blob_from_peer(blobs, conn, entry, true, cancel, Some(&mut on_bytes))?;
@@ -935,10 +1106,21 @@ fn client_sync_photos_inner(
         if fetched || materialized {
             received += 1;
         }
-        bytes_done += entry.size;
-        if let Some(cb) = progress.as_deref_mut() { cb(received as u64, photo_total, bytes_done, bytes_total); }
+        if fetched {
+            if pull_done_hashes.insert(entry.hash) {
+                pull_bytes_done += entry.size;
+            }
+            if grand_total_count > 0 {
+                if let Some(cb) = progress.as_deref_mut() {
+                    cb(sent_done_final + pull_done_hashes.len() as u64, grand_total_count,
+                       sent_real_bytes_final + pull_bytes_done, grand_bytes_total);
+                }
+            }
+        }
     }
     result.pulled = received;
+    result.net_pulled_count = pull_done_hashes.len() as u64;
+    result.net_pulled_bytes = pull_bytes_done;
     conn.send(&Message::PhotoPhaseDone)?;
     Ok(result)
 }

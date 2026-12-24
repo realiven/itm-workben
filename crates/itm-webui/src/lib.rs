@@ -5,6 +5,7 @@
 pub mod adapter;
 pub mod builtin_library;
 pub mod bridge;
+pub mod clipboard;
 pub mod export;
 pub mod sync_service;
 pub mod tasks;

@@ -220,6 +220,11 @@ impl AppState {
             "/api/photo/clear" => self.photo_clear(req),
             "/api/tenant/photo/upload" => self.tenant_photo_upload(req),
             "/api/tenant/photo/delete" => self.tenant_photo_delete(req),
+            "/api/clipboard/prepare" => self.clipboard_prepare(),
+            "/api/clipboard/cleanup" => {
+                crate::clipboard::cleanup_clipboard_batch(&self.data_dir, req.b("batch_id"));
+                ok()
+            },
 
             // ---- 写操作：台账 ----
             "/api/ledger/save" => self.ledger_save(req),
@@ -288,6 +293,7 @@ impl AppState {
             | "/api/sync2/discover" | "/api/sync2/connect" | "/api/sync2/peer/sync"
             | "/api/sync2/direct/connect-addrs"
             | "/api/sync2/pair/confirm" | "/api/sync2/peer/remove" | "/api/blobs/gc"
+            | "/api/clipboard/prepare" | "/api/clipboard/cleanup"
         ) {
             // 只有写入成功才重建内存视图：失败（校验不通过等）没有改动数据，省掉一次全量加载。
             if result.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -579,11 +585,8 @@ impl AppState {
 
     fn photos(&self, _project: &str, month: &str, building: &str) -> Value {
         let ds = self.ds.lock().unwrap();
-        let files = ds
-            .inspections
-            .iter()
-            .find(|r| r.month == month && r.building == building)
-            .map(|r| list_photo_files(&ds.inspection_photo_dir(r)))
+        let files = resolve_fire_photo_dir(&ds, &ds.project_key, month, building)
+            .map(|dir| list_photo_files(&dir))
             .unwrap_or_default();
         ok_data(json!(files))
     }
@@ -655,11 +658,8 @@ impl AppState {
 
     fn tenant_photos(&self, _project: &str, month: &str, tenant: &str) -> Value {
         let ds = self.ds.lock().unwrap();
-        let files = ds
-            .visits
-            .iter()
-            .find(|v| v.month == month && v.tenant == tenant)
-            .map(|v| list_photo_files(&ds.tenant_photo_dir(v)))
+        let files = resolve_tenant_photo_dir(&ds, &ds.project_key, month, tenant)
+            .map(|dir| list_photo_files(&dir))
             .unwrap_or_default();
         ok_data(json!(files))
     }
@@ -1490,10 +1490,6 @@ impl AppState {
                         id: id.clone(), desc: desc.clone(), deleted: true, overlay: *base,
                     });
                 }
-                let photos = ds.visits.iter()
-                    .find(|v| v.tenant == *tenant && v.month == month)
-                    .map(|v| list_photo_files(&ds.tenant_photo_dir(v)))
-                    .unwrap_or_default();
                 let pid_for_visit = ds.project_key.clone();
                 let tid = ds.tenant_id_by_name(tenant).unwrap_or_default();
                 if tid.is_empty() {
@@ -1532,6 +1528,8 @@ impl AppState {
                         return err(msg);
                     }
                 }
+                // 新走访尚未进内存投影 ds.visits，但照片可能已先传到按 ID 组织的目录：直接按 ID 目录现读。
+                let photos = list_photo_files(&ds.tenant_photo_dir_for(&pid_for_visit, month, &tid));
                 // 返回归一化后的记录，供前端回填（旧版 api.rs 返回 records: out）
                 out.insert(tenant.clone(), json!({
                     "日期": date,
@@ -1597,55 +1595,139 @@ impl AppState {
     }
 
     fn photo_upload(&self, req: &Request) -> Value {
-        // 内容寻址 + 录入像素处理（正立竖版）+ 同名加序号不覆盖；失败明细如实返回，绝不静默丢弃。
+        // 照片目录按项目/月份/楼栋稳定 ID 定位：允许先传照片、后点保存实测记录，不要求记录预先落库。
         let month = req.b("month");
         let building = req.b("building");
-        let files = req.body.get("files").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        if !valid_month(month) { return err("月份格式不正确（应为 YYYY-MM）"); }
         let dir_opt = {
             let ds = self.ds.lock().unwrap();
-            ds.inspections.iter().find(|r| r.month == month && r.building == building)
-                .map(|r| ds.inspection_photo_dir(r))
+            resolve_fire_photo_dir(&ds, &ds.project_key, month, building)
         };
         let Some(dir) = dir_opt else {
-            return err("没有找到该楼栋本月份的实测记录，请先保存实测记录后再上传照片");
+            return err("名册中找不到该楼栋，请先在「基础信息管理」中确认楼栋名单");
         };
+        self.run_photo_upload(req, &dir)
+    }
+
+    /// 照片上传共用实现：内容去重（同目录已有同内容照片默认跳过）+ 支持剪贴板暂存文件逐张上传。
+    /// 返回 { saved, names, photos, duplicates, duplicate_names, failed }。
+    fn run_photo_upload(&self, req: &Request, dir: &Path) -> Value {
         let blobs_root = self.data_dir.join("blobs");
         let Ok(blobs) = itm_sync::blob::BlobStore::new(&blobs_root) else {
             return err("照片存储目录初始化失败");
         };
-        let mut saved = 0usize;
-        let mut names = Vec::new();
-        let mut failed: Vec<String> = Vec::new();
-        for f in files {
-            let raw_name = f.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let data = f.get("data").and_then(|v| v.as_str()).unwrap_or("");
-            let Some(name) = safe_photo_name(raw_name) else {
-                failed.push(format!("{raw_name}：文件名或格式不支持（仅支持 JPG/PNG/BMP，文件名不含路径符号）"));
-                continue;
-            };
-            if data.is_empty() {
-                failed.push(format!("{name}：文件内容为空"));
-                continue;
+        // 统一展开成待处理项：(原始名, 直接字节 或 暂存来源(batch, id))
+        enum PendingSource {
+            Base64(String),
+            Staged { batch: String, id: String },
+        }
+        let mut pending: Vec<(String, PendingSource)> = Vec::new();
+        let staged_batch = req.b("staged_batch");
+        let staged_id = req.b("staged_id");
+        if !staged_batch.is_empty() || !staged_id.is_empty() {
+            let label = req.b("staged_name");
+            let label = if label.is_empty() { "剪贴板照片".to_string() } else { label.to_string() };
+            pending.push((label, PendingSource::Staged { batch: staged_batch.to_string(), id: staged_id.to_string() }));
+        } else if let Some(arr) = req.body.get("files").and_then(|v| v.as_array()) {
+            for f in arr {
+                let raw_name = f.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let data = f.get("data").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                pending.push((raw_name, PendingSource::Base64(data)));
             }
-            let bytes = match base64_decode(data) {
-                Ok(b) if !b.is_empty() => b,
-                _ => { failed.push(format!("{name}：文件数据编码损坏")); continue; }
-            };
-            match crate::photo_store::store_photo_upload(&blobs, &dir, &name, &bytes) {
-                Ok((_hash, actual_name, reused)) => {
-                    let rev_res = { let mut ds = self.ds.lock().unwrap(); revive_photo(&mut ds, &dir, &actual_name) };
-                    match rev_res {
-                        Ok(()) => { saved += 1; names.push(actual_name); }
+        }
+
+        let mut saved = 0usize;
+        let mut names: Vec<String> = Vec::new();
+        let mut duplicates = 0usize;
+        let mut duplicate_names: Vec<String> = Vec::new();
+        let mut failed: Vec<String> = Vec::new();
+        for (raw_name, src) in pending {
+            match src {
+                PendingSource::Staged { batch, id } => {
+                    match crate::clipboard::read_staged_photo(&self.data_dir, &batch, &id) {
+                        Ok((_staged_name, bytes)) => {
+                            let clean_stem = std::path::Path::new(&raw_name)
+                                .file_stem()
+                                .map(|s| s.to_string_lossy().to_string())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| "photo".to_string());
+                            // 统一给 .jpg 名交由 store_photo_upload_dedup 处理（它本就统一输出 .jpg），
+                            // 但若原名是含中文的「剪贴板截图」也保持友好显示。
+                            let candidate_name = format!("{clean_stem}.jpg");
+                            self.store_single_photo(&blobs, dir, &candidate_name, &bytes, &mut saved, &mut names, &mut duplicates, &mut duplicate_names, &mut failed);
+                            crate::clipboard::remove_staged_photo(&self.data_dir, &batch, &id);
+                        }
                         Err(e) => {
-                            if !reused { crate::photo_store::delete_photo(&dir, &actual_name).ok(); }
-                            failed.push(format!("{actual_name}：{e}"));
+                            failed.push(format!("{raw_name}：{e}"));
                         }
                     }
                 }
-                Err(e) => failed.push(format!("{name}：{e}")),
+                PendingSource::Base64(data) => {
+                    let Some(name) = safe_photo_name(&raw_name) else {
+                        failed.push(format!("{raw_name}：文件名或格式不支持（仅支持 JPG/PNG/BMP，文件名不含路径符号）"));
+                        continue;
+                    };
+                    if data.is_empty() {
+                        failed.push(format!("{name}：文件内容为空"));
+                        continue;
+                    }
+                    match base64_decode(&data) {
+                        Ok(b) if !b.is_empty() => {
+                            self.store_single_photo(&blobs, dir, &name, &b, &mut saved, &mut names, &mut duplicates, &mut duplicate_names, &mut failed);
+                        }
+                        _ => failed.push(format!("{name}：文件数据编码损坏")),
+                    }
+                }
             }
         }
-        ok_data(json!({ "saved": saved, "names": names, "failed": failed }))
+        ok_data(json!({
+            "saved": saved,
+            "names": names,
+            "photos": names,
+            "duplicates": duplicates,
+            "duplicate_names": duplicate_names,
+            "failed": failed,
+        }))
+    }
+
+    fn store_single_photo(
+        &self,
+        blobs: &itm_sync::blob::BlobStore,
+        dir: &Path,
+        name: &str,
+        bytes: &[u8],
+        saved: &mut usize,
+        names: &mut Vec<String>,
+        duplicates: &mut usize,
+        duplicate_names: &mut Vec<String>,
+        failed: &mut Vec<String>,
+    ) {
+        use crate::photo_store::UploadPhotoOutcome;
+        match crate::photo_store::store_photo_upload_dedup(blobs, dir, name, bytes) {
+            Ok(UploadPhotoOutcome::Added(_hash, actual_name)) => {
+                let rev_res = { let mut ds = self.ds.lock().unwrap(); revive_photo(&mut ds, dir, &actual_name) };
+                match rev_res {
+                    Ok(()) => { *saved += 1; names.push(actual_name); }
+                    Err(e) => {
+                        crate::photo_store::delete_photo(dir, &actual_name).ok();
+                        failed.push(format!("{actual_name}：{e}"));
+                    }
+                }
+            }
+            Ok(UploadPhotoOutcome::Duplicate(existing_name)) => {
+                // 已存在同内容照片：按拍板默认跳过，不新增文件、不计入新成功数，也不写同步标记。
+                *duplicates += 1;
+                duplicate_names.push(existing_name);
+            }
+            Err(e) => failed.push(format!("{name}：{e}")),
+        }
+    }
+
+    fn clipboard_prepare(&self) -> Value {
+        match crate::clipboard::prepare_system_clipboard(&self.data_dir) {
+            Ok(p) => ok_data(serde_json::to_value(p).unwrap_or_else(|_| json!({}))),
+            Err(e) => err(e),
+        }
     }
 
     fn photo_delete(&self, req: &Request) -> Value {
@@ -1656,9 +1738,7 @@ impl AppState {
             return err("照片文件名不合法");
         };
         let mut ds = self.ds.lock().unwrap();
-        let dir = ds.inspections.iter()
-            .find(|r| r.month == month && r.building == building)
-            .map(|r| ds.inspection_photo_dir(r));
+        let dir = resolve_fire_photo_dir(&ds, &ds.project_key, month, building);
         match dir {
             Some(dir) => {
                 if let Err(e) = tombstone_and_delete(&mut ds, &dir, &filename) {
@@ -1666,7 +1746,7 @@ impl AppState {
                 }
                 ok()
             }
-            None => err("没有找到对应楼栋月份的实测记录，未删除任何照片"),
+            None => err("没有找到对应楼栋的照片目录，未删除任何照片"),
         }
     }
 
@@ -1726,12 +1806,10 @@ impl AppState {
 
         let mut ds = self.ds.lock().unwrap();
         let dir = if !tenant.is_empty() {
-            ds.visits.iter().find(|v| v.month == month && v.tenant == tenant)
-                .map(|v| ds.tenant_photo_dir(v))
+            resolve_tenant_photo_dir(&ds, &ds.project_key, month, tenant)
         } else {
             let building = req.b("building");
-            ds.inspections.iter().find(|r| r.month == month && r.building == building)
-                .map(|r| ds.inspection_photo_dir(r))
+            resolve_fire_photo_dir(&ds, &ds.project_key, month, building)
         };
         let Some(dir) = dir else { return err("没有找到对应的照片目录记录"); };
 
@@ -1773,9 +1851,7 @@ impl AppState {
         let month = req.b("month");
         let building = req.b("building");
         let mut ds = self.ds.lock().unwrap();
-        let dir = ds.inspections.iter()
-            .find(|r| r.month == month && r.building == building)
-            .map(|r| ds.inspection_photo_dir(r));
+        let dir = resolve_fire_photo_dir(&ds, &ds.project_key, month, building);
         let mut deleted = 0;
         if let Some(dir) = dir {
             let files: Vec<String> = list_photo_files(&dir);
@@ -1806,54 +1882,18 @@ impl AppState {
     }
 
     fn tenant_photo_upload(&self, req: &Request) -> Value {
+        // 照片目录按项目/月份/单位稳定 ID 定位：不要求检查记录预先落库，粘贴/选择照片即可立即上传。
         let month = req.b("month");
         let tenant = req.b("tenant");
-        let files = req.body.get("files").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        if !valid_month(month) { return err("月份格式不正确（应为 YYYY-MM）"); }
         let dir_opt = {
             let ds = self.ds.lock().unwrap();
-            ds.visits.iter().find(|v| v.month == month && v.tenant == tenant)
-                .map(|v| ds.tenant_photo_dir(v))
+            resolve_tenant_photo_dir(&ds, &ds.project_key, month, tenant)
         };
         let Some(dir) = dir_opt else {
-            return err("没有找到该承租单位本月份的检查记录，请先保存检查记录后再上传照片");
+            return err("名册中找不到该承租单位，请先在「基础信息管理」中确认承租名单");
         };
-        let blobs_root = self.data_dir.join("blobs");
-        let Ok(blobs) = itm_sync::blob::BlobStore::new(&blobs_root) else {
-            return err("照片存储目录初始化失败");
-        };
-        let mut saved = 0usize;
-        let mut names = Vec::new();
-        let mut failed: Vec<String> = Vec::new();
-        for f in files {
-            let raw_name = f.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let data = f.get("data").and_then(|v| v.as_str()).unwrap_or("");
-            let Some(name) = safe_photo_name(raw_name) else {
-                failed.push(format!("{raw_name}：文件名或格式不支持（仅支持 JPG/PNG/BMP，文件名不含路径符号）"));
-                continue;
-            };
-            if data.is_empty() {
-                failed.push(format!("{name}：文件内容为空"));
-                continue;
-            }
-            let bytes = match base64_decode(data) {
-                Ok(b) if !b.is_empty() => b,
-                _ => { failed.push(format!("{name}：文件数据编码损坏")); continue; }
-            };
-            match crate::photo_store::store_photo_upload(&blobs, &dir, &name, &bytes) {
-                Ok((_hash, actual_name, reused)) => {
-                    let rev_res = { let mut ds = self.ds.lock().unwrap(); revive_photo(&mut ds, &dir, &actual_name) };
-                    match rev_res {
-                        Ok(()) => { saved += 1; names.push(actual_name); }
-                        Err(e) => {
-                            if !reused { crate::photo_store::delete_photo(&dir, &actual_name).ok(); }
-                            failed.push(format!("{actual_name}：{e}"));
-                        }
-                    }
-                }
-                Err(e) => failed.push(format!("{name}：{e}")),
-            }
-        }
-        ok_data(json!({ "saved": saved, "names": names, "photos": names, "failed": failed }))
+        self.run_photo_upload(req, &dir)
     }
 
     fn tenant_photo_delete(&self, req: &Request) -> Value {
@@ -1865,8 +1905,7 @@ impl AppState {
         };
         let dir = {
             let mut ds = self.ds.lock().unwrap();
-            let dir = ds.visits.iter().find(|v| v.month == month && v.tenant == tenant)
-                .map(|v| ds.tenant_photo_dir(v));
+            let dir = resolve_tenant_photo_dir(&ds, &ds.project_key, month, tenant);
             match dir {
                 Some(d) => {
                     if let Err(e) = tombstone_and_delete(&mut ds, &d, &filename) {
@@ -1874,7 +1913,7 @@ impl AppState {
                     }
                     d
                 }
-                None => return err("没有找到对应承租单位月份的检查记录，未删除任何照片"),
+                None => return err("没有找到对应承租单位的照片目录，未删除任何照片"),
             }
         };
         ok_data(json!(list_photo_files(&dir)))
@@ -2462,6 +2501,48 @@ fn reload_ds(data_dir: &std::path::Path) -> Dataset {
 
 /// 净化上传照片文件名：拒绝路径分隔符/绝对路径/控制字符，只留白名单扩展名。
 /// 返回 None 表示非法文件名（应进 failed 列表）。
+/// 解析楼栋照片目录：优先取已落库记录上的稳定 ID，未保存记录时按名册楼栋 ID 定位同一目录。
+/// 同时兼容传入楼栋名或楼栋 ID。
+fn resolve_fire_photo_dir(ds: &Dataset, project_key: &str, month: &str, building: &str) -> Option<PathBuf> {
+    if month.is_empty() || building.is_empty() {
+        return None;
+    }
+    ds.inspections
+        .iter()
+        .find(|r| r.month == month && (r.building == building || r.building_id == building))
+        .map(|r| ds.inspection_photo_dir(r))
+        .or_else(|| {
+            let bid = ds.building_id_by_name(building).or_else(|| {
+                ds.buildings.iter().find(|b| b.id == building).map(|b| b.id.clone())
+            })?;
+            if bid.is_empty() {
+                return None;
+            }
+            Some(ds.inspection_photo_dir_for(project_key, month, &bid))
+        })
+}
+
+/// 解析承租单位照片目录：优先取已落库记录上的稳定 ID，未保存记录时按名册单位 ID 定位同一目录。
+/// 同时兼容传入单位名或单位 ID。
+fn resolve_tenant_photo_dir(ds: &Dataset, project_key: &str, month: &str, tenant: &str) -> Option<PathBuf> {
+    if month.is_empty() || tenant.is_empty() {
+        return None;
+    }
+    ds.visits
+        .iter()
+        .find(|v| v.month == month && (v.tenant == tenant || v.tenant_id == tenant))
+        .map(|v| ds.tenant_photo_dir(v))
+        .or_else(|| {
+            let tid = ds.tenant_id_by_name(tenant).or_else(|| {
+                ds.tenant_ids.values().find(|id| id.as_str() == tenant).cloned()
+            })?;
+            if tid.is_empty() {
+                return None;
+            }
+            Some(ds.tenant_photo_dir_for(project_key, month, &tid))
+        })
+}
+
 fn safe_photo_name(raw: &str) -> Option<String> {
     if raw.is_empty() || raw.len() > 255 { return None; }
     // 拒绝路径分隔符、绝对路径、NTFS ADS、控制字符

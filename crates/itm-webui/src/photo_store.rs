@@ -112,7 +112,16 @@ pub fn store_photo_upload(
     let processed = itm_docs::process_photo_pixels_jpeg(raw_bytes, 95)
         .map_err(|e| format!("照片处理失败：{e}"))?;
     let meta = blobs.put_bytes(&processed)?;
+    write_processed_named(blobs, dir, filename, &processed, &meta.hash)
+}
 
+fn write_processed_named(
+    _blobs: &itm_sync::blob::BlobStore,
+    dir: &Path,
+    filename: &str,
+    processed: &[u8],
+    hash: &str,
+) -> Result<(String, String, bool), String> {
     // 处理后统一为 JPEG 像素，落盘后缀统一规范为 .jpg（保持文件后缀与内容格式一致）。
     let stem = Path::new(filename)
         .file_stem()
@@ -121,7 +130,7 @@ pub fn store_photo_upload(
     let mut actual = format!("{stem}.jpg");
     let mut reused_existing = false;
     if dir.join(&actual).exists() {
-        if idx_hash(dir, &actual).as_deref() == Some(meta.hash.as_str()) {
+        if idx_hash(dir, &actual).as_deref() == Some(hash) {
             reused_existing = true;
         } else {
             let mut found = None;
@@ -131,7 +140,7 @@ pub fn store_photo_upload(
                     found = Some((cand, false));
                     break;
                 }
-                if idx_hash(dir, &cand).as_deref() == Some(meta.hash.as_str()) {
+                if idx_hash(dir, &cand).as_deref() == Some(hash) {
                     found = Some((cand, true));
                     break;
                 }
@@ -142,11 +151,11 @@ pub fn store_photo_upload(
         }
     }
 
-    if let Err(e) = write_file_atomic(&dir.join(&actual), &processed) {
+    if let Err(e) = write_file_atomic(&dir.join(&actual), processed) {
         return Err(e);
     }
     let mut idx = PhotoIndex::load(dir);
-    idx.files.insert(actual.clone(), meta.hash.clone());
+    idx.files.insert(actual.clone(), hash.to_string());
     if let Err(e) = idx.save(dir) {
         if !reused_existing {
             let _ = std::fs::remove_file(dir.join(&actual));
@@ -154,7 +163,40 @@ pub fn store_photo_upload(
         return Err(format!("照片索引保存失败：{e}"));
     }
     purge_thumb_cache(dir, &actual);
-    Ok((meta.hash, actual, reused_existing))
+    Ok((hash.to_string(), actual, reused_existing))
+}
+
+/// 带去重语义的上传结果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UploadPhotoOutcome {
+    /// 新加入了照片（hash, 实际落盘文件名）。
+    Added(String, String),
+    /// 该户目录里已存在同内容照片，按拍板默认跳过（已存在的文件名）。
+    Duplicate(String),
+}
+
+/// 录入上传（按内容去重版）：同一目录内只要已有同内容哈希（且文件仍在）的照片，
+/// 无论本次文件名是否相同都直接跳过、不新增目录副本；不同内容仍按原名或加序号保存。
+pub fn store_photo_upload_dedup(
+    blobs: &itm_sync::blob::BlobStore,
+    dir: &Path,
+    filename: &str,
+    raw_bytes: &[u8],
+) -> Result<UploadPhotoOutcome, String> {
+    if raw_bytes.is_empty() {
+        return Err("照片文件为空".into());
+    }
+    let processed = itm_docs::process_photo_pixels_jpeg(raw_bytes, 95)
+        .map_err(|e| format!("照片处理失败：{e}"))?;
+    let meta = blobs.put_bytes(&processed)?;
+    let idx = PhotoIndex::load(dir);
+    for (existing_name, existing_hash) in &idx.files {
+        if existing_hash == &meta.hash && dir.join(existing_name).is_file() {
+            return Ok(UploadPhotoOutcome::Duplicate(existing_name.clone()));
+        }
+    }
+    let (_h, actual, _reused) = write_processed_named(blobs, dir, filename, &processed, &meta.hash)?;
+    Ok(UploadPhotoOutcome::Added(meta.hash, actual))
 }
 
 /// 覆盖指定文件名的新像素（用于手动旋转后写回，不换文件名）：刷新 blobs、原子写盘、索引与缩略图缓存。

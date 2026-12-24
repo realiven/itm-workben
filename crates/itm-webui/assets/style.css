@@ -875,14 +875,8 @@ hr.sep { border: none; border-top: 1px solid var(--border); margin: 16px 0; }
    「取消 / 保存」也始终贴在弹窗可视区底部，不会被滚出屏幕。
    负的 bottom/margin 把按钮区一直铺到弹窗底边，避免滚动时缝里露出半截控件；
    按钮区背景为实色，不再加分隔阴影线（小弹窗里那条线很突兀）。 */
-.modal .toolbar:last-child {
-  position: sticky;
-  bottom: -22px;
-  z-index: 3;
-  margin: 14px -24px -22px;
-  padding: 10px 24px 14px;
-  background: var(--surface);
-}
+/* 底部操作栏不再悬浮覆盖滚动内容：由 showModal 统一移入 .modal-foot（文末三段式规则生效）。 */
+.modal-foot .toolbar { margin: 0; }
 
 /* ---------------- 回收站 ---------------- */
 .trash-list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px; }
@@ -1056,7 +1050,7 @@ hr.sep { border: none; border-top: 1px solid var(--border); margin: 16px 0; }
    flex 默认 stretch，会把每个标签纵向拉满容器高度
    （承租单位页给 .tag-list 设了 min-height:120px），
    再配上 999px 圆角就渲染成一个个大圆块。 */
-.tag-list { display: flex; flex-wrap: wrap; gap: 6px; align-items: flex-start; }
+.tag-list { display: flex; flex-wrap: wrap; gap: 6px; align-items: flex-start; align-content: flex-start; }
 .tag {
   display: inline-flex; align-items: center; gap: 5px;
   padding: 4px 9px; border-radius: 999px; font-size: 12px;
@@ -1224,7 +1218,7 @@ table.tbl.rule-table { table-layout: fixed; width: 100%; }
   cursor: pointer; font-size: 13px; font-weight: 700;
 }
 .tenant-expand:hover { border-color: var(--primary); color: var(--primary); background: var(--primary-soft); }
-.tenant-problem-tags { min-height: 120px; }
+.tenant-problem-tags { min-height: 0; }
 .photo-file-input {
   position: absolute; width: 1px; height: 1px; opacity: 0;
   overflow: hidden; pointer-events: none;
@@ -3030,4 +3024,66 @@ button:focus-visible, a:focus-visible, .nav-item:focus-visible, [role="button"]:
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .001ms !important; transition-duration: .001ms !important; }
 }
+
+/* ==================== 弹窗三段式布局（正文独立滚动，底部按钮独立固定、绝不遮挡正文） ==================== */
+.modal {
+  display: flex; flex-direction: column;
+  max-height: calc(100vh - 32px);
+  overflow: hidden;
+  padding: 22px 24px 0;
+}
+.modal-body {
+  flex: 1 1 auto; min-height: 0;
+  overflow-y: auto; overflow-x: hidden;
+  padding-bottom: 16px;
+}
+.modal-body:last-child { padding-bottom: 22px; }
+.modal-foot {
+  flex: none; margin: 0 -24px;
+  padding: 10px 24px 14px;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+}
+.modal .toolbar:last-child {
+  position: static; bottom: auto; z-index: auto;
+  padding: 0; border-top: 0; background: transparent;
+}
+.modal-foot .toolbar { margin: 0 !important; padding: 0; }
+.modal-body > h3:first-child { margin-right: 32px; }
+.modal-body > .card-row:first-child { padding-right: 30px; }
+.modal-body .detail-head { padding-right: 32px; }
+
+.confirm-box {
+  display: flex; flex-direction: column;
+  max-height: calc(100vh - 32px); overflow: hidden;
+  padding: 20px 22px 0;
+}
+.confirm-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding-bottom: 14px; }
+.confirm-box .toolbar.confirm-foot {
+  position: static; flex: none;
+  margin: 0 -22px; padding: 10px 22px 16px;
+  border-top: 1px solid var(--border); background: var(--surface);
+}
+
+/* 表头筛选弹层：列表区独立滚动，底栏不覆盖最后一行 */
+.ledger-filter-pop {
+  display: flex; flex-direction: column;
+  overflow: hidden; padding: 14px 14px 0;
+}
+.lf-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding-bottom: 4px; }
+.ledger-filter-pop .lf-foot {
+  position: static; bottom: auto; flex: none;
+  margin: 0 -14px; padding: 10px 14px 12px;
+  border-top: 1px solid var(--border); background: var(--card);
+}
+
+/* 承租月检底部轻量状态条（替代原来的整条大保存按钮） */
+.tenant-save-bar {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  margin-top: 14px; padding-top: 12px;
+  border-top: 1px solid var(--border); font-size: 12.5px;
+}
+
+/* 进度明细中「重复跳过」行的配色（走设计令牌） */
+.progress-detail .progress-skip { color: var(--warn-deep); }
 

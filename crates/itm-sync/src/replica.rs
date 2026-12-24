@@ -545,9 +545,8 @@ fn client_sync_inner(
     if include_photos {
         if let Some((photos_root, blobs)) = photos {
         crate::photosync::check_cancel(cancel)?;
-        if let Some(cb) = progress.as_deref_mut() {
-            cb(&SyncProgress { phase: "同步照片", total: 0, done: 0, bytes_total: 0, bytes_done: 0 });
-        }
+        // 不再进入/离开照片阶段时强推假进度：只有 photosync 内部确认有真实网络照片传输才回调，
+        // 无照片变化时步骤条从「同步记录」直接走到「完成」，不闪现「同步照片」也不虚报大字节数。
         let tombstones = store.photo_tombstones_with_path()?;
         let photos = match progress.as_deref_mut() {
             Some(cb) => {
@@ -564,12 +563,6 @@ fn client_sync_inner(
             )?,
         };
         stats.add_photos(photos);
-        if let Some(cb) = progress.as_deref_mut() {
-            cb(&SyncProgress {
-                phase: "同步照片", total: stats.photos_pulled as u64, done: stats.photos_pulled as u64,
-                bytes_total: 0, bytes_done: 0,
-            });
-        }
         }
     }
 
@@ -660,10 +653,12 @@ fn serve_once_inner(
     let mut guard_checked = false;
     let mut recv_done = 0u64;
     let mut send_done = 0u64;
-    let mut photo_offered = 0u64;
-    let mut photo_offered_bytes = 0u64;
-    let mut photo_sent_entries = 0u64;
-    let mut photo_sent_bytes = 0u64;
+    let mut srv_net_pulled_count = 0u64;
+    let mut srv_net_pulled_bytes = 0u64;
+    let mut srv_wanted_hashes: std::collections::BTreeMap<[u8; 32], u64> = std::collections::BTreeMap::new();
+    let mut srv_sent_per_hash: std::collections::BTreeMap<[u8; 32], u64> = std::collections::BTreeMap::new();
+    let mut srv_sent_done_hashes = std::collections::BTreeSet::new();
+    let mut srv_sent_bytes = 0u64;
     loop {
         crate::photosync::check_cancel(cancel)?;
         let msg = conn.recv()?;
@@ -771,17 +766,26 @@ fn serve_once_inner(
                     Ok(data) => {
                         let len = data.len() as u64;
                         conn.send(&Message::BlobChunk { hash, chunk, data })?;
-                        photo_sent_bytes += len;
-                        if chunk == 0 { photo_sent_entries += 1; }
-                        if photo_offered > 0 {
-                            if let Some(cb) = progress.as_deref_mut() {
-                                cb(&SyncProgress {
-                                    phase: "同步照片", total: photo_offered,
-                                    done: photo_sent_entries.min(photo_offered),
-                                    bytes_total: photo_offered_bytes,
-                                    bytes_done: photo_sent_bytes.min(photo_offered_bytes.max(photo_sent_bytes)),
-                                });
-                            }
+                        // 分母只统计对方实际通过 BlobWant 索要的照片，而不是本地全部照片清单。
+                        let sz = std::fs::metadata(blobs.path_for(&hex))
+                            .map(|m| m.len())
+                            .unwrap_or(len);
+                        let entry_sz = *srv_wanted_hashes.entry(hash).or_insert(sz);
+                        srv_sent_bytes += len;
+                        let cur = srv_sent_per_hash.entry(hash).or_insert(0);
+                        *cur += len;
+                        if entry_sz > 0 && *cur >= entry_sz {
+                            srv_sent_done_hashes.insert(hash);
+                        }
+                        if let Some(cb) = progress.as_deref_mut() {
+                            let wanted_bytes_sum: u64 = srv_wanted_hashes.values().sum();
+                            cb(&SyncProgress {
+                                phase: "同步照片",
+                                total: srv_net_pulled_count + srv_wanted_hashes.len() as u64,
+                                done: srv_net_pulled_count + srv_sent_done_hashes.len() as u64,
+                                bytes_total: srv_net_pulled_bytes + wanted_bytes_sum,
+                                bytes_done: srv_net_pulled_bytes + srv_sent_bytes,
+                            });
                         }
                     }
                     Err(e) => conn.send(&Message::Error { code: 2, text: e })?,
@@ -795,9 +799,6 @@ fn serve_once_inner(
                     .to_path_buf();
                 let photos_root = root.join("photos");
                 let tombstones = store.photo_tombstones_with_path()?;
-                if let Some(cb) = progress.as_deref_mut() {
-                    cb(&SyncProgress { phase: "同步照片", total: 0, done: 0, bytes_total: 0, bytes_done: 0 });
-                }
                 let photos = match progress.as_deref_mut() {
                     Some(cb) => {
                         let cb: &mut dyn FnMut(&SyncProgress) = &mut *cb;
@@ -812,17 +813,26 @@ fn serve_once_inner(
                         effective_blobs, &photos_root, conn, entries, &tombstones, cancel, None,
                     )?,
                 };
-                photo_offered = photos.offered as u64;
-                photo_offered_bytes = photos.offered_bytes;
+                srv_net_pulled_count = photos.net_pulled_count;
+                srv_net_pulled_bytes = photos.net_pulled_bytes;
                 stats.add_photos(photos);
-                if let Some(cb) = progress.as_deref_mut() {
-                    cb(&SyncProgress {
-                        phase: "同步照片", total: stats.photos_pulled as u64,
-                        done: stats.photos_pulled as u64, bytes_total: 0, bytes_done: 0,
-                    });
+            }
+            Message::PhotoPhaseDone => {}
+            Message::BlobDone { hash } => {
+                // 客户端拉完一整张照片的确认：补记完成张数（幂等），不重复累加字节。
+                if srv_wanted_hashes.contains_key(&hash) && srv_sent_done_hashes.insert(hash) {
+                    if let Some(cb) = progress.as_deref_mut() {
+                        let wanted_bytes_sum: u64 = srv_wanted_hashes.values().sum();
+                        cb(&SyncProgress {
+                            phase: "同步照片",
+                            total: srv_net_pulled_count + srv_wanted_hashes.len() as u64,
+                            done: srv_net_pulled_count + srv_sent_done_hashes.len() as u64,
+                            bytes_total: srv_net_pulled_bytes + wanted_bytes_sum,
+                            bytes_done: (srv_net_pulled_bytes + srv_sent_bytes).min(srv_net_pulled_bytes + wanted_bytes_sum),
+                        });
+                    }
                 }
             }
-            Message::PhotoPhaseDone | Message::BlobDone { .. } => {}
             Message::Ping => conn.send(&Message::Pong)?,
             Message::Bye => break,
             Message::Error { text, .. } => return Err(text),

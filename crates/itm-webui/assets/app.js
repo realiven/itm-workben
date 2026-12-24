@@ -2,8 +2,6 @@
 'use strict';
 
 // ==================== 状态 ====================
-let photoPasteTarget = null;
-let photoPasteHandler = null;
 
 const S = {
   page: localStorage.getItem('wb_page') || 'home',
@@ -814,32 +812,32 @@ function fileToBase64(file) {
   });
 }
 
-async function filesToUploadPayload(files) {
-  const out = [];
-  for (const file of Array.from(files || [])) {
-    if (!isImageFile(file)) continue;
-    out.push({ name: file.name || 'photo.jpg', data: await fileToBase64(file) });
-  }
-  return out;
-}
-
 /**
- * 逐张上传照片，带详细进度条（第 x/N 张、文件名、成功/失败明细）。
- * 照片多、图大时一次大请求会长时间无响应，用户不知道是在传还是卡死；
- * 改为一张一个请求，每完成一张就推进度，单张失败也不影响其他照片。
- * @returns {Promise<{saved:number, failed:string[], cancelled:boolean}>}
+ * 逐张上传/粘贴照片：每张一个请求，实时进度条 + 新增/重复跳过/失败数量统计。
+ * @param {string} prefix 标题前缀（如「粘贴照片到「老食堂」」）
+ * @param {Array} items 浏览器 File 对象，或 { name, stagedBatch, stagedId }（后端剪贴板暂存项）
+ * @param {string} endpoint 上传接口路径
+ * @param {Function} buildBody (extra) => body（把 {name,data} 或 {staged_batch,...} 展开进固定参数）
+ * @param {object} [opts] { actionLabel, extraFailed, nonImageSkip, onBatchCleanup }
  */
-async function uploadPhotosWithProgress(prefix, files, endpoint, buildBody) {
-  const allFiles = Array.from(files || []);
-  const imgs = allFiles.filter(isImageFile);
-  const skippedUnsupported = allFiles.length - imgs.length;
-  if (!imgs.length) {
-    if (skippedUnsupported > 0) {
-      toast(`所选文件中没有支持的图片格式（仅支持 JPG、PNG、BMP），已跳过 ${skippedUnsupported} 个文件`, true);
+async function uploadPhotosWithProgress(prefix, items, endpoint, buildBody, opts) {
+  const o = opts || {};
+  const actionLabel = o.actionLabel || '上传';
+  const all = Array.from(items || []);
+  const tasks = [];
+  let skippedUnsupported = Number(o.nonImageSkip) || 0;
+  for (const item of all) {
+    if (!item) continue;
+    if (item.stagedBatch && item.stagedId) {
+      tasks.push({ kind: 'staged', label: item.name || '剪贴板照片', batch: item.stagedBatch, id: item.stagedId });
+    } else if (isImageFile(item)) {
+      tasks.push({ kind: 'file', label: item.name || 'photo.jpg', file: item });
+    } else if (item.name && isImageFile({ name: item.name })) {
+      tasks.push({ kind: 'file', label: item.name, file: item.file || item });
+    } else {
+      skippedUnsupported += 1;
     }
-    return { saved: 0, failed: [], failedDetails: [], names: [], cancelled: false, skippedUnsupported };
   }
-  // 后端 adapter.rs 的 failed 是「文件名：原因」字符串数组；同时兼容 {name,error}/{name,reason} 写法。
   const parseFailure = (item, fallbackName) => {
     if (item && typeof item === 'object') {
       return {
@@ -854,122 +852,209 @@ async function uploadPhotosWithProgress(prefix, files, endpoint, buildBody) {
     if (sep2 > 0) return { name: text.slice(0, sep2), reason: text.slice(sep2 + 2) || '上传失败' };
     return { name: fallbackName || text || '照片', reason: text || '上传失败' };
   };
-  const op = beginOperation(`${prefix}：0 / ${imgs.length} 张`);
+
   const failedList = [];
+  (Array.isArray(o.extraFailed) ? o.extraFailed : []).forEach((x) => failedList.push(parseFailure(x, '照片')));
+  const duplicateDetails = [];
   const names = [];
+  const total = tasks.length + (Array.isArray(o.extraFailed) ? o.extraFailed.length : 0);
   let saved = 0;
-  for (let i = 0; i < imgs.length; i++) {
-    const f = imgs[i];
-    const label = f.name || `图片${i + 1}`;
-    op.setTitle(`${prefix}：${i} / ${imgs.length} 张`);
-    op.set(`正在上传第 ${i + 1} / ${imgs.length} 张：${label}`, Math.round(i / imgs.length * 100));
+  let duplicates = 0;
+  let processed = 0;
+  let cancelled = false;
+
+  const progressPhase = () => `已处理 ${processed}/${total} 张 · 新增 ${saved} 张 · 重复跳过 ${duplicates} 张 · 失败 ${failedList.length} 张`;
+  const progressPct = () => (total > 0 ? Math.round(processed / total * 100) : 100);
+  const op = beginOperation(`${prefix}：0 / ${total} 张`);
+  op.set(progressPhase(), 0);
+  if (typeof op.onCancel === 'function') op.onCancel(() => {}); // 标记取消请求，循环顶部统一检查
+
+  for (let i = 0; i < tasks.length; i++) {
+    if (typeof op.isCancelRequested === 'function' && op.isCancelRequested()) {
+      cancelled = true;
+      break;
+    }
+    const t = tasks[i];
+    op.setTitle(`${prefix}：${i + 1} / ${total} 张`);
+    op.set(`正在处理第 ${i + 1} 张：${t.label}`, progressPct());
     let r;
     try {
-      const data = await fileToBase64(f);
-      r = await api(endpoint, buildBody({ name: label, data }));
+      if (t.kind === 'staged') {
+        r = await api(endpoint, buildBody({
+          staged_batch: t.batch, staged_id: t.id, staged_name: t.label,
+        }));
+      } else {
+        const data = await fileToBase64(t.file);
+        r = await api(endpoint, buildBody({ files: [{ name: t.label, data }] }));
+      }
     } catch (err) {
       r = { ok: false, error: err && err.message ? err.message : String(err) };
     }
-    if (r && r.ok) {
-      const batchNames = (r.data && Array.isArray(r.data.names)) ? r.data.names : [];
-      const rawFailed = (r.data && Array.isArray(r.data.failed)) ? r.data.failed : [];
+    // 若后端返回整请求失败但带 batch 尚未清（理论上 run_photo_upload 恒返回 ok），清理由结尾兜底做。
+    processed += 1;
+    if (r && r.ok && r.data) {
+      const d = r.data;
+      const batchNames = Array.isArray(d.names) ? d.names : [];
+      const savedNow = Number(d.saved) || batchNames.length || 0;
+      const dupNow = Number(d.duplicates) || 0;
+      const rawFailed = Array.isArray(d.failed) ? d.failed : [];
       names.push(...batchNames);
-      saved += batchNames.length || (rawFailed.length ? 0 : (Number(r.data && r.data.saved) || 0));
-      if (rawFailed.length) {
-        const items = rawFailed.map((x) => parseFailure(x, label));
-        items.forEach((x) => failedList.push(x));
-        op.setTitle(`${prefix}：${i + 1} / ${imgs.length} 张`);
-        op.set(`第 ${i + 1} / ${imgs.length} 张未全部写入`, Math.round((i + 1) / imgs.length * 100),
-          `✗ ${items.map((x) => `${x.name}：${x.reason}`).join('；')}`);
-      } else if (!batchNames.length && !(Number(r.data && r.data.saved) > 0)) {
-        failedList.push({ name: label, reason: '后端未写入该照片' });
-        op.setTitle(`${prefix}：${i + 1} / ${imgs.length} 张`);
-        op.set(`第 ${i + 1} / ${imgs.length} 张失败`, Math.round((i + 1) / imgs.length * 100), `✗ ${label}：后端未写入该照片`);
-      } else {
-        op.setTitle(`${prefix}：${i + 1} / ${imgs.length} 张`);
-        op.set(`第 ${i + 1} / ${imgs.length} 张完成`, Math.round((i + 1) / imgs.length * 100), `✓ ${label}`);
+      saved += savedNow;
+      duplicates += dupNow;
+      const itemFailed = rawFailed.map((x) => parseFailure(x, t.label));
+      itemFailed.forEach((x) => failedList.push(x));
+      op.setTitle(`${prefix}：${processed} / ${total} 张`);
+      op.set(progressPhase(), progressPct());
+      if (dupNow > 0) {
+        const dupExisting = Array.isArray(d.duplicate_names) && d.duplicate_names.length ? d.duplicate_names[0] : '';
+        const dupLine = dupExisting && dupExisting !== t.label
+          ? `↷ 重复跳过：${t.label}（与已有「${dupExisting}」内容相同）`
+          : `↷ 重复跳过：${t.label}（已有相同内容的照片）`;
+        duplicateDetails.push(dupLine);
+        op.set(undefined, undefined, dupLine);
+      }
+      if (savedNow > 0) {
+        op.set(undefined, undefined, `✓ 已加入：${batchNames[0] || t.label}`);
+      }
+      if (itemFailed.length) {
+        itemFailed.forEach((x) => op.set(undefined, undefined, `✗ ${x.name}：${x.reason}`));
+      } else if (savedNow === 0 && dupNow === 0) {
+        const reason = '后端未写入该照片';
+        failedList.push({ name: t.label, reason });
+        op.set(progressPhase(), progressPct());
+        op.set(undefined, undefined, `✗ ${t.label}：${reason}`);
       }
     } else {
       const reason = (r && r.error) ? String(r.error) : '上传失败';
-      failedList.push({ name: label, reason });
-      op.setTitle(`${prefix}：${i + 1} / ${imgs.length} 张`);
-      op.set(`第 ${i + 1} / ${imgs.length} 张失败`, Math.round((i + 1) / imgs.length * 100), `✗ ${label}：${reason}`);
+      failedList.push({ name: t.label, reason });
+      op.setTitle(`${prefix}：${processed} / ${total} 张`);
+      op.set(progressPhase(), progressPct());
+      op.set(undefined, undefined, `✗ ${t.label}：${reason}`);
     }
   }
-  const summaryTitle = failedList.length
-    ? `上传完成：成功 ${saved} 张，失败 ${failedList.length} 张`
-    : (skippedUnsupported ? `上传完成：成功 ${saved} 张` : `✓ 全部上传完成（${saved} 张）`);
+
+  if (typeof o.onBatchCleanup === 'function') {
+    try { await o.onBatchCleanup(); } catch (_) { /* 临时目录清理失败不影响上传结果 */ }
+  }
+
+  const failedCount = failedList.length;
+  const parts = [`新增 ${saved} 张`];
+  if (duplicates > 0) parts.push(`重复跳过 ${duplicates} 张`);
+  if (failedCount > 0) parts.push(`失败 ${failedCount} 张`);
+  if (cancelled) parts.push('已取消剩余');
+  const summaryTitle = `${actionLabel}结果：${parts.join('，')}`;
   const summaryLines = [
-    failedList.length ? summaryTitle : (skippedUnsupported ? summaryTitle : '✓ 全部上传完成'),
-    ...failedList.map((x) => `✗ ${x.name}：${x.reason}`),
-    ...(skippedUnsupported ? [`· 另有 ${skippedUnsupported} 个非图片/不支持格式文件已跳过（支持 JPG/PNG/BMP）`] : []),
+    total > 0 ? `共 ${total} 张待处理：已处理 ${processed} 张` : '剪贴板中没有可上传的照片文件',
+    `新增加入 ${saved} 张，重复跳过 ${duplicates} 张，失败 ${failedCount} 张`,
   ];
+  if (duplicates > 0) summaryLines.push('—— 重复跳过的照片 ——', ...duplicateDetails);
+  if (failedCount > 0) summaryLines.push('—— 失败明细与原因 ——', ...failedList.map((x) => `✗ ${x.name}：${x.reason}`));
+  if (cancelled) summaryLines.push(`已手动取消：剩余 ${Math.max(0, total - processed)} 张未继续处理（已加入的照片保留）`);
+  if (skippedUnsupported > 0) summaryLines.push(`· 另有 ${skippedUnsupported} 个非图片文件已跳过（支持 JPG/PNG/BMP）`);
+
+  // 保留过程中逐张记录的 ✓ 已加入 / ↷ 重复跳过 / ✗ 失败明细不覆盖，在末尾追加汇总统计，
+  // 让用户既能看清每一张照片去了哪，又能一眼看到新增/重复/失败总数。
   op.setTitle(summaryTitle);
-  op.set(failedList.length ? '上传结束（有失败）' : '上传结束', 100);
-  if (typeof op.setDetails === 'function') op.setDetails(summaryLines);
-  else summaryLines.forEach((line) => op.set(undefined, undefined, line));
-  if (failedList.length && typeof op.finishManual === 'function') {
-    op.finishManual(summaryTitle, '上传结束（请核对下方失败原因后点「知道了」）');
+  op.set('处理结束（明细与统计见下方）', 100);
+  summaryLines.forEach((line, idx) => {
+    if (line.startsWith('——')) return;
+    // 前两条是汇总统计，放到末尾统一展示；其余分组标题在逐张明细里已按顺序体现，无需重复罗列
+    if (idx === 1) op.set(undefined, undefined, `—— 汇总：新增加入 ${saved} 张，重复跳过 ${duplicates} 张，失败 ${failedCount} 张 ——`);
+    else if (idx >= 2 && (line.startsWith('已手动取消') || line.startsWith('· 另有'))) op.set(undefined, undefined, line);
+  });
+  const needManual = failedCount > 0 || duplicates > 0 || cancelled || skippedUnsupported > 0 || saved === 0;
+  if (needManual) {
+    const hint = failedCount > 0
+      ? `处理结束：新增 ${saved} 张，重复跳过 ${duplicates} 张，失败 ${failedCount} 张（请核对失败原因）`
+      : (duplicates > 0 ? `处理结束：其中 ${duplicates} 张因已存在相同照片而跳过` : '处理结束（点「知道了」关闭）');
+    op.finishManual(summaryTitle, hint);
   } else {
-    await new Promise(res => setTimeout(res, 800)); // 让用户看到 100% 和汇总
+    await new Promise(res => setTimeout(res, 900));
     op.done();
   }
-  if (failedList.length || skippedUnsupported) {
-    const failBrief = failedList.length
-      ? `（${failedList.slice(0, 3).map((x) => `${x.name}：${x.reason}`).join('；')}${failedList.length > 3 ? ` 等 ${failedList.length} 张` : ''}）`
-      : '';
-    const skipBrief = skippedUnsupported
-      ? `；另有 ${skippedUnsupported} 个非图片/不支持格式文件已跳过（支持 JPG/PNG/BMP）`
-      : '';
-    toast(`${prefix}：${summaryTitle}${failBrief}${skipBrief}`, failedList.length > 0,
-      { duration: failedList.length ? 8000 : 6000 });
-  } else if (!saved) {
-    toast(`${prefix}：后端未写入任何照片，请稍后重试`, true);
+
+  if (failedCount > 0 || duplicates > 0 || cancelled || skippedUnsupported > 0) {
+    toast(summaryTitle, failedCount > 0, { duration: failedCount > 0 ? 8000 : 6000 });
+  } else {
+    toast(`${actionLabel}成功：新增 ${saved} 张照片`);
   }
   return {
     saved,
+    duplicates,
     failed: failedList.map((x) => `${x.name}：${x.reason}`),
     failedDetails: failedList,
     names,
-    cancelled: false,
+    cancelled,
     skippedUnsupported,
   };
 }
 
-const PHOTO_PASTE_HINT = '复制或截图后，直接在这里按 Ctrl+V 就能粘贴（也可以点区域选择文件、或把图片拖进来）';
+const PHOTO_PASTE_HINT = '复制照片文件或截图后，点「粘贴照片」直接加入（也可按 Ctrl+V）；已粘贴过的重复照片会自动跳过';
 
-function clipboardFilesFromEvent(e) {
-  const out = [];
-  const seen = new Set();
-  const add = (f) => {
-    if (!f || !isImageFile(f)) return;
-    const key = `${f.name || ''}|${f.size || 0}|${f.lastModified || 0}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    out.push(f);
-  };
-  const dt = e.clipboardData;
-  if (!dt) return out;
-  for (const item of dt.items || []) {
-    if (item.kind === 'file' && /^image\//i.test(item.type)) add(item.getAsFile());
+// 防连点重入：正在读取剪贴板/上传时再次点击粘贴只提示不并发。
+let _clipboardPasteRunning = false;
+let _tenantEditorPhotoRefresh = null;
+
+/**
+ * 一键从系统剪贴板粘贴照片：点一次按钮即读取剪贴板（支持多选文件、截图），
+ * 自动去重跳过已存在照片，逐张显示进度与成功/重复/失败统计。
+ * @param {{prefix:string, endpoint:string, buildBody:Function, onSaved?:Function}} cfg
+ */
+async function pastePhotosFromSystemClipboard(cfg) {
+  if (_clipboardPasteRunning) {
+    toast('正在粘贴照片，请稍候…');
+    return null;
   }
-  for (const f of dt.files || []) add(f);
-  return out;
+  _clipboardPasteRunning = true;
+  let batchId = '';
+  try {
+    const prep = await api('/api/clipboard/prepare', {});
+    if (!prep || !prep.ok) {
+      toast((prep && prep.error) ? prep.error : '读取剪贴板失败，请稍后再试', true);
+      return null;
+    }
+    const d = prep.data || {};
+    batchId = String(d.batch_id || '');
+    const stagedItems = Array.isArray(d.items) ? d.items : [];
+    const nonImg = Number(d.non_image_count) || 0;
+    const preFailed = Array.isArray(d.pre_failed) ? d.pre_failed : [];
+    if (!stagedItems.length && !preFailed.length) {
+      toast(nonImg > 0
+        ? `剪贴板里没有照片（已跳过 ${nonImg} 个非图片文件）。请先复制 JPG/PNG/BMP 图片文件或截图`
+        : '剪贴板里没有照片，请先复制照片文件或截图后再点「粘贴照片」', true);
+      return { saved: 0, duplicates: 0, failed: [], names: [], empty: true };
+    }
+    const items = stagedItems.map((it) => ({ name: it.name, stagedBatch: batchId, stagedId: it.id }));
+    const r = await uploadPhotosWithProgress(
+      cfg.prefix,
+      items,
+      cfg.endpoint,
+      cfg.buildBody,
+      {
+        actionLabel: '粘贴',
+        extraFailed: preFailed,
+        nonImageSkip: nonImg,
+        onBatchCleanup: async () => {
+          if (batchId) await api('/api/clipboard/cleanup', { batch_id: batchId });
+        },
+      },
+    );
+    batchId = ''; // cleanup 已执行
+    if (cfg.onSaved) cfg.onSaved(r);
+    return r;
+  } catch (err) {
+    toast(err && err.message ? err.message : '粘贴照片失败', true);
+    return null;
+  } finally {
+    _clipboardPasteRunning = false;
+    if (batchId) {
+      try { await api('/api/clipboard/cleanup', { batch_id: batchId }); } catch (_) {}
+    }
+  }
 }
 
-function clearPhotoPasteTarget() {
-  photoPasteTarget = null;
-  photoPasteHandler = null;
-  document.querySelectorAll('[data-photo-drop]').forEach((el) => el.classList.remove('paste-active'));
-  document.querySelectorAll('[data-paste-hint]').forEach((el) => {
-    el.textContent = PHOTO_PASTE_HINT;
-    el.classList.remove('active');
-  });
-}
-
-// 当前页面/弹窗里唯一确定的上传位置：直接 Ctrl+V 就落到这里
-// （消防录入=当前楼栋，承租编辑=当前单位）。列表页有多个单位、落点不唯一，
-// 仍保留“先点选中”的两步式。
+// 当前页面/弹窗里唯一确定的照片落点：Ctrl+V 时直接把剪贴板照片加到这里
+// （消防录入=当前楼栋，承租编辑=当前弹窗里的单位）。列表页落点不唯一不注册。
 let photoPasteFallback = null;
 let _activeDraftFlush = null;
 
@@ -1007,33 +1092,16 @@ function clearDraftKey(key) {
   try { localStorage.removeItem(key); } catch (_) { /* 忽略 */ }
 }
 
-function setPhotoPasteTarget(target, handler) {
-  clearPhotoPasteTarget();
-  photoPasteTarget = target;
-  photoPasteHandler = handler;
-  const zoneSel = target.kind === 'fire' ? '#firePhotoDrop' : `[data-photo-drop="${target.idx}"]`;
-  const hintSel = target.kind === 'fire' ? '#firePasteHint' : `[data-paste-hint="${target.idx}"]`;
-  const zone = document.querySelector(zoneSel);
-  const hint = document.querySelector(hintSel);
-  if (zone) zone.classList.add('paste-active');
-  if (hint) {
-    hint.textContent = target.kind === 'fire'
-      ? '已选中当前楼栋，请按 Ctrl+V 完成粘贴'
-      : '已选中当前承租单位，请按 Ctrl+V 完成粘贴';
-    hint.classList.add('active');
-  }
-}
-
-function tryPastePhotos(target, handler) {
-  // 统一两步式：先选中位置，再由 Ctrl+V 真正上传。
-  // 不主动读取剪贴板，避免浏览器权限弹窗和无提示自动上传。
-  setPhotoPasteTarget(target, handler);
-  toast('已选中当前位置，请按 Ctrl+V 完成粘贴');
-}
-
-document.addEventListener('click', (e) => {
-  if (!photoPasteTarget) return;
-  if (!e.target.closest('.photo-uploader')) clearPhotoPasteTarget();
+// 全局阻止把文件拖进窗口后触发浏览器默认「打开文件 / 弹新窗口看图片」行为。
+// 唯一保留拖拽的入口是「备份与恢复」的 zip 恢复区（#dataRestoreDrop 自行处理 drop）。
+document.addEventListener('dragover', (e) => {
+  if (e.target && e.target.closest && e.target.closest('#dataRestoreDrop')) return;
+  e.preventDefault();
+});
+document.addEventListener('drop', (e) => {
+  if (e.target && e.target.closest && e.target.closest('#dataRestoreDrop')) return;
+  e.preventDefault();
+  e.stopPropagation();
 }, true);
 
 // 下载链接的提示。内嵌窗口没有浏览器的下载栏，点完文件会静默存到
@@ -1045,25 +1113,21 @@ document.addEventListener('click', (e) => {
   toast('正在保存到程序目录的 downloads 文件夹' + (name ? '：' + name : ''));
 }, true);
 
-document.addEventListener('paste', async (e) => {
-  const selected = !!(photoPasteTarget && photoPasteHandler);
+// Ctrl+V 直接粘贴到当前唯一落点（等价于点「粘贴照片」按钮，不需要先点按钮）。
+// 只拦截剪贴板里确实带文件/图片的情况；粘贴纯文字到输入框一律放行不打扰。
+document.addEventListener('paste', (e) => {
   const fb = photoPasteFallback;
-  const target = selected ? null : (fb && (!fb.isActive || fb.isActive()) ? fb : null);
-  if (!selected && !target) return;
-  const files = clipboardFilesFromEvent(e);
-  if (!files.length) {
-    // 只在用户明确选了粘贴位置时提示；在输入框粘贴文字时不要打扰。
-    if (selected) toast('剪贴板里没有图片，请先复制图片或截图', true);
-    return;
-  }
+  if (!fb || (fb.isActive && !fb.isActive())) return;
+  const dt = e.clipboardData;
+  const hasFiles = !!(dt && (
+    (dt.files && dt.files.length > 0)
+    || Array.from(dt.types || []).includes('Files')
+  ));
+  if (!hasFiles) return;
   e.preventDefault();
-  const handler = selected ? photoPasteHandler : target.handler;
-  clearPhotoPasteTarget();
-  try {
-    await handler(files);
-  } catch (err) {
-    toast(err.message || '粘贴照片失败', true);
-  }
+  Promise.resolve(fb.handler()).catch((err) => {
+    toast(err && err.message ? err.message : '粘贴照片失败', true);
+  });
 });
 
 // 可堆叠、可手动关闭的全局提示。相同文案合并去重；鼠标悬停时暂停倒计时（防止字没看完就消失）；
@@ -1484,7 +1548,6 @@ async function render() {
     _pendingSyncRefresh = false;
     try { await reloadProjects(); } catch (e) { /* 忽略 */ }
   }
-  clearPhotoPasteTarget();
   clearPhotoPasteFallback();
   _activeDraftFlush = null;
   // 旧版本保存过「导出中心」页面状态：该入口已撤销，照片导出移到备份与恢复。
@@ -2247,15 +2310,14 @@ async function renderEditor(main, proj, buildings) {
     <div class="card">
       <div class="photo-uploader">
         <input type="file" id="photoFiles" multiple accept=".jpg,.jpeg,.png,.bmp" class="photo-file-input">
-        <div class="photo-dropzone" id="firePhotoDrop" tabindex="0" role="button" aria-label="选择或拖放照片">
+        <div class="photo-dropzone" id="firePhotoDrop" tabindex="0" role="button" aria-label="点击选择本地照片">
           <span class="photo-drop-icon">📷</span>
-          <span class="photo-drop-main"><b>点击选择照片</b><span class="muted">，也可以把图片拖到这里</span></span>
+          <span class="photo-drop-main"><b>点击选择照片</b><span class="muted">（支持 JPG、PNG、BMP）</span></span>
         </div>
         <div class="photo-upload-actions">
-          <button type="button" class="btn sm" id="pasteFirePhotos">📋 粘贴照片（Ctrl+V）</button>
-          <span class="muted">复制图片后直接按 Ctrl+V 就行，不用先点按钮</span>
+          <button type="button" class="btn" id="pasteFirePhotos">📋 粘贴照片</button>
+          <span class="photo-paste-hint" id="firePasteHint">${PHOTO_PASTE_HINT}</span>
         </div>
-        <div class="photo-paste-hint" id="firePasteHint" data-paste-hint="fire">${PHOTO_PASTE_HINT}</div>
       </div>
       <div class="photo-grid" id="photoGrid">
         ${photos.map(firePhotoCardHtml).join('')}
@@ -2610,35 +2672,49 @@ async function renderEditor(main, proj, buildings) {
     };
   }
 
+  async function afterFirePhotosChanged(r, project, month) {
+    if (!r || !r.saved) return;
+    _photoCacheVersion = Date.now();
+    refreshPhotos();
+    // 传错了楼栋/选错了图片，能一键撤回，不用逐张点垃圾桶。
+    const names = (r.names || []).slice();
+    if (names.length && !(r.failed && r.failed.length) && !r.duplicates && !r.skippedUnsupported && !r.cancelled) {
+      toast(`已新增 ${r.saved} 张照片`, false, {
+        actionLabel: '撤销',
+        action: async () => {
+          for (const fn of names) {
+            await api('/api/photo/delete', { project, month, building: bname, filename: fn });
+          }
+          if (S.page === 'fire' && S.month === month && S.editing && S.editing.building === bname) refreshPhotos();
+          toast('已撤销本次上传的照片');
+        },
+      });
+    }
+  }
+
   async function uploadFirePhotos(files) {
     if (!files || !files.length) return;
-    clearPhotoPasteTarget();
     const project = S.project;
     const month = S.month;
     const r = await uploadPhotosWithProgress(
       '上传现场照片',
       files,
       '/api/photo/upload',
-      (file) => ({ project, month, building: bname, files: [file] }),
+      (extra) => ({ project, month, building: bname, ...extra }),
+      { actionLabel: '上传' },
     );
-    if (r.saved > 0) {
-      _photoCacheVersion = Date.now();
-      refreshPhotos();
-      // 传错了楼栋/选错了图片，能一键撤回，不用逐张点垃圾桶；有失败/跳过时由汇总提示如实说明，不再重复报成功。
-      const names = (r.names || []).slice();
-      if (names.length && !(r.failed && r.failed.length) && !r.skippedUnsupported) {
-        toast(`已上传 ${r.saved} 张照片`, false, {
-          actionLabel: '撤销',
-          action: async () => {
-            for (const fn of names) {
-              await api('/api/photo/delete', { project, month, building: bname, filename: fn });
-            }
-            if (S.page === 'fire' && S.month === month && S.editing && S.editing.building === bname) refreshPhotos();
-            toast('已撤销本次上传');
-          },
-        });
-      }
-    }
+    if (r) await afterFirePhotosChanged(r, project, month);
+  }
+
+  async function pasteFirePhotosFromClipboard() {
+    const project = S.project;
+    const month = S.month;
+    const r = await pastePhotosFromSystemClipboard({
+      prefix: `粘贴照片到「${bname}」`,
+      endpoint: '/api/photo/upload',
+      buildBody: (extra) => ({ project, month, building: bname, ...extra }),
+    });
+    if (r && !r.empty) await afterFirePhotosChanged(r, project, month);
   }
 
   const photoInput = $('#photoFiles');
@@ -2653,7 +2729,6 @@ async function renderEditor(main, proj, buildings) {
   if (photoDrop && photoInput) {
     photoDrop.onclick = () => {
       photoDrop.focus();
-      setPhotoPasteTarget({ kind: 'fire' }, uploadFirePhotos);
       photoInput.click();
     };
     photoDrop.onkeydown = (e) => {
@@ -2662,20 +2737,11 @@ async function renderEditor(main, proj, buildings) {
         photoInput.click();
       }
     };
-    photoDrop.ondragover = (e) => { e.preventDefault(); photoDrop.classList.add('dragging'); };
-    photoDrop.ondragleave = () => photoDrop.classList.remove('dragging');
-    photoDrop.ondrop = async (e) => {
-      e.preventDefault();
-      photoDrop.classList.remove('dragging');
-      const files = Array.from(e.dataTransfer.files || []);
-      if (!files.length) { toast('请拖入 JPG/PNG/BMP 图片', true); return; }
-      await uploadFirePhotos(files);
-    };
   }
   const pasteFire = $('#pasteFirePhotos');
   if (pasteFire) {
     pasteFire.onclick = async () => {
-      await tryPastePhotos({ kind: 'fire' }, uploadFirePhotos);
+      await pasteFirePhotosFromClipboard();
     };
   }
 
@@ -2813,8 +2879,8 @@ async function renderEditor(main, proj, buildings) {
     render();
   };
 
-  // Ctrl+V 直接落到当前楼栋，不需要先点「粘贴照片」。
-  setPhotoPasteFallback({ kind: 'fire' }, uploadFirePhotos, () => !!$('#saveBtn'));
+  // Ctrl+V 直接落到当前楼栋（等价于点「粘贴照片」按钮）。
+  setPhotoPasteFallback({ kind: 'fire' }, pasteFirePhotosFromClipboard, () => !!$('#saveBtn'));
   _activeDraftFlush = flushFireDraft;
 
   // 有上次未保存的草稿：明确问一句再恢复，不偷偷覆盖已保存的记录。
@@ -3003,11 +3069,12 @@ function openTenantRecordView(idx) {
 function openTenantEditor(idx) {
   const row = T && T.rows[idx];
   if (!row) return;
-  const photos = row.rec._photos || [];
   const status = row.rec.状态 === '异常' ? '异常' : row.rec.状态 === '正常' ? '正常' : '未检查';
   const problems = (row.rec.问题项 || []).slice();
   let advice = String(row.rec.整改建议 || '');
+  let adviceSource = row.adviceSource || 'auto';
   const renderBody = () => {
+    const photos = row.rec._photos || [];
     $('#teProblemList').innerHTML = problems.length
       ? problems.map((p, pi) => `<span class="tag">${esc(p)} <button type="button" data-teprobd="${pi}" title="移除" aria-label="移除问题项">×</button></span>`).join('')
       : '<span class="muted">还没有登记问题项</span>';
@@ -3022,8 +3089,6 @@ function openTenantEditor(idx) {
         e.preventDefault(); e.stopPropagation();
         editTenantDeletePhoto(idx, b.dataset.tedelphoto, () => {
           if (!T || !T.rows[idx] || !$('#tePhotoWrap')) return;
-          photos.length = 0;
-          photos.push(...(T.rows[idx].rec._photos || []));
           renderBody();
         });
       };
@@ -3043,19 +3108,18 @@ function openTenantEditor(idx) {
         _photoCacheVersion = Date.now();
         const lr = await api(`/api/tenant/photos?project=${encodeURIComponent(project)}&month=${encodeURIComponent(month)}&tenant=${encodeURIComponent(tenant)}`);
         // 旋转/拉列表期间用户已关弹窗或切了月份：照片已在服务端转好，不再往旧弹窗 DOM 写。
-        if (!T || T.project !== project || T.month !== month || !T.rows[idx] || !$('#tePhotoWrap')) return;
+        if (!T || T.project !== project || T.month !== month || !T.rows[idx]) return;
         if (lr.ok && Array.isArray(lr.data)) {
           T.rows[idx].rec._photos = lr.data;
-          photos.length = 0;
-          photos.push(...lr.data);
         }
-        renderBody();
+        updateTenantRow(idx);
+        if (refreshEditorPhotoDom) refreshEditorPhotoDom();
       };
     });
     const st = $('#teStatus') ? $('#teStatus').value : status;
     $('#teAbnBox').hidden = st !== '异常';
   };
-  const refresh = () => { if (!advice || row.adviceSource !== 'manual') advice = tenantAdviceFor(problems); const ta = $('#teAdvice'); if (ta) ta.value = advice; renderBody(); markTenantDraft(); };
+  const refresh = () => { if (!advice || adviceSource !== 'manual') advice = tenantAdviceFor(problems); const ta = $('#teAdvice'); if (ta) ta.value = advice; renderBody(); markTenantDraft(); };
 
   // 本户自动草稿：关了弹窗/切了月份也不丢，下次打开同一户询问是否恢复。
   const teDraftKey = `${DRAFT_PREFIX}tenant::${T.project}::${T.month}::${row.name}`;
@@ -3065,7 +3129,7 @@ function openTenantEditor(idx) {
     status: ($('#teStatus') || {}).value || status,
     problems: problems.slice(),
     advice: $('#teAdvice') ? $('#teAdvice').value : advice,
-    adviceSource: row.adviceSource || '',
+    adviceSource: adviceSource || '',
   });
   const flushTenantDraft = () => saveDraftJson(teDraftKey, snapshotTenantDraft());
   const markTenantDraft = () => {
@@ -3073,12 +3137,12 @@ function openTenantEditor(idx) {
     teDraftTimer = setTimeout(flushTenantDraft, 500);
   };
 
-  showModal(`<div class="detail-view">
+  showModal(`<div class="detail-view" id="teEditorRoot" data-te-idx="${idx}">
     <div class="detail-head">
       <div><h3>检查：${esc(row.name)}</h3><div class="muted">${esc(T.month)}</div></div>
     </div>
     <div class="grid2">
-      <label class="field">检查日期<input type="date" id="teDate" class="inp" value="${esc(row.rec.日期 || '')}"></label>
+      <label class="field">检查日期<input type="date" id="teDate" class="inp" value="${esc(row.rec.日期 || defaultDateForMonth(T.month))}"></label>
       <label class="field">状态<select id="teStatus" class="inp">
         <option value="未检查" ${status === '未检查' ? 'selected' : ''}>未检</option>
         <option value="正常" ${status === '正常' ? 'selected' : ''}>正常</option>
@@ -3097,19 +3161,22 @@ function openTenantEditor(idx) {
       <div class="problem-split-preview" id="tePreview"></div>
       <div class="tag-list tenant-problem-tags" id="teProblemList"></div>
       <label class="field" style="margin-top:12px">整改建议（自动预填，可修改）</label>
-      <textarea class="tenant-advice" id="teAdvice" maxlength="1000" style="height:80px"></textarea>
+      <textarea class="tenant-advice" id="teAdvice" maxlength="1000"></textarea>
       <div class="toolbar" style="margin-top:6px"><button type="button" class="btn sm" id="teRegen">↻ 根据问题重新生成</button></div>
     </div>
     <label class="field" style="margin-top:12px">现场照片</label>
     <div class="photo-uploader">
       <input type="file" multiple accept=".jpg,.jpeg,.png,.bmp" id="teUpload" class="photo-file-input">
-      <div class="photo-dropzone" id="teDrop" tabindex="0" role="button"><span class="photo-drop-icon">📷</span><span class="photo-drop-main"><b>点击选择照片</b><span class="muted">，也可以把图片拖到这里</span></span></div>
-      <div class="photo-upload-actions"><button type="button" class="btn sm" id="tePaste">📋 粘贴照片（Ctrl+V）</button></div>
+      <div class="photo-dropzone" id="teDrop" tabindex="0" role="button" aria-label="点击选择本地照片"><span class="photo-drop-icon">📷</span><span class="photo-drop-main"><b>点击选择照片</b><span class="muted">（支持 JPG、PNG、BMP）</span></span></div>
+      <div class="photo-upload-actions">
+        <button type="button" class="btn" id="tePaste">📋 粘贴照片</button>
+        <span class="photo-paste-hint" id="tePasteHint">${PHOTO_PASTE_HINT}</span>
+      </div>
     </div>
     <div id="tePhotoWrap"></div>
     <div class="toolbar" style="margin-top:16px"><div class="spacer"></div>
       <button type="button" class="btn" id="teCancel">取消</button>
-      <button type="button" class="btn primary" id="teSave">暂存本户</button>
+      <button type="button" class="btn primary" id="teSave">保存本户</button>
     </div>
   </div>`);
   renderBody();
@@ -3161,6 +3228,26 @@ function openTenantEditor(idx) {
     $('#tePreview').innerHTML = tenantProblemPreviewHtml($('#teProblemInput').value);
     renderProblemSuggest();
   };
+  // 整段粘贴支持：单行 <input> 原生粘贴会丢弃换行符把多行连成一句，
+  // 这里拦截含换行的纯文本粘贴，把换行规范为分号分隔，交给 splitTenantProblemInput 自动拆分预览。
+  $('#teProblemInput').onpaste = (e) => {
+    const text = e.clipboardData ? e.clipboardData.getData('text/plain') : '';
+    const hasNl = text.indexOf(String.fromCharCode(10)) >= 0 || text.indexOf(String.fromCharCode(13)) >= 0;
+    if (text && hasNl) {
+      e.preventDefault();
+      e.stopPropagation();
+      const inp = $('#teProblemInput');
+      const normalized = text.split(/[\r\n]+/).map((s) => s.trim()).filter(Boolean).join('；');
+      const start = inp.selectionStart != null ? inp.selectionStart : inp.value.length;
+      const end = inp.selectionEnd != null ? inp.selectionEnd : inp.value.length;
+      inp.value = (inp.value.slice(0, start) + normalized + inp.value.slice(end)).slice(0, 2000);
+      $('#tePreview').innerHTML = tenantProblemPreviewHtml(inp.value);
+      renderProblemSuggest();
+      inp.focus();
+      const pos = Math.min(start + normalized.length, inp.value.length);
+      try { inp.setSelectionRange(pos, pos); } catch (_) {}
+    }
+  };
   $('#teProblemInput').onfocus = renderProblemSuggest;
   $('#teProblemInput').onblur = () => setTimeout(hideProblemSuggest, 120);
   $('#teProblemInput').onkeydown = (e) => {
@@ -3178,74 +3265,97 @@ function openTenantEditor(idx) {
     if (!added) { toast('输入的问题项都已登记', true); return; }
     refresh();
   };
-  $('#teRegen').onclick = () => { advice = tenantAdviceFor(problems); row.adviceSource = 'auto'; $('#teAdvice').value = advice; markTenantDraft(); };
-  $('#teAdvice').oninput = () => { advice = $('#teAdvice').value; row.adviceSource = 'manual'; markTenantDraft(); };
+  $('#teRegen').onclick = () => { advice = tenantAdviceFor(problems); adviceSource = 'auto'; $('#teAdvice').value = advice; markTenantDraft(); };
+  $('#teAdvice').oninput = () => { advice = $('#teAdvice').value; adviceSource = 'manual'; markTenantDraft(); };
+  const isCurrentEditorModal = () => {
+    const rootEl = document.getElementById('teEditorRoot');
+    return !!(rootEl && rootEl.dataset.teIdx === String(idx) && $('#modalMask') && !$('#modalMask').classList.contains('hidden'));
+  };
+  const refreshEditorPhotoDom = () => { if (isCurrentEditorModal()) renderBody(); };
+  _tenantEditorPhotoRefresh = refreshEditorPhotoDom;
   $('#teUpload').onchange = async () => {
     const files = Array.from($('#teUpload').files || []);
     $('#teUpload').value = '';
     if (!files.length) return;
     await uploadTenantPhotoFiles(idx, files);
-    photos.length = 0; photos.push(...(T.rows[idx].rec._photos || []));
-    renderBody();
+    refreshEditorPhotoDom();
   };
-  $('#teDrop').onclick = () => { setPhotoPasteTarget({ kind: 'tenant', idx }, async (files) => { await uploadTenantPhotoFiles(idx, files); photos.length = 0; photos.push(...(T.rows[idx].rec._photos || [])); renderBody(); }); $('#teUpload').click(); };
-  $('#tePaste').onclick = () => tryPastePhotos({ kind: 'tenant', idx }, async (files) => { await uploadTenantPhotoFiles(idx, files); photos.length = 0; photos.push(...(T.rows[idx].rec._photos || [])); renderBody(); });
+  $('#teDrop').onclick = () => { const inp = $('#teUpload'); if (inp) inp.click(); };
+  $('#teDrop').onkeydown = (e) => {
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); const inp = $('#teUpload'); if (inp) inp.click(); }
+  };
+  $('#tePaste').onclick = async () => {
+    await pasteTenantPhotosInEditor(idx);
+    refreshEditorPhotoDom();
+  };
   $('#teCancel').onclick = async () => {
-    flushTenantDraft(); // 取消不等于丢弃：已填内容先存草稿，下次打开可恢复
+    flushTenantDraft(); // 取消不等于丢弃：已填内容先存草稿，下次打开可恢复（已上传照片已即时保存在本机）
     closeModal();
     // 从台账跳过来的链路：取消也回到台账原视图，和实测记录页行为一致。
     if (S.returnTo) await returnToLedgerIfNeeded('已取消，已返回台账');
   };
+  // 「保存本户」即真正写入本机数据库并立即生效（只保存这一户，无需再点页面底部大按钮）。
   $('#teSave').onclick = async () => {
-    const st = $('#teStatus').value;
-    row.rec.状态 = st;
-    row.rec.日期 = $('#teDate').value.trim();
-    if (st === '异常') {
-      row.rec.问题项 = problems.slice();
-      row.rec.整改建议 = $('#teAdvice').value;
-      row.rec.整改建议来源 = row.adviceSource === 'manual' ? 'manual' : 'auto';
-    } else {
-      row.rec.问题项 = [];
-      row.rec.整改建议 = '';
-      row.rec.整改建议来源 = 'auto';
+    const btn = $('#teSave');
+    if (btn.disabled) return;
+    const payload = collectTenantEditorPayload();
+    btn.disabled = true;
+    const oldText = btn.textContent;
+    btn.textContent = '保存中…';
+    try {
+      const okSaved = await saveSingleTenantRecord(idx, payload);
+      if (!okSaved) return;
+      clearDraftKey(teDraftKey);
+      clearTimeout(teDraftTimer);
+      closeModal();
+      toast(`已保存「${row.name}」的检查记录（已写入本机）`);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = oldText;
     }
-    row.saved = false;
-    T.dirty = true;
-    clearDraftKey(teDraftKey);
-    clearTimeout(teDraftTimer);
-    closeModal();
-    updateTenantRow(idx);
-    updateTenantUnsavedHint();
-    toast('已暂存本户，还没写入磁盘；请点底部「保存本月检查」真正保存');
   };
 
-  // Ctrl+V 直接落到本户，不用先点「粘贴照片」。
+  // Ctrl+V 直接落到本户（等价于点「粘贴照片」按钮）。
   setPhotoPasteFallback({ kind: 'tenant', idx },
-    async (files) => {
-      await uploadTenantPhotoFiles(idx, files);
-      photos.length = 0;
-      photos.push(...(T.rows[idx].rec._photos || []));
-      renderBody();
+    async () => {
+      await pasteTenantPhotosInEditor(idx);
+      refreshEditorPhotoDom();
     },
     () => !$('#modalMask').classList.contains('hidden') && !!$('#teSave'));
   _activeDraftFlush = flushTenantDraft;
 
+  // 打开弹窗时现读一次本户照片目录（若之前已传过照片但检查记录尚未落库，也能原样显示）。
+  syncTenantEditorPhotosFromDisk(idx).then(() => refreshEditorPhotoDom());
+
+  // 收集当前弹窗表单快照（不写内存行对象，只有保存成功才回填，取消零副作用）。
+  const collectTenantEditorPayload = () => {
+    const st = $('#teStatus') ? $('#teStatus').value : '未检查';
+    const adviceVal = $('#teAdvice') ? $('#teAdvice').value : advice;
+    return {
+      日期: ($('#teDate') ? $('#teDate').value : '').trim(),
+      状态: st,
+      问题项: st === '异常' ? problems.slice() : [],
+      整改建议: st === '异常' ? adviceVal : '',
+      整改建议来源: st === '异常' ? (adviceSource === 'manual' ? 'manual' : 'auto') : 'auto',
+    };
+  };
   const applyTenantDraft = (d) => {
     if (!d || typeof d !== 'object') return;
-    if (typeof d.date === 'string') { const el = $('#teDate'); if (el) el.value = d.date; }
+    if (typeof d.date === 'string' && d.date) { const el = $('#teDate'); if (el) el.value = d.date; }
     if (typeof d.status === 'string') { const sel = $('#teStatus'); if (sel) sel.value = d.status; }
     problems.length = 0;
     if (Array.isArray(d.problems)) problems.push(...d.problems.filter((p) => typeof p === 'string'));
     if (typeof d.advice === 'string') advice = d.advice;
-    if (d.adviceSource) row.adviceSource = d.adviceSource;
+    if (d.adviceSource) adviceSource = d.adviceSource;
     const ta = $('#teAdvice');
     if (ta) ta.value = advice;
     const abn = $('#teAbnBox');
     if (abn) abn.hidden = ($('#teStatus').value || '') !== '异常';
     renderBody();
     markTenantDraft();
-    toast('已恢复上次未保存的内容，核对后点「暂存本户」');
+    toast('已恢复上次未保存的内容，核对后点「保存本户」');
   };
+
   const pendingTe = readDraftJson(teDraftKey);
   if (pendingTe) {
     if (JSON.stringify(snapshotTenantDraft()) === JSON.stringify(pendingTe.data)) {
@@ -3269,8 +3379,80 @@ async function editTenantDeletePhoto(idx, filename, onDone) {
   const project = T.project, month = T.month, tenant = T.rows[idx].name;
   const r = await api('/api/tenant/photo/delete', { project, month, tenant, filename });
   if (!T || !T.rows[idx] || T.project !== project || T.month !== month) return;
-  if (r.ok) { T.rows[idx].rec._photos = r.data || []; T.rows[idx].saved = false; T.dirty = true; if (onDone) onDone(); toast('已删除照片'); }
-  else toast(r.error || '删除失败', true);
+  if (r.ok) {
+    // 照片删除已即时落盘并写同步墓碑，立即生效；不影响本户检查记录本身的已存状态。
+    T.rows[idx].rec._photos = r.data || [];
+    _photoCacheVersion = Date.now();
+    updateTenantRow(idx);
+    if (onDone) onDone();
+    toast('已删除照片');
+  } else toast(r.error || '删除失败', true);
+}
+
+// 单户真正落库保存：只把这一户提交 /api/tenant/records/save，成功后立即刷新本行。
+async function saveSingleTenantRecord(idx, payload) {
+  if (!T || !T.rows[idx]) return false;
+  const row = T.rows[idx];
+  const project = T.project;
+  const month = T.month;
+  const date = payload.日期 || T.date || '';
+  const res = await api('/api/tenant/records/save', {
+    project, month, date,
+    records: { [row.name]: payload },
+  });
+  if (!res || !res.ok) {
+    toast((res && res.error) ? res.error : '保存失败', true);
+    return false;
+  }
+  if (!T || T.project !== project || T.month !== month) return true;
+  const cur = T.rows.find((r) => r.name === row.name);
+  if (cur) {
+    const n = res.data && res.data.records ? res.data.records[cur.name] : null;
+    applySavedTenantRecord(cur, n, payload);
+    cur.saved = true;
+    cur.localEdited = false;
+    T.dirty = T.rows.some((r) => r.localEdited);
+  }
+  updateTenantRow(T.rows.indexOf(cur));
+  updateTenantUnsavedHint();
+  return true;
+}
+
+function applySavedTenantRecord(r, n, fallbackRec) {
+  const src = (n && typeof n === 'object') ? n : (fallbackRec || {});
+  r.rec.日期 = src['日期'] || '';
+  r.rec.状态 = src['状态'] || '未检查';
+  r.rec.问题项 = Array.isArray(src['问题项']) ? src['问题项'].slice() : [];
+  r.rec.整改建议 = typeof src['整改建议'] === 'string' ? src['整改建议'] : '';
+  r.rec.整改建议来源 = typeof src['整改建议来源'] === 'string' ? src['整改建议来源'] : 'auto';
+  if (Array.isArray(src['_photos'])) r.rec._photos = src['_photos'].slice();
+  r.adviceSource = r.rec.整改建议来源;
+  r.adviceEdited = r.rec.整改建议来源 === 'manual';
+}
+
+async function syncTenantEditorPhotosFromDisk(idx) {
+  if (!T || !T.rows[idx]) return;
+  const project = T.project, month = T.month, tenant = T.rows[idx].name;
+  const r = await api(`/api/tenant/photos?project=${encodeURIComponent(project)}&month=${encodeURIComponent(month)}&tenant=${encodeURIComponent(tenant)}`);
+  if (!r || !r.ok || !Array.isArray(r.data)) return;
+  if (!T || T.project !== project || T.month !== month || !T.rows[idx]) return;
+  T.rows[idx].rec._photos = r.data;
+}
+
+async function pasteTenantPhotosInEditor(idx) {
+  if (!T || !T.rows[idx]) return null;
+  const project = T.project, month = T.month, name = T.rows[idx].name;
+  const r = await pastePhotosFromSystemClipboard({
+    prefix: `粘贴照片到「${name}」`,
+    endpoint: '/api/tenant/photo/upload',
+    buildBody: (extra) => ({ project, month, tenant: name, ...extra }),
+  });
+  if (!r || !T || T.project !== project || T.month !== month) return r;
+  await syncTenantEditorPhotosFromDisk(T.rows.findIndex((x) => x.name === name));
+  const cur = T.rows.find((x) => x.name === name);
+  if (cur) updateTenantRow(T.rows.indexOf(cur));
+  _photoCacheVersion = Date.now();
+  return r;
 }
 
 async function renderTenant(main) {
@@ -3365,6 +3547,7 @@ async function renderTenant(main) {
       name,
       ignored: ignoredTenantSet.has(name),
       saved: !!r,
+      localEdited: false,
       open: false,
       problemDraft: '',
       adviceEdited: hasAdvice && !!advice.trim() && !isAuto && advice !== autoAdvice,
@@ -3513,9 +3696,11 @@ async function renderTenant(main) {
     </div>`;
     })()}
 
-    <div class="toolbar editor-actions">
+    <div class="tenant-save-bar" id="tenantSaveBar">
+      <span class="muted">每户在弹窗内点「保存本户」即写入本机并自动同步；照片粘贴/选择后立即保存，重复自动跳过</span>
+      <span class="spacer"></span>
       <span id="tenantUnsavedHint" class="muted"></span>
-      <button class="btn primary" id="tenantSave" style="flex:1">💾 保存本月检查</button>
+      <button type="button" class="btn sm primary hidden" id="tenantSave">保存未落库改动</button>
     </div>`;
   updateTenantUnsavedHint();
 
@@ -3558,7 +3743,8 @@ async function renderTenant(main) {
     render();
   };
 
-  document.querySelector('#tenantSave').onclick = () => saveTenantRecords(true);
+  const tenantSaveBtn = document.querySelector('#tenantSave');
+  if (tenantSaveBtn) tenantSaveBtn.onclick = () => saveTenantRecords(true);
   document.querySelector('#tenantExportBtn').onclick = () => {
     if (!T) return;
     const opts = Array.from(document.querySelectorAll('#tMonthSel option')).map((o) => o.value);
@@ -3628,20 +3814,20 @@ function updateTenantStats() {
   set('tSavedText', `${saved} / ${total} 户`);
 }
 
-// 主页面常驻提示：还有几户只是"暂存"，没真正写盘。
+// 底部轻量提示：仅当确实还有未落库的改动时才出现警示和小号兜底保存按钮。
 function updateTenantUnsavedHint() {
   const hint = document.getElementById('tenantUnsavedHint');
-  if (!hint) return;
-  const n = document.querySelectorAll('[data-saved-pill].pill-muted').length;
-  hint.textContent = n ? `还有 ${n} 户未写入磁盘` : '本月已全部写入磁盘';
-  hint.className = n ? 'unsaved-hint' : 'muted';
+  const btn = document.getElementById('tenantSave');
+  const dirty = !!(T && T.dirty);
+  if (hint) {
+    hint.textContent = dirty ? '还有改动未写入本机' : '本月更改已即时保存';
+    hint.className = dirty ? 'unsaved-hint' : 'muted';
+  }
+  if (btn) btn.classList.toggle('hidden', !dirty);
 }
 
 function updateTenantRow(idx) {
   if (!T || !T.rows[idx]) return;
-  if (photoPasteTarget && photoPasteTarget.kind === 'tenant' && photoPasteTarget.idx === idx) {
-    clearPhotoPasteTarget();
-  }
   const el = document.querySelector(`[data-row="${idx}"]`);
   if (el) el.outerHTML = tenantRowHtml(T.rows[idx], idx);
   updateTenantStats();
@@ -3740,9 +3926,8 @@ async function uploadTenantPhotos(rowIdx, input) {
 }
 
 async function uploadTenantPhotoFiles(rowIdx, files) {
-  const row = T.rows[rowIdx];
-  if (!row || !files || !files.length) return;
-  clearPhotoPasteTarget();
+  const row = T && T.rows[rowIdx];
+  if (!row || !files || !Array.from(files).length) return null;
   const project = T.project;
   const month = T.month;
   const name = row.name;
@@ -3750,27 +3935,22 @@ async function uploadTenantPhotoFiles(rowIdx, files) {
     `上传「${name}」照片`,
     files,
     '/api/tenant/photo/upload',
-    (file) => ({ project, month, tenant: name, files: [file] }),
+    (extra) => ({ project, month, tenant: name, ...extra }),
+    { actionLabel: '上传' },
   );
   // 上传期间如果切了月份/项目，不要拿旧数据覆盖新页面
-  if (!T || T.project !== project || T.month !== month) return;
+  if (!T || T.project !== project || T.month !== month || !r) return r;
   if (r.saved > 0) {
     _photoCacheVersion = Date.now();
-    const current = T.rows.find((x) => x.name === name);
-    if (!current) return;
-    const listResp = await api(`/api/tenant/photos?project=${encodeURIComponent(project)}&month=${encodeURIComponent(month)}&tenant=${encodeURIComponent(name)}`);
-    if (listResp.ok && Array.isArray(listResp.data)) {
-      current.rec._photos = listResp.data;
-    } else {
-      current.rec._photos = [...(current.rec._photos || [])];
-      current.saved = false;
-      T.dirty = true;
-    }
-    updateTenantRow(T.rows.indexOf(current));
-    // 上传错了单位也能一键撤回。
+    const curIdx = T.rows.findIndex((x) => x.name === name);
+    const current = T.rows[curIdx];
+    if (!current) return r;
+    await syncTenantEditorPhotosFromDisk(curIdx);
+    updateTenantRow(curIdx);
+    // 全新增且无失败/跳过时提供一键撤销（撤销删照片同样即时生效，不污染记录已存状态）。
     const names = (r.names || []).slice();
-    if (names.length && !(r.failed && r.failed.length) && !r.skippedUnsupported) {
-      toast(`已上传 ${r.saved} 张照片`, false, {
+    if (names.length && !(r.failed && r.failed.length) && !r.duplicates && !r.skippedUnsupported && !r.cancelled) {
+      toast(`已新增 ${r.saved} 张照片`, false, {
         actionLabel: '撤销',
         action: async () => {
           for (const fn of names) {
@@ -3780,16 +3960,16 @@ async function uploadTenantPhotoFiles(rowIdx, files) {
           if (cur && T.project === project && T.month === month) {
             const lr = await api(`/api/tenant/photos?project=${encodeURIComponent(project)}&month=${encodeURIComponent(month)}&tenant=${encodeURIComponent(name)}`);
             cur.rec._photos = lr.ok && Array.isArray(lr.data) ? lr.data : (cur.rec._photos || []);
-            cur.saved = false;
-            T.dirty = true;
+            _photoCacheVersion = Date.now();
             updateTenantRow(T.rows.indexOf(cur));
-            updateTenantUnsavedHint();
           }
-          toast('已撤销本次上传');
+          if (_tenantEditorPhotoRefresh) _tenantEditorPhotoRefresh();
+          toast('已撤销本次上传的照片');
         },
       });
     }
   }
+  return r;
 }
 
 async function deleteTenantPhoto(rowIdx, filename) {
@@ -4244,9 +4424,9 @@ function wtOpenFilterPop(st, field, btn, onDone) {
     }
     h += `</div></div>`;
   }
-  h += `<div class="lf-foot"><span class="lf-preview" id="lfPreview"></span><button type="button" class="btn sm" id="lfReset">清除此列</button><span class="spacer"></span><button type="button" class="btn primary sm" id="lfApply">应用</button></div>`;
+  const lfFootHtml = `<div class="lf-foot"><span class="lf-preview" id="lfPreview"></span><button type="button" class="btn sm" id="lfReset">清除此列</button><span class="spacer"></span><button type="button" class="btn primary sm" id="lfApply">应用</button></div>`;
   const holder = document.createElement('div');
-  holder.innerHTML = `<div class="ledger-filter-pop" id="wtFilterPop">${h}</div>`;
+  holder.innerHTML = `<div class="ledger-filter-pop" id="wtFilterPop"><div class="lf-body">${h}</div>${lfFootHtml}</div>`;
   const pop = holder.firstElementChild;
   document.body.appendChild(pop);
   btn.setAttribute('aria-expanded', 'true');
@@ -7177,9 +7357,11 @@ function hideProgress() {
 // 标题可随进度更新（如「已上传 5/16」），否则大标题会一直停在开始时写的 0/N。
 // 普通进度保留最近 50 条并自动滚到底部；带 ✓ / ✗ 的行分别标色；finishManual 展示完整结果并由用户点「知道了」关闭。
 function beginOperation(title) {
-  const state = { title, phase: '准备中', percent: 0, details: [], manualDone: false, failed: false, retryFn: null };
+  const state = { title, phase: '准备中', percent: 0, details: [], manualDone: false, failed: false, retryFn: null, cancelFn: null, cancelRequested: false };
   const detailHtml = (d) => {
-    const cls = d.startsWith('✓') ? ' progress-ok' : (d.startsWith('✗') ? ' progress-bad' : '');
+    const cls = d.startsWith('✓') ? ' progress-ok'
+      : (d.startsWith('✗') ? ' progress-bad'
+        : (d.startsWith('↷') ? ' progress-skip' : ''));
     return `<div class="${cls.trim()}">${esc(d)}</div>`;
   };
   let box = $('#wbProgressMask');
@@ -7240,6 +7422,22 @@ function beginOperation(title) {
           };
         }
       }
+    } else if (typeof state.cancelFn === 'function') {
+      barWrap.hidden = false;
+      const sigKey = 'cancel:' + (state.cancelRequested ? '1' : '0');
+      if (barWrap.dataset.built !== sigKey) {
+        barWrap.dataset.built = sigKey;
+        barWrap.innerHTML = `<span class="muted" style="font-size:12px">正在逐张处理，可随时停止剩余部分</span><div class="spacer"></div><button type="button" class="btn" id="wbProgressCancel" ${state.cancelRequested ? 'disabled' : ''}>${state.cancelRequested ? '正在停止…' : '取消剩余'}</button>`;
+        const cancelBtn = barWrap.querySelector('#wbProgressCancel');
+        if (cancelBtn) {
+          cancelBtn.onclick = () => {
+            if (state.cancelRequested) return;
+            state.cancelRequested = true;
+            render();
+            if (state.cancelFn) { try { state.cancelFn(); } catch (_) { /* 取消回调不抛 */ } }
+          };
+        }
+      }
     } else if (!barWrap.hidden) {
       barWrap.hidden = true;
       barWrap.dataset.built = '';
@@ -7286,7 +7484,13 @@ function beginOperation(title) {
       const okBtn = $('#wbProgressOk');
       if (okBtn) okBtn.focus();
     },
-    done() { state.manualDone = false; state.failed = false; state.retryFn = null; hideProgress(); },
+    onCancel(fn) {
+      state.cancelFn = typeof fn === 'function' ? fn : null;
+      state.cancelRequested = false;
+      render();
+    },
+    isCancelRequested() { return !!state.cancelRequested; },
+    done() { state.manualDone = false; state.failed = false; state.retryFn = null; state.cancelFn = null; state.cancelRequested = false; hideProgress(); },
   };
 }
 
@@ -7440,6 +7644,28 @@ function showModal(html, opts) {
   box.className = 'modal' + (o.cls ? ' ' + o.cls : '');
   const closeBtnHtml = o.noClose ? '' : '<button type="button" class="modal-x" data-close-modal title="关闭" aria-label="关闭弹窗">×</button>';
   box.innerHTML = closeBtnHtml + html;
+  // 统一三段式结构：右上角 × 悬浮在卡片上；其余正文放进独立滚动的 .modal-body；
+  // 最底部的操作工具条（含按钮的末子 .toolbar）移入固定底栏 .modal-foot。
+  // 这样按钮条不再作为 sticky 覆盖层压住「现场照片」等正文文字（对所有 showModal 弹窗统一生效）。
+  const toolbars = Array.from(box.querySelectorAll('.toolbar')).filter((el) => {
+    const p = el.parentElement;
+    return p && p.lastElementChild === el && !!el.querySelector('button, .btn, input[type=button], input[type=submit]');
+  });
+  const footBar = toolbars.length ? toolbars[toolbars.length - 1] : null;
+  const body = document.createElement('div');
+  body.className = 'modal-body';
+  Array.from(box.childNodes).forEach((node) => {
+    if (node.nodeType === 1 && (node.classList.contains('modal-x') || node === footBar)) return;
+    body.appendChild(node);
+  });
+  box.appendChild(body);
+  if (footBar) {
+    const foot = document.createElement('div');
+    foot.className = 'modal-foot';
+    footBar.style.margin = '0';
+    foot.appendChild(footBar);
+    box.appendChild(foot);
+  }
   box.setAttribute('role', 'dialog');
   box.setAttribute('aria-modal', 'true');
   _modalDismissable = !!o.dismissable;
@@ -7461,6 +7687,10 @@ function closeModal() {
   // 弹窗里注册的草稿落盘/粘贴落点随弹窗一起失效，避免关窗后 Ctrl+V
   // 还往上一个承租单位传照片。
   _activeDraftFlush = null;
+  if (photoPasteFallback && photoPasteFallback.target && photoPasteFallback.target.kind === 'tenant') {
+    clearPhotoPasteFallback();
+  }
+  _tenantEditorPhotoRefresh = null;
   // 关闭后焦点回到打开它的按钮，避免键盘用户"飘"在页面顶端。
   if (_modalReturnFocus && typeof _modalReturnFocus.focus === 'function') {
     try { _modalReturnFocus.focus(); } catch (_) { /* 元素可能已被重绘移除 */ }
@@ -7982,9 +8212,11 @@ function askConfirm(message, opts) {
     mask.setAttribute('role', 'dialog');
     mask.setAttribute('aria-modal', 'true');
     mask.innerHTML = `<div class="confirm-box">
-      <h3>${esc(o.title || '请确认')}</h3>
-      <div class="confirm-msg">${esc(message)}</div>
-      <div class="toolbar"><div class="spacer"></div>
+      <div class="confirm-body">
+        <h3>${esc(o.title || '请确认')}</h3>
+        <div class="confirm-msg">${esc(message)}</div>
+      </div>
+      <div class="toolbar confirm-foot"><div class="spacer"></div>
         <button type="button" class="btn" data-no>${esc(o.cancelText || '取消')}</button>
         <button type="button" class="btn ${o.danger ? 'danger' : 'primary'}" data-yes>${esc(o.okText || '确定')}</button>
       </div></div>`;
@@ -8006,10 +8238,12 @@ function askPrompt(message, defaultValue, opts) {
     mask.setAttribute('role', 'dialog');
     mask.setAttribute('aria-modal', 'true');
     mask.innerHTML = `<div class="confirm-box">
-      <h3>${esc(o.title || '请输入')}</h3>
-      <div class="confirm-msg">${esc(message)}</div>
-      <input class="inp" data-input value="${esc(defaultValue || '')}">
-      <div class="toolbar"><div class="spacer"></div>
+      <div class="confirm-body">
+        <h3>${esc(o.title || '请输入')}</h3>
+        <div class="confirm-msg">${esc(message)}</div>
+        <input class="inp" data-input value="${esc(defaultValue || '')}">
+      </div>
+      <div class="toolbar confirm-foot"><div class="spacer"></div>
         <button type="button" class="btn" data-no>取消</button>
         <button type="button" class="btn primary" data-yes>确定</button>
       </div></div>`;
@@ -8321,7 +8555,7 @@ function showHelp() {
     <ol style="line-height:2;padding-left:22px">
       <li><b>先建项目和楼栋</b>：基础信息管理 → 新建项目 → 加楼栋 → 点「编辑」勾选系统（决定导出报告内容）。</li>
       <li><b>录消防实测</b>：消防维保实测记录 → 新增楼栋实测 → 登记异常、传照片 → 保存。</li>
-      <li><b>承租月检</b>：承租单位月检查 → 逐户检查 → 「暂存本户」→ 再点底部「保存本月检查」才真正写盘。</li>
+      <li><b>承租月检</b>：承租单位月检查 → 点该户「编辑」录入问题，粘贴或选择照片 → 点「保存本户」立即写入本机并自动同步。</li>
       <li><b>看台账、销号</b>：隐患台账 → 填销号日期和整改人 → 可导出 Excel。</li>
       <li><b>导出报告</b>：在实测/承租页点导出，完成后可打开位置、下载副本。实测这边没录齐会先提醒缺哪几栋，可选「去补录」或「照样导出」。</li>
       <li><b>备份和换电脑</b>：备份与恢复 → 生成备份 zip；新电脑打开后 → 恢复备份。这一页还能看到数据目录在哪并一键打开；下面「② 恢复与维护」里的「🧹 数据体检」可列出历次测试留下的项目（只列不删，点了才进回收站）。</li>

@@ -117,6 +117,8 @@ pub struct SyncStatsSnapshot {
     pub done: u64,
     pub bytes_total: u64,
     pub bytes_done: u64,
+    /// 当前阶段开始时间（毫秒），用于按本阶段真实网络字节计算传输速度而非全会话均值。
+    pub phase_started_ms: u64,
     pub peer_name: String,
     pub peer_addr: String,
     pub peer_device: String,
@@ -151,6 +153,7 @@ impl SyncStatsSnapshot {
         self.done = 0;
         self.bytes_total = 0;
         self.bytes_done = 0;
+        self.phase_started_ms = now_ms;
         self.pulled = 0;
         self.pushed = 0;
         self.photos_pulled = 0;
@@ -1702,16 +1705,24 @@ impl SyncService {
             st.finished_ms.saturating_sub(st.started_ms)
         } else { 0 };
         let elapsed_secs = elapsed_ms / 1000;
-        let speed_bps = if st.running && elapsed_ms > 300 && st.bytes_done > 0 {
-            st.bytes_done.saturating_mul(1000) / elapsed_ms.max(1)
+        // 速度只在照片阶段按「本阶段已耗时 + 真实网络传输字节」计算：
+        // bytes_done 不含本地跳过字节，分母不含连设备与记录同步耗时，不再出现虚高的 88 MB/s。
+        let phase_elapsed_ms = now_ms.saturating_sub(st.phase_started_ms);
+        let speed_bps = if st.running && st.phase == "同步照片" && st.bytes_total > 0
+            && phase_elapsed_ms > 200 && st.bytes_done > 0
+        {
+            st.bytes_done.saturating_mul(1000) / phase_elapsed_ms.max(1)
         } else { 0 };
         let eta_secs = if !st.running || !st.connected || st.step < 2 {
             // 还没连上或仍在核对身份阶段不估算剩余时间，杜绝拿 4% 线性外推出「剩余 48 秒」。
             0
         } else if speed_bps > 0 && st.bytes_total > st.bytes_done {
-            (st.bytes_total - st.bytes_done) / speed_bps.max(1)
-        } else if st.percent >= 10.0 && elapsed_secs >= 1 {
-            ((elapsed_secs as f64) * (100.0 - st.percent.min(99.0)) / st.percent.min(99.0)) as u64
+            (st.bytes_total - st.bytes_done).div_ceil(speed_bps.max(1)).max(1)
+        } else if st.bytes_total == 0 && st.total > st.done && st.done > 0 && phase_elapsed_ms > 100 {
+            // 纯条数阶段（记录同步）：按本阶段条数速率估算，不做总百分比线性外推。
+            let remaining = st.total - st.done;
+            let est_ms = (remaining as u128 * phase_elapsed_ms as u128 / st.done as u128).min(u64::MAX as u128) as u64;
+            est_ms.div_ceil(1000).max(1)
         } else {
             0
         };
@@ -1862,6 +1873,7 @@ fn apply_progress(state: &Mutex<SyncStatsSnapshot>, p: &SyncProgress) {
     if st.phase != p.phase {
         let prev_phase = st.phase.clone();
         st.phase = p.phase.to_string();
+        st.phase_started_ms = now_millis();
         st.step = step;
         match p.phase {
             "拉取记录" => st.push_detail(&format!("开始拉取记录，共 {} 条", p.total)),
