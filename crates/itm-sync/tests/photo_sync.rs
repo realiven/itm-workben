@@ -165,11 +165,11 @@ fn photo_deletion_propagates_and_does_not_resurrect() {
     }
     let hash = itm_sync::blob::hex(&itm_sync::photosync::sha256_file(&photos_a.join(rel)).unwrap());
 
-    let mut a = open_node(&root_a, &id_a);
-    let mut b = open_node(&root_b, &id_b);
+    let a = open_node(&root_a, &id_a);
+    let b = open_node(&root_b, &id_b);
     // 先同步一次，让两边内容库与清单都有这张照片。
     let (a2, b2, _, _) = sync_nodes(a, b, &id_a, &id_b, &photos_a, &photos_b, &root_a, &root_b);
-    let (mut a, mut b) = (a2, b2);
+    let (mut a, b) = (a2, b2);
     assert!(photos_a.join(rel).is_file());
     assert!(photos_b.join(rel).is_file());
 
@@ -179,14 +179,14 @@ fn photo_deletion_propagates_and_does_not_resurrect() {
 
     // A 客户端 → B 服务端：墓碑随 Ops 过去，B 的本地副本在照片阶段被清掉。
     let (a2, b2, _, _) = sync_nodes(a, b, &id_a, &id_b, &photos_a, &photos_b, &root_a, &root_b);
-    let (mut a, mut b) = (a2, b2);
+    let (a, b) = (a2, b2);
     assert!(!photos_a.join(rel).exists());
     assert!(!photos_b.join(rel).exists(), "对端照片应随墓碑删除，而不是把照片传回来");
     assert!(b.photo_tombstones().unwrap().contains(&hash));
 
     // B 客户端 → A 服务端再同步一次：照片不能复活。
     let (b2, a2, _, _) = sync_nodes(b, a, &id_b, &id_a, &photos_b, &photos_a, &root_b, &root_a);
-    let (mut b, mut a) = (b2, a2);
+    let (b, mut a) = (b2, a2);
     assert!(!photos_a.join(rel).exists(), "再次同步也不能复活已删照片");
     assert!(!photos_b.join(rel).exists());
 
@@ -217,10 +217,12 @@ fn second_sync_does_not_duplicate_same_name_conflict_copies() {
     let a = open_node(&root_a, &id_a);
     let b = open_node(&root_b, &id_b);
     let (a, b, _, _) = sync_nodes(a, b, &id_a, &id_b, &photos_a, &photos_b, &root_a, &root_b);
+    // 只数非隐藏照片文件（同步维护的 .photo-index.json 索引与 .thumbs 目录不算照片副本）
     let count = |dir: &Path| {
         std::fs::read_dir(dir.join("项目/2026-12/1号楼"))
             .unwrap()
             .flatten()
+            .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
             .count()
     };
     assert_eq!(count(&photos_a), 2);
@@ -319,6 +321,7 @@ fn rotating_photo_syncs_as_replacement_not_extra_copy() {
         std::fs::read_dir(root.join("项目/2026-12/1号楼"))
             .unwrap()
             .flatten()
+            .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
             .count()
     };
     let (a, b, _, _) = sync_nodes(a, b, &id_a, &id_b, &photos_a, &photos_b, &root_a, &root_b);

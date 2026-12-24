@@ -8,11 +8,10 @@ members = [
     "crates/itm-sync",
     "crates/itm-view",
     "crates/itm-webui",
-    "crates/itm-ui",
 ]
 
 [workspace.package]
-version = "1.0.15"
+version = "1.0.16"
 edition = "2024"
 license = "MIT"
 authors = ["realiven"]

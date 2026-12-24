@@ -13,7 +13,11 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     match run() {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(0) => ExitCode::SUCCESS,
+        Ok(n) => {
+            println!("⚠ 警告：有 {n} 个源 JSON 文件损坏未能导入（明细见 report.json 的 problems），本次导入不完整。");
+            ExitCode::from(2)
+        }
         Err(err) => {
             eprintln!("导入失败：{err}");
             ExitCode::FAILURE
@@ -37,14 +41,23 @@ fn normalize(path: &Path) -> PathBuf {
     out
 }
 
+/// 统一转基于 current_dir 的普通绝对路径并词法规范化（. / .. 展开，全小写比较）。
+/// 不与 canonicalize 的 `\\?\` verbatim 路径混用，避免 starts_with 前缀不一致误判。
+fn abs_normalized(path: &Path) -> PathBuf {
+    match std::path::absolute(path) {
+        Ok(abs) => normalize(&abs),
+        Err(_) => normalize(path),
+    }
+}
+
 fn is_inside(child: &Path, parent: &Path) -> bool {
     child.starts_with(parent)
 }
 
 /// 拒绝把产物写回源数据目录或两处只读归档（红线 12）。
 fn validate_out(data: &Path, out: &Path) -> Result<(), String> {
-    let data_n = normalize(data);
-    let out_n = normalize(out);
+    let data_n = abs_normalized(data);
+    let out_n = abs_normalized(out);
     if is_inside(&out_n, &data_n) {
         return Err(format!(
             "输出目录不能位于源数据目录内部：{}",
@@ -55,6 +68,7 @@ fn validate_out(data: &Path, out: &Path) -> Result<(), String> {
     for read_only in [
         PathBuf::from(r"D:\Backup\itm-workben-archive-20261215"),
         PathBuf::from(r"D:\apps-portable\itm-workben\data"),
+        PathBuf::from(r"D:\apps-portable\itm-workben-portable\data"),
     ] {
         let ro = normalize(&read_only);
         if is_inside(&out_n, &ro) {
@@ -67,7 +81,7 @@ fn validate_out(data: &Path, out: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn run() -> Result<(), String> {
+fn run() -> Result<usize, String> {
     let mut data: Option<PathBuf> = None;
     let mut out = PathBuf::from("build/import");
 
@@ -82,7 +96,7 @@ fn run() -> Result<(), String> {
             }
             "-h" | "--help" => {
                 println!("用法: itm-import --data <旧数据目录> [--out <输出目录>]");
-                return Ok(());
+                return Ok(0);
             }
             other => return Err(format!("未知参数：{other}")),
         }
@@ -98,7 +112,7 @@ fn run() -> Result<(), String> {
     importer.scan()?;
     report::write_all(&out, &importer)?;
     println!("{}", report::summary(&importer));
-    Ok(())
+    Ok(importer.corrupt_files.len())
 }
 
 #[cfg(test)]
@@ -128,5 +142,18 @@ mod tests {
             &data.join("..").join("data").join("nested")
         )
         .is_err());
+    }
+
+    #[test]
+    fn relative_out_inside_cwd_source_is_rejected() {
+        let cwd = std::path::absolute(Path::new(".")).unwrap();
+        // 源数据目录为当前目录时，相对 --out 必须判定为位于源目录内部而拒绝。
+        assert!(validate_out(&cwd, Path::new("rel_out_subdir_check")).is_err());
+        assert!(validate_out(&cwd, Path::new("./nested/rel_out")).is_err());
+        // 当前目录外的绝对输出路径允许。
+        let outside = cwd.parent().unwrap().join("itm_import_external_out_test");
+        assert!(validate_out(&cwd, &outside).is_ok());
+        // 符号链接/点段变体如 data/./out 也能识破。
+        assert!(validate_out(&cwd, &cwd.join(".").join("out_a")).is_err());
     }
 }

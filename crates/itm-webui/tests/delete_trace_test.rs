@@ -36,6 +36,10 @@ fn deleting_inspection_keeps_ledger_row_marked_source_deleted() {
         .as_str().unwrap().to_string();
 
     // 新建一条带异常的巡检（custom=true 才能删）
+    // 先加入名册（BUG-028 修复后未入名册楼栋不允许生成悬空记录）
+    let badd = call_q(&state, "POST", "/api/building/save", &[], json!({"name": "删除测试楼", "systems": ["消火栓系统"]}));
+    assert_eq!(badd["ok"], true, "添加测试楼栋入名册失败: {badd}");
+
     let marker = format!("删记录追溯{}", std::process::id());
     let save = call_q(&state, "POST", "/api/record/save", &[], json!({
         "project": project, "month": "2026-10", "building": "删除测试楼",

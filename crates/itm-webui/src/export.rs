@@ -49,11 +49,63 @@ impl ExportState {
     fn filename(project: &str, kind: &str, month: &str, ext: &str) -> String {
         let ts = chrono_like_now();
         let safe = safe_file_part(project);
-        format!("{}_{}_{}_{}.{}", safe, kind, month, ts, ext)
+        let safe_m = safe_file_part(month);
+        format!("{}_{}_{}_{}.{}", safe, kind, safe_m, ts, ext)
+    }
+
+    /// 该导出任务是否已被请求取消（配合 TaskRegistry::is_cancelled 双通道兜底）。
+    pub fn is_cancelled(&self, task: &str) -> bool {
+        if task.is_empty() { return false; }
+        self.progress.lock().unwrap().get(task).map(|p| p.cancelled).unwrap_or(false)
+    }
+
+    /// 限制 progress 表大小：超过 64 条时清理已结束的旧记录（保留至少 32 条最新/未完成项），防止无界增长。
+    fn prune_progress_map(map: &mut HashMap<String, ExportProgress>) {
+        if map.len() < 64 { return; }
+        let mut finished_keys: Vec<String> = map.iter()
+            .filter(|(_, p)| p.done || p.error.is_some() || p.cancelled)
+            .map(|(k, _)| k.clone())
+            .collect();
+        finished_keys.sort();
+        let remove_n = map.len().saturating_sub(32).min(finished_keys.len());
+        for k in finished_keys.into_iter().take(remove_n) {
+            map.remove(&k);
+        }
+    }
+
+    fn record_progress(&self, task: &str, p: ExportProgress) {
+        let mut map = self.progress.lock().unwrap();
+        Self::prune_progress_map(&mut map);
+        map.insert(task.to_string(), p);
+    }
+
+    /// 取消结果：清理目标半成品文件、标记 cancelled=true，返回带 cancelled 标志的 JSON 供前端区分「停止」与「失败」。
+    fn finish_cancelled(&self, task: &str, out: &Path) -> Value {
+        let _ = std::fs::remove_file(out);
+        self.record_progress(task, ExportProgress {
+            percent: 0, phase: "已停止生成".into(), detail: Vec::new(),
+            done: true, error: None, cancelled: true,
+        });
+        json!({ "ok": false, "cancelled": true, "error": "已停止生成" })
+    }
+
+    /// 记录失败到进度状态并返回统一 JSON 错误。
+    fn fail(&self, task: &str, msg: &str) -> Value {
+        let friendly = humanize_os_error(msg);
+        let mut map = self.progress.lock().unwrap();
+        Self::prune_progress_map(&mut map);
+        map.insert(task.to_string(), ExportProgress {
+            done: true, error: Some(friendly.clone()), ..Default::default()
+        });
+        err(&friendly)
     }
 
     /// 消防实测 Word（全套/仅汇总/仅明细）。
-    pub fn fire_report(&self, ds: &Dataset, data_dir: &Path, project: &str, month: &str, sections: &str, task: &str, progress: Progress<'_>) -> Value {
+    pub fn fire_report(&self, ds: &Dataset, data_dir: &Path, project: &str, month: &str, sections: &str, task: &str, progress: Progress<'_>, cancelled: &dyn Fn() -> bool) -> Value {
+        // 消防报告按单月过滤（r.month == month），空字符串不代表全部月份，必须是合法 YYYY-MM。
+        if !valid_month(month) {
+            return self.fail(task, "月份格式不正确（应为 YYYY-MM）");
+        }
         // 楼栋筛选与排序对齐旧版 docgen：
         // 1) 按项目楼栋名册顺序，排除本月忽略楼栋；
         // 2) 名册内且有本月记录的楼栋；
@@ -83,17 +135,22 @@ impl ExportState {
         let meta = fire_meta(ds, project, month);
         let name = Self::filename(project, "实测记录", month, "docx");
         let out = Self::outputs_dir(data_dir).join(&name);
+        if let Err(e) = ensure_parent_dir(&out) { return self.fail(task, &e); }
         let sec = match sections {
             "summary" => legacy_report::ReportSections::SummaryOnly,
             "detail" => legacy_report::ReportSections::DetailOnly,
             _ => legacy_report::ReportSections::All,
         };
-        let result = legacy_report::write_fire_report_sections_with_progress(&out, &meta, &buildings, sec, progress);
-        self.finish(task, result, &out, &name)
+        let result = legacy_report::write_fire_report_sections_cancel(&out, &meta, &buildings, sec, progress, cancelled);
+        self.finish(task, result, &out, &name, cancelled)
     }
 
     /// 承租月检 Word 报告。
-    pub fn tenant_report(&self, ds: &Dataset, data_dir: &Path, project: &str, month: &str, sort: &str, task: &str, progress: Progress<'_>) -> Value {
+    pub fn tenant_report(&self, ds: &Dataset, data_dir: &Path, project: &str, month: &str, sort: &str, task: &str, progress: Progress<'_>, cancelled: &dyn Fn() -> bool) -> Value {
+        // 按单月过滤（v.month == month），空字符串不代表全部月份。
+        if !valid_month(month) {
+            return self.fail(task, "月份格式不正确（应为 YYYY-MM）");
+        }
         // 单位范围对齐旧版：以基础名册为基准（含本月未走访的），再补记录里多出的单位（标已移除），
         // 排除本月忽略单位与 purged。
         let configured: Vec<String> = ds.tenant_names.clone();
@@ -165,12 +222,13 @@ impl ExportState {
         };
         let name = Self::filename(project, "承租单位月检查报告", month, "docx");
         let out = Self::outputs_dir(data_dir).join(&name);
-        let result = legacy_report::write_tenant_report_with_progress(&out, &meta, &tenants, &opts, progress);
-        self.finish(task, result, &out, &name)
+        if let Err(e) = ensure_parent_dir(&out) { return self.fail(task, &e); }
+        let result = legacy_report::write_tenant_report_cancel(&out, &meta, &tenants, &opts, progress, cancelled);
+        self.finish(task, result, &out, &name, cancelled)
     }
 
     /// 隐患台账 Excel（6 列，与导入模板一致）。
-    pub fn ledger_xlsx(&self, ds: &Dataset, data_dir: &Path, project: &str, ids: Option<&[String]>, task: &str, progress: Progress<'_>) -> Value {
+    pub fn ledger_xlsx(&self, ds: &Dataset, data_dir: &Path, project: &str, ids: Option<&[String]>, task: &str, progress: Progress<'_>, cancelled: &dyn Fn() -> bool) -> Value {
         progress(&format!("正在整理 {} 条台账", ds.ledger.len()), 0, 1);
         let rows: Vec<Ledger6Row> = ds.ledger.iter()
             .filter(|r| match ids {
@@ -186,57 +244,64 @@ impl ExportState {
         progress(&format!("正在写入 {} 行台账", rows.len()), 0, 1);
         let name = Self::filename(project, "隐患台账", "", "xlsx");
         let out = Self::outputs_dir(data_dir).join(&name);
+        if let Err(e) = ensure_parent_dir(&out) { return self.fail(task, &e); }
+        if cancelled() { return self.finish_cancelled(task, &out); }
         let result = itm_docs::write_ledger_xlsx_6col(&out, &rows);
         progress("正在保存文件", 1, 1);
-        self.finish(task, result, &out, &name)
+        self.finish(task, result, &out, &name, cancelled)
     }
 
     /// 校园隐患台账 Word（12 列横版 + 照片）。
-    pub fn tenant_ledger_docx(&self, ds: &Dataset, data_dir: &Path, project: &str, month: &str, sort: &str, task: &str, progress: Progress<'_>) -> Value {
+    pub fn tenant_ledger_docx(&self, ds: &Dataset, data_dir: &Path, project: &str, month: &str, sort: &str, task: &str, progress: Progress<'_>, cancelled: &dyn Fn() -> bool) -> Value {
+        if !valid_month(month) {
+            return self.fail(task, "月份格式不正确（应为 YYYY-MM）");
+        }
         let rows = build_tenant_ledger_rows(ds, month, sort);
         if rows.is_empty() {
-            self.progress.lock().unwrap().insert(task.to_string(), ExportProgress {
-                done: true, error: Some("本月没有需要列入台账的隐患（没有异常承租单位）".into()), ..Default::default()
-            });
-            return json!({ "ok": false, "error": "本月没有需要列入台账的隐患（没有异常承租单位）" });
+            return self.fail(task, "本月没有需要列入台账的隐患（没有异常承租单位）");
         }
         let title = format!("{}校园安全隐患排查整改台账", project);
-        // 副标题：单位 + 本月最晚检查日期（对齐旧版标题行）。
-        let latest = ds.visits.iter().filter(|v| v.month == month).map(|v| v.date.clone())
+        // 副标题：单位 + 本月最晚检查日期；用 \t 传给 itm-docs 按旧版右对齐制表位渲染。
+        let latest = ds.visits.iter().filter(|v| v.month == month)
+            .map(|v| v.date.trim().to_string()).filter(|d| !d.is_empty())
             .max().unwrap_or_default();
-        let subtitle = if latest.is_empty() {
-            format!("单位：{}", project)
-        } else {
-            format!("单位：{}　　日期：{}", project, date_cn(&latest))
-        };
+        let date_text = if latest.is_empty() { "—".to_string() } else { date_cn(&latest) };
+        let subtitle = format!("单位：{project}\t{date_text}");
         let name = Self::filename(project, "校园安全隐患排查整改台账", month, "docx");
         let out = Self::outputs_dir(data_dir).join(&name);
+        if let Err(e) = ensure_parent_dir(&out) { return self.fail(task, &e); }
         let groups = tenant_photo_groups(ds, month);
-        let result = itm_docs::write_tenant_ledger_docx_with_progress(&out, &title, &subtitle, &rows, &groups, progress);
-        self.finish(task, result, &out, &name)
+        let result = itm_docs::write_tenant_ledger_docx_cancel(&out, &title, &subtitle, &rows, &groups, progress, cancelled);
+        self.finish(task, result, &out, &name, cancelled)
     }
 
     /// 校园隐患台账 Excel（12 列 + 照片表）。
-    pub fn tenant_ledger_xlsx(&self, ds: &Dataset, data_dir: &Path, project: &str, month: &str, sort: &str, task: &str, progress: Progress<'_>) -> Value {
+    pub fn tenant_ledger_xlsx(&self, ds: &Dataset, data_dir: &Path, project: &str, month: &str, sort: &str, task: &str, progress: Progress<'_>, cancelled: &dyn Fn() -> bool) -> Value {
+        if !valid_month(month) {
+            return self.fail(task, "月份格式不正确（应为 YYYY-MM）");
+        }
         let rows = build_tenant_ledger_rows(ds, month, sort);
         if rows.is_empty() {
-            self.progress.lock().unwrap().insert(task.to_string(), ExportProgress {
-                done: true, error: Some("本月没有需要列入台账的隐患（没有异常承租单位）".into()), ..Default::default()
-            });
-            return json!({ "ok": false, "error": "本月没有需要列入台账的隐患（没有异常承租单位）" });
+            return self.fail(task, "本月没有需要列入台账的隐患（没有异常承租单位）");
         }
         let name = Self::filename(project, "校园安全隐患排查整改台账", month, "xlsx");
         let out = Self::outputs_dir(data_dir).join(&name);
+        if let Err(e) = ensure_parent_dir(&out) { return self.fail(task, &e); }
         let groups = tenant_photo_groups(ds, month);
-        let result = itm_docs::write_tenant_ledger_xlsx_with_progress(&out, &rows, &groups, progress);
-        self.finish(task, result, &out, &name)
+        let result = itm_docs::write_tenant_ledger_xlsx_cancel(&out, &rows, &groups, progress, cancelled);
+        self.finish(task, result, &out, &name, cancelled)
     }
 
-    /// 照片包 zip（按 月份→类型→楼栋/单位 分目录）。
+    /// 照片包 zip（按 月份→类型→楼栋/单位 分目录，全部输出统一 JPEG 竖版/已处理方向）。
     pub fn photos_zip(&self, ds: &Dataset, data_dir: &Path, project: &str, month: &str, kind: &str, task: &str, progress: Progress<'_>, cancelled: &dyn Fn() -> bool) -> Value {
-        if !matches!(kind, "" | "all" | "fire" | "tenant") {
-            return json!({ "ok": false, "error": "照片类型不正确" });
+        // 照片包同样按 r.month == month / v.month == month 过滤，空月份不表示全部月份。
+        if !valid_month(month) {
+            return self.fail(task, "月份格式不正确（应为 YYYY-MM）");
         }
+        if !matches!(kind, "" | "all" | "fire" | "tenant") {
+            return self.fail(task, "照片类型不正确");
+        }
+        let safe_month = safe_file_part(month);
         let mut entries: Vec<(String, PathBuf)> = Vec::new();
         let mut skipped = 0usize;
         let fire_rows: Vec<&InspectionRow> = if kind != "tenant" {
@@ -250,19 +315,19 @@ impl ExportState {
         for r in &fire_rows {
             progress(&format!("正在收集照片（{}/{total_units}）：{}", done_units + 1, r.building), done_units, total_units);
             let dir = ds.inspection_photo_dir(r);
-            collect_images(&dir, &format!("{}/实测记录照片/{}", month, safe_file_part(&r.building)), &mut entries, &mut skipped);
+            collect_images(&dir, &format!("{safe_month}/实测记录照片/{}", safe_file_part(&r.building)), &mut entries, &mut skipped);
             done_units += 1;
         }
         for v in &tenant_rows {
             progress(&format!("正在收集照片（{}/{total_units}）：{}", done_units + 1, v.tenant), done_units, total_units);
             let dir = ds.tenant_photo_dir(v);
-            collect_images(&dir, &format!("{}/租赁单位检查照片/{}", month, safe_file_part(&v.tenant)), &mut entries, &mut skipped);
+            collect_images(&dir, &format!("{safe_month}/租赁单位检查照片/{}", safe_file_part(&v.tenant)), &mut entries, &mut skipped);
             done_units += 1;
         }
         if entries.is_empty() {
-            return json!({ "ok": false, "error": "所选月份没有可导出的照片" });
+            return self.fail(task, "所选月份没有可导出的照片");
         }
-        // 重名条目追加序号，避免归档冲突
+        // 重名条目追加序号，避免归档冲突（名称在 collect_images 已统一为 .jpg，重名也按 .jpg 加序号）
         let mut seen = std::collections::HashSet::new();
         let mut unique: Vec<(String, PathBuf)> = Vec::new();
         for (name, path) in entries {
@@ -280,45 +345,55 @@ impl ExportState {
         }
         let name = Self::filename(project, "照片包", month, "zip");
         let out = Self::outputs_dir(data_dir).join(&name);
-        let photos = unique.len();
-        progress(&format!("正在打包 {photos} 张照片"), total_units, total_units);
+        if let Err(e) = ensure_parent_dir(&out) { return self.fail(task, &e); }
+        let total_to_pack = unique.len();
+        progress(&format!("正在打包 {total_to_pack} 张照片"), total_units, total_units);
         let result = write_zip_progress(&out, &unique, progress, total_units, cancelled);
+        if cancelled() || matches!(&result, Err(e) if e.contains("取消") || e.contains("已停止")) {
+            return self.finish_cancelled(task, &out);
+        }
         match result {
-            Ok(()) => {
+            Ok((packed, decode_skipped, details)) => {
+                if packed == 0 {
+                    let _ = std::fs::remove_file(&out);
+                    return self.fail(task, "照片损坏或无法解码，未能打包任何照片");
+                }
+                let skipped_total = skipped + decode_skipped;
                 let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
-                let notice = if skipped > 0 { Some(format!("{skipped} 张照片损坏或无法读取，已跳过")) } else { None };
-                self.progress.lock().unwrap().insert(task.to_string(), ExportProgress::default());
+                let notice = if skipped_total > 0 { Some(format!("{skipped_total} 张照片损坏或无法读取，已跳过")) } else { None };
+                self.progress.lock().unwrap().insert(task.to_string(), ExportProgress {
+                    detail: details, ..Default::default()
+                });
                 json!({ "ok": true, "data": {
                     "filename": name, "path": name, "size": size,
-                    "photos": photos, "skipped": skipped, "notice": notice, "groups": []
+                    "photos": packed, "skipped": skipped_total, "notice": notice, "groups": []
                 }})
             }
-            Err(e) => {
-                self.progress.lock().unwrap().insert(task.to_string(), ExportProgress {
-                    done: true, error: Some(e.clone()), ..Default::default()
-                });
-                json!({ "ok": false, "error": e })
-            }
+            Err(e) => self.fail(task, &e),
         }
     }
 
-    fn finish(&self, task: &str, result: Result<(), String>, out: &Path, name: &str) -> Value {
+    fn finish(&self, task: &str, result: Result<(), String>, out: &Path, name: &str, cancelled: &dyn Fn() -> bool) -> Value {
+        if cancelled() || matches!(&result, Err(e) if e.contains("已取消") || e.contains("已停止生成")) {
+            return self.finish_cancelled(task, out);
+        }
         match result {
             Ok(()) => {
                 let size = std::fs::metadata(out).map(|m| m.len()).unwrap_or(0);
-                self.progress.lock().unwrap().insert(task.to_string(), ExportProgress::default());
+                self.record_progress(task, ExportProgress::default());
+                // 注：前端通过 /api/outputs/download-copy 复制到目标文件夹，不使用 download_url；移除原不存在的 /download 死链字段。
                 json!({ "ok": true, "data": {
                     "filename": name,
                     "path": name,
-                    "download_url": format!("itm://localhost/download/{}", name),
                     "size": size
                 }})
             }
             Err(e) => {
-                self.progress.lock().unwrap().insert(task.to_string(), ExportProgress {
-                    done: true, error: Some(e.clone()), ..Default::default()
+                let friendly = humanize_os_error(&e);
+                self.record_progress(task, ExportProgress {
+                    done: true, error: Some(friendly.clone()), ..Default::default()
                 });
-                json!({ "ok": false, "error": e })
+                json!({ "ok": false, "error": friendly })
             }
         }
     }
@@ -362,6 +437,27 @@ impl ExportState {
 
 fn ok() -> Value { json!({ "ok": true }) }
 
+fn err(msg: &str) -> Value { json!({ "ok": false, "error": msg }) }
+
+/// 严格 YYYY-MM（4 位数字年、-、01..=12 月）；纯字节判断，非 ASCII 输入不会切片 panic。
+fn valid_month(m: &str) -> bool {
+    let b = m.as_bytes();
+    if b.len() != 7 || b[4] != b'-' { return false; }
+    if !b[..4].iter().all(|c| c.is_ascii_digit()) || !b[5..].iter().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let mo = (b[5] - b'0') * 10 + (b[6] - b'0');
+    (1..=12).contains(&mo)
+}
+
+/// 确保输出文件父目录存在（首次导出照片包等 outputs/ 尚未创建时也能成功，BUG-014）。
+fn ensure_parent_dir(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建输出目录失败：{e}"))?;
+    }
+    Ok(())
+}
+
 fn report_building(ds: &Dataset, r: &InspectionRow) -> legacy_report::ReportBuilding {
     legacy_report::ReportBuilding {
         name: r.building.clone(),
@@ -396,18 +492,6 @@ fn normalize_status(s: &str) -> &'static str {
         "" => "未检查",
         "正常" => "正常",
         _ => "未检查",
-    }
-}
-
-fn report_tenant(ds: &Dataset, v: &TenantVisitRow, removed: bool) -> legacy_report::ReportTenant {
-    legacy_report::ReportTenant {
-        name: v.tenant.clone(),
-        date: v.date.clone(),
-        status: normalize_status(&v.status).to_string(),
-        problems: v.issues.iter().map(|i| i.desc.clone()).collect(),
-        advice: v.advice.clone(),
-        photo_dir: ds.tenant_photo_dir(v),
-        removed,
     }
 }
 
@@ -706,13 +790,24 @@ fn collect_images(dir: &Path, prefix: &str, out: &mut Vec<(String, PathBuf)>, sk
     files.sort_by(|a, b| itm_view::sort::natural(&a.file_name().unwrap_or_default().to_string_lossy())
         .cmp(&itm_view::sort::natural(&b.file_name().unwrap_or_default().to_string_lossy())));
     for p in files {
-        // 校验图片魔数，损坏文件跳过并计数（与旧版一致）
-        match std::fs::read(&p) {
-            Ok(bytes) if is_image_magic(&bytes) => {
-                let name = p.file_name().unwrap().to_string_lossy().to_string();
-                out.push((format!("{}/{}", prefix, name), p));
-            }
-            _ => *skipped += 1,
+        // 只读前 16 字节校验图片魔数（不整读大图占内存），损坏文件跳过并计数；
+        // 真正解码失败的照片还会在打包阶段二次兜底跳过（BUG-013）。
+        let magic_ok = (|| -> Option<bool> {
+            use std::io::Read;
+            let mut f = std::fs::File::open(&p).ok()?;
+            let mut head = [0u8; 16];
+            let n = f.read(&mut head).ok()?;
+            Some(is_image_magic(&head[..n]))
+        })().unwrap_or(false);
+        if magic_ok {
+            let raw_name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            let stem = p.file_stem().map(|s| s.to_string_lossy().to_string())
+                .filter(|s| !s.is_empty()).unwrap_or(raw_name);
+            // 包内统一输出 JPEG 字节，条目扩展名同步改为 .jpg（避免 PNG 内容/JPEG 内容后缀不一致），
+            // 同目录 a.png 与 a.jpg 同名的情况交由外层 (2) 序号逻辑去重。
+            out.push((format!("{}/{}.jpg", prefix, safe_file_part(&stem)), p));
+        } else {
+            *skipped += 1;
         }
     }
 }
@@ -726,19 +821,14 @@ fn is_image_magic(bytes: &[u8]) -> bool {
     jpeg || png || bmp
 }
 
-fn write_zip(path: &Path, entries: &[(String, PathBuf)]) -> Result<(), String> {
-    let mut skip = |_: &str, _: usize, _: usize| {};
-    write_zip_core(path, entries, &mut skip, 0, &|| false)
-}
-
-/// 带进度的打包：每写入一张照片就回报一次（照片包可能几百 MB，必须能看着它走）。
+/// 带进度的打包：逐张转换为统一方向 JPEG 并写入 zip，回报 `(成功张数, 解码跳过张数, 跳过明细)`。
 fn write_zip_progress(
     path: &Path,
     entries: &[(String, PathBuf)],
     progress: Progress<'_>,
     phase_base: usize,
     cancelled: &dyn Fn() -> bool,
-) -> Result<(), String> {
+) -> Result<(usize, usize, Vec<String>), String> {
     write_zip_core(path, entries, progress, phase_base, cancelled)
 }
 
@@ -748,37 +838,68 @@ fn write_zip_core(
     progress: Progress<'_>,
     phase_base: usize,
     cancelled: &dyn Fn() -> bool,
-) -> Result<(), String> {
+) -> Result<(usize, usize, Vec<String>), String> {
     use std::io::Write;
     // 先写 .tmp 再改名：中途失败或断电不会留下半个 zip 顶替好的旧文件。
     let tmp = path.with_extension(format!(
         "{}.tmp",
         path.extension().and_then(|s| s.to_str()).unwrap_or("zip")
     ));
-    let result = (|| -> Result<(), String> {
-        let file = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+    let result = (|| -> Result<(usize, usize, Vec<String>), String> {
+        ensure_parent_dir(path)?;
+        let file = std::fs::File::create(&tmp).map_err(|e| format!("创建照片包临时文件失败：{e}"))?;
         let mut zip = zip::ZipWriter::new(file);
-        let opts: zip::write::SimpleFileOptions = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        // 固定时间戳与压缩参数，保证同数据两次导出 zip 逐字节一致（不受导出时刻影响）。
+        let opts: zip::write::SimpleFileOptions = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .last_modified_time(zip::DateTime::default());
         let total = entries.len();
+        let mut packed = 0usize;
+        let mut decode_skipped = 0usize;
+        let mut details: Vec<String> = Vec::new();
         for (i, (name, src)) in entries.iter().enumerate() {
             if cancelled() {
                 return Err("已取消".into());
             }
-            progress(
-                &format!("正在打包照片（{}/{total}）：{name}", i + 1),
-                phase_base + i + 1,
-                phase_base + total,
-            );
-            zip.start_file(name, opts).map_err(|e| e.to_string())?;
-            let bytes = std::fs::read(src).map_err(|e| e.to_string())?;
-            zip.write_all(&bytes).map_err(|e| e.to_string())?;
+            // BUG-013 + 手动旋转契约：统一走 display_portrait_jpeg（带 ITM_PORTRAIT_V1 标记的像素
+            // 保持原方向不扭回，未带标记的历史横图 EXIF 摆正后向左转竖；最大边限 6000 内不缩放不裁剪）。
+            // 单张损坏跳过并记入明细，不 panic、不中断整包。
+            match itm_docs::display_portrait_jpeg(src, 6000, 6000, 88) {
+                Ok((bytes, _, _)) => {
+                    zip.start_file(name, opts).map_err(|e| format!("写入 zip 条目失败：{e}"))?;
+                    zip.write_all(&bytes).map_err(|e| format!("写入照片数据失败：{e}"))?;
+                    packed += 1;
+                    progress(
+                        &format!("正在打包照片（{}/{total}）：{name}", i + 1),
+                        phase_base + i + 1,
+                        phase_base + total,
+                    );
+                }
+                Err(e) => {
+                    decode_skipped += 1;
+                    if details.len() < 100 {
+                        details.push(format!("跳过无法解码的照片 {}：{e}", src.display()));
+                    }
+                    progress(
+                        &format!("跳过损坏照片（{}/{total}）：{name}", i + 1),
+                        phase_base + i + 1,
+                        phase_base + total,
+                    );
+                }
+            }
         }
-        let inner = zip.finish().map_err(|e| e.to_string())?;
-        inner.sync_all().map_err(|e| e.to_string())?;
-        Ok(())
+        let inner = zip.finish().map_err(|e| format!("完成照片包失败：{e}"))?;
+        inner.sync_all().map_err(|e| format!("同步照片包失败：{e}"))?;
+        Ok((packed, decode_skipped, details))
     })();
     match result {
-        Ok(()) => std::fs::rename(&tmp, path).map_err(|e| format!("保存照片包失败：{e}")),
+        Ok(res) => match std::fs::rename(&tmp, path) {
+            Ok(()) => Ok(res),
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                Err(format!("保存照片包失败：{e}"))
+            }
+        },
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
             Err(e)
@@ -793,6 +914,54 @@ fn date_cn(d: &str) -> String {
     let mo = p[1].trim_start_matches('0');
     let day = p[2].trim_start_matches('0');
     format!("{}年{}月{}日", p[0], if mo.is_empty() { p[1] } else { mo }, if day.is_empty() { p[2] } else { day })
+}
+
+/// 把底层操作系统/英文错误码转成用户看得懂、知道下一步怎么办的中文短句（UX 5.3 / BUG-018 衍生）。
+/// 详细原始错误仍写入 `data/logs` 供排查；用户提示里不再出现 `os error 32` 之类代码。
+pub fn humanize_os_error(msg: &str) -> String {
+    // 去掉常见 Rust io::Error Display 尾巴如 " (os error 3)" / "（os error 32）"
+    let cleaned = strip_os_error_suffix(msg);
+    let code: Option<u32> = {
+        let bytes = msg.as_bytes();
+        let mut found = None;
+        for i in 0..bytes.len().saturating_sub(8) {
+            if &bytes[i..i + 8] == b"os error" {
+                let mut j = i + 8;
+                while j < bytes.len() && bytes[j] == b' ' { j += 1; }
+                let start = j;
+                while j < bytes.len() && bytes[j].is_ascii_digit() { j += 1; }
+                if j > start {
+                    if let Ok(n) = msg[start..j].parse::<u32>() { found = Some(n); break; }
+                }
+            }
+        }
+        found
+    };
+    match code {
+        Some(3) => format!("{cleaned}：目标文件夹不存在或已被移动，请重新选择保存位置"),
+        Some(5) => format!("{cleaned}：没有写入权限，请换到有权限的文件夹或检查文件是否只读"),
+        Some(32) | Some(33) => format!("{cleaned}：文件正被 Word/WPS/Excel 或其他程序打开占用，请先关闭它再重试"),
+        Some(112) => format!("{cleaned}：磁盘剩余空间不足，请清理磁盘空间后重试"),
+        Some(123) | Some(267) => format!("{cleaned}：文件夹或文件名含有非法字符，请更换保存名称"),
+        Some(145) => format!("{cleaned}：文件夹不为空，无法覆盖"),
+        _ => cleaned,
+    }
+}
+
+fn strip_os_error_suffix(msg: &str) -> String {
+    // 去掉形如 "(os error 3)" 或 " (os error 32)" 的尾巴；中文系统自带描述（如「系统找不到指定的路径。」）保留原意
+    let mut s = msg.trim().to_string();
+    for pat in [" (os error ", "(os error ", "（os error "] {
+        if let Some(idx) = s.find(pat) {
+            // 仅当其后是数字 + 结尾右括号时裁剪
+            let tail = &s[idx..];
+            let digits: String = tail.chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty() && (tail.ends_with(')') || tail.ends_with('）')) {
+                s = s[..idx].trim_end_matches([' ', '：', ':']).to_string();
+            }
+        }
+    }
+    s
 }
 
 #[cfg(test)]
@@ -835,6 +1004,25 @@ mod export_rules_tests {
         assert_eq!(month_label("2026-01"), "2026年1月");
         assert_eq!(month_label("2026-12"), "2026年12月");
         assert_eq!(month_label("bad"), "bad");
+    }
+
+    #[test]
+    fn valid_month_rejects_traversal_and_invalid_months() {
+        for ok in ["2026-01", "2026-12", "1999-06"] {
+            assert!(valid_month(ok), "合法月份应通过：{ok}");
+        }
+        for bad in ["", "2026-00", "2026-13", "2026-1", "2026-1中", "../../etc", "2026/12",
+                    "2026-12-01", "abcd-ef", "２０２６-１２", "2026-1\u{ff10}"] {
+            assert!(!valid_month(bad), "非法月份必须拒绝：{bad}");
+        }
+    }
+
+    #[test]
+    fn filename_sanitizes_month_part() {
+        let name = ExportState::filename("项目", "照片包", "../../evil", "zip");
+        assert!(!name.contains('/'), "文件名不得含路径分隔符：{name}");
+        assert!(!name.contains('\\'), "文件名不得含反斜杠：{name}");
+        assert_eq!(safe_file_part("2026-12"), "2026-12");
     }
 
     #[test]

@@ -149,7 +149,7 @@ fn client_refuses_wrong_server_identity() {
     let dir = tmp();
     let id_a = DeviceIdentity::generate().unwrap();
     let id_b = DeviceIdentity::generate().unwrap();
-    let mut a = open_node(dir.path(), "a.db", &id_a);
+    let a = open_node(dir.path(), "a.db", &id_a);
     let mut b = open_node(dir.path(), "b.db", &id_b);
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

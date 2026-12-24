@@ -75,6 +75,14 @@ fn bug2_project_save_syncs_buildings() {
 fn bug3_tenant_records_save_returns_records() {
     let state = AppState::new(data_dir("bug3"));
     let project = call(&state, "GET", "/api/projects", Value::Null)["data"][0].as_str().unwrap().to_string();
+    {
+        let mut units: Vec<String> = call(&state, "GET", "/api/tenant/base", json!({"project": &project}))["data"]["承租单位"].as_array()
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect()).unwrap_or_default();
+        if !units.iter().any(|u| u == "测试单位") { units.push("测试单位".to_string()); }
+        let r = call(&state, "POST", "/api/tenant/base/save", json!({"project": &project, "data": {"承租单位": units}}));
+        assert_eq!(r["ok"], true, "测试单位加入名册失败: {r}");
+    }
+
     let r = call(&state, "POST", "/api/tenant/records/save", json!({
         "project": project, "month": "2026-12", "date": "2026-12-20",
         "records": {"测试单位": {"状态": "异常", "问题项": ["测试问题"], "整改建议": "测试建议", "整改建议来源": "库", "日期": ""}}

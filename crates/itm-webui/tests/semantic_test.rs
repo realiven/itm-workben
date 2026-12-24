@@ -65,9 +65,7 @@ fn photo_export_has_notice_field() {
     }));
     assert_eq!(empty["ok"], false, "无照片应报错: {empty}");
     // 上传一张测试图后再导出应成功且字段齐全
-    let pobj = call(&state, "GET", "/api/project", Value::Null);
-    let pobj = call(&state, "GET", "/api/project", Value::Null);
-    let _ = pobj;
+    let _ = call(&state, "GET", "/api/project", Value::Null);
     // 取项目对象（需要 query name）
     let mut q = std::collections::HashMap::new();
     q.insert("name".to_string(), project.clone());
@@ -75,7 +73,7 @@ fn photo_export_has_notice_field() {
     let resp = state.dispatch(&req).unwrap();
     let pv: Value = serde_json::from_slice(&resp.body).unwrap();
     let building = pv["data"]["楼栋"][0]["名称"].as_str().unwrap().to_string();
-    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==";
+    let png = valid_png_b64();
     let up = call(&state, "POST", "/api/photo/upload", json!({
         "project": project, "month": "2026-12", "building": building,
         "files": [{"name": "semantic-test.png", "data": png}]
@@ -88,4 +86,24 @@ fn photo_export_has_notice_field() {
     for key in ["photos", "skipped", "notice", "groups"] {
         assert!(r["data"].get(key).is_some(), "照片包返回缺字段: {key}");
     }
+}
+
+fn valid_png_b64() -> String {
+    let mut img = image::RgbImage::new(16, 16);
+    for (x, y, px) in img.enumerate_pixels_mut() {
+        *px = image::Rgb([200, (x * 12) as u8, (y * 12) as u8]);
+    }
+    let mut cur = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut cur, image::ImageFormat::Png).unwrap();
+    let bytes = cur.into_inner();
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for c in bytes.chunks(3) {
+        let n = ((c[0] as u32) << 16) | ((c.get(1).copied().unwrap_or(0) as u32) << 8) | (c.get(2).copied().unwrap_or(0) as u32);
+        out.push(T[((n >> 18) & 63) as usize] as char);
+        out.push(T[((n >> 12) & 63) as usize] as char);
+        out.push(if c.len() > 1 { T[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if c.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
+    }
+    out
 }

@@ -258,7 +258,7 @@ function attachCombo(input, opts) {
     else if (e.key === 'Enter') {
       if (!list.hidden && active >= 0) { e.preventDefault(); pick(active); }
       else { hide(); commit(); }
-    } else if (e.key === 'Escape') { hide(); }
+    } else if (e.key === 'Escape' && !list.hidden) { e.preventDefault(); e.stopPropagation(); hide(); }
   };
   return {
     el: input,
@@ -799,6 +799,12 @@ function isImageFile(file) {
   return /\.(jpe?g|png|bmp)$/i.test(name) || /^image\/(jpeg|png|bmp)$/i.test(type);
 }
 
+// 照片旋转/上传后递增，强制刷新缩略图；平时保持不变，避免普通重绘反复下载图片。
+let _photoCacheVersion = Date.now();
+function photoThumbSrc(url) {
+  return `${url}${url.includes('?') ? '&' : '?'}v=${_photoCacheVersion}`;
+}
+
 function fileToBase64(file) {
   return new Promise((resolve, reject) => {
     const rd = new FileReader();
@@ -824,16 +830,37 @@ async function filesToUploadPayload(files) {
  * @returns {Promise<{saved:number, failed:string[], cancelled:boolean}>}
  */
 async function uploadPhotosWithProgress(prefix, files, endpoint, buildBody) {
-  const imgs = Array.from(files || []).filter(isImageFile);
-  if (!imgs.length) return { saved: 0, failed: [], names: [], cancelled: false };
+  const allFiles = Array.from(files || []);
+  const imgs = allFiles.filter(isImageFile);
+  const skippedUnsupported = allFiles.length - imgs.length;
+  if (!imgs.length) {
+    if (skippedUnsupported > 0) {
+      toast(`所选文件中没有支持的图片格式（仅支持 JPG、PNG、BMP），已跳过 ${skippedUnsupported} 个文件`, true);
+    }
+    return { saved: 0, failed: [], failedDetails: [], names: [], cancelled: false, skippedUnsupported };
+  }
+  // 后端 adapter.rs 的 failed 是「文件名：原因」字符串数组；同时兼容 {name,error}/{name,reason} 写法。
+  const parseFailure = (item, fallbackName) => {
+    if (item && typeof item === 'object') {
+      return {
+        name: String(item.name || fallbackName || '照片'),
+        reason: String(item.error || item.reason || '上传失败'),
+      };
+    }
+    const text = String(item == null ? '' : item);
+    const sep = text.indexOf('：');
+    if (sep > 0) return { name: text.slice(0, sep), reason: text.slice(sep + 1) || '上传失败' };
+    const sep2 = text.indexOf(': ');
+    if (sep2 > 0) return { name: text.slice(0, sep2), reason: text.slice(sep2 + 2) || '上传失败' };
+    return { name: fallbackName || text || '照片', reason: text || '上传失败' };
+  };
   const op = beginOperation(`${prefix}：0 / ${imgs.length} 张`);
-  const failed = [];
+  const failedList = [];
   const names = [];
   let saved = 0;
   for (let i = 0; i < imgs.length; i++) {
     const f = imgs[i];
     const label = f.name || `图片${i + 1}`;
-    // 大标题跟着张数走，阶段行写当前文件名，明细只留 ✓/✗ 一行
     op.setTitle(`${prefix}：${i} / ${imgs.length} 张`);
     op.set(`正在上传第 ${i + 1} / ${imgs.length} 张：${label}`, Math.round(i / imgs.length * 100));
     let r;
@@ -844,30 +871,69 @@ async function uploadPhotosWithProgress(prefix, files, endpoint, buildBody) {
       r = { ok: false, error: err && err.message ? err.message : String(err) };
     }
     if (r && r.ok) {
-      saved += (r.data && typeof r.data.saved === 'number') ? r.data.saved : 1;
-      // 后端返回实际写入的文件名（重名会自动加序号），撤销时才删得准。
-      if (r.data && Array.isArray(r.data.names)) names.push(...r.data.names);
-      op.setTitle(`${prefix}：${i + 1} / ${imgs.length} 张`);
-      op.set(`第 ${i + 1} / ${imgs.length} 张完成`, Math.round((i + 1) / imgs.length * 100), `✓ ${label}`);
+      const batchNames = (r.data && Array.isArray(r.data.names)) ? r.data.names : [];
+      const rawFailed = (r.data && Array.isArray(r.data.failed)) ? r.data.failed : [];
+      names.push(...batchNames);
+      saved += batchNames.length || (rawFailed.length ? 0 : (Number(r.data && r.data.saved) || 0));
+      if (rawFailed.length) {
+        const items = rawFailed.map((x) => parseFailure(x, label));
+        items.forEach((x) => failedList.push(x));
+        op.setTitle(`${prefix}：${i + 1} / ${imgs.length} 张`);
+        op.set(`第 ${i + 1} / ${imgs.length} 张未全部写入`, Math.round((i + 1) / imgs.length * 100),
+          `✗ ${items.map((x) => `${x.name}：${x.reason}`).join('；')}`);
+      } else if (!batchNames.length && !(Number(r.data && r.data.saved) > 0)) {
+        failedList.push({ name: label, reason: '后端未写入该照片' });
+        op.setTitle(`${prefix}：${i + 1} / ${imgs.length} 张`);
+        op.set(`第 ${i + 1} / ${imgs.length} 张失败`, Math.round((i + 1) / imgs.length * 100), `✗ ${label}：后端未写入该照片`);
+      } else {
+        op.setTitle(`${prefix}：${i + 1} / ${imgs.length} 张`);
+        op.set(`第 ${i + 1} / ${imgs.length} 张完成`, Math.round((i + 1) / imgs.length * 100), `✓ ${label}`);
+      }
     } else {
-      failed.push(label);
+      const reason = (r && r.error) ? String(r.error) : '上传失败';
+      failedList.push({ name: label, reason });
       op.setTitle(`${prefix}：${i + 1} / ${imgs.length} 张`);
-      op.set(`第 ${i + 1} / ${imgs.length} 张失败`, Math.round((i + 1) / imgs.length * 100), `✗ ${label}：${(r && r.error) || '上传失败'}`);
+      op.set(`第 ${i + 1} / ${imgs.length} 张失败`, Math.round((i + 1) / imgs.length * 100), `✗ ${label}：${reason}`);
     }
   }
-  op.setTitle(`${prefix}：已上传 ${saved} / ${imgs.length} 张`);
-  op.set('上传结束', 100, `共 ${imgs.length} 张，成功 ${saved} 张${failed.length ? `，失败 ${failed.length} 张` : ''}`);
-  await new Promise(res => setTimeout(res, 600)); // 让用户看到 100% 和汇总
-  op.done();
-  if (failed.length) {
-    // 指出具体哪几张失败，用户才知道要重传哪张，而不是只看到"失败 N 张"。
-    const names = failed.length > 3 ? failed.slice(0, 3).join('、') + ` 等 ${failed.length} 张` : failed.join('、');
-    toast(`${prefix}：成功 ${saved} 张，失败 ${failed.length} 张（${names}）`, true);
+  const summaryTitle = failedList.length
+    ? `上传完成：成功 ${saved} 张，失败 ${failedList.length} 张`
+    : (skippedUnsupported ? `上传完成：成功 ${saved} 张` : `✓ 全部上传完成（${saved} 张）`);
+  const summaryLines = [
+    failedList.length ? summaryTitle : (skippedUnsupported ? summaryTitle : '✓ 全部上传完成'),
+    ...failedList.map((x) => `✗ ${x.name}：${x.reason}`),
+    ...(skippedUnsupported ? [`· 另有 ${skippedUnsupported} 个非图片/不支持格式文件已跳过（支持 JPG/PNG/BMP）`] : []),
+  ];
+  op.setTitle(summaryTitle);
+  op.set(failedList.length ? '上传结束（有失败）' : '上传结束', 100);
+  if (typeof op.setDetails === 'function') op.setDetails(summaryLines);
+  else summaryLines.forEach((line) => op.set(undefined, undefined, line));
+  if (failedList.length && typeof op.finishManual === 'function') {
+    op.finishManual(summaryTitle, '上传结束（请核对下方失败原因后点「知道了」）');
+  } else {
+    await new Promise(res => setTimeout(res, 800)); // 让用户看到 100% 和汇总
+    op.done();
+  }
+  if (failedList.length || skippedUnsupported) {
+    const failBrief = failedList.length
+      ? `（${failedList.slice(0, 3).map((x) => `${x.name}：${x.reason}`).join('；')}${failedList.length > 3 ? ` 等 ${failedList.length} 张` : ''}）`
+      : '';
+    const skipBrief = skippedUnsupported
+      ? `；另有 ${skippedUnsupported} 个非图片/不支持格式文件已跳过（支持 JPG/PNG/BMP）`
+      : '';
+    toast(`${prefix}：${summaryTitle}${failBrief}${skipBrief}`, failedList.length > 0,
+      { duration: failedList.length ? 8000 : 6000 });
   } else if (!saved) {
-    // 后端都回 ok 但 saved 全是 0：别只显示"成功 0 张"就完事，明确提示没写进去。
     toast(`${prefix}：后端未写入任何照片，请稍后重试`, true);
   }
-  return { saved, failed, names, cancelled: false };
+  return {
+    saved,
+    failed: failedList.map((x) => `${x.name}：${x.reason}`),
+    failedDetails: failedList,
+    names,
+    cancelled: false,
+    skippedUnsupported,
+  };
 }
 
 const PHOTO_PASTE_HINT = '复制或截图后，直接在这里按 Ctrl+V 就能粘贴（也可以点区域选择文件、或把图片拖进来）';
@@ -1040,10 +1106,11 @@ function toast(msg, isErr, opts) {
   // 同时最多 4 条，避免刷屏挡住界面。
   while (t.children.length > 4) t.firstElementChild.remove();
   // 带动作的提示留久一点，给用户反应时间。
+  const holdMs = Number(o.duration) > 0 ? Number(o.duration) : (o.actionLabel ? 9000 : 3200);
   el._timer = setTimeout(() => {
     el.classList.add('is-out');
     setTimeout(() => el.remove(), 260);
-  }, o.actionLabel ? 9000 : 3200);
+  }, holdMs);
   t._timer = el._timer;
 }
 
@@ -1152,7 +1219,9 @@ async function api(path, body, authAttempt, timeoutMs) {
     const r = await fetchWithTimeout(path, opts, timeoutMs || 180000);
     const text = await r.text();
     let j;
-    try { j = JSON.parse(text); } catch (e) { return { ok: false, error: '返回异常' }; }
+    try { j = JSON.parse(text); } catch (e) {
+      return { ok: false, error: r.ok ? '返回异常' : `请求失败（HTTP ${r.status}）` };
+    }
     // 会话失效（如程序重启后旧标签页）：先本机自动登录再重试。
     // 并发请求会同时收到 401，autoLogin() 内部做了去重；这里只在令牌确实
     // 被别的请求换新时才继续重试，避免把刚登录的新令牌又清掉。
@@ -1165,6 +1234,9 @@ async function api(path, body, authAttempt, timeoutMs) {
       if (sessionToken() === usedToken) setSession('');
       if (!sessionToken()) toast('登录状态无法自动恢复，请重启工作台', true);
       return { ok: false, error: j.error || '未登录', need_login: true, silent: true };
+    }
+    if (!r.ok && j && typeof j.error === 'string' && j.error) {
+      return Object.assign({}, j, { ok: false });
     }
     return j;
   } catch (e) {
@@ -1258,8 +1330,26 @@ function hidePageBusy() {
 // 全局「有未保存内容」标记：侧栏常驻 + 窗口标题前缀。
 // 轮询而不是在几十处改代码里手动调用，状态永远不会漏。
 const APP_TITLE = '联齐消防工作台';
+let _baseinfoSavedSnapshot = null;
+function baseinfoSnapshotValue() {
+  const vals = ['pName', 'pComp', 'pStaff', 'pLeader'].map((id) => {
+    const el = document.getElementById(id);
+    return el ? String(el.value || '') : '';
+  });
+  const tags = Array.from(document.querySelectorAll('#staffLibList .tag'))
+    .map((el) => String(el.textContent || '').replace(/×\s*$/, '').trim());
+  vals.push(tags.join('|'));
+  return JSON.stringify(vals);
+}
 function hasUnsavedWork() {
-  return !!((T && T.dirty) || (S.page === 'fire' && S.editing && S.editorDirty));
+  if ((T && T.dirty) || (S.page === 'fire' && S.editing && S.editorDirty)) return true;
+  // 基础信息页改了封面字段/整改人名单但还没点保存
+  if (S.page === 'baseinfo' && _baseinfoSavedSnapshot !== null && document.getElementById('pName')) {
+    if (baseinfoSnapshotValue() !== _baseinfoSavedSnapshot) return true;
+  }
+  // 台账页有已勾选待批量处理的行，防止自动刷新把勾选刷没
+  if (S.page === 'ledger' && document.querySelector('.ledger-row-check:checked')) return true;
+  return false;
 }
 function syncGlobalDirty() {
   // 窗口在后台时不用改标题/角标；切回前台后的下一次轮询会补上。
@@ -1447,7 +1537,7 @@ async function renderHome(main) {
           : ''}
       </div>
       <div class="hero-actions">
-        <button class="btn hero-btn" id="goFire">🧯 开始录入实测</button>
+        <button class="btn hero-btn" id="goFire">${uiIco('doc')}开始录入实测</button>
       </div>
     </div>
 
@@ -1648,8 +1738,8 @@ async function renderFire(main) {
             <option value="detail">仅明细</option>
           </select>
         </div>
-        <button class="btn primary" id="exportBtn">📄 导出 Word</button>
-        <button class="btn" id="addBld">➕ 新增楼栋实测</button>
+        <button class="btn primary" id="exportBtn">${uiIco('doc')}导出 Word</button>
+        <button class="btn" id="addBld">${uiIco('plus')}新增楼栋实测</button>
       </div>
     </div>
 
@@ -2015,6 +2105,16 @@ async function renderEditor(main, proj, buildings) {
     ? cfgSystems
     : [...cfgSystems, { '名称': OTHER_SYS, '状态': '正常', '异常': [] }];
   const photos = draft['_photos'] || [];
+  const firePhotoCardHtml = (f) => `
+          <div class="photo-item" data-photo="${esc(f)}">
+            <img src="${photoThumbSrc(`/thumb/${encodeURIComponent(S.project)}/${encodeURIComponent(S.month)}/${encodeURIComponent(bname)}/${encodeURIComponent(f)}`)}" loading="lazy">
+            <div class="cap"><span class="photo-cap-name" title="${esc(f)}">${esc(f.length > 18 ? f.slice(0, 18) + '…' : f)}</span>
+              <span class="photo-cap-actions">
+                <button type="button" data-rotphoto="left" data-photo-file="${esc(f)}" title="向左旋转90°" aria-label="向左旋转90°">↺</button>
+                <button type="button" data-rotphoto="right" data-photo-file="${esc(f)}" title="向右旋转90°" aria-label="向右旋转90°">↻</button>
+                <button type="button" data-delphoto="${esc(f)}" title="删除" aria-label="删除这张照片">🗑️</button>
+              </span></div>
+          </div>`;
   // 用本地日期：toISOString() 是 UTC，东八区凌晨会变成前一天
   const now = new Date();
   const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
@@ -2071,12 +2171,7 @@ async function renderEditor(main, proj, buildings) {
         <div class="photo-paste-hint" id="firePasteHint" data-paste-hint="fire">${PHOTO_PASTE_HINT}</div>
       </div>
       <div class="photo-grid" id="photoGrid">
-        ${photos.map(f => `
-          <div class="photo-item" data-photo="${esc(f)}">
-            <img src="/thumb/${encodeURIComponent(S.project)}/${encodeURIComponent(S.month)}/${encodeURIComponent(bname)}/${encodeURIComponent(f)}" loading="lazy">
-            <div class="cap"><span title="${esc(f)}">${esc(f.length > 18 ? f.slice(0, 18) + '…' : f)}</span>
-              <button data-delphoto="${esc(f)}" title="删除" aria-label="删除这张照片">🗑️</button></div>
-          </div>`).join('')}
+        ${photos.map(firePhotoCardHtml).join('')}
       </div>
     </div>
 
@@ -2360,25 +2455,51 @@ async function renderEditor(main, proj, buildings) {
   };
 
   // 照片操作
-  async function refreshPhotos() {
-    const list = (await api(`/api/photos?project=${encodeURIComponent(S.project)}&month=${encodeURIComponent(S.month)}&building=${encodeURIComponent(bname)}`)).data || [];
+  function bindFirePhotoCards() {
     const grid = $('#photoGrid');
     if (!grid) return;
-    grid.innerHTML = list.map(f => `
-      <div class="photo-item">
-        <img src="/thumb/${encodeURIComponent(S.project)}/${encodeURIComponent(S.month)}/${encodeURIComponent(bname)}/${encodeURIComponent(f)}" loading="lazy">
-        <div class="cap"><span title="${esc(f)}">${esc(f.length > 18 ? f.slice(0, 18) + '…' : f)}</span>
-          <button data-delphoto="${esc(f)}" title="删除" aria-label="删除这张照片">🗑️</button></div>
-      </div>`).join('');
+    grid.querySelectorAll('[data-delphoto]').forEach(el => {
+      el.onclick = async (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (el.disabled) return;
+        const filename = el.dataset.delphoto;
+        if (!(await askConfirm(`确定删除照片「${filename}」吗？`, { okText: '删除', danger: true }))) return;
+        el.disabled = true;
+        const r = await api('/api/photo/delete', { project: S.project, month: S.month, building: bname, filename });
+        if (!r.ok) { el.disabled = false; toast(r.error || '删除失败', true); return; }
+        _photoCacheVersion = Date.now();
+        refreshPhotos();
+      };
+    });
+    grid.querySelectorAll('[data-rotphoto]').forEach(el => {
+      el.onclick = async (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (el.disabled) return;
+        const filename = el.dataset.photoFile || '';
+        const direction = el.dataset.rotphoto === 'left' ? 'left' : 'right';
+        el.disabled = true;
+        const r = await api('/api/photo/rotate', {
+          project: S.project, month: S.month, building: bname, filename, direction,
+        });
+        if (!r.ok) { el.disabled = false; toast(r.error || '旋转失败', true); return; }
+        _photoCacheVersion = Date.now();
+        await refreshPhotos();
+      };
+    });
+  }
+
+  async function refreshPhotos() {
+    const resp = await api(`/api/photos?project=${encodeURIComponent(S.project)}&month=${encodeURIComponent(S.month)}&building=${encodeURIComponent(bname)}`);
+    const list = (resp && resp.ok && Array.isArray(resp.data)) ? resp.data : [];
+    const grid = $('#photoGrid');
+    if (!grid) return;
+    grid.innerHTML = list.map(firePhotoCardHtml).join('');
     $('#photoCount').textContent = `已归档 ${list.length} 张`;
     const clearBtn = $('#clearFirePhotos');
     if (clearBtn) clearBtn.disabled = !list.length;
-    grid.querySelectorAll('[data-delphoto]').forEach(el => {
-      el.onclick = async () => {
-        const r = await api('/api/photo/delete', { project: S.project, month: S.month, building: bname, filename: el.dataset.delphoto });
-        if (r.ok) refreshPhotos(); else toast(r.error, true);
-      };
-    });
+    bindFirePhotoCards();
   }
 
   // 一键清空本月本楼栋的照片：选错楼栋时用。二次确认里把范围说清楚，
@@ -2416,10 +2537,11 @@ async function renderEditor(main, proj, buildings) {
       (file) => ({ project, month, building: bname, files: [file] }),
     );
     if (r.saved > 0) {
+      _photoCacheVersion = Date.now();
       refreshPhotos();
-      // 传错了楼栋/选错了图片，能一键撤回，不用逐张点垃圾桶。
+      // 传错了楼栋/选错了图片，能一键撤回，不用逐张点垃圾桶；有失败/跳过时由汇总提示如实说明，不再重复报成功。
       const names = (r.names || []).slice();
-      if (names.length) {
+      if (names.length && !(r.failed && r.failed.length) && !r.skippedUnsupported) {
         toast(`已上传 ${r.saved} 张照片`, false, {
           actionLabel: '撤销',
           action: async () => {
@@ -2460,7 +2582,7 @@ async function renderEditor(main, proj, buildings) {
     photoDrop.ondrop = async (e) => {
       e.preventDefault();
       photoDrop.classList.remove('dragging');
-      const files = Array.from(e.dataTransfer.files || []).filter(isImageFile);
+      const files = Array.from(e.dataTransfer.files || []);
       if (!files.length) { toast('请拖入 JPG/PNG/BMP 图片', true); return; }
       await uploadFirePhotos(files);
     };
@@ -2508,66 +2630,73 @@ async function renderEditor(main, proj, buildings) {
 
   // 保存
   $('#saveBtn').onclick = async () => {
-    if (!bname) { toast('没有可保存的楼栋', true); return; }
-    const list = (await api(`/api/photos?project=${encodeURIComponent(S.project)}&month=${encodeURIComponent(S.month)}&building=${encodeURIComponent(bname)}`)).data || [];
-    const sys = state.map(s => {
-      // 设备层已移除：顺手清掉旧记录里可能残留的「设备」字段
-      const abn = s.异常.map(a => { const b = { ...a }; delete b['设备']; return b; });
-      return {
-        名称: s.名称,
-        // 有没有异常只看已登记的异常条数：录了就是“部分异常”，一条没录就是“正常”。
-        // 没有勾选框，也就没有“误点一下全没了”的可能。
-        状态: s.异常.length ? '部分异常' : '正常',
-        异常: abn,
+      const btn = document.getElementById('saveBtn');
+      if (!btn || btn.disabled) return;
+      btn.disabled = true;
+      try {
+      if (!bname) { toast('没有可保存的楼栋', true); return; }
+      const list = (await api(`/api/photos?project=${encodeURIComponent(S.project)}&month=${encodeURIComponent(S.month)}&building=${encodeURIComponent(bname)}`)).data || [];
+      const sys = state.map(s => {
+        // 设备层已移除：顺手清掉旧记录里可能残留的「设备」字段
+        const abn = s.异常.map(a => { const b = { ...a }; delete b['设备']; return b; });
+        return {
+          名称: s.名称,
+          // 有没有异常只看已登记的异常条数：录了就是“部分异常”，一条没录就是“正常”。
+          // 没有勾选框，也就没有“误点一下全没了”的可能。
+          状态: s.异常.length ? '部分异常' : '正常',
+          异常: abn,
+        };
+      });
+      const record = {
+        日期: $('#dateInput').value || today,
+        照片: list,
+        系统: sys,
+        // 「处理情况」不再在录入页填写（处理结果直接写进异常项描述）；
+        // 老记录里已有的处理情况原样保留，保存时不要清掉。
+        处理情况: draft['处理情况'] || '',
       };
-    });
-    const record = {
-      日期: $('#dateInput').value || today,
-      照片: list,
-      系统: sys,
-      // 「处理情况」不再在录入页填写（处理结果直接写进异常项描述）；
-      // 老记录里已有的处理情况原样保留，保存时不要清掉。
-      处理情况: draft['处理情况'] || '',
-    };
-    // 有补测日期才写这个字段；没有就不写，保持老记录的字段结构不变
-    if (extraDatesLive.length) record['补测日期'] = extraDatesLive.slice();
-    const r = await api('/api/record/save', {
-      project: S.project, month: S.month, building: bname, record, create_only: isNew,
-    });
-    if (r.ok) {
-      // 本月/以后月份：把本楼栋的系统清单同步到基础信息，之后新建记录按新清单。
-      // 历史月份只保存记录，不动基础信息。
-      let syncErr = '';
-      if (S.month >= currentMonth()) {
-        try {
-          const pr = await api(`/api/project?name=${encodeURIComponent(S.project)}`);
-          const proj = pr && pr.ok ? pr.data : null;
-          const bld = proj && Array.isArray(proj['楼栋'])
-            ? proj['楼栋'].find(x => x['名称'] === bname) : null;
-          if (bld) {
-            bld['系统'] = state.filter(s => s.名称 !== OTHER_SYS).map(s => ({ '名称': s.名称 }));
-            const sr = await api('/api/project/save', { name: S.project, data: proj });
-            if (!sr.ok) syncErr = sr.error || '保存基础信息失败';
+      // 有补测日期才写这个字段；没有就不写，保持老记录的字段结构不变
+      if (extraDatesLive.length) record['补测日期'] = extraDatesLive.slice();
+      const r = await api('/api/record/save', {
+        project: S.project, month: S.month, building: bname, record, create_only: isNew,
+      });
+      if (r.ok) {
+        // 本月/以后月份：把本楼栋的系统清单同步到基础信息，之后新建记录按新清单。
+        // 历史月份只保存记录，不动基础信息。
+        let syncErr = '';
+        if (S.month >= currentMonth()) {
+          try {
+            const pr = await api(`/api/project?name=${encodeURIComponent(S.project)}`);
+            const proj = pr && pr.ok ? pr.data : null;
+            const bld = proj && Array.isArray(proj['楼栋'])
+              ? proj['楼栋'].find(x => x['名称'] === bname) : null;
+            if (bld) {
+              bld['系统'] = state.filter(s => s.名称 !== OTHER_SYS).map(s => ({ '名称': s.名称 }));
+              const sr = await api('/api/project/save', { name: S.project, data: proj });
+              if (!sr.ok) syncErr = sr.error || '保存基础信息失败';
+            }
+          } catch (e) {
+            syncErr = e.message || '保存基础信息失败';
           }
-        } catch (e) {
-          syncErr = e.message || '保存基础信息失败';
         }
+        if (syncErr) {
+          toast(`已保存「${bname}」，但基础信息同步失败：${syncErr}`, true);
+        }
+        S.editorDirty = false;
+        clearDraftKey(fireDraftKey);
+        clearTimeout(fireDraftTimer);
+        _activeDraftFlush = null;
+        S.editing = null;
+        // 从台账「去实测记录修改」跳过来的：保存后回到台账原位置。
+        if (await returnToLedgerIfNeeded()) return;
+        if (!syncErr) flash(`已保存「${bname}」的实测记录`);
+        render();
+      } else {
+        $('#editorMsg').innerHTML = `<div class="alert err">保存失败：${esc(r.error)}</div>`;
       }
-      if (syncErr) {
-        toast(`已保存「${bname}」，但基础信息同步失败：${syncErr}`, true);
+      } finally {
+          btn.disabled = false;
       }
-      S.editorDirty = false;
-      clearDraftKey(fireDraftKey);
-      clearTimeout(fireDraftTimer);
-      _activeDraftFlush = null;
-      S.editing = null;
-      // 从台账「去实测记录修改」跳过来的：保存后回到台账原位置。
-      if (await returnToLedgerIfNeeded()) return;
-      if (!syncErr) flash(`已保存「${bname}」的实测记录`);
-      render();
-    } else {
-      $('#editorMsg').innerHTML = `<div class="alert err">保存失败：${esc(r.error)}</div>`;
-    }
   };
 
   const leaveEditor = async (msg) => !S.editorDirty
@@ -2646,6 +2775,7 @@ async function renderEditor(main, proj, buildings) {
       else { clearDraftKey(fireDraftKey); toast('已丢弃上次的草稿'); }
     });
   }
+  bindFirePhotoCards();
   refreshPhotos();
 }
 
@@ -2800,10 +2930,42 @@ function openTenantEditor(idx) {
       b.onclick = () => { problems.splice(+b.dataset.teprobd, 1); refresh(); };
     });
     $('#tePhotoWrap').innerHTML = photos.length
-      ? `<div class="photo-grid detail-photos" style="margin-top:8px">${photos.map((f) => `<div class="photo-item"><img loading="lazy" src="/tthumb/${encodeURIComponent(T.project)}/${encodeURIComponent(T.month)}/${encodeURIComponent(row.name)}/${encodeURIComponent(f)}"><div class="cap"><button type="button" class="btn sm danger" data-tedelphoto="${esc(f)}" style="width:100%">删除</button></div></div>`).join('')}</div>`
+      ? `<div class="photo-grid detail-photos" style="margin-top:8px">${photos.map((f) => `<div class="photo-item" data-tphoto="${esc(f)}"><img loading="lazy" src="${photoThumbSrc(`/tthumb/${encodeURIComponent(T.project)}/${encodeURIComponent(T.month)}/${encodeURIComponent(row.name)}/${encodeURIComponent(f)}`)}"><div class="cap"><span class="photo-cap-name" title="${esc(f)}">${esc(f.length > 18 ? f.slice(0, 18) + '…' : f)}</span><span class="photo-cap-actions"><button type="button" data-terotphoto="left" data-photo-file="${esc(f)}" title="向左旋转90°" aria-label="向左旋转90°">↺</button><button type="button" data-terotphoto="right" data-photo-file="${esc(f)}" title="向右旋转90°" aria-label="向右旋转90°">↻</button><button type="button" data-tedelphoto="${esc(f)}" title="删除" aria-label="删除这张照片">🗑️</button></span></div></div>`).join('')}</div>`
       : '<div class="muted" style="margin-top:6px">还没有上传现场照片</div>';
     $('#tePhotoWrap').querySelectorAll('[data-tedelphoto]').forEach((b) => {
-      b.onclick = () => editTenantDeletePhoto(idx, b.dataset.tedelphoto, () => { photos.length = 0; photos.push(...(T.rows[idx].rec._photos || [])); renderBody(); });
+      b.onclick = (e) => {
+        e.preventDefault(); e.stopPropagation();
+        editTenantDeletePhoto(idx, b.dataset.tedelphoto, () => {
+          if (!T || !T.rows[idx] || !$('#tePhotoWrap')) return;
+          photos.length = 0;
+          photos.push(...(T.rows[idx].rec._photos || []));
+          renderBody();
+        });
+      };
+    });
+    $('#tePhotoWrap').querySelectorAll('[data-terotphoto]').forEach((b) => {
+      b.onclick = async (e) => {
+        e.preventDefault(); e.stopPropagation();
+        if (b.disabled) return;
+        const project = T.project;
+        const month = T.month;
+        const tenant = row.name;
+        const filename = b.dataset.photoFile || '';
+        const direction = b.dataset.terotphoto === 'left' ? 'left' : 'right';
+        b.disabled = true;
+        const r = await api('/api/photo/rotate', { project, month, tenant, filename, direction });
+        if (!r.ok) { b.disabled = false; toast(r.error || '旋转失败', true); return; }
+        _photoCacheVersion = Date.now();
+        const lr = await api(`/api/tenant/photos?project=${encodeURIComponent(project)}&month=${encodeURIComponent(month)}&tenant=${encodeURIComponent(tenant)}`);
+        // 旋转/拉列表期间用户已关弹窗或切了月份：照片已在服务端转好，不再往旧弹窗 DOM 写。
+        if (!T || T.project !== project || T.month !== month || !T.rows[idx] || !$('#tePhotoWrap')) return;
+        if (lr.ok && Array.isArray(lr.data)) {
+          T.rows[idx].rec._photos = lr.data;
+          photos.length = 0;
+          photos.push(...lr.data);
+        }
+        renderBody();
+      };
     });
     const st = $('#teStatus') ? $('#teStatus').value : status;
     $('#teAbnBox').hidden = st !== '异常';
@@ -2916,7 +3078,10 @@ function openTenantEditor(idx) {
   };
   $('#teProblemInput').onfocus = renderProblemSuggest;
   $('#teProblemInput').onblur = () => setTimeout(hideProblemSuggest, 120);
-  $('#teProblemInput').onkeydown = (e) => { if (e.key === 'Escape') hideProblemSuggest(); };
+  $('#teProblemInput').onkeydown = (e) => {
+    const sg = $('#teProblemSuggest');
+    if (e.key === 'Escape' && sg && !sg.hidden) { e.preventDefault(); e.stopPropagation(); hideProblemSuggest(); }
+  };
   $('#teAddProblem').onclick = () => {
     const items = splitTenantProblemInput($('#teProblemInput').value);
     if (!items.length) { toast('请先输入问题项', true); return; }
@@ -3015,7 +3180,10 @@ function openTenantEditor(idx) {
 
 async function editTenantDeletePhoto(idx, filename, onDone) {
   if (!(await askConfirm(`确定删除照片「${filename}」？`, { okText: '删除', danger: true }))) return;
-  const r = await api('/api/tenant/photo/delete', { project: T.project, month: T.month, tenant: T.rows[idx].name, filename });
+  if (!T || !T.rows[idx]) return;
+  const project = T.project, month = T.month, tenant = T.rows[idx].name;
+  const r = await api('/api/tenant/photo/delete', { project, month, tenant, filename });
+  if (!T || !T.rows[idx] || T.project !== project || T.month !== month) return;
   if (r.ok) { T.rows[idx].rec._photos = r.data || []; T.rows[idx].saved = false; T.dirty = true; if (onDone) onDone(); toast('已删除照片'); }
   else toast(r.error || '删除失败', true);
 }
@@ -3502,6 +3670,7 @@ async function uploadTenantPhotoFiles(rowIdx, files) {
   // 上传期间如果切了月份/项目，不要拿旧数据覆盖新页面
   if (!T || T.project !== project || T.month !== month) return;
   if (r.saved > 0) {
+    _photoCacheVersion = Date.now();
     const current = T.rows.find((x) => x.name === name);
     if (!current) return;
     const listResp = await api(`/api/tenant/photos?project=${encodeURIComponent(project)}&month=${encodeURIComponent(month)}&tenant=${encodeURIComponent(name)}`);
@@ -3515,7 +3684,7 @@ async function uploadTenantPhotoFiles(rowIdx, files) {
     updateTenantRow(T.rows.indexOf(current));
     // 上传错了单位也能一键撤回。
     const names = (r.names || []).slice();
-    if (names.length) {
+    if (names.length && !(r.failed && r.failed.length) && !r.skippedUnsupported) {
       toast(`已上传 ${r.saved} 张照片`, false, {
         actionLabel: '撤销',
         action: async () => {
@@ -3861,7 +4030,7 @@ function wtToolbarHtml(st, shownCount, totalCount, placeholder, kind) {
     <span class="ledger-count" data-wtcount="${kind}">显示 ${shownCount} / ${totalCount} 条</span>
     <button type="button" class="btn sm" data-wtclearall="${kind}">清除全部筛选</button>
     <span class="spacer"></span>
-    <span class="ledger-hint">点列名旁的漏斗图标：可筛选，也可对该列升/降序排序</span>
+    <span class="ledger-hint">点 ▼ 筛选 · 点列名排序</span>
   </div>
   ${chips.length ? `<div class="ledger-chips">${chips.join('')}<button type="button" class="btn sm" data-wtclearallchips="${kind}">清除全部</button></div>` : ''}`;
 }
@@ -4215,9 +4384,11 @@ function attachColumnResize(table, key) {
   if (!cols.length || !ths.length) return;
   let saved = {};
   try { saved = JSON.parse(localStorage.getItem('wb_colw_' + key) || '{}') || {}; } catch (_) { saved = {}; }
+  const fixedRuleCols = table.classList.contains('rule-table');
   ths.forEach((th, i) => {
     const col = cols[i];
-    if (col && saved[i]) col.style.width = saved[i] + 'px';
+    // 规则库表格固定走 colgroup 比例；不恢复历史像素宽度，避免其它表串写或旧窄宽把表头压成竖排。
+    if (!fixedRuleCols && col && saved[i]) col.style.width = saved[i] + 'px';
     if (th.querySelector('.col-resizer')) return;
     const grip = document.createElement('span');
     grip.className = 'col-resizer';
@@ -4235,7 +4406,7 @@ function attachColumnResize(table, key) {
       const onUp = () => {
         document.removeEventListener('mousemove', onMove);
         document.removeEventListener('mouseup', onUp);
-        if (col) {
+        if (!fixedRuleCols && col) {
           saved[i] = Math.max(48, Math.round(th.getBoundingClientRect().width));
           try { localStorage.setItem('wb_colw_' + key, JSON.stringify(saved)); } catch (_) { /* 隐私模式忽略 */ }
         }
@@ -4291,8 +4462,17 @@ function wtHighlight(root, query) {
 
 function wtBind(root, st, kind, refresh) {
   if (!root) return;
-  // 每次列表重绘后重新挂上列宽拖拽（并把记住的宽度恢复回来）。
-  attachColumnResize(root.querySelector('table.tbl'), kind);
+  // 同一页有多张表（如规则库三个页签）时，把列宽拖拽绑到本工具条所属面板的表，不能串到第一张表。
+  const wtSearchEl = root.querySelector(`[data-wtsearch="${kind}"]`);
+  let wtTableEl = null;
+  for (let el = wtSearchEl; el && el !== root; el = el.parentElement) {
+    const next = el.nextElementSibling;
+    if (next && next.classList && next.classList.contains('table-wrap')) {
+      wtTableEl = next.querySelector('table.tbl');
+      break;
+    }
+  }
+  attachColumnResize(wtTableEl || root.querySelector('table.tbl'), kind);
   // 搜索框重建后把焦点和光标还回来。承租页/实测页的 refresh 是 async 的：
   // 数据回来才重建整页，如果像以前一样在 refresh() 后立刻找焦点，
   // 那时旧输入框还在、新页面还没来，等页面重建后焦点就丢了（只能输入一个字母）。
@@ -4561,13 +4741,133 @@ function ledgerMetricsHtml() {
   ]);
 }
 
+/// 统一线性 SVG 按钮图标（与侧边栏导航图标同风格：1.8px 描边、currentColor 随主题变色，不依赖外部图片）。
+function uiIco(name) {
+  const paths = {
+    doc: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/>',
+    download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M7 10l5 5 5-5M12 15V3"/>',
+    plus: '<path d="M12 5v14M5 12h14"/>',
+    save: '<path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><path d="M17 21v-8H7v8M7 3v5h8"/>',
+    trash: '<path d="M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2m3 0v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/>',
+    box: '<path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><path d="M3.3 7l8.7 5 8.7-5M12 22V12"/>',
+    broom: '<path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.1.1a2 2 0 1 1-2.83 2.83l-.1-.1a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 8.2 19.4a1.65 1.65 0 0 0-1.82.33l-.1.1a2 2 0 1 1-2.83-2.83l.1-.1a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H2a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 8.2a1.65 1.65 0 0 0-.33-1.82l-.1-.1a2 2 0 1 1 2.83-2.83l.1.1a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V2a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.1-.1a2 2 0 1 1 2.83 2.83l-.1.1a1.65 1.65 0 0 0-.33 1.82V9c.2.61.77 1.02 1.4 1H22a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/><circle cx="12" cy="12" r="3"/>',
+    restore: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>',
+    log: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M16 13H8M16 17H8"/>',
+    upload: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M17 8l-5-5-5 5M12 3v12"/>',
+    home: '<path d="M3 10.5L12 3l9 7.5"/><path d="M5 9.5V20a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9.5"/><path d="M9 21v-6h6v6"/>',
+    flame: '<path d="M12 22c4.4 0 7.5-2.8 7.5-6.8 0-2.8-1.6-4.9-3.2-6.5-.4 1.1-1.2 2-2.2 2.2.2-2.9-1.4-6.4-4.6-8.9.3 2.8-1 4.6-2.4 6.4C5.8 10.4 4.5 12.3 4.5 15c0 4 3.1 7 7.5 7z"/>',
+    building: '<path d="M4 21h16M6 21V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v17M10 7h1M13 7h1M10 11h1M13 11h1M10 15h1M13 15h1"/>',
+    edit: '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>',
+    book: '<path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><path d="M9 7h6"/>',
+    folder: '<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>',
+    spark: '<path d="M12 3l2.4 6.2L21 11l-6.6 1.8L12 19l-2.4-6.2L3 11l6.6-1.8z"/>'
+  };
+  const d = paths[name] || paths.doc;
+  return `<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true">${d}</svg>`;
+}
+
+/// 全站按钮前缀贴纸 emoji → 统一线性 SVG 图标自动装饰：
+/// 只处理 <button> 开头文本节点里的常见图标符号（已有 .ui-ico 或标记过的跳过），不改按钮文字与任何事件绑定。
+const BTN_EMOJI_ICON_MAP = [
+  ['📄', 'doc'], ['📥', 'download'], ['📤', 'upload'], ['📷', 'box'], ['➕', 'plus'], ['＋', 'plus'],
+  ['💾', 'save'], ['🗑️', 'trash'], ['🗑', 'trash'], ['♻️', 'restore'], ['♻', 'restore'], ['📜', 'log'],
+  ['🧹', 'broom'], ['📁', 'folder'], ['🧯', 'flame'], ['📦', 'box'],
+];
+function decorateButtonIcons(root) {
+  const scope = root || document;
+  const buttons = [];
+  if (scope.tagName === 'BUTTON') buttons.push(scope);
+  if (scope.querySelectorAll) buttons.push(...scope.querySelectorAll('button'));
+  for (const btn of buttons) {
+    if (!btn || btn.dataset.icoPolished === '1') continue;
+    btn.dataset.icoPolished = '1';
+    if (btn.querySelector('.ui-ico')) continue;
+    for (const node of Array.from(btn.childNodes)) {
+      if (node.nodeType !== Node.TEXT_NODE) continue;
+      const raw = node.nodeValue || '';
+      const trimmedLeft = raw.replace(/^\s+/, '');
+      if (!trimmedLeft) continue;
+      const hit = BTN_EMOJI_ICON_MAP.find(([em]) => trimmedLeft.startsWith(em));
+      if (hit) {
+        const restText = trimmedLeft.slice(hit[0].length).replace(/^\s+/, '');
+        const wrap = document.createElement('span');
+        wrap.innerHTML = uiIco(hit[1]);
+        const svgEl = wrap.firstElementChild;
+        if (svgEl) btn.insertBefore(svgEl, node);
+        node.nodeValue = restText;
+      }
+      break;
+    }
+  }
+}
+
+const TITLE_EMOJI_ICON_MAP = [
+  ['🏠', 'home'], ['🧯', 'flame'], ['🏬', 'building'], ['📝', 'edit'], ['📒', 'book'], ['📚', 'book'],
+  ['🗂️', 'folder'], ['🗂', 'folder'], ['💾', 'save'], ['📒', 'book'],
+];
+const CARD_TITLE_EMOJI_MAP = [
+  ['📁', 'folder'], ['📦', 'box'], ['📷', 'box'], ['♻️', 'restore'], ['♻', 'restore'], ['📜', 'log'],
+  ['🗑️', 'trash'], ['🗑', 'trash'], ['👋', 'spark'], ['🏬', 'building'], ['🧹', 'broom'],
+];
+function decorateHeadingIcons(root, selector, mapTable) {
+  const scope = root || document;
+  const els = [];
+  if (scope.matches && scope.matches(selector)) els.push(scope);
+  if (scope.querySelectorAll) els.push(...scope.querySelectorAll(selector));
+  for (const el of els) {
+    if (el.dataset.titleIcoDone === '1') continue;
+    el.dataset.titleIcoDone = '1';
+    if (el.querySelector(':scope > svg.ui-ico')) continue;
+    for (const node of Array.from(el.childNodes)) {
+      if (node.nodeType !== Node.TEXT_NODE) continue;
+      const raw = node.nodeValue || '';
+      const leftTrim = raw.replace(/^\s+/, '');
+      if (!leftTrim) continue;
+      const hit = mapTable.find(([em]) => leftTrim.startsWith(em));
+      if (hit) {
+        const rest = leftTrim.slice(hit[0].length).replace(/^\s+/, '');
+        // 标题里若已插入 ${uiIco(...)} 模板生成 svg 或文字后直接拼接，统一插入 SVG DOM 节点在文字节点之前
+        const wrap = document.createElement('span');
+        wrap.innerHTML = uiIco(hit[1]);
+        const svg = wrap.firstElementChild;
+        if (svg) el.insertBefore(svg, node);
+        node.nodeValue = rest;
+      }
+      break;
+    }
+  }
+}
+function decorateAllUiIcons(root) {
+  decorateButtonIcons(root);
+  decorateHeadingIcons(root, 'h1.page-title', TITLE_EMOJI_ICON_MAP);
+  decorateHeadingIcons(root, '.card-title', CARD_TITLE_EMOJI_MAP);
+}
+(function bootButtonIconDecorator() {
+  const start = () => {
+    try {
+      decorateAllUiIcons(document);
+      if (window.__btnIconObserver) return;
+      const obs = new MutationObserver((muts) => {
+        for (const m of muts) {
+          for (const n of m.addedNodes || []) {
+            if (n && n.nodeType === Node.ELEMENT_NODE) decorateAllUiIcons(n);
+          }
+        }
+      });
+      window.__btnIconObserver = obs;
+      if (document.body) obs.observe(document.body, { childList: true, subtree: true });
+    } catch (e) { /* 装饰失败不影响任何业务功能 */ }
+  };
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true });
+  else start();
+})();
+
 /// 全站统一的统计条：一整行、单元格之间用竖线分隔（隐患台账同款）。
 /// 各页面的统计卡都必须走这里，改样式只改 .ledger-stats 一处。
 function statsBarHtml(items) {
   const item = (it) => `<div class="ledger-stat ${it.cls || ''}"><span class="k">${it.k}</span><b>${it.v}</b></div>`;
-  // 列数随条目数走，任何条数都压成一行不换行。
-  const cols = Math.max(items.length, 2);
-  return `<div class="ledger-stats" style="grid-template-columns:repeat(${cols},minmax(0,1fr))">${items.map(item).join('')}</div>`;
+  // 列数由 CSS 的 auto-fit 自适应网格按宽度均匀分配，窄屏自动整齐换行不挤扁数字。
+  return `<div class="ledger-stats">${items.map(item).join('')}</div>`;
 }
 
 /// 整改人名单里的占位符：历史数据有人把「/」「-」当空值填进去，
@@ -4658,6 +4958,13 @@ function ledgerHasSource(row) {
   return !!(row && (row['来源键'] || row['来源ID'] || row['来源'] === '楼栋实测' || row['来源'] === '承租单位'));
 }
 
+// /api/ledger 后端以「来源 === 手工」标识手工新增行（id 为 manual:...），非手工行不提供台账删除入口。
+function ledgerIsManualRow(row) {
+  if (!row) return false;
+  if (row['来源'] === '手工' || row.source_kind === 'manual') return true;
+  return !row['来源'] && !ledgerHasSource(row);
+}
+
 function ledgerRowHtml(row) {
   const id = esc(row.id || '');
   const selected = L.selected.has(row.id);
@@ -4670,13 +4977,13 @@ function ledgerRowHtml(row) {
   const close = row['销号日期'] || '';
   // 未销号显示「未销号」；已销号但没填整改人就留空，跟详情页一致，不再显示「未指派」。
   const staffText = parseStaffText(row['维修人员']).join(' ');
-  const staff = open
-    ? '<span class="pill pill-warn ledger-pill">未销号</span>'
-    : (staffText
-      ? `<span class="ledger-staff-text">${esc(staffText)}</span>`
-      : '<span class="muted">—</span>');
+  // 整改人列只显示真实整改人姓名（未填显示 —），未销号状态由「销号日期」列表达，不再串列重复显示。
+  const staff = staffText
+    ? `<span class="ledger-staff-text">${esc(staffText)}</span>`
+    : '<span class="muted">—</span>';
   const note = row['备注'] ? esc(row['备注']) : '<span class="muted">—</span>';
   const locked = ledgerHasSource(row);
+  const delHtml = ledgerIsManualRow(row) ? `<button class="btn sm danger" data-delrow="${id}">删除</button>` : '';
   const cell = (field, html, extraClass) => {
     if (locked && LEDGER_FACT_FIELDS.includes(field)) {
       return `<td class="ledger-cell is-locked ${extraClass || ''}" title="来自检查记录，录入内容只读；台账里只能销号">${html}</td>`;
@@ -4693,8 +5000,8 @@ function ledgerRowHtml(row) {
     ${cell('问题描述', `<div class="ledger-problem">${desc}</div>`, 'ledger-desc-cell')}
     ${cell('销号日期', closeHtml)}
     ${cell('维修人员', staff)}
-    ${cell('备注', `<span class="cell-text ledger-note">${note}</span>`)}
-    <td class="ledger-ops"><button class="btn sm" data-viewrow="${id}">查看</button><button class="btn sm" data-editrow="${id}">${locked ? '销号' : '编辑'}</button><button class="btn sm danger" data-delrow="${id}">删除</button></td>
+    ${cell('备注', `<span class="cell-text ledger-note"${row['备注'] ? ` title="${esc(row['备注'])}"` : ''}>${note}</span>`)}
+    <td class="ledger-ops"><button class="btn sm" data-viewrow="${id}">查看</button><button class="btn sm" data-editrow="${id}">${locked ? '销号' : '编辑'}</button>${delHtml}</td>
   </tr>`;
 }
 
@@ -4717,12 +5024,12 @@ function ledgerTableHtml(rows) {
   };
   const body = rows.length
     ? rows.map(ledgerRowHtml).join('')
-    : `<tr><td colspan="9" class="ledger-empty">${L.rows.length ? '没有符合当前筛选条件的记录。' : '台账还是空的：可以新增或导入 Excel。'}</td></tr>`;
+    : `<tr><td colspan="9" class="ledger-empty">${L.rows.length ? '没有符合当前筛选条件的记录。' : '台账还是空的：点上方「＋ 新增隐患」添加。'}</td></tr>`;
   return `<div class="table-wrap ledger-table-wrap">
     <table class="tbl ledger-tbl">
       <colgroup>
-        <col style="width:34px"><col style="width:96px"><col style="width:116px">
-        <col><col style="width:96px"><col style="width:100px"><col style="width:96px"><col style="width:152px">
+        <col style="width:32px"><col style="width:100px"><col style="width:102px">
+        <col><col style="width:100px"><col style="width:88px"><col style="width:80px"><col style="width:176px">
       </colgroup>
       <thead><tr>
         <th class="ledger-check-cell"><input type="checkbox" id="ledgerCheckAll" title="全选当前筛选结果"></th>
@@ -4764,7 +5071,6 @@ function ledgerHtml() {
     <div class="page-actions">
       <button type="button" class="btn primary" id="ledgerAdd">＋ 新增隐患</button>
       <button type="button" class="btn" id="ledgerExport">⬇️ 导出 Excel</button>
-      <button type="button" class="btn" id="ledgerImport">📥 导入 Excel</button>
     </div>
   </div>
   ${ledgerMetricsHtml()}
@@ -4772,13 +5078,13 @@ function ledgerHtml() {
     <div class="ledger-toolbar">
       <div class="ledger-searchbox">
         <span class="ledger-search-ico">🔍</span>
-        <input id="ledgerSearch" class="ledger-search" placeholder="搜索楼宇、问题、整改人、备注…（可用首字母）" value="${esc(L.search)}">
+        <input id="ledgerSearch" class="ledger-search" placeholder="搜索楼栋、问题、整改人（支持首字母）" value="${esc(L.search)}">
         <button type="button" class="ledger-search-clear" id="ledgerSearchClear" title="清空搜索" aria-label="清空搜索" ${L.search ? '' : 'hidden'}>✕</button>
       </div>
       <span class="ledger-count" id="ledgerCount">显示 ${rows.length} / ${all.length} 条</span>
       <button type="button" class="btn sm" id="ledgerClear">清除全部筛选</button>
       <span class="spacer"></span>
-        <span class="ledger-hint">点列名旁的漏斗图标：可筛选，也可对该列升/降序排序</span>
+        <span class="ledger-hint">点 ▼ 筛选 · 点列名排序</span>
     </div>
     <div id="ledgerChipsHost">${ledgerChipsHtml()}</div>
     <div id="ledgerBulkHost">${ledgerBulkBarHtml()}</div>
@@ -5419,24 +5725,35 @@ function openLedgerBulkClose() {
     closeModal();
     L.selected.clear();
     await reloadLedger(true);
-    flash(`已销号 ${r.data['更新'] || ids.length} 条`);
+    flash(`已销号 ${Number(r.data && r.data['更新'] || 0)} 条`);
   };
 }
 
 function openLedgerDelete(ids) {
-  const rows = L.rows.filter((r) => ids.includes(r.id));
-  const hasSource = rows.some((r) => ledgerHasSource(r));
-  showModal(`<h3>删除 ${rows.length} 条隐患</h3>
-    <div class="alert warn">删除只影响台账，不会改动任何楼栋实测 / 承租单位记录。建议先导出备份；数据文件仍可在备份与恢复里找回。</div>
-    ${hasSource ? '<div class="muted" style="margin-bottom:8px">其中包含来自检查记录的条目：检查记录本身会原样保留。</div>' : ''}
+  const wanted = Array.from(new Set(Array.isArray(ids) ? ids : []));
+  const rows = wanted.map((id) => L.rows.find((r) => r.id === id)).filter(Boolean);
+  const manualIds = rows.filter(ledgerIsManualRow).map((r) => r.id);
+  if (!manualIds.length) {
+    toast('选中的记录来自检查/走访台账，不能在此直接删除（可销号，或到对应检查记录中处理）', true);
+    return;
+  }
+  const mixed = manualIds.length < wanted.length;
+  if (mixed) {
+    toast(`选中项中只有 ${manualIds.length} 条手工新增记录可删除（其余来自检查记录，不受影响）`);
+  }
+  const count = manualIds.length;
+  showModal(`<h3>删除 ${count} 条手工隐患</h3>
+    <div class="alert warn">本次只删除这 ${count} 条手工新增记录，不会改动楼栋实测 / 承租单位检查记录。</div>
+    ${mixed ? `<div class="muted" style="margin-bottom:8px">选中项中只有 ${count} 条手工新增记录可删除（其余来自检查记录，不受影响）</div>` : ''}
     <div class="toolbar"><div class="spacer"></div><button type="button" class="btn" id="ldCancel">取消</button><button type="button" class="btn danger" id="ldOk">确定删除</button></div>`);
   $('#ldCancel').onclick = closeModal;
   $('#ldOk').onclick = async () => {
     const btn = $('#ldOk');
+    if (btn.disabled) return;
     btn.disabled = true;
     btn.textContent = '删除中…';
-    const r = await runTask(`删除 ${ids.length} 条隐患`, '/api/ledger/delete',
-      (task) => ({ project: S.project, ids, task }));
+    const r = await runTask(`删除 ${count} 条隐患`, '/api/ledger/delete',
+      (task) => ({ project: S.project, ids: manualIds, task }));
     if (!r.ok) {
       btn.disabled = false;
       btn.textContent = '确定删除';
@@ -5444,126 +5761,10 @@ function openLedgerDelete(ids) {
       return;
     }
     closeModal();
-    ids.forEach((id) => L.selected.delete(id));
+    manualIds.forEach((id) => L.selected.delete(id));
     await reloadLedger(true);
-    flash(`已删除 ${r.data['删除'] || ids.length} 条`);
+    flash(`已删除 ${Number(r.data && r.data['删除'] || 0)} 条`);
   };
-}
-
-function buildLedgerImportRows(raw, autoSplit) {
-  const out = [];
-  for (const r of raw || []) {
-    let desc = String(r['问题描述'] || '').trim();
-    if (!desc) { out.push({ ...r }); continue; }
-    // 旧模板的「楼层」列：描述里没写楼层时并入描述开头；楼层概念已删除。
-    let floor = String(r['楼层'] || '').trim();
-    if (floor && !ledgerPreviewFloor(desc)) {
-      desc = floor + desc;
-    }
-    let items = [desc];
-    if (autoSplit) {
-      items = splitTenantProblemInput(desc, { floor: '' });
-      if (!items.length) items = [desc];
-    }
-    for (const item of items) {
-      out.push({
-        ...r,
-        '问题描述': item,
-        '原始数据': { Excel行号: r['_行号'], 原始描述: desc },
-      });
-    }
-  }
-  return out;
-}
-
-function openLedgerImport() {
-  showModal(`<h3>📥 导入 Excel 隐患台账</h3>
-    <div class="alert info">读取名为「隐患台账」的工作表（找不到就用第一张表）；按表头名识别列。导入前会先在下方预览，不会直接写入。</div>
-    <label class="field">选择 Excel 文件（.xlsx）<input type="file" id="liFile" class="inp" accept=".xlsx"></label>
-    <label class="check-item"><input type="checkbox" id="liSplit" checked><span>一个单元格里写了多条时，按语义自动拆分成多条</span></label>
-    <div class="muted" style="margin:4px 0 10px">导入只写入台账，不会改动楼栋实测 / 承租单位记录。</div>
-    <div id="liPreview" class="ledger-import-preview"><div class="muted">还没有选择文件。</div></div>
-    <div class="toolbar"><div class="spacer"></div><button type="button" class="btn" id="liCancel">取消</button><button type="button" class="btn primary" id="liStart" disabled>开始导入</button></div>`);
-  let raw = [];
-  let filename = '';
-  const preview = $('#liPreview');
-  const start = $('#liStart');
-  const renderPreview = () => {
-    const autoSplit = $('#liSplit').checked;
-    const rows = buildLedgerImportRows(raw, autoSplit);
-    start.disabled = !rows.length;
-    if (!raw.length) {
-      preview.innerHTML = '<div class="muted">还没有选择文件。</div>';
-      return;
-    }
-    const head = raw.slice(0, 10).map((r) => `<tr>
-      <td>${esc(r['_行号'] || '')}</td><td>${esc(r['发现日期'] || '')}</td><td>${esc(r['楼宇名称'] || '')}</td>
-      <td class="ledger-preview-desc">${esc(r['问题描述'] || '')}</td></tr>`).join('');
-    const examples = [];
-    const seen = new Set();
-    for (const r of rows) {
-      if (examples.length >= 8) break;
-      const key = r['楼宇名称'] + '|' + r['问题描述'];
-      if (seen.has(key)) continue;
-      seen.add(key);
-      examples.push(r);
-    }
-    preview.innerHTML = `<div class="alert info">文件：${esc(filename)}　原始 ${raw.length} 行；${autoSplit ? '自动拆分后' : '不拆分'}共 <b>${rows.length}</b> 条。</div>
-      <div class="table-wrap ledger-import-table"><table class="tbl"><thead><tr><th>行号</th><th>发现日期</th><th>楼宇</th><th>问题描述</th></tr></thead><tbody>${head}</tbody></table></div>
-      <div class="ledger-import-examples"><div class="muted" style="margin:8px 0 4px">拆分示例：</div>${examples.map((r) => `<span class="tag tag-split">${esc(r['楼宇名称'])} · ${esc(r['问题描述'])}</span>`).join(' ')}</div>`;
-  };
-  $('#liSplit').onchange = renderPreview;
-  $('#liCancel').onclick = closeModal;
-  $('#liFile').onchange = async (e) => {
-    const file = e.target.files && e.target.files[0];
-    if (!file) return;
-    // 换文件先清空上一份的解析结果并禁用导入，避免新文件解析失败时误导入旧数据。
-    raw = []; filename = ''; start.disabled = true;
-    preview.innerHTML = '<div class="alert info">正在解析 Excel……</div>';
-    try {
-      const b64 = await fileToBase64(file);
-      const r = await runTask('解析台账 Excel', '/api/ledger/import_xlsx',
-        (task) => ({ filename: file.name, data: b64, task }));
-      if (!r.ok) {
-        preview.innerHTML = `<div class="alert err">解析失败：${esc(r.error || '未知错误')}</div>`;
-        return;
-      }
-      raw = r.data['rows'] || [];
-      filename = file.name;
-      if (!raw.length) {
-        preview.innerHTML = '<div class="alert err">没有读到数据行。请确认工作表里有「发现日期 / 楼宇名称 / 问题描述」表头。</div>';
-        return;
-      }
-      start.disabled = false;
-      renderPreview();
-    } catch (err) {
-      preview.innerHTML = `<div class="alert err">读取文件失败：${esc(err.message || err)}</div>`;
-    }
-  };
-  start.onclick = async () => {
-    const autoSplit = $('#liSplit').checked;
-    const rows = buildLedgerImportRows(raw, autoSplit);
-    if (!rows.length) return;
-    start.disabled = true;
-    start.textContent = '导入中…';
-    const r = await runTask(`导入 ${rows.length} 行台账`, '/api/ledger/import_rows',
-      (task) => ({ project: S.project, rows, task }));
-    if (!r.ok) {
-      start.disabled = false;
-      start.textContent = '开始导入';
-      toast(r.error || '导入失败', true);
-      return;
-    }
-    const d = r.data || {};
-    const errors = Array.isArray(d['错误']) ? d['错误'] : [];
-    closeModal();
-    await reloadLedger(true);
-    toast(`导入完成：新增 ${d['新增'] || 0} 条，合并 ${d['合并'] || 0} 条，跳过 ${d['跳过'] || 0} 条`);
-    if (errors.length) {
-      showModal(`<h3>导入完成，有 ${errors.length} 行需要核对</h3><div class="alert warn">${errors.map((e) => `<div>${esc(e)}</div>`).join('')}</div><div class="toolbar"><div class="spacer"></div><button class="btn" onclick="closeModal()">关闭</button></div>`);
-    }
-  };
-  renderPreview();
 }
 
 /// 可导出月份 = 实测记录月份 + 承租记录月份 + 实际有照片的月份。
@@ -5604,7 +5805,7 @@ async function doLedgerExport() {
   openExportDialog({
     icon: '📊',
     title: '导出隐患台账 Excel',
-    summary: '6 列与导入模板一致：发现日期、楼宇名称、问题描述、销号日期、整改人、备注。',
+    summary: '导出 6 列：发现日期、楼宇名称、问题描述、销号日期、整改人、备注。',
     kind: 'xlsx',
     optionsHtml: `<div class="export-scope">
       <label class="scope-item"><input type="radio" name="expScope" value="filtered" ${active ? 'checked' : ''} ${filtered.length ? '' : 'disabled'}>
@@ -5662,8 +5863,6 @@ function bindLedgerShellEvents(main) {
   }
   const add = main.querySelector('#ledgerAdd');
   if (add) add.onclick = () => openLedgerEditor(null);
-  const imp = main.querySelector('#ledgerImport');
-  if (imp) imp.onclick = openLedgerImport;
   const exp = main.querySelector('#ledgerExport');
   if (exp) exp.onclick = doLedgerExport;
 }
@@ -5879,13 +6078,16 @@ async function renderRules(main) {
       { k: '通用规则', v: generalCount },
     ])}
 
-    <div class="alert info" style="line-height:1.9">
-      <b>匹配顺序：</b>① 整条问题先查“高频隐患短语库”，命中则直接使用词库默认建议；② 未命中时按“、，。；”逐句匹配规则；
-      ③ 同一句有具体规则时不再补同类通用规则；④ 整户建议按文本去重；⑤ 全部未命中才使用通用兜底。
-      “上月检查”之所以能匹配“未整改”，是因为具体规则里包含“未整改”，不要求出现“上月”两个字。
-      <br><b>编辑说明：</b>「高频短语」页签支持新增、修改、删除短语及其默认建议，保存后立即用于工作台预填和 Word 导出。
-      「备注常用语」页签维护隐患台账「备注」字段的快捷候选（全局共用，新增/编辑隐患时点开备注框即可搜索选择）。
-    </div>
+    <details class="rule-guide">
+      <summary>词库怎么生效？查看匹配顺序与编辑说明</summary>
+      <div class="rule-guide-body">
+        <b>匹配顺序：</b>① 整条问题先查“高频隐患短语库”，命中则直接使用词库默认建议；② 未命中时按“、，。；”逐句匹配规则；
+        ③ 同一句有具体规则时不再补同类通用规则；④ 整户建议按文本去重；⑤ 全部未命中才使用通用兜底。
+        “上月检查”之所以能匹配“未整改”，是因为具体规则里包含“未整改”，不要求出现“上月”两个字。
+        <br><b>编辑说明：</b>「高频短语」页签支持新增、修改、删除短语及其默认建议，保存后立即用于工作台预填和 Word 导出。
+        「备注常用语」页签维护隐患台账「备注」字段的快捷候选（全局共用，新增/编辑隐患时点开备注框即可搜索选择）。
+      </div>
+    </details>
 
     <div class="rule-tabs">
       <button type="button" class="rule-tab active" data-rule-tab="phrase">高频短语 <b>${phraseCount}</b></button>
@@ -5897,7 +6099,7 @@ async function renderRules(main) {
       ${wtToolbarHtml(phraseSt, phraseFiltered.length, phraseCount, '搜索短语、建议、分组…（可用首字母）', 'rulephrase')}
       <div class="table-wrap">
         <table class="tbl rule-table rule-table-phrase">
-          <colgroup><col style="width:46px"><col style="width:250px"><col><col style="width:190px"><col style="width:120px"></colgroup>
+          <colgroup><col style="width:56px"><col style="width:27%"><col><col style="width:20%"><col style="width:140px"></colgroup>
           <thead><tr>
             <th>#</th>
             ${wtHeadCells(phraseSt, [
@@ -5907,7 +6109,7 @@ async function renderRules(main) {
               { label: '操作' },
             ])}
           </tr></thead>
-          ${phraseRows || `<tr><td colspan="99" class="ledger-empty">没有符合当前筛选条件的短语。可点上方「清除全部筛选」后再看。</td></tr>`}
+          <tbody>${phraseRows || `<tr><td colspan="5" class="ledger-empty rule-empty">没有符合当前筛选条件的短语。可点上方「清除全部筛选」后再看。</td></tr>`}</tbody>
         </table>
       </div>
     </div>
@@ -5916,7 +6118,7 @@ async function renderRules(main) {
       ${wtToolbarHtml(rulesSt, rulesFiltered.length, ruleCount, '搜索规则、建议、分组…（可用首字母）', 'rulerules')}
       <div class="table-wrap">
         <table class="tbl rule-table rule-table-rule">
-          <colgroup><col style="width:44px"><col style="width:72px"><col style="width:160px"><col style="width:260px"><col><col style="width:210px"></colgroup>
+          <colgroup><col style="width:56px"><col style="width:76px"><col style="width:140px"><col style="width:24%"><col><col style="width:18%"></colgroup>
           <thead><tr>
             <th>#</th>
             ${wtHeadCells(rulesSt, [
@@ -5927,7 +6129,7 @@ async function renderRules(main) {
               { key: '短语库命中示例', label: '短语库命中示例' },
             ])}
           </tr></thead>
-          ${ruleRows || `<tr><td colspan="99" class="ledger-empty">没有符合当前筛选条件的规则。可点上方「清除全部筛选」后再看。</td></tr>`}
+          <tbody>${ruleRows || `<tr><td colspan="6" class="ledger-empty rule-empty">没有符合当前筛选条件的规则。可点上方「清除全部筛选」后再看。</td></tr>`}</tbody>
         </table>
       </div>
     </div>
@@ -5935,7 +6137,7 @@ async function renderRules(main) {
     <div data-rule-panel="notes" hidden>
       <div class="table-wrap">
         <table class="tbl rule-table">
-          <colgroup><col style="width:56px"><col><col style="width:120px"></colgroup>
+          <colgroup><col style="width:56px"><col><col style="width:140px"></colgroup>
           <thead><tr><th>#</th><th>备注常用语</th><th>操作</th></tr></thead>
           <tbody>${noteLib.length
             ? noteLib.map((n, i) => `<tr>
@@ -5945,7 +6147,7 @@ async function renderRules(main) {
                   <button type="button" class="btn sm" data-note-edit="${i}">编辑</button>
                   <button type="button" class="btn sm danger" data-note-del="${i}">删除</button>
                 </td></tr>`).join('')
-            : `<tr><td colspan="3" class="muted" style="padding:16px">还没有备注常用语，点右上角「＋ 新增备注常用语」添加。</td></tr>`}
+            : `<tr><td colspan="3" class="rule-empty muted">还没有备注常用语，点右上角「＋ 新增备注常用语」添加。</td></tr>`}
           </tbody>
         </table>
       </div>
@@ -5974,9 +6176,14 @@ async function renderRules(main) {
   };
   tabs.forEach((tab) => { tab.onclick = () => switchTab(tab.dataset.ruleTab); });
   const persistLibrary = async (next, okText) => {
-    const r = await api('/api/tenant/library/save', { rules: next });
-    if (!r.ok) {
-      toast('保存失败：' + (r.error || '未知错误'), true);
+    let r;
+    try { r = await api('/api/tenant/library/save', { rules: next }); }
+    catch (e) {
+      toast('保存失败：' + ((e && e.message) || e || '未知错误'), true);
+      return false;
+    }
+    if (!r || !r.ok) {
+      toast('保存失败：' + ((r && r.error) || '未知错误'), true);
       return false;
     }
     applyTenantLibrary(r.data);
@@ -6019,7 +6226,14 @@ async function renderRules(main) {
       const btn = $('#ruleSave');
       btn.disabled = true;
       btn.textContent = '保存中…';
-      await persistLibrary(next, isNew ? '短语已新增' : '短语已更新');
+      try {
+        const ok = await persistLibrary(next, isNew ? '短语已新增' : '短语已更新');
+        if (!ok) { btn.disabled = false; btn.textContent = '保存'; }
+      } catch (e) {
+        btn.disabled = false;
+        btn.textContent = '保存';
+        toast('保存失败：' + ((e && e.message) || e || '未知错误'), true);
+      }
     };
   };
 
@@ -6043,8 +6257,10 @@ async function renderRules(main) {
 
   // ===== 备注常用语库：新增/编辑/删除（全局共用） =====
   const persistNotes = async (next, okText) => {
-    const r = await api('/api/note/library/save', { notes: next });
-    if (!r.ok) { toast('保存失败：' + (r.error || '未知错误'), true); return false; }
+    let r;
+    try { r = await api('/api/note/library/save', { notes: next }); }
+    catch (e) { toast('保存失败：' + ((e && e.message) || e || '未知错误'), true); return false; }
+    if (!r || !r.ok) { toast('保存失败：' + ((r && r.error) || '未知错误'), true); return false; }
     NOTE_LIBRARY = Array.isArray(r.data) ? r.data : next;
     closeModal();
     toast(okText || '已保存');
@@ -6070,7 +6286,14 @@ async function renderRules(main) {
       if (dup >= 0) { toast('该常用语已存在，请直接编辑原条目', true); return; }
       if (isNew) next.push(text); else next[index] = text;
       const btn = $('#noteSave'); btn.disabled = true; btn.textContent = '保存中…';
-      await persistNotes(next, isNew ? '备注常用语已新增' : '备注常用语已更新');
+      try {
+        const ok = await persistNotes(next, isNew ? '备注常用语已新增' : '备注常用语已更新');
+        if (!ok) { btn.disabled = false; btn.textContent = '保存'; }
+      } catch (e) {
+        btn.disabled = false;
+        btn.textContent = '保存';
+        toast('保存失败：' + ((e && e.message) || e || '未知错误'), true);
+      }
     };
   };
   document.querySelectorAll('[data-note-edit]').forEach((btn) => {
@@ -6096,6 +6319,7 @@ async function renderRules(main) {
 }
 
 async function renderBaseinfo(main) {
+  _baseinfoSavedSnapshot = null;
   if (!S.projects.length) {
     main.innerHTML = `
       <h1 class="page-title">🗂️ 基础信息管理</h1>
@@ -6107,18 +6331,25 @@ async function renderBaseinfo(main) {
         </div>
       </div>`;
     $('#createProj').onclick = async () => {
-      const name = $('#newProjName').value.trim();
-      if (!name) return toast('请输入项目名称', true);
-      const r = await api('/api/project/create', { name });
-      if (r.ok) {
-        S.project = r.data;
-        S.tenantMonth = '';
-        S.tenantDate = '';
-        T = null;
-        await reloadProjects();
-        toast('已创建');
-        render();
-      } else toast(r.error, true);
+        const btn = document.getElementById('createProj');
+        if (!btn || btn.disabled) return;
+        btn.disabled = true;
+        try {
+        const name = $('#newProjName').value.trim();
+        if (!name) return toast('请输入项目名称', true);
+        const r = await api('/api/project/create', { name });
+        if (r.ok) {
+          S.project = r.data;
+          S.tenantMonth = '';
+          S.tenantDate = '';
+          T = null;
+          await reloadProjects();
+          toast('已创建');
+          render();
+        } else toast(r.error, true);
+        } finally {
+            btn.disabled = false;
+        }
     };
     return;
   }
@@ -6160,14 +6391,14 @@ async function renderBaseinfo(main) {
           <label class="field">新建项目</label>
           <div class="card-row">
             <input type="text" id="newProjName" placeholder="新项目名称" class="grow" maxlength="80">
-            <button class="btn" id="createProj">➕ 创建</button>
+            <button class="btn" id="createProj">${uiIco('plus')}创建</button>
           </div>
         </div>
         <div>
           <label class="field">重命名当前项目</label>
           <div class="card-row">
             <input type="text" id="renameName" placeholder="${esc(S.project)}" class="grow" maxlength="80">
-            <button class="btn" id="renameProj">✏️ 重命名</button>
+            <button class="btn" id="renameProj">${uiIco('doc')}重命名</button>
           </div>
         </div>
       </div>
@@ -6190,9 +6421,9 @@ async function renderBaseinfo(main) {
         </div>
       </div>
       <div class="toolbar">
-        <button class="btn primary" id="saveCover">💾 保存封面信息</button>
-        <button class="btn danger" id="deleteProj">🗑️ 删除当前项目</button>
-        <span class="muted">删除后数据会移入回收站（backups/deleted_projects），可随时恢复；只有「永久删除」才真正清掉</span>
+        <button class="btn primary" id="saveCover">${uiIco('save')}保存封面信息</button>
+        <button class="btn danger" id="deleteProj">${uiIco('trash')}删除当前项目</button>
+        <span class="muted">删除只是在本机标记为已删除并从列表隐藏（不会搬走或复制文件），记录和照片仍留在原数据目录，可在回收站恢复；回收站里的「永久删除」才会清除照片文件</span>
       </div>
     </div>
 
@@ -6356,6 +6587,7 @@ async function renderBaseinfo(main) {
     });
   };
   renderStaffLib();
+  _baseinfoSavedSnapshot = baseinfoSnapshotValue();
   $('#staffLibAddBtn').onclick = () => {
     const v = ($('#staffLibAdd').value || '').trim();
     if (!v) return;
@@ -6375,15 +6607,16 @@ async function renderBaseinfo(main) {
       '技术负责人': $('#pLeader').value.trim(),
       '人员库': staffLib,
     };
-    await saveWithStatus($('#saveCover'), '/api/project/save',
+    const ok = await saveWithStatus($('#saveCover'), '/api/project/save',
       { name: S.project, data },
       { okText: '封面信息已保存', failText: '保存封面信息失败' });
+    if (ok) _baseinfoSavedSnapshot = baseinfoSnapshotValue();
   };
 
   // 删除项目（移入回收站）
   $('#deleteProj').onclick = async () => {
     const name = S.project;
-    if (!(await askConfirm(`确定删除项目「${name}」？项目、记录、照片和承租单位数据会移入回收站，之后可以在回收站里恢复。`, { okText: '继续', danger: true }))) return;
+    if (!(await askConfirm(`确定删除项目「${name}」？删除只是给项目加上已删除标记并从列表隐藏（文件仍保留在原数据目录，不会搬到别的文件夹），之后可以在回收站里恢复。`, { okText: '继续', danger: true }))) return;
     const typed = await askPrompt(`请输入项目名称「${name}」以确认删除`, '', { title: '确认删除项目' });
     if (typed !== name) return toast('名称不匹配，已取消', true);
     const r = await api('/api/project/delete', { name });
@@ -6403,29 +6636,43 @@ async function renderBaseinfo(main) {
 
   // 创建/重命名
   $('#createProj').onclick = async () => {
-    const name = $('#newProjName').value.trim();
-    if (!name) return toast('请输入项目名称', true);
-    const r = await api('/api/project/create', { name });
-    if (r.ok) {
-      S.project = r.data;
-      S.tenantMonth = '';
-      S.tenantDate = '';
-      T = null;
-      await reloadProjects();
-      toast('已创建');
-      render();
-    } else toast(r.error, true);
+      const btn = document.getElementById('createProj');
+      if (!btn || btn.disabled) return;
+      btn.disabled = true;
+      try {
+      const name = $('#newProjName').value.trim();
+      if (!name) return toast('请输入项目名称', true);
+      const r = await api('/api/project/create', { name });
+      if (r.ok) {
+        S.project = r.data;
+        S.tenantMonth = '';
+        S.tenantDate = '';
+        T = null;
+        await reloadProjects();
+        toast('已创建');
+        render();
+      } else toast(r.error, true);
+      } finally {
+          btn.disabled = false;
+      }
   };
   $('#renameProj').onclick = async () => {
-    const name = $('#renameName').value.trim();
-    if (!name) return toast('请输入新名称', true);
-    const r = await api('/api/project/rename', { old: S.project, new: name });
-    if (r.ok) {
-      S.project = r.data;
-      await reloadProjects();
-      toast('已重命名');
-      render();
-    } else toast(r.error, true);
+      const btn = document.getElementById('renameProj');
+      if (!btn || btn.disabled) return;
+      btn.disabled = true;
+      try {
+      const name = $('#renameName').value.trim();
+      if (!name) return toast('请输入新名称', true);
+      const r = await api('/api/project/rename', { old: S.project, new: name });
+      if (r.ok) {
+        S.project = r.data;
+        await reloadProjects();
+        toast('已重命名');
+        render();
+      } else toast(r.error, true);
+      } finally {
+          btn.disabled = false;
+      }
   };
 
   // 楼栋配置：默认收起不渲染（24 栋全展开时页面很长），点“编辑”时才加载当前楼栋。
@@ -6470,15 +6717,22 @@ async function renderBaseinfo(main) {
 
   // 新增楼栋
   $('#addBld').onclick = async () => {
-    const name = $('#newBldName').value.trim();
-    if (!name) return toast('请输入楼栋名称', true);
-    if (buildings.some(b => b['名称'] === name)) return toast('楼栋已存在', true);
-    const data = { ...proj, '楼栋': [...buildings, { '名称': name, '系统': [] }] };
-    const r = await api('/api/project/save', { name: S.project, data });
-    if (r.ok) { toast('已添加'); render(); } else toast(r.error, true);
+      const btn = document.getElementById('addBld');
+      if (!btn || btn.disabled) return;
+      btn.disabled = true;
+      try {
+      const name = $('#newBldName').value.trim();
+      if (!name) return toast('请输入楼栋名称', true);
+      if (buildings.some(b => b['名称'] === name)) return toast('楼栋已存在', true);
+      const data = { ...proj, '楼栋': [...buildings, { '名称': name, '系统': [] }] };
+      const r = await api('/api/project/save', { name: S.project, data });
+      if (r.ok) { toast('已添加'); render(); } else toast(r.error, true);
+      } finally {
+          btn.disabled = false;
+      }
   };
 
-  // 备份、恢复、日志、回收站、合并楼栋统一在「备份与恢复」页，
+  // 备份、恢复、日志、回收站统一在「备份与恢复」页，
   // 这里不再重复一套入口（同一件事只保留一处）。
 }
 
@@ -6592,7 +6846,7 @@ async function renderDataPage(main) {
   const monthOpts = months.map((m) => `<option value="${esc(m)}" ${m === selected ? 'selected' : ''}>${esc(m)}</option>`).join('');
   main.innerHTML = `
     <h1 class="page-title">💾 备份与恢复</h1>
-    <div class="page-desc">数据只保存在本机。这一页只做三件事：看清数据在哪、备份与导出、恢复与日常维护（日志、回收站、合并楼栋）。自动同步放在左下角「同步」弹窗里。</div>
+    <div class="page-desc">数据只保存在本机。这一页做几件事：看清数据在哪、备份与导出、恢复与日常维护（日志、回收站）。自动同步放在左下角「同步」弹窗里。</div>
 
     <div class="card" style="margin:0 0 14px">
       <div class="card-title">📁 数据保存在哪里</div>
@@ -6608,7 +6862,7 @@ async function renderDataPage(main) {
       <div class="card tool-card">
         <div class="card-title">📦 生成备份文件</div>
         <div class="muted" style="margin:6px 0 12px">把全部项目数据（含照片）打包成一个 zip，保存到你选的文件夹。<br>建议每次检查完随手备份一份，防止误删。</div>
-        <button class="btn block" id="dataBackupBtn">📦 生成备份文件</button>
+        <button class="btn block primary" id="dataBackupBtn">📦 生成备份文件</button>
       </div>
       <div class="card tool-card">
         <div class="card-title">📷 导出照片包</div>
@@ -6624,7 +6878,7 @@ async function renderDataPage(main) {
             </select>
           </label>
         </div>
-        <button class="btn block" id="dataPhotoExportBtn">📷 导出照片包</button>
+        <button class="btn block primary" id="dataPhotoExportBtn">${uiIco('box')}导出照片包</button>
       </div>
     </div>
 
@@ -6633,28 +6887,28 @@ async function renderDataPage(main) {
       <div class="card tool-card">
         <div class="card-title">♻️ 从备份文件恢复</div>
         <div class="muted" style="margin:6px 0 10px">三步：选择 zip → 确认 → 自动恢复。恢复会<b>覆盖当前全部数据</b>；当前数据会先自动留底到 backups 目录，恢复错了还能再找回。单个备份文件上限 4GB。</div>
-        <input type="file" id="dataRestoreFile" accept=".zip" style="font-size:12px;margin:0 0 10px;width:100%">
-        <button class="btn block danger" id="dataRestoreBtn">♻️ 开始恢复</button>
+        <div class="restore-drop" id="dataRestoreDrop">
+          <div class="restore-drop-icon">${uiIco('upload')}</div>
+          <div class="restore-drop-title">点击选择备份 zip，或把文件拖到这里</div>
+          <div class="restore-drop-sub" id="dataRestoreFileLabel">支持 zip 格式，单个文件上限 4GB</div>
+          <input type="file" id="dataRestoreFile" accept=".zip" class="restore-native-input" aria-label="选择备份 zip 文件">
+        </div>
+        <button class="btn block primary" id="dataRestoreBtn">${uiIco('restore')}开始恢复数据</button>
       </div>
       <div class="card tool-card">
         <div class="card-title">📜 运行日志</div>
         <div class="muted" style="margin:6px 0 12px">查看最近的操作记录和错误，便于排查问题。</div>
-        <button class="btn block" id="dataLogBtn">📜 查看日志</button>
+        <button class="btn block" id="dataLogBtn">${uiIco('log')}查看运行日志</button>
       </div>
       <div class="card tool-card">
         <div class="card-title">🗑️ 回收站</div>
-        <div class="muted" style="margin:6px 0 12px">删除项目时数据先移到这里，可查看占用空间并彻底清空。</div>
-        <button class="btn block" id="dataTrashBtn">🗑️ 管理回收站</button>
+        <div class="muted" style="margin:6px 0 12px">删除的项目先放在这里，数据仍保留在本机，可恢复或永久删除。</div>
+        <button class="btn block" id="dataTrashBtn">${uiIco('trash')}管理回收站</button>
       </div>
       <div class="card tool-card">
-        <div class="card-title">🧹 数据体检</div>
-        <div class="muted" style="margin:6px 0 12px">把历次自动化测试留下的项目（名字像 E2E_、RESTORE_、测试项目）列出来。只是列出来给你看，点了按钮才移进回收站，事后还能恢复。</div>
-        <button class="btn block" id="dataSuspectBtn">🧹 检查测试残留</button>
-      </div>
-      <div class="card tool-card">
-        <div class="card-title">🔗 合并楼栋</div>
-        <div class="muted" style="margin:6px 0 12px">把重复楼栋的系统、记录和照片并成一个。可以只并某个月（源楼栋保留），也可以整栋并入后删除源楼栋。</div>
-        <button class="btn block" id="dataMergeBtn">🔗 合并楼栋</button>
+        <div class="card-title">${uiIco('broom')} 释放磁盘空间</div>
+        <div class="muted" style="margin:6px 0 12px">清理删除项目或替换照片后遗留的未引用缓存字节，不影响正常照片与台账数据。</div>
+        <button class="btn block" id="dataCacheCleanBtn">${uiIco('broom')}清理照片缓存</button>
       </div>
     </div>
 
@@ -6685,38 +6939,85 @@ async function renderDataPage(main) {
   $('#dataRestoreBtn').onclick = () => doRestore($('#dataRestoreFile'), $('#dataRestoreBtn'));
   $('#dataLogBtn').onclick = () => showLog();
   $('#dataTrashBtn').onclick = () => showTrash();
-  $('#dataSuspectBtn').onclick = async () => {
-    const r = await api('/api/data/suspects');
-    if (!r.ok) { toast(r.error || '读取失败', true); return; }
-    const list = Array.isArray(r.data) ? r.data : [];
-    if (!list.length) { toast('没有发现测试残留项目'); return; }
-    const total = list.reduce((n, x) => n + Number(x.bytes || 0), 0);
-    const lines = list.map(x => `· ${x.name}（${x.files} 个文件，${s2FmtBytes(x.bytes)}）`);
-    const ok = await askConfirm(
-      `发现 ${list.length} 个疑似测试残留项目，共占 ${s2FmtBytes(total)}：\n${lines.join('\n')}\n\n点「移到回收站」会把它们移进回收站——不是立即删除，事后还能在回收站里恢复。`,
-      { title: '疑似测试残留项目', okText: '移到回收站', danger: true }
-    );
-    if (!ok) return;
-    let done = 0;
-    const failed = [];
-    for (const x of list) {
-      const d = await api('/api/project/delete', { name: x.name });
-      if (d.ok) done += 1; else failed.push(`${x.name}：${d.error || '失败'}`);
+  const restoreFileInput = $('#dataRestoreFile');
+  const restoreDrop = $('#dataRestoreDrop');
+  const updateRestoreLabel = () => {
+    const f = restoreFileInput && restoreFileInput.files && restoreFileInput.files[0];
+    const lbl = $('#dataRestoreFileLabel');
+    if (!lbl) return;
+    if (f) {
+      lbl.textContent = `已选择：${f.name}（${s2FmtBytes(f.size)}）`;
+      if (restoreDrop) restoreDrop.classList.add('has-file');
+    } else {
+      lbl.textContent = '支持 zip 格式，单个文件上限 4GB';
+      if (restoreDrop) restoreDrop.classList.remove('has-file');
     }
-    // 必须走 reloadProjects 同步顶部下拉，否则当前项目被清掉后下拉仍显示已删项目。
-    await reloadProjects();
-    if (done) toast(`已移入回收站 ${done} 个`);
-    if (failed.length) toast(`${failed.length} 个没清掉：${failed.join('；')}`, true);
-    render();
   };
-  $('#dataMergeBtn').onclick = async () => {
-    if (!S.project) { toast('还没有项目：先在「基础信息管理」创建项目和楼栋', true); return; }
-    const pr = await api(`/api/project?name=${encodeURIComponent(S.project)}`);
-    const proj = pr && pr.ok ? pr.data : null;
-    const buildings = proj && Array.isArray(proj['楼栋']) ? proj['楼栋'] : [];
-    if (!buildings.length) { toast('这个项目还没有楼栋', true); return; }
-    if (buildings.length < 2) { toast('这个项目只有 1 个楼栋，不需要合并', true); return; }
-    showMerge(buildings, proj);
+  if (restoreFileInput) {
+    restoreFileInput.addEventListener('change', updateRestoreLabel);
+    ['dragenter', 'dragover'].forEach(ev => restoreFileInput.addEventListener(ev, (e) => {
+      e.preventDefault(); if (restoreDrop) restoreDrop.classList.add('is-drag');
+    }));
+    ['dragleave', 'dragend'].forEach(ev => restoreFileInput.addEventListener(ev, () => {
+      if (restoreDrop) restoreDrop.classList.remove('is-drag');
+    }));
+    restoreFileInput.addEventListener('drop', () => {
+      if (restoreDrop) restoreDrop.classList.remove('is-drag');
+      setTimeout(updateRestoreLabel, 50);
+    });
+  }
+
+  // 照片缓存清理：后端在后台线程执行并实时回报任务进度，前端轮询等任务真正完成后再结算结果。
+  $('#dataCacheCleanBtn').onclick = async () => {
+    const btn = $('#dataCacheCleanBtn');
+    if (!btn || btn.disabled) return;
+    const ok = await askConfirm('将扫描现有照片索引，清理超过 24 小时未被引用的缓存字节。正常照片、台账和报告数据都不受影响。开始清理？', { title: '清理照片缓存', okText: '开始清理' });
+    if (!ok) return;
+    btn.disabled = true;
+    const taskId = newTaskId('gccache');
+    const op = beginOperation('清理照片缓存');
+    op.set('正在扫描现有照片索引…', 1);
+    const stopWatch = watchTaskProgress(op, taskId, { title: () => '正在清理未引用照片缓存' });
+    const startR = await api('/api/blobs/gc', { task: taskId });
+    if (!startR || !startR.ok) {
+      stopWatch();
+      const msg = (startR && startR.error) || '启动清理失败';
+      op.set('清理失败', 100, '✗ ' + msg);
+      setTimeout(() => op.done(), 1400);
+      toast(msg, true);
+      btn.disabled = false;
+      return;
+    }
+    // 后台任务模式：接口立即返回 {task}，轮询 /api/progress 直到 state 不为 running（最多 5 分钟兜底）
+    let finalSnap = null;
+    for (let i = 0; i < 1000; i++) {
+      await new Promise(r => setTimeout(r, 300));
+      const pr = await api('/api/progress?task=' + encodeURIComponent(taskId));
+      // /api/progress 顶层直接是任务快照 JSON（含 state/running/result），兼容 data 包装双形态
+      const snap = (pr && typeof pr.state === 'string') ? pr : ((pr && pr.data && typeof pr.data.state === 'string') ? pr.data : null);
+      if (!snap) continue;
+      const st = String(snap.state || '');
+      if (st !== 'running') { finalSnap = snap; break; }
+    }
+    stopWatch();
+    if (!finalSnap) {
+      op.set('仍在后台进行', 100, '可在后台继续，稍后重开查看结果');
+      setTimeout(() => op.done(), 1200);
+      toast('清理任务仍在后台运行，请稍后再看结果');
+    } else if (finalSnap.state === 'done' || (!finalSnap.error && !finalSnap.cancelled && finalSnap.state !== 'failed')) {
+      const res = finalSnap.result || {};
+      const freed = Number(res.freedBytes || 0);
+      const removed = Number(res.removedFiles || 0);
+      op.set('清理完成', 100, `✓ 清理 ${removed} 个缓存文件，释放 ${s2FmtBytes(freed)}`);
+      setTimeout(() => op.done(), 900);
+      toast(removed > 0 ? `已清理 ${removed} 个未引用缓存文件，释放 ${s2FmtBytes(freed)}` : '没有需要清理的缓存，照片存储已经很干净');
+    } else {
+      const msg = finalSnap.error || (finalSnap.cancelled ? '清理已取消' : '清理未完成');
+      op.set('已结束', 100, msg);
+      setTimeout(() => op.done(), 1200);
+      toast(msg, true);
+    }
+    btn.disabled = false;
   };
 }
 
@@ -6793,16 +7094,16 @@ function hideProgress() {
 // 给非瞬时操作套一层「锁界面 + 进度 + 明细」：
 // 返回 {set(phase,percent,detail), setTitle(text), done()}。set 可多次调用追加明细。
 // 标题可随进度更新（如「已上传 5/16」），否则大标题会一直停在开始时写的 0/N。
-// 详情区保留最近 60 条，并自动滚到底部；带 ✓ / ✗ 的行分别标绿/标红。
+// 普通进度保留最近 50 条并自动滚到底部；带 ✓ / ✗ 的行分别标色；finishManual 展示完整结果并由用户点「知道了」关闭。
 function beginOperation(title) {
-  const state = { title, phase: '准备中', percent: 0, details: [] };
+  const state = { title, phase: '准备中', percent: 0, details: [], manualDone: false };
   const detailHtml = (d) => {
     const cls = d.startsWith('✓') ? ' progress-ok' : (d.startsWith('✗') ? ' progress-bad' : '');
     return `<div class="${cls.trim()}">${esc(d)}</div>`;
   };
   const render = () => {
     const pct = Math.max(0, Math.min(100, Math.round(state.percent)));
-    const list = state.details.slice(-60).map(detailHtml).join('');
+    const list = (state.manualDone ? state.details : state.details.slice(-50)).map(detailHtml).join('');
     let box = $('#wbProgressMask');
     if (!box) {
       box = document.createElement('div');
@@ -6817,10 +7118,13 @@ function beginOperation(title) {
         <div class="progress-track"><i style="width:${pct}%"></i></div>
         <div class="progress-pct">${pct}%</div>
         <div class="progress-detail">${list}</div>
+        ${state.manualDone ? '<div class="toolbar progress-ok-bar" style="margin-top:14px"><div class="spacer"></div><button type="button" class="btn primary" id="wbProgressOk">知道了</button></div>' : ''}
       </div>`;
     box.classList.remove('hidden');
     const det = box.querySelector('.progress-detail');
     if (det) det.scrollTop = det.scrollHeight;
+    const okBtn = box.querySelector('#wbProgressOk');
+    if (okBtn) okBtn.onclick = () => { state.manualDone = false; hideProgress(); };
   };
   render();
   return {
@@ -6834,7 +7138,20 @@ function beginOperation(title) {
       if (text) state.title = text;
       render();
     },
-    done() { hideProgress(); },
+    setDetails(list) {
+      state.details = Array.isArray(list) ? list.map((x) => String(x)) : [];
+      render();
+    },
+    finishManual(newTitle, newPhase) {
+      if (newTitle) state.title = newTitle;
+      if (newPhase) state.phase = newPhase;
+      state.percent = 100;
+      state.manualDone = true;
+      render();
+      const okBtn = $('#wbProgressOk');
+      if (okBtn) okBtn.focus();
+    },
+    done() { state.manualDone = false; hideProgress(); },
   };
 }
 
@@ -6853,7 +7170,7 @@ function newTaskId(prefix) {
 function watchTaskProgress(op, taskId, opts) {
   const o = opts || {};
   let stopped = false;
-  let lastDetailLen = 0;
+  let lastDetailsSig = '';
   let lastPercent = -1;
   let lastPhase = '';
   let lastFile = '';
@@ -6868,8 +7185,14 @@ function watchTaskProgress(op, taskId, opts) {
         const pct = (typeof st.percent === 'number') ? st.percent : undefined;
         if (pct !== undefined && pct !== lastPercent) lastPercent = pct;
         const details = Array.isArray(st.details) ? st.details : [];
-        for (let i = lastDetailLen; i < details.length; i += 1) op.set(undefined, undefined, details[i]);
-        lastDetailLen = details.length;
+        // 后端明细超过 200 条会截掉头部，自增下标游标会永远错位；改为尾部 50 条整体重绘（内部逐条 HTML 转义）。
+        const tail = details.slice(-50).map((x) => String(x));
+        const sig = tail.join('\n');
+        if (sig !== lastDetailsSig) {
+          lastDetailsSig = sig;
+          if (typeof op.setDetails === 'function') op.setDetails(tail);
+          else tail.forEach((line) => op.set(undefined, undefined, line));
+        }
         const shown = st.phase || '';
         if (shown !== lastFile) {
           lastFile = shown;
@@ -6952,14 +7275,21 @@ async function renderBldConfig(bname, buildings, proj, target) {
     </div>`;
 
   $('#saveBldCfg').onclick = async () => {
-    const checked = Array.from(area.querySelectorAll('[data-sname]:checked')).map(el => el.dataset.sname);
-    const newSystems = checked.map(sname => ({ '名称': sname }));
-    const data = {
-      ...proj,
-      '楼栋': buildings.map(x => x['名称'] === bname ? { ...x, '系统': newSystems } : x),
-    };
-    const r = await api('/api/project/save', { name: S.project, data });
-    if (r.ok) toast('已保存'); else toast(r.error, true);
+      const btn = document.getElementById('saveBldCfg');
+      if (!btn || btn.disabled) return;
+      btn.disabled = true;
+      try {
+      const checked = Array.from(area.querySelectorAll('[data-sname]:checked')).map(el => el.dataset.sname);
+      const newSystems = checked.map(sname => ({ '名称': sname }));
+      const data = {
+        ...proj,
+        '楼栋': buildings.map(x => x['名称'] === bname ? { ...x, '系统': newSystems } : x),
+      };
+      const r = await api('/api/project/save', { name: S.project, data });
+      if (r.ok) toast('已保存'); else toast(r.error, true);
+      } finally {
+          btn.disabled = false;
+      }
   };
 }
 
@@ -6968,23 +7298,31 @@ async function renderBldConfig(bname, buildings, proj, target) {
 // 原因：编辑类弹窗（尤其新增隐患）里敲了半天的文字，一旦误点遮罩或误操作就
 // 整窗消失、白填一场。需要「点外面就关」的场景（如放大看图）显式传 dismissable。
 let _modalReturnFocus = null;
+let _modalProgress = false;
+let _modalOnClose = null;
 function showModal(html, opts) {
   const o = opts || {};
   const box = $('#modalBox');
   box.className = 'modal' + (o.cls ? ' ' + o.cls : '');
-  box.innerHTML = html;
+  const closeBtnHtml = o.noClose ? '' : '<button type="button" class="modal-x" data-close-modal title="关闭" aria-label="关闭弹窗">×</button>';
+  box.innerHTML = closeBtnHtml + html;
   box.setAttribute('role', 'dialog');
   box.setAttribute('aria-modal', 'true');
   _modalDismissable = !!o.dismissable;
+  _modalProgress = !!o.progress;
+  _modalOnClose = typeof o.onClose === 'function' ? o.onClose : null;
   _modalReturnFocus = document.activeElement;
   $('#modalMask').classList.remove('hidden');
-  // 打开就把焦点放进弹窗，键盘用户不用先 Tab 过整个背景页面。
-  const first = box.querySelector('input:not([type=hidden]), textarea, select, button, [tabindex]:not([tabindex="-1"])');
+  // 打开就把焦点放进弹窗（排除右上角 ×），键盘用户不用先 Tab 过整个背景页面。
+  const first = box.querySelector('input:not([type=hidden]), textarea, select, button:not(.modal-x), [tabindex]:not([tabindex="-1"])');
   if (first) first.focus();
 }
 function closeModal() {
   $('#modalMask').classList.add('hidden');
   _modalDismissable = false;
+  _modalProgress = false;
+  const onClose = _modalOnClose;
+  _modalOnClose = null;
   stopSyncDialogTimers();
   // 弹窗里注册的草稿落盘/粘贴落点随弹窗一起失效，避免关窗后 Ctrl+V
   // 还往上一个承租单位传照片。
@@ -6994,6 +7332,7 @@ function closeModal() {
     try { _modalReturnFocus.focus(); } catch (_) { /* 元素可能已被重绘移除 */ }
   }
   _modalReturnFocus = null;
+  if (onClose) { try { onClose(); } catch (_) { /* 关闭回调异常不影响弹窗已关闭 */ } }
 }
 let _modalDismissable = false;
 $('#modalMask').onclick = (e) => {
@@ -7008,11 +7347,13 @@ $('#modalMask').onclick = (e) => {
 // 否则 _modalDismissable 不复位、同步弹窗的定时器也不会停。
 document.addEventListener('click', (e) => {
   const btn = e.target && e.target.closest && e.target.closest('[data-close-modal]');
-  if (btn) closeModal();
+  if (!btn) return;
+  try { if (_activeDraftFlush) _activeDraftFlush(); } catch (_) { /* 忽略 */ }
+  closeModal();
 });
 
-// 键盘规则：Esc 按"确认框 → 筛选面板 → 可关闭弹窗"的顺序退一层。
-// 编辑类弹窗默认不可 Esc 关闭（与点遮罩不关闭同理，防误丢已填内容）。
+// 键盘规则：Esc 按「确认框 → 大图预览 → 筛选面板 → 普通弹窗」逐层关闭；
+// 正在运行的进度弹窗/进度遮罩不响应 Esc，避免误丢正在执行的任务状态。
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     const confirms = document.querySelectorAll('.confirm-mask');
@@ -7021,15 +7362,35 @@ document.addEventListener('keydown', (e) => {
       if (no) { e.preventDefault(); no.click(); }
       return;
     }
+    const lightbox = document.querySelector('.lightbox:not(.hidden), #lightbox:not(.hidden)');
+    if (lightbox) {
+      e.preventDefault();
+      const closeLb = lightbox.querySelector('[data-close-lightbox], .lightbox-close');
+      if (closeLb) closeLb.click(); else lightbox.remove();
+      return;
+    }
     const pop = document.getElementById('wtFilterPop');
     if (pop) {
       const x = pop.querySelector('#lfClose');
       if (x) { e.preventDefault(); x.click(); }
       return;
     }
-    const mask = $('#modalMask');
-    if (mask && !mask.classList.contains('hidden') && _modalDismissable) {
+    const progMask = $('#wbProgressMask');
+    if (progMask && !progMask.classList.contains('hidden')) {
       e.preventDefault();
+      const okBtn = progMask.querySelector('#wbProgressOk');
+      if (okBtn) okBtn.click();
+      return;
+    }
+    const mask = $('#modalMask');
+    if (mask && !mask.classList.contains('hidden')) {
+      e.preventDefault();
+      const exportRunning = !!(_exportDialog && _exportDialog.busy) || !!$('#expStop');
+      if (_modalProgress || exportRunning) {
+        if (!e.repeat && exportRunning) toast('正在生成文件，如需取消请点击「停止生成」');
+        return;
+      }
+      try { if (_activeDraftFlush) _activeDraftFlush(); } catch (_) { /* 忽略 */ }
       closeModal();
     }
     return;
@@ -7078,6 +7439,14 @@ async function askSaveLocation(defaultName, onCancel) {
   const def = await api('/api/downloads/default');
   const defaultDir = def.ok && def.data ? (def.data.dir || '') : '';
   return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value, reopenOnCancel) => {
+      if (settled) return;
+      settled = true;
+      closeModal();
+      if (!value && reopenOnCancel && onCancel) onCancel();
+      resolve(value);
+    };
     showModal(`
       <h3>选择保存位置</h3>
       <div class="muted" style="margin:6px 0 10px">默认保存到程序目录下的 downloads 文件夹（整个文件夹可随时拷走）；也可以点「选择文件夹」另存到你自己的位置。</div>
@@ -7093,43 +7462,54 @@ async function askSaveLocation(defaultName, onCancel) {
       <div class="toolbar" style="margin-top:14px"><div class="spacer"></div>
         <button class="btn" id="saveCancel" type="button">取消</button>
         <button class="btn primary" id="saveOk" type="button">确定</button>
-      </div>`);
-    const finish = (value) => { closeModal(); resolve(value); };
+      </div>`, {
+      onClose: () => {
+        if (settled) return;
+        settled = true;
+        if (onCancel) onCancel();
+        resolve(null);
+      },
+    });
     $('#savePick').onclick = async () => {
       const r = await api('/api/pick-folder', {});
       if (r.ok && r.data && r.data.dir) $('#saveDir').value = r.data.dir;
       else toast(r.error || '已取消选择', true);
     };
-    $('#saveCancel').onclick = () => {
-      closeModal();
-      if (onCancel) onCancel();
-      resolve(null);
-    };
+    $('#saveCancel').onclick = () => finish(null, true);
     $('#saveOk').onclick = () => {
       const dir = ($('#saveDir').value || '').trim();
       const name = ($('#saveName').value || '').trim();
       if (!dir || !name) { toast('请填好文件名和保存位置', true); return; }
       if (/[\\/:*?"<>|]/.test(name)) { toast('文件名不能包含 \\ / : * ? " < > |', true); return; }
-      finish({ dir, name });
+      finish({ dir, name }, false);
     };
   });
 }
 
 function openExportDialog(cfg) {
-  _exportDialog = { busy: false, cfg };
+  _exportDialog = { busy: false, stopping: false, cfg };
   showModal(`${exportHeadHtml(cfg, cfg.icon)}
     ${cfg.optionsHtml || ''}
     <div class="toolbar export-actions"><div class="spacer"></div>
       <button class="btn" id="expCancel">取消</button>
       <button class="btn primary" id="expStart">开始生成</button>
     </div>`);
-  $('#expCancel').onclick = () => { if (!_exportDialog.busy) closeModal(); };
-  $('#expStart').onclick = async () => {
-    // 先读选项再切到进度态，避免弹窗内容被替换后读不到范围选择。
-    // prepare 可以是异步的（比如先让用户选保存位置）。
-    const prepared = cfg.prepare ? await cfg.prepare() : null;
-    if (prepared === false) return;
-    runExportDialog(cfg, prepared);
+  $('#expCancel').onclick = () => { if (_exportDialog && !_exportDialog.busy) closeModal(); };
+  const startBtn = $('#expStart');
+  startBtn.onclick = async () => {
+    if (startBtn.disabled) return;
+    startBtn.disabled = true;
+    try {
+      // 先读选项再切到进度态，避免弹窗内容被替换后读不到范围选择。
+      const prepared = cfg.prepare ? await cfg.prepare() : null;
+      if (prepared === false) { startBtn.disabled = false; return; }
+      const ok = await runExportDialog(cfg, prepared);
+      // 导出进行中切到进度弹窗，保持禁用；未成功发起或失败/取消时恢复可点。
+      if (!ok) startBtn.disabled = false;
+    } catch (e) {
+      startBtn.disabled = false;
+      toast((e && e.message) || '未能发起导出', true);
+    }
   };
 }
 
@@ -7144,17 +7524,29 @@ function showExportProgress(cfg, pct, phase, details, sec) {
       <div class="toolbar" style="margin-top:10px"><span class="spacer"></span>
         <button class="btn sm danger" id="expStop">停止生成</button>
       </div>
-    </div>`);
+    </div>`, { progress: true, noClose: true });
   const stop = $('#expStop');
   if (stop) stop.onclick = async () => {
+    if (stop.disabled) return;
     stop.disabled = true;
     stop.textContent = '正在停止…';
-    const p = await api('/api/export/cancel', { task: _exportDialog && _exportDialog.task });
-    if (!p.ok) {
-      // 失败必须把按钮恢复，否则 busy 状态下既关不掉也重试不了，弹窗永久卡死。
+    if (_exportDialog) _exportDialog.stopping = true;
+    const ph = $('#expPhase');
+    if (ph) ph.textContent = '正在停止…';
+    const taskId = _exportDialog && _exportDialog.task;
+    if (!taskId) return;
+    // 两个取消快路径都在请求锁外执行，同时调用确保导出器与统一任务表都收到取消。
+    const results = await Promise.all([
+      api('/api/export/cancel', { task: taskId }),
+      api('/api/progress/cancel', { task: taskId }),
+    ]);
+    const anyOk = results.some((x) => x && x.ok);
+    if (!anyOk && _exportDialog && _exportDialog.busy) {
+      _exportDialog.stopping = false;
       stop.disabled = false;
       stop.textContent = '停止生成';
-      toast(p.error || '停止失败，请重试', true);
+      if (ph) ph.textContent = '停止请求未成功，可重试';
+      toast(results[0].error || results[1].error || '停止失败，请重试', true);
     }
   };
 }
@@ -7177,26 +7569,51 @@ function updateExportProgress(pct, phase, details, sec) {
 }
 
 async function runExportDialog(cfg, prepared) {
-  if (_exportDialog) _exportDialog.busy = true;
+  if (_exportDialog) { _exportDialog.busy = true; _exportDialog.stopping = false; }
+  const dialogRef = _exportDialog;
   const task = exportTaskId();
-  if (_exportDialog) _exportDialog.task = task;
+  if (dialogRef) dialogRef.task = task;
   const t0 = Date.now();
+  let finished = false;
+  let checkingExportProgress = false;
   showExportProgress(cfg, 1, '准备中…', [], 0);
-  // 改为查统一任务进度接口：后端把每个阶段（排版/压缩照片/打包）都写进同一个任务，
-  // 导出期间进度真实推进，不再是一条只会停在 1% 的假进度。
-  const poll = setInterval(async () => {
-    try {
-      const p = await api('/api/progress?task=' + encodeURIComponent(task));
-      const st = (p && p.state) ? p : (p && p.data ? p.data : null);
-      if (st) {
-        updateExportProgress(
-          typeof st.percent === 'number' ? st.percent : 1,
-          st.phase || '正在导出…',
-          Array.isArray(st.details) ? st.details : [],
-          st.elapsed_secs || Math.round((Date.now() - t0) / 1000)
-        );
-      }
-    } catch (_) { /* 轮询失败不影响导出本身 */ }
+  const elapsedSec = () => Math.max(0, Math.round((Date.now() - t0) / 1000));
+  const finishCancelled = () => {
+    if (finished) return;
+    finished = true;
+    clearInterval(poll);
+    if (dialogRef) { dialogRef.busy = false; dialogRef.stopping = false; }
+    showExportCancelled(cfg, Math.max(1, elapsedSec()));
+  };
+  // 查锁外的统一任务进度接口：后端把每个阶段写进同一个任务；取消 flag 与失败态都在这里可见。
+  const poll = setInterval(() => {
+    if (finished) return;
+    api('/api/progress?task=' + encodeURIComponent(task)).then((p) => {
+      if (finished) return;
+      const st = (p && p.state) ? p : (p && p.data && typeof p.data === 'object' ? p.data : null);
+      if (!st) return;
+      const stopping = !!(dialogRef && dialogRef.stopping && st.running !== false);
+      updateExportProgress(
+        typeof st.percent === 'number' ? st.percent : 1,
+        stopping ? '正在停止…' : (st.phase || '正在导出…'),
+        Array.isArray(st.details) ? st.details : [],
+        st.elapsed_secs || elapsedSec()
+      );
+      const stoppedState = st.state === 'failed' || st.state === 'done' || st.done === true || st.running === false;
+      if ((st.cancelled === true && stoppedState) || st.error === '已停止生成') finishCancelled();
+    }).catch(() => { /* 轮询失败不影响导出本身 */ });
+    // 兼容 /api/export/progress 的 {cancelled, done}：只在已点停止后异步查，带短超时且不阻塞上面的快路径。
+    if (dialogRef && dialogRef.stopping && !checkingExportProgress) {
+      checkingExportProgress = true;
+      api('/api/export/progress?task=' + encodeURIComponent(task), undefined, 0, 2000)
+        .then((ep) => {
+          if (finished || !ep) return;
+          const ed = ep.data && typeof ep.data === 'object' ? ep.data : ep;
+          if (ed && ed.cancelled === true && ed.done === true) finishCancelled();
+        })
+        .catch(() => {})
+        .finally(() => { checkingExportProgress = false; });
+    }
   }, 300);
   let r;
   try {
@@ -7205,10 +7622,35 @@ async function runExportDialog(cfg, prepared) {
     r = { ok: false, error: String((e && e.message) || e) };
   }
   clearInterval(poll);
+  if (finished) return false;
+  finished = true;
+  if (dialogRef) { dialogRef.busy = false; dialogRef.stopping = false; }
+  const sec = Math.max(1, elapsedSec());
+  const cancelFlag = !!(r && (r.cancelled === true || (r.data && r.data.cancelled === true)));
+  const stopMsg = String((r && r.error) || (r && r.data && r.data.error) || '');
+  if (r && r.ok && !cancelFlag) {
+    showExportResult(cfg, r.data || {}, sec);
+    return true;
+  }
+  if (cancelFlag || stopMsg === '已停止生成' || (dialogRef && dialogRef.stopping && /已停止|已取消/.test(stopMsg))) {
+    showExportCancelled(cfg, sec);
+    return false;
+  }
+  showExportError(cfg, stopMsg || '导出失败', sec);
+  return false;
+}
+
+function showExportCancelled(cfg, sec) {
   if (_exportDialog) _exportDialog.busy = false;
-  const sec = Math.max(1, Math.round((Date.now() - t0) / 1000));
-  if (r && r.ok) showExportResult(cfg, r.data || {}, sec);
-  else showExportError(cfg, (r && r.error) || '导出失败', sec);
+  showModal(`${exportHeadHtml(cfg, '⏹', '已停止生成')}
+    <div class="alert info">已停止生成，没有保留半成品文件。</div>
+    <div class="muted">已用时 ${sec} 秒。可以直接关闭，或重新开始导出。</div>
+    <div class="toolbar export-actions"><div class="spacer"></div>
+      <button class="btn" id="expClose">关闭</button>
+      <button class="btn primary" id="expStart">开始导出</button>
+    </div>`, { dismissable: true });
+  $('#expClose').onclick = closeModal;
+  $('#expStart').onclick = () => openExportDialog(cfg);
 }
 
 function showExportResult(cfg, data, sec) {
@@ -7339,10 +7781,10 @@ async function loadDownloadRecent() {
 }
 
 function showExportError(cfg, message, sec) {
-  const cancelled = /取消|已停止/.test(String(message || ''));
-  showModal(`${exportHeadHtml(cfg, cancelled ? '⏹' : '⚠️', cancelled ? '已停止生成' : (cfg.errorTitle || cfg.title))}
-    <div class="alert ${cancelled ? 'info' : 'err'}">${cancelled ? '你已停止生成，没有生成半成品文件。' : esc(message)}</div>
-    <div class="muted">已用时 ${sec} 秒。${cancelled ? '需要的话可以重新生成。' : '如需重试，点「重新生成」。'}</div>
+  if (message === '已停止生成') { showExportCancelled(cfg, sec); return; }
+  showModal(`${exportHeadHtml(cfg, '⚠️', cfg.errorTitle || cfg.title)}
+    <div class="alert err">${esc(message)}</div>
+    <div class="muted">已用时 ${sec} 秒。如需重试，点「重新生成」。</div>
     <div class="toolbar export-actions"><div class="spacer"></div>
       <button class="btn" id="expClose">关闭</button>
       <button class="btn primary" id="expRetry">↻ 重新生成</button>
@@ -7511,30 +7953,37 @@ async function showLog(date) {
 // 回收站：列出被删除的项目，可恢复或永久删除
 async function showTrash() {
   const r = await api('/api/trash/list');
-  const items = (r.ok && Array.isArray(r.data)) ? r.data : [];
+  if (!r.ok) { toast(r.error || '读取回收站失败', true); return; }
+  // 后端 trash_list 返回 data 数组：[{ entry, name, deleted_at: null, files, bytes }]。
+  const items = Array.isArray(r.data) ? r.data : [];
   const fmtSize = (b) => {
-    if (b < 1024) return b + ' B';
-    if (b < 1048576) return (b / 1024).toFixed(1) + ' KB';
-    if (b < 1073741824) return (b / 1048576).toFixed(1) + ' MB';
-    return (b / 1073741824).toFixed(2) + ' GB';
+    const n = Math.max(0, Number(b) || 0);
+    if (n < 1024) return Math.round(n) + ' B';
+    if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
+    if (n < 1073741824) return (n / 1048576).toFixed(1) + ' MB';
+    return (n / 1073741824).toFixed(1) + ' GB';
   };
-  const total = items.reduce((s, it) => s + (it.bytes || 0), 0);
+  const total = items.reduce((s, it) => s + (Number(it.bytes) || 0), 0);
+  const totalFiles = items.reduce((s, it) => s + (Number(it.files) || 0), 0);
   const rows = items.length
-    ? items.map((it) => `
+    ? items.map((it) => {
+      const timeText = it.deleted_at ? `删除于 ${esc(it.deleted_at)} · ` : '保留至手动清理 · ';
+      return `
         <div class="trash-row" data-entry="${esc(it.entry)}">
           <div class="trash-main">
             <b>${esc(it.name || it.entry)}</b>
-            <span class="muted">删除于 ${esc(it.deleted_at || '未知')} · ${it.files || 0} 个文件 · ${fmtSize(it.bytes || 0)}</span>
+            <span class="muted">${timeText}${Number(it.files) || 0} 个文件 · ${fmtSize(it.bytes)}</span>
           </div>
           <button class="btn sm" data-restore="${esc(it.entry)}">恢复</button>
           <button class="btn sm danger" data-purge="${esc(it.entry)}">永久删除</button>
-        </div>`).join('')
+        </div>`;
+    }).join('')
     : '<div class="muted" style="padding:14px 0">回收站是空的。</div>';
 
   showModal(`
     <h3>🗑️ 回收站</h3>
-    <div class="alert info">删除的项目会先放在这里，点「恢复」可以原样放回（记录、照片、导出报告都在）。确认不再需要时再「永久删除」释放空间。</div>
-    ${items.length ? `<div class="muted" style="margin-bottom:10px">共 ${items.length} 项，占用 ${fmtSize(total)}</div>` : ''}
+    <div class="alert info">删除项目只是在本机做已删除标记并从列表隐藏，文件仍留在原数据目录（不会搬走），点「恢复」即可原样放回继续使用。点「永久删除」才会真正删除磁盘上的照片文件，操作不可撤销。</div>
+    ${items.length ? `<div class="muted" style="margin-bottom:10px">共 ${items.length} 个项目（${totalFiles} 个文件），占用 ${fmtSize(total)}</div>` : ''}
     <div class="trash-list">${rows}</div>
     <div class="toolbar"><div class="spacer"></div>
       <button class="btn" data-close-modal>关闭</button></div>
@@ -7545,7 +7994,7 @@ async function showTrash() {
       const entry = btn.dataset.restore;
       const row = btn.closest('.trash-row');
       const label = row ? row.querySelector('b').textContent : entry;
-      if (!(await askConfirm(`恢复项目「${label}」？记录、照片和导出报告会放回原位置。`, { okText: '恢复' }))) return;
+      if (!(await askConfirm(`恢复项目「${label}」？它会重新出现在项目列表里，原有记录和照片继续可用。`, { okText: '恢复' }))) return;
       btn.disabled = true;
       btn.textContent = '恢复中…';
       const res = await api('/api/trash/restore', { entry });
@@ -7566,7 +8015,7 @@ async function showTrash() {
       const entry = btn.dataset.purge;
       const row = btn.closest('.trash-row');
       const label = row ? row.querySelector('b').textContent : entry;
-      if (!(await askConfirm(`永久删除「${label}」？\n\n这会真正删除磁盘上的项目数据（含照片），无法恢复。\n如果还不确定，先关掉这个窗口，到「备份与恢复」生成一份备份再删。`, { okText: '永久删除', danger: true }))) return;
+      if (!(await askConfirm(`永久删除「${label}」？\n\n这会永久删除磁盘上的照片文件释放空间，防复活标记会保留，操作不可撤销。\n如果还需要备份，请先关闭窗口到「备份与恢复」生成一份备份再删。`, { okText: '永久删除', danger: true }))) return;
       btn.disabled = true;
       btn.textContent = '删除中…';
       const res = await runTask(`永久删除「${label}」`, '/api/trash/purge',
@@ -7577,77 +8026,12 @@ async function showTrash() {
         toast(res.error || '删除失败', true);
         return;
       }
-      toast('已永久删除');
+      toast('已永久删除照片文件');
       // 重新拉一次，保持列表与磁盘一致
       showTrash();
     };
   });
 }
-
-function showMerge(buildings, proj) {
-  const names = buildings.map(b => b['名称']);
-  // 月份范围：列出该项目所有有记录的月份，默认选中当前在消防维保页选的月份。
-  // 从基础信息页进来时 S.month 可能是空的，这时默认选最近一个月。
-  const monthApi = `/api/months?project=${encodeURIComponent(S.project)}`;
-  showModal(`
-    <h3>🔗 合并楼栋</h3>
-    <div class="alert info">把「源楼栋」的记录和照片并入「目标楼栋」。<b>默认只合并选中的那一个月</b>，源楼栋保留；选「所有月份」才会把源楼栋整个并掉并删除。</div>
-    <div class="grid2">
-      <div><label class="field">${reqLabel('要并入（被合并）的楼栋')}
-        <input class="inp" id="mrgSrc" autocomplete="off" value="${esc(names[0] || '')}" placeholder="输入楼栋名称，可搜索"></div>
-      <div><label class="field">${reqLabel('保留的目标楼栋')}
-        <input class="inp" id="mrgDst" autocomplete="off" value="${esc(names[1] || names[0] || '')}" placeholder="输入楼栋名称，可搜索"></div>
-    </div>
-    <div style="margin-top:12px">
-      <label class="field">合并范围</label>
-      <label class="check-item"><input type="radio" name="mrgScope" value="month" checked><span>只合并 <select class="inp" id="mrgMonth" style="width:120px;height:28px;padding:0 8px;margin:0 4px"></select> 这一个月（源楼栋保留，其他月份不动）</span></label>
-      <label class="check-item"><input type="radio" name="mrgScope" value="all"><span>所有月份：记录、照片、系统配置全部并入，然后删除源楼栋</span></label>
-    </div>
-    <div class="toolbar"><div class="spacer"></div>
-      <button type="button" class="btn" id="mrgCancel">取消</button>
-      <button class="btn primary" id="mrgGo">🔗 合并</button></div>
-  `);
-  $('#mrgCancel').onclick = closeModal;
-  const mrgSrcCombo = attachCombo($('#mrgSrc'), { source: () => names, strict: true });
-  const mrgDstCombo = attachCombo($('#mrgDst'), { source: () => names, strict: true });
-  const mrgGo = $('#mrgGo');
-  mrgGo.disabled = true; // 月份异步加载期间禁止合并，避免误报「没有月份」
-  (async () => {
-    const r = await api(monthApi);
-    const months = (r.ok && Array.isArray(r.data)) ? r.data.slice().sort().reverse() : [];
-    const sel = $('#mrgMonth');
-    if (sel) {
-      sel.innerHTML = months.map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join('');
-      if (months.includes(S.month)) sel.value = S.month;
-    }
-    mrgGo.disabled = false;
-  })();
-  $('#mrgGo').onclick = async () => {
-    if (!validateRequired([
-      { el: $('#mrgSrc'), label: '要并入的楼栋', test: () => mrgSrcCombo.isValid() },
-      { el: $('#mrgDst'), label: '保留的目标楼栋', test: () => mrgDstCombo.isValid() },
-    ])) return;
-    const src = $('#mrgSrc').value.trim(), dst = $('#mrgDst').value.trim();
-    if (src === dst) return toast('源和目标不能相同', true);
-    const all = (document.querySelector('input[name="mrgScope"]:checked') || {}).value === 'all';
-    const month = $('#mrgMonth').value;
-    const body = { project: S.project, src, dst };
-    let msg;
-    if (all) {
-      msg = `确定把「${src}」整个合并到「${dst}」？\n\n源楼栋的系统配置、所有月份的记录和照片会并入目标楼栋，然后删除源楼栋。此操作不可撤销，建议先做备份。`;
-    } else {
-      if (!month) return toast('该项目还没有任何月份的记录，无需合并', true);
-      body.months = [month];
-      msg = `确定把「${src}」在 ${month} 的记录和照片并入「${dst}」？\n\n只动这一个月；源楼栋和其他月份都不受影响。目标楼栋本月已有的内容会保留并与源楼栋的合并。`;
-    }
-    if (!(await askConfirm(msg.replace(/\n+/g, ' '), { okText: '合并', danger: true }))) return;
-    const r = await runTask(`合并楼栋：${src} → ${dst}`, '/api/merge',
-      (task) => Object.assign({}, body, { task }));
-    if (r.ok) { flash('已合并'); closeModal(); render(); }
-    else toast(r.error, true);
-  };
-}
-
 // 异常类型库（后端 /api/anomaly-types）目前没有任何录入界面实际使用，
 // 只保留后端与数据文件兼容旧备份，前端不再提供入口，避免出现「能编辑但没用」的功能。
 
@@ -7964,11 +8348,7 @@ async function checkUpdate(manual) {
       if (i === 1) {
         if (op) op.set('正在查询线上版本', 22, '正在请求 GitHub 发布信息');
       } else {
-        if (op) op.set(`网络波动，正在重试（${i}/${attempts}）`, 22 + i * 8, `第 ${i} 次请求 GitHub（共 ${attempts} 次）`);
-        else if (bar) {
-          bar.classList.remove('hidden');
-          bar.innerHTML = `<span>网络波动，正在重试（${i}/${attempts}）…</span><span class="update-progress"><i style="width:${22 + i * 8}%"></i></span>`;
-        }
+        if (op) op.set(`正在重试（${i}/${attempts}）`, 22 + i * 8, `第 ${i} 次请求 GitHub（共 ${attempts} 次）`);
         await new Promise((r) => setTimeout(r, i === 2 ? 1200 : 2500));
       }
       let v = null;
@@ -8037,19 +8417,16 @@ async function checkUpdate(manual) {
     // 所有尝试都失败
     if (op) {
       op.set('检查失败', 100, lastReason === 'unreachable'
-        ? `✗ 网络不稳（已自动重试 ${attempts - 1} 次），请稍后再试`
+        ? `✗ 未能连接更新服务（已自动重试 ${attempts - 1} 次），请稍后再试`
         : '✗ 无法连接更新服务，请稍后再试');
       op.done();
     }
     if (manual) {
       toast(lastReason === 'unreachable'
-        ? `检查更新失败：网络不稳（已自动重试 ${attempts - 1} 次），请稍后再试`
-        : '检查更新失败：无法连接服务', true);
-    } else if (bar) {
-      bar.classList.remove('hidden');
-      bar.innerHTML = '⚠️ 检查更新失败：暂时无法获取线上版本，请稍后再试'
-        + '<button class="btn sm" style="margin-left:10px" onclick="document.getElementById(\'updateBar\').classList.add(\'hidden\')">知道了</button>';
+        ? `检查更新失败：未能连接更新服务（已自动重试 ${attempts - 1} 次），请稍后再试`
+        : '检查更新失败：无法连接更新服务', true);
     }
+    // 自动/后台检查失败保持静默（不弹常驻横幅），断网或未开代理不影响本机使用。
   } catch (e) {
     if (op) { op.set('检查失败', 100, '✗ ' + (e.message || '未知错误')); op.done(); }
     if (manual) toast('检查更新失败：无法连接服务', true);
@@ -8282,6 +8659,8 @@ let _syncProbeTimer = null;
 let _syncDialogSeq = 0;
 let _pendingSyncRefresh = false;
 let _syncTickBusy = false;
+let _lastSyncDataVersion = null;
+let _syncDataDirty = false;
 
 async function fetchSyncStatus() {
   try {
@@ -8415,6 +8794,26 @@ function renderSyncBar(d) {
   }
   if (dot.className !== cls) dot.className = cls;
   if (text.textContent !== label) text.textContent = label;
+  // 待处理字段冲突提示：只在 d.conflicts > 0 时出现，点击打开同步详情里的冲突收件箱。
+  let conflictLink = $('#syncConflictLink');
+  if (!conflictLink) {
+    const bar = $('#syncBar');
+    if (bar && bar.parentElement) {
+      conflictLink = document.createElement('button');
+      conflictLink.type = 'button';
+      conflictLink.id = 'syncConflictLink';
+      conflictLink.className = 'sync-conflict-link hidden';
+      conflictLink.onclick = (e) => { e.preventDefault(); e.stopPropagation(); showSyncDetail(); };
+      bar.insertAdjacentElement('afterend', conflictLink);
+    }
+  }
+  if (conflictLink) {
+    const rawN = Number(d && d.conflicts);
+    const n = Number.isFinite(rawN) && rawN > 0 ? Math.floor(rawN) : 0;
+    conflictLink.classList.toggle('hidden', n <= 0);
+    const labelText = n > 0 ? `${n} 条数据冲突待确认 ›` : '';
+    if (conflictLink.textContent !== labelText) conflictLink.textContent = labelText;
+  }
 }
 
 function startSyncFastPoll() {
@@ -8427,6 +8826,14 @@ function stopSyncFastPoll() {
 }
 
 function handleSyncState(d) {
+  if (d && typeof d.data_version === 'number') {
+    if (_lastSyncDataVersion === null) {
+      _lastSyncDataVersion = d.data_version;
+    } else if (d.data_version !== _lastSyncDataVersion) {
+      _lastSyncDataVersion = d.data_version;
+      _syncDataDirty = true;
+    }
+  }
   const running = !!d.running && !!d.enabled && !d.paused;
   if (running) {
     if (_syncHudHideTimer) { clearTimeout(_syncHudHideTimer); _syncHudHideTimer = null; }
@@ -8440,6 +8847,11 @@ function handleSyncState(d) {
       finishSyncHud(d);
     }
   }
+  // 一轮数据同步落库后（running 变 false）统一刷新；用户有未保存输入时保留脏标记，靠每秒状态轮询自然补刷。
+  if (_syncDataDirty && !d.running && !hasUnsavedWork()) {
+    _syncDataDirty = false;
+    refreshAfterSync().catch(() => { _syncDataDirty = true; });
+  }
 }
 
 function ensureSyncHud() {
@@ -8452,7 +8864,7 @@ function ensureSyncHud() {
       <div class="sync-hud-head">
         <span class="sync-hud-spinner" id="shSpinner"></span>
         <div class="sync-hud-title-wrap">
-          <div class="sync-hud-title" id="shTitle">正在同步，请不要关闭页面</div>
+          <div class="sync-hud-title" id="shTitle">正在同步数据，可正常录入或最小化</div>
           <div class="sync-hud-sub" id="shSub">正在连接附近电脑…</div>
         </div>
         <div class="sync-hud-pct" id="shPct">0%</div>
@@ -8481,7 +8893,7 @@ function showSyncHud(d) {
   _syncHudActive = true;
   hud.classList.remove('hidden', 'is-done', 'is-error');
   const pct = Math.max(0, Math.min(100, Number(d.percent) || 0));
-  syncSetText('#shTitle', '正在同步，请不要关闭页面');
+  syncSetText('#shTitle', '正在同步数据，可正常录入或最小化');
   syncSetText('#shSub', d.direction === 'in'
     ? `${syncPeerLabel(d)} 正在向本机同步`
     : `正在与 ${syncPeerLabel(d)} 同步`);
@@ -8534,7 +8946,6 @@ function finishSyncHud(d) {
   if (!user && (failed || !changed)) {
     hud.classList.add('hidden');
     _syncHudActive = false;
-    if (!failed && changed) refreshAfterSync();
     return;
   }
   hud.classList.remove('hidden');
@@ -8565,7 +8976,7 @@ function finishSyncHud(d) {
       const summary = String(d.last_result || '').replace(/^同步完成[:：]\s*/, '');
       toast(summary ? `同步完成：${summary}` : '同步完成');
     }
-    if (changed) refreshAfterSync();
+    if (changed && typeof d.data_version !== 'number') refreshAfterSync();
   } else {
     toast(`同步失败：${d.last_error || '请稍后重试'}`, true);
   }
@@ -8611,6 +9022,7 @@ async function showSyncDetail() {
     <div class="alert warn" id="sdAlert" hidden style="margin-top:10px"></div>
     <div id="sdStatus" class="sync-status-card"></div>
     <div id="syncDetailBody">
+      <div id="sdConflicts" hidden></div>
       <div id="sdDevices"></div>
       <div class="card" style="margin-top:12px">
         <div class="card-title">最近同步记录</div>
@@ -8640,6 +9052,55 @@ async function showSyncDetail() {
   if (syncBtn) syncBtn.onclick = () => triggerSyncNow();
   const toggle = $('#sdEnableToggle');
   if (toggle) toggle.onchange = () => toggleSyncMaster(toggle.checked);
+
+  // 冲突收件箱：每次打开重置上次已知状态计数，事件用委托绑定在常驻容器上，重绘列表不掉事件。
+  _conflictItems = [];
+  _conflictStatusCount = null;
+  const conflictBox = $('#sdConflicts');
+  if (conflictBox) {
+    conflictBox.hidden = true;
+    conflictBox.onclick = async (e) => {
+      const refreshBtn = e.target && e.target.closest ? e.target.closest('#sdRefreshConflicts') : null;
+      if (refreshBtn) {
+        if (refreshBtn.disabled) return;
+        refreshBtn.disabled = true;
+        try { await loadConflicts(); } finally { refreshBtn.disabled = false; }
+        return;
+      }
+      const btn = e.target && e.target.closest ? e.target.closest('[data-conflict-idx]') : null;
+      if (!btn || btn.disabled) return;
+      const item = _conflictItems[Number(btn.dataset.conflictIdx)];
+      if (!item) return;
+      const adopt = btn.dataset.conflictAdopt === '1';
+      const card = btn.closest('.conflict-item');
+      const cardBtns = card ? Array.from(card.querySelectorAll('button')) : [btn];
+      cardBtns.forEach((b) => { b.disabled = true; });
+      try {
+        const r = await api('/api/conflict/resolve', {
+          entity_id: item.entity_id,
+          field: item.field,
+          loser_device: item.loser_device,
+          loser_seq: item.loser_seq,
+          adopt,
+        });
+        if (!r || !r.ok) {
+          cardBtns.forEach((b) => { b.disabled = false; });
+          toast((r && r.error) || '处理冲突失败', true);
+          return;
+        }
+        toast('已处理该冲突');
+        _conflictItems = _conflictItems.filter((x) => !(String(x.entity_id) === String(item.entity_id)
+          && String(x.field) === String(item.field)
+          && String(x.loser_device) === String(item.loser_device)
+          && Number(x.loser_seq) === Number(item.loser_seq)));
+        renderConflictBox();
+        syncTickNow(true);
+      } catch (err) {
+        cardBtns.forEach((b) => { b.disabled = false; });
+        toast((err && err.message) || '处理冲突失败', true);
+      }
+    };
+  }
 
   renderSyncDialog(d);
   loadSyncHistory();
@@ -8782,8 +9243,108 @@ function bindSyncDeviceRemove(box) {
   });
 }
 
+let _conflictItems = [];
+let _conflictStatusCount = null;
+let _conflictLoading = false;
+let _conflictLoadQueued = false;
+
+function conflictDisplayValue(v) {
+  if (v == null || v === '') return '（空）';
+  if (typeof v === 'string') {
+    const t = v.trim();
+    if ((t.startsWith('{') && t.endsWith('}')) || (t.startsWith('[') && t.endsWith(']'))) {
+      try { return JSON.stringify(JSON.parse(t)); } catch (_) { /* 不是 JSON 就按原文显示 */ }
+    }
+    return v;
+  }
+  try { return JSON.stringify(v); } catch (_) { return String(v); }
+}
+
+function conflictCardHtml(it, idx) {
+  const isDel = it.field === 'deleted';
+  const label = isDel ? '记录删除冲突' : String(it.field_label || it.field || '字段冲突');
+  const key = String(it.entity_key || it.entity_id || '');
+  const shortKey = key.length > 36 ? key.slice(0, 36) + '…' : key;
+  const curVal = conflictDisplayValue(it.winner_value);
+  const peerVal = conflictDisplayValue(it.loser_value);
+  return `<div class="conflict-item">
+    <div class="conflict-head">
+      <b>${esc(label)}</b>
+      <span class="muted conflict-key" title="${esc(key)}">${esc(shortKey)}</span>
+    </div>
+    ${isDel ? '<div class="muted conflict-tip">这条记录在一台电脑被删除、同时另一台电脑有修改：「恢复并保留修改」会恢复记录并采用并发修改；「保持删除」则维持删除。</div>' : ''}
+    <div class="conflict-vals">
+      <div class="conflict-val"><span class="muted">当前值</span><div>${esc(curVal)}</div></div>
+      <div class="conflict-val"><span class="muted">对方值</span><div>${esc(peerVal)}</div></div>
+    </div>
+    <div class="conflict-ops">
+      <button type="button" class="btn sm primary" data-conflict-adopt="1" data-conflict-idx="${idx}">${isDel ? '恢复并保留修改' : '采用对方值'}</button>
+      <button type="button" class="btn sm" data-conflict-adopt="0" data-conflict-idx="${idx}">${isDel ? '保持删除' : '保留当前值'}</button>
+    </div>
+  </div>`;
+}
+
+function renderConflictBox() {
+  const box = $('#sdConflicts');
+  if (!box) return;
+  if (!_conflictItems.length) {
+    if (!box.hidden || box.innerHTML) {
+      box.innerHTML = '';
+      box.dataset.sig = '';
+    }
+    box.hidden = true;
+    return;
+  }
+  const html = `<div class="card conflict-panel">
+    <div class="card-row" style="align-items:center;margin-bottom:6px">
+      <div class="card-title" style="margin:0">数据修改冲突（${_conflictItems.length}）</div>
+      <div class="spacer"></div>
+      <button type="button" class="btn sm" id="sdRefreshConflicts">刷新冲突</button>
+    </div>
+    <div class="conflict-list">${_conflictItems.map(conflictCardHtml).join('')}</div>
+  </div>`;
+  box.hidden = false;
+  if (box.dataset.sig !== html) {
+    box.dataset.sig = html;
+    box.innerHTML = html;
+  }
+}
+
+async function loadConflicts() {
+  if (_conflictLoading) { _conflictLoadQueued = true; return; }
+  _conflictLoading = true;
+  try {
+    const r = await api('/api/conflicts');
+    if (r && r.ok && r.data) {
+      _conflictItems = Array.isArray(r.data.items)
+        ? r.data.items
+        : (Array.isArray(r.data) ? r.data : []);
+      renderConflictBox();
+    }
+  } finally {
+    _conflictLoading = false;
+    if (_conflictLoadQueued) {
+      _conflictLoadQueued = false;
+      loadConflicts();
+    }
+  }
+}
+
+function syncConflictsFromStatus(d) {
+  if (!$('#sdConflicts')) return;
+  const raw = Number(d && d.conflicts);
+  const count = Number.isFinite(raw) && raw >= 0 ? Math.floor(raw) : 0;
+  if (_conflictStatusCount === null || count !== _conflictStatusCount) {
+    const first = _conflictStatusCount === null;
+    _conflictStatusCount = count;
+    // 首次打开或 d.conflicts 变化时才拉取；平时不每秒重拉、不闪用户正在点的按钮。
+    if (first || count > 0 || _conflictItems.length) loadConflicts();
+  }
+}
+
 function renderSyncDialog(d) {
   if (!$('#syncDetailBody')) return;
+  syncConflictsFromStatus(d);
   const summary = $('#sdSummary');
   if (summary) {
     let bits;
@@ -8817,7 +9378,7 @@ function renderSyncDialog(d) {
     let html;
     if (d.running) {
       const pct = Math.max(0, Math.min(100, Number(d.percent) || 0));
-      html = `<div class="sync-mini-head"><b>正在同步，请不要关闭页面</b><span>${esc(syncPhaseText(d))}</span></div>
+      html = `<div class="sync-mini-head"><b>正在同步数据，可正常录入或最小化</b><span>${esc(syncPhaseText(d))}</span></div>
         <div class="sync-progress-track" style="margin-top:8px"><i style="width:${pct}%"></i></div>
         <div class="sync-mini-meta"><span>${pct}%</span><span>已用 ${syncFmtDurationMs(d.elapsed_ms)}</span><span>剩余 ${syncEtaText(d)}</span></div>`;
     } else if (d.paused) {

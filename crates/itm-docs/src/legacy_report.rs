@@ -8,13 +8,13 @@
 //! - 明细：卡片 + 系统状态逐行 + 异常明细 + 处理情况 + 同表照片（4 张/行）；
 //! - 页眉页脚：右上标题 + 页码 / 页数。
 //!
-//! 图片使用 `image` crate 生成缩略图：**所有照片统一裁成 3:4 竖版**（横图左右居中裁，
-//! 竖图不裁），方向以像素为准（照片在录入时已摆正）。这样工作台、照片包、导出文档一致。
+//! 图片使用 `image` crate 生成缩略图：先按 EXIF Orientation 摆正，若摆正后宽 > 高（横图）
+//! 则向左旋转 90°（`rotate270`）转竖版；只旋转/等比缩放，不裁剪、不丢画面。
+//! 与 `crate::standard_portrait_rgba` / 台账缩略图保持同一方向口径。
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use image::imageops::FilterType;
 use zip::write::SimpleFileOptions;
 
 /// 报告导出进度回调：(阶段说明, 已处理数, 总数)。
@@ -45,9 +45,10 @@ const IMG_H: u32 = 1_920_000;
 /// 缩略图按宽 900px 生成（200ppi 下清晰）。
 const EMBED_THUMB_WIDTH: u32 = 450;
 const EMBED_THUMB_HEIGHT: u32 = 1_200;
-/// 缓存后缀以 `_w` 开头；删除照片时按 `<文件名>_w` 前缀清理历次版本的缓存。
-/// v10：兜底旋转横图为竖版（v9 是裁剪版，必须换后缀强制重建）。
-const EMBED_CACHE_SUFFIX: &str = "_w450r10";
+/// 报告内嵌缩略图专用缓存标识：固定带 `rpt` 且以下划线收尾作清理前缀，
+/// 只清理本报告函数自己生成的 `{stem}_w900rpt_*.jpg`，绝不触碰网页端 `{stem}_w450.jpg`、
+/// `{stem}_w900.jpg` 等缩略图缓存（BUG-037 缓存互踩修复）。
+const EMBED_CACHE_SUFFIX: &str = "_w900rpt";
 
 // ==================== 数据模型 ====================
 
@@ -729,10 +730,23 @@ pub fn write_fire_report_sections_with_progress(
     sections: ReportSections,
     progress: ReportProgress<'_>,
 ) -> Result<(), String> {
+    write_fire_report_sections_cancel(path, meta, buildings, sections, progress, &|| false)
+}
+
+/// 消防实测报告导出（带取消检查点）：在每个进度节点检查 `cancelled`，取消时立即返回 Err 且不产出半成品。
+pub fn write_fire_report_sections_cancel(
+    path: &Path,
+    meta: &ReportMeta,
+    buildings: &[ReportBuilding],
+    sections: ReportSections,
+    progress: ReportProgress<'_>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), String> {
     let include_summary = sections != ReportSections::DetailOnly;
     let include_detail = sections != ReportSections::SummaryOnly;
     let mut doc = Doc::new();
     let mut media = Vec::new();
+    if cancelled() { return Err("导出已取消".into()); }
     progress("正在排版封面", 0, 0);
     cover_shell(&mut doc, meta);
     if include_summary {
@@ -901,6 +915,23 @@ pub fn write_fire_report_sections_with_progress(
 
     }
     if include_detail {
+    // ---- 明细照片预热：逐张压缩并实时回报进度，避免几十上百张照片压缩时进度长时间停住不动 ----
+    if sections != ReportSections::SummaryOnly {
+        let pre_photos: Vec<PathBuf> = buildings.iter()
+            .filter(|b| b.photo_dir.is_dir())
+            .flat_map(|b| list_images(&b.photo_dir))
+            .collect();
+        let pre_total = pre_photos.len();
+        if pre_total > 0 {
+            for (pi, p) in pre_photos.iter().enumerate() {
+                if cancelled() { return Err("导出已取消".into()); }
+                let fname = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                progress(&format!("正在压缩照片（{}/{}）：{fname}", pi + 1, pre_total), pi + 1, pre_total);
+                let _ = embed_thumb(p);
+            }
+        }
+    }
+    if cancelled() { return Err("导出已取消".into()); }
     // ---- 明细 ----
     page_break(&mut doc);
     section_title(&mut doc, "实测记录明细");
@@ -912,6 +943,7 @@ pub fn write_fire_report_sections_with_progress(
         }
         need_gap = true;
         // 每栋楼一条：楼栋多时（几十栋）这一步也要几十秒，逐步报出来。
+        if cancelled() { return Err("导出已取消".into()); }
         progress(
             &format!("正在排版明细（{}/{total_buildings}）：{}", bi + 1, b.name),
             bi,
@@ -961,6 +993,7 @@ pub fn write_fire_report_sections_with_progress(
     card_gap(&mut doc);
     }
 
+    if cancelled() { return Err("导出已取消".into()); }
     progress("正在打包文档", buildings.len(), buildings.len());
     let header = header_xml(&format!("消防设施维保实测记录　｜　{}", meta.month_label));
     write_package(path, &doc, &media, &header)
@@ -994,8 +1027,21 @@ pub fn write_tenant_report_with_progress(
     options: &TenantReportOptions,
     progress: ReportProgress<'_>,
 ) -> Result<(), String> {
+    write_tenant_report_cancel(path, meta, tenants, options, progress, &|| false)
+}
+
+/// 承租月检报告导出（带取消检查点）。
+pub fn write_tenant_report_cancel(
+    path: &Path,
+    meta: &ReportMeta,
+    tenants: &[ReportTenant],
+    options: &TenantReportOptions,
+    progress: ReportProgress<'_>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), String> {
     let mut doc = Doc::new();
     let mut media = Vec::new();
+    if cancelled() { return Err("导出已取消".into()); }
     progress("正在排版封面", 0, 0);
     let checked = tenants.iter().filter(|t| tenant_status(t) != "未检查").count();
     let normal = tenants.iter().filter(|t| tenant_status(t) == "正常").count();
@@ -1020,6 +1066,7 @@ pub fn write_tenant_report_with_progress(
         let mut ok = 0usize;
         for (i, p) in all.iter().enumerate() {
             let fname = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            if cancelled() { return Err("导出已取消".into()); }
             progress(
                 &format!("正在压缩照片（{}/{total}）：{fname}", i + 1),
                 i + 1,
@@ -1165,6 +1212,7 @@ pub fn write_tenant_report_with_progress(
             }
         })
         .collect();
+    if cancelled() { return Err("导出已取消".into()); }
     progress("正在排版汇总卡片", 0, tenants.len());
     summary_table(&mut doc, &rows, &mut media);
 
@@ -1187,7 +1235,7 @@ pub fn write_tenant_report_with_progress(
             0,
             100,
         );
-        tenant_detail_section(&mut doc, tenants, options, &mut media, progress);
+        tenant_detail_section(&mut doc, tenants, options, &mut media, progress, cancelled);
     }
     if !options.closing.trim().is_empty() {
         para(
@@ -1201,6 +1249,7 @@ pub fn write_tenant_report_with_progress(
             0,
         );
     }
+    if cancelled() { return Err("导出已取消".into()); }
     progress("正在打包文档", tenants.len(), tenants.len());
     let header = header_xml(&format!("承租单位消防安全月检查　｜　{}", meta.month_label));
     write_package(path, &doc, &media, &header)
@@ -1312,6 +1361,7 @@ fn tenant_detail_section(
     options: &TenantReportOptions,
     media: &mut Vec<(String, PathBuf)>,
     progress: ReportProgress<'_>,
+    cancelled: &dyn Fn() -> bool,
 ) {
     const PER_ROW: usize = 4;
     let cell_w = TABLE_W / PER_ROW as u32;
@@ -1326,6 +1376,7 @@ fn tenant_detail_section(
             continue;
         }
         // 每户一条：一家一家往前走，用户能看到「第几家」。
+        if cancelled() { break; }
         progress(
             &format!("正在排版检查明细（{}/{total_tenants}）：{}", ti + 1, t.name),
             ti + 1,
@@ -1662,24 +1713,17 @@ fn list_images(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// 以固定的高质量（86）原子写 JPEG：先写临时文件再改名。
-fn write_jpeg_atomic(img: &image::DynamicImage, out: &Path) -> Option<()> {
+/// 原子写 JPEG 字节到缓存：先写临时文件再改名（内容与 `display_portrait_jpeg` 输出完全一致）。
+fn write_jpeg_atomic(bytes: &[u8], out: &Path) -> Option<()> {
     let parent = out.parent()?;
     std::fs::create_dir_all(parent).ok()?;
     static THUMB_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = THUMB_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = out.with_extension(format!("jpg.tmp-{}-{seq}", std::process::id()));
-    let rgb = img.to_rgb8();
     let write_ok = (|| -> Result<(), String> {
         let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
-        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut f, 86);
-        enc.encode(
-            &rgb,
-            rgb.width(),
-            rgb.height(),
-            image::ExtendedColorType::Rgb8,
-        )
-        .map_err(|e| e.to_string())
+        f.write_all(bytes).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())
     })()
     .is_ok();
     if !write_ok {
@@ -1696,12 +1740,13 @@ fn write_jpeg_atomic(img: &image::DynamicImage, out: &Path) -> Option<()> {
 }
 
 /// 报告用缩略图：保持原图比例、不裁剪，宽不超过 900px、高不超过 1200px；
-/// 方向以像素为准（照片在录入时已摆正）。结果缓存在同目录 `.thumbs`。
+/// 先按 EXIF Orientation 摆正，横图再向左转 90° 成竖图（不裁剪）。
+/// 结果缓存在同目录 `.thumbs`，缓存名只带本函数专属 `rpt` 前缀。
 fn embed_thumb(src: &Path) -> Option<Thumb> {
     let stem = src.file_stem()?.to_string_lossy().to_string();
     let parent = src.parent()?;
     let cache_dir = parent.join(".thumbs");
-    // 缓存键包含源文件大小与修改时间：照片被替换或旋转后不会继续嵌入旧缩略图。
+    // 缓存键包含源文件大小与修改时间（纳秒）：照片被替换或旋转后不会继续嵌入旧缩略图。
     let meta = std::fs::metadata(src).ok()?;
     let modified = meta
         .modified()
@@ -1709,16 +1754,17 @@ fn embed_thumb(src: &Path) -> Option<Thumb> {
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let cache_name = format!("{stem}{EMBED_CACHE_SUFFIX}-{}-{modified}.jpg", meta.len());
+    let cache_name = format!("{stem}{EMBED_CACHE_SUFFIX}_{}_{modified}.jpg", meta.len());
     let cache = cache_dir.join(&cache_name);
     if std::fs::metadata(&cache).map(|m| m.len() > 0).unwrap_or(false) {
         if let Ok((w, h)) = image::image_dimensions(&cache) {
             return Some(Thumb { path: cache, w, h });
         }
     }
-    // 顺手清掉同一张照片历次版本的缓存，避免 .thumbs 越积越多。
+    // 顺手清掉本报告函数历次版本生成的缓存，避免 .thumbs 越积越多；
+    // 严格只匹配 `{stem}_w900rpt_` 前缀，绝不删网页端 `{stem}_w450.jpg` 等缓存。
     if let Ok(entries) = std::fs::read_dir(&cache_dir) {
-        let prefix = format!("{stem}_w");
+        let prefix = format!("{stem}{EMBED_CACHE_SUFFIX}_");
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
             if name.starts_with(&prefix) && name != cache_name && name.ends_with(".jpg") {
@@ -1726,28 +1772,11 @@ fn embed_thumb(src: &Path) -> Option<Thumb> {
             }
         }
     }
-    // 先按 EXIF Orientation 摆正（手机原图常带旋转标记），再统一转竖版。
-    let img = open_oriented(src).ok()?;
-    let (w, h) = (img.width(), img.height());
-    // 兜底：万一有横图漏进来，向左旋转 90° 变竖图（不裁剪、不丢画面，对齐旧版 portrait）。
-    // 正常情况下照片在录入时已经转成竖版，这一步不会触发。
-    let source = if w > h {
-        img.rotate270()
-    } else {
-        img
-    };
-    let (cw, ch) = (source.width(), source.height());
-    let scale = (EMBED_THUMB_WIDTH as f64 * 2.0 / cw as f64)
-        .min(EMBED_THUMB_HEIGHT as f64 / ch as f64)
-        .min(1.0);
-    let tw = ((cw as f64 * scale).round() as u32).max(1);
-    let th = ((ch as f64 * scale).round() as u32).max(1);
-    let resized = if (tw, th) == (cw, ch) {
-        source
-    } else {
-        source.resize_exact(tw, th, FilterType::Triangle)
-    };
-    write_jpeg_atomic(&resized, &cache)?;
+    // 统一方向与标记规则：已带 ITM_PORTRAIT_V1 标记的像素原样尊重（含手动旋转），
+    // 未带标记的先 EXIF 摆正、横图向左转 90°；等比缩进 900×1200 不放大不裁剪。
+    let (bytes, tw, th) =
+        crate::display_portrait_jpeg(src, EMBED_THUMB_WIDTH * 2, EMBED_THUMB_HEIGHT, 86).ok()?;
+    write_jpeg_atomic(&bytes, &cache)?;
     Some(Thumb {
         path: cache,
         w: tw,
@@ -1755,21 +1784,13 @@ fn embed_thumb(src: &Path) -> Option<Thumb> {
     })
 }
 
-/// 按 JPEG EXIF Orientation 摆正图片（1=原样；3=180°；6=顺90°；8=逆90°；其余走转置）。
-fn open_oriented(src: &std::path::Path) -> image::ImageResult<image::DynamicImage> {
-    let mut img = image::open(src)?;
+/// 按 JPEG EXIF Orientation 摆正图片（1=原样；2=水平翻转；3=180°；4=垂直翻转；
+/// 5/6=顺90°系列；7/8=逆90°系列）。
+/// 像素变换与 `crate::process_photo_pixels_jpeg` / `crate::standard_portrait_rgba` 共用同一映射表。
+pub fn open_oriented(src: &std::path::Path) -> image::ImageResult<image::DynamicImage> {
+    let img = image::open(src)?;
     let orientation = exif_orientation(src).unwrap_or(1);
-    img = match orientation {
-        2 => img.fliph(),
-        3 => img.rotate180(),
-        4 => img.flipv(),
-        5 => img.rotate90().fliph(),
-        6 => img.rotate90(),
-        7 => img.rotate90().flipv(),
-        8 => img.rotate270(),
-        _ => img,
-    };
-    Ok(img)
+    Ok(crate::apply_exif_orientation(img, orientation))
 }
 
 /// 读取 EXIF Orientation 标签值；读不到返回 None。
@@ -2455,6 +2476,59 @@ mod tests {
         assert_eq!((thumb.w, thumb.h), (200, 300), "报告照片应旋转成竖版");
         let t = image::open(&thumb.path).unwrap();
         assert_eq!((t.width(), t.height()), (200, 300));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn embed_thumb_cache_cleanup_never_deletes_web_thumbs() {
+        let d = dir().join(format!(
+            "cache-guard-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|t| t.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        let src = d.join("guard.jpg");
+        image::RgbImage::from_pixel(320, 200, image::Rgb([10, 120, 200]))
+            .save(&src)
+            .unwrap();
+        let cache_dir = d.join(".thumbs");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        // 网页端缩略图缓存与台账 `_fit2400` 缓存：报告缓存清理绝不能碰它们。
+        let web_files = [
+            cache_dir.join("guard_w450.jpg"),
+            cache_dir.join("guard_w900.jpg"),
+            cache_dir.join("guard_fit2400v2.jpg"),
+            cache_dir.join("guard_w450r10-123-456.jpg"),
+        ];
+        for p in &web_files {
+            std::fs::write(p, b"web-cache").unwrap();
+        }
+        // 预置一个本报告旧版本的 rpt 缓存，应被清理。
+        let stale = cache_dir.join("guard_w900rpt_1_1.jpg");
+        std::fs::write(&stale, b"stale-rpt").unwrap();
+
+        let t1 = embed_thumb(&src).expect("第一次生成报告缩略图");
+        assert!(t1.path.file_name().unwrap().to_string_lossy().starts_with("guard_w900rpt_"));
+        assert!(!stale.exists(), "旧的报告 rpt 缓存应被清理");
+        for p in &web_files {
+            assert!(p.exists(), "网页端缓存不应被报告清理删除：{}", p.display());
+        }
+
+        // 源文件更新后重新生成，旧 rpt 缓存被清、网页缓存仍保留。
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        image::RgbImage::from_pixel(400, 240, image::Rgb([200, 30, 40]))
+            .save(&src)
+            .unwrap();
+        let t2 = embed_thumb(&src).expect("第二次生成报告缩略图");
+        assert_ne!(t1.path, t2.path, "源文件变更后缓存键必须变化");
+        assert!(!t1.path.exists(), "上一份 rpt 缓存应被清理");
+        assert!(t2.path.exists());
+        for p in &web_files {
+            assert!(p.exists(), "源文件更新后网页端缓存仍应保留：{}", p.display());
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 }

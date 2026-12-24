@@ -100,10 +100,6 @@ impl CipherState {
         Self { key: Some(key) }
     }
 
-    fn has_key(&self) -> bool {
-        self.key.is_some()
-    }
-
     /// 用显式 nonce 加密；返回密文（含 16 字节 tag）。
     pub fn encrypt_with_nonce(
         &self,

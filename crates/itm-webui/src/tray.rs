@@ -69,12 +69,12 @@ impl Drop for TrayHandle {
 }
 
 /// 启动托盘线程，返回句柄。句柄 drop 即通知线程退出。
-pub fn spawn_tray(tx: Sender<TrayEvent>) -> Result<TrayHandle, String> {
+pub fn spawn_tray(tx: Sender<TrayEvent>, window_title: String) -> Result<TrayHandle, String> {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_thread = stop.clone();
     let join = std::thread::Builder::new()
         .name("itm-tray".into())
-        .spawn(move || tray_thread(stop_thread, tx))
+        .spawn(move || tray_thread(stop_thread, tx, window_title))
         .map_err(|e| format!("启动托盘线程失败：{e}"))?;
     let _ = TRAY_STOP.set(stop.clone());
     if let Ok(mut guard) = TRAY_JOIN.lock() {
@@ -117,17 +117,19 @@ unsafe fn bring_to_front(hwnd: HWND) {
     use windows::Win32::UI::WindowsAndMessaging::{
         GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow,
     };
-    let fg = GetForegroundWindow();
-    let cur = GetCurrentThreadId();
-    let fg_tid = if fg.0 != 0 { GetWindowThreadProcessId(fg, None) } else { 0 };
-    let attached = fg_tid != 0 && fg_tid != cur && AttachThreadInput(cur, fg_tid, true).as_bool();
-    let _ = SetForegroundWindow(hwnd);
-    if attached {
-        let _ = AttachThreadInput(cur, fg_tid, false);
+    unsafe {
+        let fg = GetForegroundWindow();
+        let cur = GetCurrentThreadId();
+        let fg_tid = if fg.0 != 0 { GetWindowThreadProcessId(fg, None) } else { 0 };
+        let attached = fg_tid != 0 && fg_tid != cur && AttachThreadInput(cur, fg_tid, true).as_bool();
+        let _ = SetForegroundWindow(hwnd);
+        if attached {
+            let _ = AttachThreadInput(cur, fg_tid, false);
+        }
     }
 }
 
-fn tray_thread(stop: Arc<AtomicBool>, tx: Sender<TrayEvent>) {
+fn tray_thread(stop: Arc<AtomicBool>, tx: Sender<TrayEvent>, window_title: String) {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Shell::{
         Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
@@ -148,12 +150,11 @@ fn tray_thread(stop: Arc<AtomicBool>, tx: Sender<TrayEvent>) {
         wc.lpfnWndProc = Some(wnd_proc);
         wc.hInstance = HINSTANCE(hmod.0);
         wc.lpszClassName = class_name;
-        if RegisterClassW(&wc) == 0 {
-            let _ = tx.send(TrayEvent::Open); // 让主循环至少能起来
-            return;
-        }
+        // 类名若已被注册（例如同进程重复初始化）直接复用继续创建窗口，不静默丢托盘。
+        let _ = RegisterClassW(&wc);
+        let title_u16: Vec<u16> = window_title.encode_utf16().chain(std::iter::once(0)).collect();
         let hwnd = CreateWindowExW(
-            Default::default(), class_name, windows::core::w!(""), Default::default(),
+            Default::default(), class_name, windows::core::PCWSTR(title_u16.as_ptr()), Default::default(),
             0, 0, 0, 0, HWND(0), None, HINSTANCE(hmod.0), None,
         );
         if hwnd.0 == 0 {

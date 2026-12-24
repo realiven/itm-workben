@@ -221,7 +221,7 @@ fn answer_probe(
 /// - 单个畸形包只被丢弃；处理过程即使 panic 也不会让线程死掉；
 /// - `recv_from` 持续出错时退避等待，连续失败后重建套接字，
 ///   不空转占满一个核。
-pub fn respond_loop(mut socket: UdpSocket, self_id: [u8; 16], tcp_port: u16, name: String) {
+pub fn respond_loop(socket: UdpSocket, self_id: [u8; 16], tcp_port: u16, name: String) {
     respond_loop_with(socket, self_id, tcp_port, name, String::new(), true);
 }
 
@@ -518,10 +518,6 @@ fn broadcast_of(ip: &str, mask: &str) -> Option<String> {
     }
     let b = a | !m;
     Some(format!("{}.{}.{}.{}", (b >> 24) & 255, (b >> 16) & 255, (b >> 8) & 255, b & 255))
-}
-
-fn probe_targets(extra: &[SocketAddr]) -> Vec<SocketAddr> {
-    probe_targets_on_port(DISCOVERY_PORT, extra)
 }
 
 fn probe_targets_on_port(port: u16, extra: &[SocketAddr]) -> Vec<SocketAddr> {

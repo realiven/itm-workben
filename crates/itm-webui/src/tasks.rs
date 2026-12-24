@@ -208,12 +208,20 @@ impl TaskHandle {
     fn finish_err(&self, error: String, retryable: bool) {
         if let Ok(mut map) = self.tasks.lock() {
             if let Some(task) = map.get_mut(&self.id) {
+                let was_cancelled = task.cancelled.load(Ordering::SeqCst);
                 task.state = TaskState::Failed;
-                task.error = Some(error.clone());
-                task.retryable = retryable;
-                task.phase = "失败".into();
-                task.details.push(if task.cancelled.load(Ordering::SeqCst) {
-                    "✗ 已取消".to_string()
+                if was_cancelled {
+                    // 用户主动取消不是失败：阶段显示「已停止」、不显示错误红字。
+                    task.phase = "已停止".into();
+                    task.error = None;
+                    task.retryable = false;
+                } else {
+                    task.error = Some(error.clone());
+                    task.retryable = retryable;
+                    task.phase = "失败".into();
+                }
+                task.details.push(if was_cancelled {
+                    "✓ 已取消（已停止生成）".to_string()
                 } else {
                     format!("✗ {error}")
                 });
@@ -260,6 +268,14 @@ impl TaskRegistry {
     /// 前端先 showProgress(taskId) 再发 POST，POST 里带上同一个 id，进度就不会断。
     pub fn begin(&self, id: &str, label: &str) -> TaskHandle {
         self.purge_finished();
+        // 空任务号不能共用 "" 键反复覆盖（否则进度互相串写且永远无法按 id 查到），自动生成唯一内部任务号。
+        let owned_id;
+        let id: &str = if id.trim().is_empty() {
+            owned_id = self.next_id();
+            &owned_id
+        } else {
+            id
+        };
         let cancelled = Arc::new(AtomicBool::new(false));
         let task = Task {
             id: id.to_string(),
@@ -348,6 +364,7 @@ impl TaskRegistry {
     }
 
     pub fn snapshot(&self, id: &str) -> Option<TaskSnapshot> {
+        self.purge_finished();
         self.tasks
             .lock()
             .ok()
@@ -376,6 +393,7 @@ impl TaskRegistry {
 
     /// 已完成任务列表（供界面显示最近操作，最多 20 条）。
     pub fn recent(&self, limit: usize) -> Vec<TaskSnapshot> {
+        self.purge_finished();
         let mut out: Vec<TaskSnapshot> = self
             .tasks
             .lock()

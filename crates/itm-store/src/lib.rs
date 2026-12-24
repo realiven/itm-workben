@@ -41,7 +41,7 @@ pub struct LogHead {
     pub hash: Hash32,
 }
 
-pub const SCHEMA_VERSION: i64 = 21;
+pub const SCHEMA_VERSION: i64 = 22;
 
 /// 字段级冲突收件箱条目（由 op_log 重建，本地派生，不参与同步）。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -765,7 +765,7 @@ impl Store {
             .execute(
                 "INSERT INTO peer(device_id, ed25519_pub, x25519_pub, name, paired_at, last_seen_at, last_seq)
                  VALUES(?1, ?2, ?3, ?4, ?5, ?5, 0)
-                 ON CONFLICT(device_id) DO UPDATE SET last_seen_at = excluded.last_seen_at",
+                 ON CONFLICT(device_id) DO UPDATE SET last_seen_at = excluded.last_seen_at, name = CASE WHEN excluded.name <> '' AND excluded.name <> '附近电脑' THEN excluded.name ELSE peer.name END",
                 params![id.to_hex(), &ed25519_pub[..], &x25519_pub[..], name, now],
             )
             .map_err(|e| format!("记录对端失败：{}", db_err(e)))?;
@@ -1002,6 +1002,39 @@ impl Store {
                 fields,
             );
         }
+        // 未开签名时期本地软删的非基线异常（未进 op_log）：首次开同步补发 deleted=true Op，
+        // 已在 op_log 覆盖的实体会被 push 自动跳过，不会重复或复活。
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id, inspection_id, system, desc FROM finding_extra WHERE deleted = 1")
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                })
+                .map_err(db_err)?;
+            for row in rows {
+                let (id, inspection_id, system, desc) = row.map_err(db_err)?;
+                let mut fields = fields_of(&[
+                    ("id", id.as_str()),
+                    ("inspection_id", inspection_id.as_str()),
+                    ("system", system.as_str()),
+                    ("desc", desc.as_str()),
+                ]);
+                fields.insert("deleted".into(), Value::Bool(true));
+                push(
+                    EntityKind::Finding,
+                    Id128::derive(EntityKind::Finding.tag(), &[&id]),
+                    fields,
+                );
+            }
+        }
         for (inspection_id, systems_json) in self.all_inspection_systems_edits()? {
             push(
                 EntityKind::InspectionSystem,
@@ -1073,6 +1106,35 @@ impl Store {
                 Id128::derive(EntityKind::TenantIssue.tag(), &[&id]),
                 fields,
             );
+        }
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id, visit_id, desc FROM tenant_issue_extra WHERE deleted = 1")
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(db_err)?;
+            for row in rows {
+                let (id, visit_id, desc) = row.map_err(db_err)?;
+                let mut fields = fields_of(&[
+                    ("id", id.as_str()),
+                    ("visit_id", visit_id.as_str()),
+                    ("desc", desc.as_str()),
+                ]);
+                fields.insert("deleted".into(), Value::Bool(true));
+                push(
+                    EntityKind::TenantIssue,
+                    Id128::derive(EntityKind::TenantIssue.tag(), &[&id]),
+                    fields,
+                );
+            }
         }
         for row in self.all_building_entities()? {
             let Ok(entity) = Id128::from_hex(&row.id) else { continue };
@@ -1197,6 +1259,11 @@ impl Store {
             return Err(format!(
                 "数据库版本 {version} 高于程序支持的 {SCHEMA_VERSION}，请升级程序"
             ));
+        }
+        // 旧版库升级结构前自动留一份一致性快照（VACUUM INTO），让用户退回旧版 exe 时仍有旧格式库可用。
+        // 全新库（version == 0）首次建表不算旧版迁移，不做留底；快照写失败立即中止迁移，绝不在无备份下改结构。
+        if version >= 1 && version < SCHEMA_VERSION {
+            self.backup_before_migrate(version)?;
         }
         if version < 1 {
             let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_err)?;
@@ -1903,6 +1970,31 @@ impl Store {
             .map_err(|e| format!("建表失败：{}", db_err(e)))?;
             tx.commit().map_err(db_err)?;
         }
+        if version < 22 {
+            // v22：单条新增异常/问题删除改为本地软删（deleted=1 保留在投影子表），
+            // 供台账「源已删除」追溯；活跃查询统一过滤 deleted = 0，重放 op_log 可重建。
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db_err)?;
+            if !has_table_column(&tx, "finding_extra", "deleted")? {
+                tx.execute(
+                    "ALTER TABLE finding_extra ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )
+                .map_err(db_err)?;
+            }
+            if !has_table_column(&tx, "tenant_issue_extra", "deleted")? {
+                tx.execute(
+                    "ALTER TABLE tenant_issue_extra ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )
+                .map_err(db_err)?;
+            }
+            tx.execute_batch("PRAGMA user_version = 22;")
+                .map_err(db_err)?;
+            tx.commit().map_err(db_err)?;
+        }
         Ok(())
     }
 
@@ -2268,17 +2360,6 @@ impl Store {
         building_id: &str,
         new_building: Option<(&str, &str)>,
     ) -> Result<(), String> {
-        let mut fields = fields_of(&[
-            ("id", entry.id.as_str()),
-            ("project", entry.project.as_str()),
-            ("building", entry.building.as_str()),
-            ("month", entry.month.as_str()),
-            ("date", entry.date.as_str()),
-            ("handling", entry.handling.as_str()),
-            ("project_id", project_id),
-            ("building_id", building_id),
-        ]);
-        fields.insert("deleted".into(), Value::Bool(false));
         let Self {
             conn,
             signer,
@@ -2290,43 +2371,137 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_err)?;
         let mut heads = heads_on(&tx)?;
-        write_op_in_tx_with_heads(
+        add_inspection_with_refs_in_tx(
             &tx,
             signer.as_deref(),
             clock,
             *device,
-            now_ms(),
-            EntityKind::Inspection,
-            Id128::derive(EntityKind::Inspection.tag(), &[&entry.id]),
-            fields,
-            Some(&mut heads),
+            entry,
+            project_id,
+            building_id,
+            new_building,
+            &mut heads,
         )?;
-        if let Some((id, name)) = new_building {
-            let entity = Id128::from_hex(id).map_err(|_| "楼栋 ID 无效".to_string())?;
-            let mut building_fields = fields_of(&[
-                ("id", id),
-                ("project_id", project_id),
-                ("name", name),
-                ("systems", ""),
-            ]);
-            building_fields.insert("deleted".into(), Value::Bool(false));
-            write_op_in_tx_with_heads(
-                &tx,
-                signer.as_deref(),
-                clock,
-                *device,
-                now_ms(),
-                EntityKind::Building,
-                entity,
-                building_fields,
-                Some(&mut heads),
-            )?;
-        }
+        tx.commit().map_err(db_err)?;
+        Ok(())
+    }
+
+    /// 新建巡检单事务原子保存：refs（可选新楼栋）与 full（日期/处理/系统/异常）只开一个 BEGIN IMMEDIATE。
+    /// 任一步失败整笔回滚，不留空壳巡检；entry 内须带好新巡检 id 与基础字段。
+    pub fn save_new_inspection_atomic(
+        &mut self,
+        entry: &InspectionEntry,
+        project_id: &str,
+        building_id: &str,
+        new_building: Option<(&str, &str)>,
+        extra_dates: &str,
+        systems_json: Option<&str>,
+        findings: &[FindingSave],
+    ) -> Result<(), String> {
+        let Self {
+            conn,
+            signer,
+            clock,
+            device,
+            ..
+        } = self;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        let mut heads = heads_on(&tx)?;
+        add_inspection_with_refs_in_tx(
+            &tx,
+            signer.as_deref(),
+            clock,
+            *device,
+            entry,
+            project_id,
+            building_id,
+            new_building,
+            &mut heads,
+        )?;
+        save_inspection_full_in_tx(
+            &tx,
+            signer.as_deref(),
+            clock,
+            *device,
+            &entry.id,
+            &entry.date,
+            &entry.handling,
+            extra_dates,
+            systems_json,
+            findings,
+            &mut heads,
+        )?;
         tx.commit().map_err(db_err)?;
         Ok(())
     }
 
     /// 一致性快照：先 `VACUUM INTO` 到同目录 `.tmp` 文件，落盘 `sync_all` 后原子改名，避免中途失败破坏已有快照。
+    /// 迁移前自动留底：写到 `db 所在目录/backups/pre-migrate/pre_migrate_v{旧}_to_v{新}_{时间戳}.db`，
+    /// 写成功且确认非空后清理目录下最旧的同类快照，只保留最近 3 份（绝不碰其它目录/文件）。
+    fn backup_before_migrate(&self, old_version: i64) -> Result<(), String> {
+        let parent = self
+            .db_path()
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let dir = parent.join("backups").join("pre-migrate");
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("数据库升级前自动备份失败（未改动原数据库）：创建备份目录失败：{e}"))?;
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let mut target = dir.join(format!("pre_migrate_v{old_version}_to_v{SCHEMA_VERSION}_{now}.db"));
+        let mut seq = 1u32;
+        while target.exists() {
+            target = dir.join(format!(
+                "pre_migrate_v{old_version}_to_v{SCHEMA_VERSION}_{now}_{seq}.db"
+            ));
+            seq += 1;
+        }
+
+        self.backup_snapshot(&target)
+            .map_err(|e| format!("数据库升级前自动备份失败（未改动原数据库）：{e}"))?;
+        let ok_nonempty = std::fs::metadata(&target)
+            .map(|m| m.is_file() && m.len() > 0)
+            .unwrap_or(false);
+        if !ok_nonempty {
+            return Err("数据库升级前自动备份失败（未改动原数据库）：备份文件不存在或为空".to_string());
+        }
+
+        // 只保留最近 3 份：按修改时间升序（同时间按文件名升序）删最旧，严格限定本目录的 pre_migrate_v*_to_v*.db。
+        let mut existing: Vec<(std::time::SystemTime, String, std::path::PathBuf)> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for entry in rd.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if !name.starts_with("pre_migrate_v")
+                    || !name.contains("_to_v")
+                    || !name.ends_with(".db")
+                {
+                    continue;
+                }
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let mtime = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                existing.push((mtime, name, p));
+            }
+        }
+        existing.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let excess = existing.len().saturating_sub(3);
+        for (_, _, old_path) in existing.into_iter().take(excess) {
+            let _ = std::fs::remove_file(old_path);
+        }
+        Ok(())
+    }
+
     pub fn backup_snapshot(&self, path: &Path) -> Result<(), String> {
         if let Some(dir) = path.parent() {
             if !dir.as_os_str().is_empty() {
@@ -2429,19 +2604,76 @@ impl Store {
         project_id: &str,
         tenant_id: &str,
     ) -> Result<(), String> {
-        let mut fields = fields_of(&[
-            ("id", entry.id.as_str()),
-            ("project", entry.project.as_str()),
-            ("tenant", entry.tenant.as_str()),
-            ("month", entry.month.as_str()),
-            ("date", entry.date.as_str()),
-            ("status", entry.status.as_str()),
-            ("advice", entry.advice.as_str()),
-            ("project_id", project_id),
-            ("tenant_id", tenant_id),
-        ]);
-        fields.insert("deleted".into(), Value::Bool(false));
-        self.write_op(EntityKind::TenantVisit, &entry.id, fields)
+        let Self {
+            conn,
+            signer,
+            clock,
+            device,
+            ..
+        } = self;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        let mut heads = heads_on(&tx)?;
+        add_tenant_visit_refs_in_tx(
+            &tx,
+            signer.as_deref(),
+            clock,
+            *device,
+            entry,
+            project_id,
+            tenant_id,
+            &mut heads,
+        )?;
+        tx.commit().map_err(db_err)?;
+        Ok(())
+    }
+
+    /// 新建走访单事务原子保存：refs 与 full（含整改建议来源与问题项）只开一个 BEGIN IMMEDIATE。
+    pub fn save_new_tenant_visit_atomic(
+        &mut self,
+        entry: &TenantVisitEntry,
+        project_id: &str,
+        tenant_id: &str,
+        advice_src: &str,
+        issues: &[IssueSave],
+    ) -> Result<(), String> {
+        let Self {
+            conn,
+            signer,
+            clock,
+            device,
+            ..
+        } = self;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        let mut heads = heads_on(&tx)?;
+        add_tenant_visit_refs_in_tx(
+            &tx,
+            signer.as_deref(),
+            clock,
+            *device,
+            entry,
+            project_id,
+            tenant_id,
+            &mut heads,
+        )?;
+        save_tenant_visit_full_in_tx(
+            &tx,
+            signer.as_deref(),
+            clock,
+            *device,
+            &entry.id,
+            &entry.date,
+            &entry.status,
+            &entry.advice,
+            advice_src,
+            issues,
+            &mut heads,
+        )?;
+        tx.commit().map_err(db_err)?;
+        Ok(())
     }
 
     pub fn all_tenant_visit_edits(&self) -> Result<BTreeMap<String, (String, String, String)>, String> {
@@ -2525,7 +2757,7 @@ impl Store {
                 "SELECT t.visit_id, t.desc
                  FROM tenant_issue_extra t
                  LEFT JOIN tenant_visit_tombstone m ON m.id = t.visit_id
-                 WHERE m.id IS NULL
+                 WHERE t.deleted = 0 AND m.id IS NULL
                  ORDER BY t.created_at, t.id",
             )
             .map_err(db_err)?;
@@ -2570,7 +2802,7 @@ impl Store {
                 "SELECT f.inspection_id, f.system, f.desc
                  FROM finding_extra f
                  LEFT JOIN inspection_tombstone m ON m.id = f.inspection_id
-                 WHERE m.id IS NULL
+                 WHERE f.deleted = 0 AND m.id IS NULL
                  ORDER BY f.created_at, f.id",
             )
             .map_err(db_err)?;
@@ -2584,77 +2816,124 @@ impl Store {
         Ok(out)
     }
 
-    /// 已删除巡检的异常项（供台账保留「源已删除」追溯行）。
+    /// 已删除的异常项（父巡检整单删除下的子项，或父巡检仍在但单条异常被移除），供台账保留「源已删除」追溯行。
     /// 返回 (finding_id, inspection_id, system, desc, project, building, month, date)。
     pub fn deleted_findings_for_ledger(
         &self,
     ) -> Result<Vec<(String, String, String, String, String, String, String, String)>, String> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT f.id, f.inspection_id, f.system, f.desc,
-                        e.project, e.building, e.month, e.date
-                 FROM finding_extra f
-                 JOIN inspection_tombstone m ON m.id = f.inspection_id
-                 LEFT JOIN inspection_extra e ON e.id = f.inspection_id
-                 ORDER BY f.created_at, f.id",
-            )
-            .map_err(db_err)?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, Option<String>>(4)?.unwrap_or_default(),
-                    row.get::<_, Option<String>>(5)?.unwrap_or_default(),
-                    row.get::<_, Option<String>>(6)?.unwrap_or_default(),
-                    row.get::<_, Option<String>>(7)?.unwrap_or_default(),
-                ))
-            })
-            .map_err(db_err)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row.map_err(db_err)?);
+        type Row8 = (String, String, String, String, String, String, String, String);
+        let mut by_id = BTreeMap::<String, Row8>::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT f.id, f.inspection_id, f.system, f.desc,
+                            e.project, e.building, e.month, e.date
+                     FROM finding_extra f
+                     LEFT JOIN inspection_tombstone m ON m.id = f.inspection_id
+                     LEFT JOIN inspection_extra e ON e.id = f.inspection_id
+                     WHERE f.deleted = 1 OR m.id IS NOT NULL
+                     ORDER BY f.created_at, f.id",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                        row.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                        row.get::<_, Option<String>>(6)?.unwrap_or_default(),
+                        row.get::<_, Option<String>>(7)?.unwrap_or_default(),
+                    ))
+                })
+                .map_err(db_err)?;
+            for row in rows {
+                let item = row.map_err(db_err)?;
+                by_id.entry(item.0.clone()).or_insert(item);
+            }
         }
-        Ok(out)
+        // 基线覆盖项（overlay=1）删除时落在 finding_overlay，不在 finding_extra，也要能追溯。
+        {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT f.id, f.inspection_id, f.system, f.desc,
+                            e.project, e.building, e.month, e.date
+                     FROM finding_overlay f
+                     LEFT JOIN inspection_tombstone m ON m.id = f.inspection_id
+                     LEFT JOIN inspection_extra e ON e.id = f.inspection_id
+                     WHERE f.deleted = 1 OR m.id IS NOT NULL
+                     ORDER BY f.updated_at, f.id",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                        row.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                        row.get::<_, Option<String>>(6)?.unwrap_or_default(),
+                        row.get::<_, Option<String>>(7)?.unwrap_or_default(),
+                    ))
+                })
+                .map_err(db_err)?;
+            for row in rows {
+                let item = row.map_err(db_err)?;
+                by_id.entry(item.0.clone()).or_insert(item);
+            }
+        }
+        Ok(by_id.into_values().collect())
     }
 
-    /// 已删除走访的问题项（供台账追溯）。
+    /// 已删除的问题项（父走访整单删除或单条被移除），供台账追溯。
     /// 返回 (issue_id, visit_id, desc, project, tenant, month, date)。
     pub fn deleted_issues_for_ledger(
         &self,
     ) -> Result<Vec<(String, String, String, String, String, String, String)>, String> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT t.id, t.visit_id, t.desc,
-                        e.project, e.tenant, e.month, e.date
-                 FROM tenant_issue_extra t
-                 JOIN tenant_visit_tombstone m ON m.id = t.visit_id
-                 LEFT JOIN tenant_visit_extra e ON e.id = t.visit_id
-                 ORDER BY t.created_at, t.id",
-            )
-            .map_err(db_err)?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                    row.get::<_, Option<String>>(4)?.unwrap_or_default(),
-                    row.get::<_, Option<String>>(5)?.unwrap_or_default(),
-                    row.get::<_, Option<String>>(6)?.unwrap_or_default(),
-                ))
-            })
-            .map_err(db_err)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row.map_err(db_err)?);
+        type Row7 = (String, String, String, String, String, String, String);
+        let mut by_id = BTreeMap::<String, Row7>::new();
+        for sql in [
+            "SELECT t.id, t.visit_id, t.desc,
+                    e.project, e.tenant, e.month, e.date
+             FROM tenant_issue_extra t
+             LEFT JOIN tenant_visit_tombstone m ON m.id = t.visit_id
+             LEFT JOIN tenant_visit_extra e ON e.id = t.visit_id
+             WHERE t.deleted = 1 OR m.id IS NOT NULL
+             ORDER BY t.created_at, t.id",
+            "SELECT t.id, t.visit_id, t.desc,
+                    e.project, e.tenant, e.month, e.date
+             FROM tenant_issue_overlay t
+             LEFT JOIN tenant_visit_tombstone m ON m.id = t.visit_id
+             LEFT JOIN tenant_visit_extra e ON e.id = t.visit_id
+             WHERE t.deleted = 1 OR m.id IS NOT NULL
+             ORDER BY t.updated_at, t.id",
+        ] {
+            let mut stmt = self.conn.prepare(sql).map_err(db_err)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                        row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                        row.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                        row.get::<_, Option<String>>(6)?.unwrap_or_default(),
+                    ))
+                })
+                .map_err(db_err)?;
+            for row in rows {
+                let item = row.map_err(db_err)?;
+                by_id.entry(item.0.clone()).or_insert(item);
+            }
         }
-        Ok(out)
+        Ok(by_id.into_values().collect())
     }
 
     pub fn add_finding(&mut self, id: &str, inspection_id: &str, system: &str, desc: &str) -> Result<(), String> {
@@ -2710,61 +2989,19 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_err)?;
         let mut heads = heads_on(&tx)?;
-        let mut fields = fields_of(&[
-            ("id", inspection_id),
-            ("date", date),
-            ("handling", handling),
-            ("extra_dates", extra_dates),
-        ]);
-        fields.insert("edit".into(), Value::Bool(true));
-        write_op_in_tx_with_heads(
+        save_inspection_full_in_tx(
             &tx,
             signer.as_deref(),
             clock,
             *device,
-            now_ms(),
-            EntityKind::Inspection,
-            Id128::derive(EntityKind::Inspection.tag(), &[inspection_id]),
-            fields,
-            Some(&mut heads),
+            inspection_id,
+            date,
+            handling,
+            extra_dates,
+            systems_json,
+            findings,
+            &mut heads,
         )?;
-        if let Some(json) = systems_json {
-            let sys_fields = fields_of(&[("inspection_id", inspection_id), ("systems_json", json)]);
-            write_op_in_tx_with_heads(
-                &tx,
-                signer.as_deref(),
-                clock,
-                *device,
-                now_ms(),
-                EntityKind::InspectionSystem,
-                Id128::derive(EntityKind::InspectionSystem.tag(), &[inspection_id]),
-                sys_fields,
-                Some(&mut heads),
-            )?;
-        }
-        for f in findings {
-            let mut ff = fields_of(&[
-                ("id", f.id.as_str()),
-                ("inspection_id", inspection_id),
-                ("system", f.system.as_str()),
-                ("desc", f.desc.as_str()),
-            ]);
-            if f.overlay {
-                ff.insert("overlay".into(), Value::Bool(true));
-            }
-            ff.insert("deleted".into(), Value::Bool(f.deleted));
-            write_op_in_tx_with_heads(
-                &tx,
-                signer.as_deref(),
-                clock,
-                *device,
-                now_ms(),
-                EntityKind::Finding,
-                Id128::derive(EntityKind::Finding.tag(), &[&f.id]),
-                ff,
-                Some(&mut heads),
-            )?;
-        }
         tx.commit().map_err(db_err)?;
         Ok(())
     }
@@ -2827,7 +3064,7 @@ impl Store {
                 "SELECT f.id, f.inspection_id, f.system, f.desc
                  FROM finding_extra f
                  LEFT JOIN inspection_tombstone m ON m.id = f.inspection_id
-                 WHERE m.id IS NULL
+                 WHERE f.deleted = 0 AND m.id IS NULL
                  ORDER BY f.created_at, f.id",
             )
             .map_err(db_err)?;
@@ -2914,7 +3151,7 @@ impl Store {
                 "SELECT t.id, t.visit_id, t.desc
                  FROM tenant_issue_extra t
                  LEFT JOIN tenant_visit_tombstone m ON m.id = t.visit_id
-                 WHERE m.id IS NULL
+                 WHERE t.deleted = 0 AND m.id IS NULL
                  ORDER BY t.created_at, t.id",
             )
             .map_err(db_err)?;
@@ -2977,47 +3214,19 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_err)?;
         let mut heads = heads_on(&tx)?;
-        let mut fields = fields_of(&[
-            ("id", visit_id),
-            ("date", date),
-            ("status", status),
-            ("advice", advice),
-            ("advice_src", advice_src),
-        ]);
-        fields.insert("edit".into(), Value::Bool(true));
-        write_op_in_tx_with_heads(
+        save_tenant_visit_full_in_tx(
             &tx,
             signer.as_deref(),
             clock,
             *device,
-            now_ms(),
-            EntityKind::TenantVisit,
-            Id128::derive(EntityKind::TenantVisit.tag(), &[visit_id]),
-            fields,
-            Some(&mut heads),
+            visit_id,
+            date,
+            status,
+            advice,
+            advice_src,
+            issues,
+            &mut heads,
         )?;
-        for issue in issues {
-            let mut ff = fields_of(&[
-                ("id", issue.id.as_str()),
-                ("visit_id", visit_id),
-                ("desc", issue.desc.as_str()),
-            ]);
-            if issue.overlay {
-                ff.insert("overlay".into(), Value::Bool(true));
-            }
-            ff.insert("deleted".into(), Value::Bool(issue.deleted));
-            write_op_in_tx_with_heads(
-                &tx,
-                signer.as_deref(),
-                clock,
-                *device,
-                now_ms(),
-                EntityKind::TenantIssue,
-                Id128::derive(EntityKind::TenantIssue.tag(), &[&issue.id]),
-                ff,
-                Some(&mut heads),
-            )?;
-        }
         tx.commit().map_err(db_err)?;
         Ok(())
     }
@@ -3635,6 +3844,42 @@ impl Store {
         self.write_op(EntityKind::LedgerManual, &entry.id, fields)
     }
 
+    /// 新增手工台账并同时写入销号/维修人/备注三字段：全部在同一事务内落库，失败整笔回滚不留半条记录。
+    pub fn add_manual_ledger_atomic(
+        &mut self,
+        entry: &ManualLedger,
+        project_id: &str,
+        edit: &LedgerEdit,
+    ) -> Result<(), String> {
+        let Self { conn, signer, clock, device, .. } = self;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        let mut fields = fields_of(&[
+            ("id", entry.id.as_str()),
+            ("project", entry.project.as_str()),
+            ("building", entry.building.as_str()),
+            ("month", entry.month.as_str()),
+            ("system", entry.system.as_str()),
+            ("desc", entry.desc.as_str()),
+            ("found_date", entry.found_date.as_str()),
+            ("project_id", project_id),
+        ]);
+        fields.insert("deleted".into(), Value::Bool(false));
+        write_op_in_tx(&tx, signer.as_deref(), clock, *device, EntityKind::LedgerManual, &entry.id, fields)?;
+
+        let edit_key = format!("manual:{}", entry.id);
+        let efields = fields_of(&[
+            ("source_key", edit_key.as_str()),
+            ("remark", edit.remark.as_str()),
+            ("repairer", edit.repairer.as_str()),
+            ("close_date", edit.close_date.as_str()),
+        ]);
+        write_op_in_tx(&tx, signer.as_deref(), clock, *device, EntityKind::LedgerOverride, &edit_key, efields)?;
+        tx.commit().map_err(|e| format!("提交手工台账失败：{}", db_err(e)))?;
+        Ok(())
+    }
+
     pub fn save_ledger_edit(&mut self, source_key: &str, edit: &LedgerEdit) -> Result<(), String> {
         let fields = fields_of(&[
             ("source_key", source_key),
@@ -4166,62 +4411,214 @@ fn rebuild_entity_projection(
         params![target.to_hex()],
     )
     .map_err(db_err)?;
-    if !lost_all.is_empty() {
-        let snapshot = state.snapshot();
-        let entity_key = entity_key_from_fields(kind, &|key| {
-            snapshot
-                .get(key)
-                .and_then(|v| v.as_text())
-                .unwrap_or("")
-                .to_string()
-        });
-        let now = now_ms() as i64;
-        for lost in lost_all {
-            let Some(winner) = state.field(&lost.field) else {
-                continue;
-            };
-            // 已被胜者因果覆盖（中间曾短暂落败）的不算冲突；值相同也不算。
-            if causally_after(&winner.stamp, &winner.deps, &lost.stamp) {
-                continue;
-            }
-            if winner.stamp.device == lost.stamp.device && winner.stamp.seq == lost.stamp.seq {
-                continue;
-            }
-            if winner.value == lost.value {
-                continue;
-            }
-            let (w_tag, w_text) = encode_value(&winner.value);
-            let (l_tag, l_text) = encode_value(&lost.value);
-            tx.execute(
-                "INSERT OR REPLACE INTO conflict(
-                    entity_id, entity_key, kind, field,
-                    winner_value_tag, winner_value, winner_device, winner_seq, winner_ms, winner_counter,
-                    loser_value_tag, loser_value, loser_device, loser_seq, loser_ms, loser_counter,
-                    created_at
-                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
-                params![
-                    target.to_hex(),
-                    entity_key,
-                    kind.tag(),
-                    lost.field,
-                    w_tag,
-                    w_text,
-                    winner.stamp.device.to_hex(),
-                    winner.stamp.seq as i64,
-                    winner.stamp.hlc.ms as i64,
-                    winner.stamp.hlc.counter as i64,
-                    l_tag,
-                    l_text,
-                    lost.stamp.device.to_hex(),
-                    lost.stamp.seq as i64,
-                    lost.stamp.hlc.ms as i64,
-                    lost.stamp.hlc.counter as i64,
-                    now
-                ],
-            )
-            .map_err(db_err)?;
+    let snapshot = state.snapshot();
+    let entity_key = entity_key_from_fields(kind, &|key| {
+        snapshot
+            .get(key)
+            .and_then(|v| v.as_text())
+            .unwrap_or("")
+            .to_string()
+    });
+    let now = now_ms() as i64;
+    for lost in lost_all {
+        let Some(winner) = state.field(&lost.field) else {
+            continue;
+        };
+        // 已被胜者因果覆盖（中间曾短暂落败）的不算冲突；值相同也不算。
+        if causally_after(&winner.stamp, &winner.deps, &lost.stamp) {
+            continue;
+        }
+        if winner.stamp.device == lost.stamp.device && winner.stamp.seq == lost.stamp.seq {
+            continue;
+        }
+        if winner.value == lost.value {
+            continue;
+        }
+        let (w_tag, w_text) = encode_value(&winner.value);
+        let (l_tag, l_text) = encode_value(&lost.value);
+        tx.execute(
+            "INSERT OR REPLACE INTO conflict(
+                entity_id, entity_key, kind, field,
+                winner_value_tag, winner_value, winner_device, winner_seq, winner_ms, winner_counter,
+                loser_value_tag, loser_value, loser_device, loser_seq, loser_ms, loser_counter,
+                created_at
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+            params![
+                target.to_hex(),
+                entity_key,
+                kind.tag(),
+                lost.field,
+                w_tag,
+                w_text,
+                winner.stamp.device.to_hex(),
+                winner.stamp.seq as i64,
+                winner.stamp.hlc.ms as i64,
+                winner.stamp.hlc.counter as i64,
+                l_tag,
+                l_text,
+                lost.stamp.device.to_hex(),
+                lost.stamp.seq as i64,
+                lost.stamp.hlc.ms as i64,
+                lost.stamp.hlc.counter as i64,
+                now
+            ],
+        )
+        .map_err(db_err)?;
+    }
+    record_delete_vs_business_conflict(
+        tx,
+        &ops,
+        &state,
+        kind,
+        target,
+        &entity_key,
+        now,
+    )?;
+    Ok(())
+}
+
+/// BUG-038：删除（`deleted=true` 生效）与「不含 deleted 字段的纯业务修改」并发时，
+/// 内核按字段各自合并会让业务字段无 lost 可报、修改被压在软删下。
+/// 这里额外产出一条标准 `field = "deleted"` 冲突（胜者 Bool(true)，落选 Bool(false)，
+/// loser 定位到并发业务修改 Op）：
+/// - `resolve_conflict(adopt=true)` 走原有单字段路径写 `deleted=false` 恢复实体，
+///   并发业务字段本就在合并态里，恢复后立即生效，且新 Op 因果晚于双方，重放不复活冲突；
+/// - `resolve_conflict(adopt=false)` 写 `conflict_resolution` 正常隐藏。
+/// 因果顺序明确的「先改后删（删方已看到改）」与「先删后改（改方已看到删）」不算并发，不报。
+fn record_delete_vs_business_conflict(
+    tx: &Transaction<'_>,
+    ops: &[Op],
+    state: &Entity,
+    kind: EntityKind,
+    target: Id128,
+    entity_key: &str,
+    now: i64,
+) -> Result<(), String> {
+    if !matches!(
+        kind,
+        EntityKind::Inspection
+            | EntityKind::TenantVisit
+            | EntityKind::LedgerManual
+            | EntityKind::LedgerOverride
+            | EntityKind::Finding
+            | EntityKind::TenantIssue
+            | EntityKind::Project
+            | EntityKind::Building
+            | EntityKind::Tenant
+    ) {
+        return Ok(());
+    }
+    let Some(del_state) = state.field("deleted") else {
+        return Ok(());
+    };
+    if del_state.value.as_bool() != Some(true) {
+        return Ok(());
+    }
+    let is_business_field = |field: &str| {
+        !matches!(
+            field,
+            "deleted" | "edit" | "overlay" | "id" | "source_key" | "project_key" | "kind" | "reset"
+        )
+    };
+    // 同一实体每个字段的全部写入时间戳/依赖，用于淘汰已被因果后继覆盖的早期修改。
+    let mut field_writes: BTreeMap<String, Vec<(itm_core::op::Stamp, Deps)>> = BTreeMap::new();
+    for u in ops.iter().filter(|u| u.kind == kind) {
+        for field in u.fields.keys() {
+            field_writes
+                .entry(field.clone())
+                .or_default()
+                .push((u.stamp(), u.deps.clone()));
         }
     }
+
+    // 候选：(发生实质变化的业务字段名, 该次修改 Op 的时间戳)
+    let mut candidates: Vec<(String, itm_core::op::Stamp)> = Vec::new();
+    for op in ops.iter().filter(|op| {
+        op.kind == kind && !op.fields.contains_key("deleted")
+    }) {
+        let w_stamp = op.stamp();
+        if w_stamp.device == del_state.stamp.device && w_stamp.seq == del_state.stamp.seq {
+            continue;
+        }
+        // 必须与当前生效删除因果并发：既不在删除的 deps 里，也不在修改的 deps 里。
+        if causally_after(&w_stamp, &op.deps, &del_state.stamp)
+            || causally_after(&del_state.stamp, &del_state.deps, &w_stamp)
+        {
+            continue;
+        }
+        for (field, value) in &op.fields {
+            if !is_business_field(field) {
+                continue;
+            }
+            // 双方共同已知的最近基线值：修改值等于它说明对方只是原样回传，没有实质改动。
+            let mut baseline: Option<&Value> = None;
+            for u in ops.iter().filter(|u| u.kind == kind) {
+                let u_stamp = u.stamp();
+                if (u_stamp.device == w_stamp.device && u_stamp.seq == w_stamp.seq)
+                    || (u_stamp.device == del_state.stamp.device && u_stamp.seq == del_state.stamp.seq)
+                {
+                    continue;
+                }
+                // 必须同时为删除 Op 与修改 Op 的因果祖先（ops 已按 HLC 排序，后者覆盖前者即最新）。
+                if !causally_after(&del_state.stamp, &del_state.deps, &u_stamp)
+                    || !causally_after(&w_stamp, &op.deps, &u_stamp)
+                {
+                    continue;
+                }
+                if let Some(uv) = u.fields.get(field) {
+                    baseline = Some(uv);
+                }
+            }
+            if baseline != Some(value) {
+                candidates.push((field.clone(), w_stamp));
+            }
+        }
+    }
+    // 同一业务字段若已被更晚的因果后继写入覆盖，则只保留最新那次修改（与到达顺序无关）。
+    candidates.retain(|(field, w_stamp)| {
+        !field_writes.get(field).is_some_and(|list| {
+            list.iter().any(|(u_stamp, u_deps)| {
+                !(u_stamp.device == w_stamp.device && u_stamp.seq == w_stamp.seq)
+                    && causally_after(u_stamp, u_deps, w_stamp)
+            })
+        })
+    });
+    let Some(rep) = candidates
+        .iter()
+        .max_by_key(|(_, stamp)| (stamp.hlc.ms, stamp.hlc.counter, stamp.device, stamp.seq))
+    else {
+        return Ok(());
+    };
+    let (w_tag, w_text) = encode_value(&del_state.value);
+    let (l_tag, l_text) = encode_value(&Value::Bool(false));
+    let loser = rep.1;
+    tx.execute(
+        "INSERT OR IGNORE INTO conflict(
+            entity_id, entity_key, kind, field,
+            winner_value_tag, winner_value, winner_device, winner_seq, winner_ms, winner_counter,
+            loser_value_tag, loser_value, loser_device, loser_seq, loser_ms, loser_counter,
+            created_at
+         ) VALUES(?1,?2,?3,'deleted',?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+        params![
+            target.to_hex(),
+            entity_key,
+            kind.tag(),
+            w_tag,
+            w_text,
+            del_state.stamp.device.to_hex(),
+            del_state.stamp.seq as i64,
+            del_state.stamp.hlc.ms as i64,
+            del_state.stamp.hlc.counter as i64,
+            l_tag,
+            l_text,
+            loser.device.to_hex(),
+            loser.seq as i64,
+            loser.hlc.ms as i64,
+            loser.hlc.counter as i64,
+            now
+        ],
+    )
+    .map_err(db_err)?;
     Ok(())
 }
 
@@ -4284,11 +4681,8 @@ fn write_projection(
             if deleted {
                 tx.execute("DELETE FROM ledger_manual_extra WHERE id = ?1", params![id])
                     .map_err(|e| format!("删除台账失败：{}", db_err(e)))?;
-                tx.execute(
-                    "DELETE FROM ledger_edit WHERE source_key = ?1",
-                    params![format!("manual:{id}")],
-                )
-                .map_err(|e| format!("清理台账覆盖失败：{}", db_err(e)))?;
+                // 人工三字段（ledger_edit 的 manual:<id>）保留不删：
+                // 并发合并若使 deleted 回到 false，恢复后备注/整改人/销号日期不丢。
                 // 导入基线里的手工台账不在 ledger_manual_extra 中，必须留墓碑才能真的删除。
                 tx.execute(
                     "INSERT OR IGNORE INTO manual_ledger_tombstone(id, created_at) VALUES(?1, ?2)",
@@ -4398,15 +4792,27 @@ fn write_projection(
                 )
                 .map_err(|e| format!("写入隐患覆盖失败：{}", db_err(e)))?;
             } else if deleted {
-                tx.execute("DELETE FROM finding_extra WHERE id = ?1", params![id])
-                    .map_err(|e| format!("删除隐患失败：{}", db_err(e)))?;
+                // 本地软保留删除行供台账追溯（不进入活跃查询）；恢复时同一行清回 deleted=0。
+                // 删除 Op 可能把 system/desc 写成空串，保留已有非空文本与原始创建时间。
+                tx.execute(
+                    "INSERT INTO finding_extra(id, inspection_id, system, desc, created_at, deleted)
+                     VALUES(?1,?2,?3,?4,?5,1)
+                     ON CONFLICT(id) DO UPDATE SET
+                        inspection_id = CASE WHEN finding_extra.inspection_id != '' THEN finding_extra.inspection_id ELSE excluded.inspection_id END,
+                        system = CASE WHEN finding_extra.system != '' THEN finding_extra.system ELSE excluded.system END,
+                        desc = CASE WHEN finding_extra.desc != '' THEN finding_extra.desc ELSE excluded.desc END,
+                        deleted = 1",
+                    params![id, get("inspection_id"), get("system"), get("desc"), ts],
+                )
+                .map_err(|e| format!("记录隐患删除追溯失败：{}", db_err(e)))?;
             } else {
                 tx.execute(
-                    "INSERT INTO finding_extra(id, inspection_id, system, desc, created_at)
-                     VALUES(?1,?2,?3,?4,?5)
+                    "INSERT INTO finding_extra(id, inspection_id, system, desc, created_at, deleted)
+                     VALUES(?1,?2,?3,?4,?5,0)
                      ON CONFLICT(id) DO UPDATE SET
                         inspection_id = excluded.inspection_id,
-                        system = excluded.system, desc = excluded.desc, created_at = excluded.created_at",
+                        system = excluded.system, desc = excluded.desc, created_at = excluded.created_at,
+                        deleted = 0",
                     params![id, get("inspection_id"), get("system"), get("desc"), ts],
                 )
                 .map_err(|e| format!("写入隐患失败：{}", db_err(e)))?;
@@ -4594,14 +5000,23 @@ fn write_projection(
                 )
                 .map_err(|e| format!("写入走访问题覆盖失败：{}", db_err(e)))?;
             } else if deleted {
-                tx.execute("DELETE FROM tenant_issue_extra WHERE id = ?1", params![id])
-                    .map_err(|e| format!("删除走访问题失败：{}", db_err(e)))?;
+                tx.execute(
+                    "INSERT INTO tenant_issue_extra(id, visit_id, desc, created_at, deleted)
+                     VALUES(?1,?2,?3,?4,1)
+                     ON CONFLICT(id) DO UPDATE SET
+                        visit_id = CASE WHEN tenant_issue_extra.visit_id != '' THEN tenant_issue_extra.visit_id ELSE excluded.visit_id END,
+                        desc = CASE WHEN tenant_issue_extra.desc != '' THEN tenant_issue_extra.desc ELSE excluded.desc END,
+                        deleted = 1",
+                    params![id, get("visit_id"), get("desc"), ts],
+                )
+                .map_err(|e| format!("记录走访问题删除追溯失败：{}", db_err(e)))?;
             } else {
                 tx.execute(
-                    "INSERT INTO tenant_issue_extra(id, visit_id, desc, created_at)
-                     VALUES(?1,?2,?3,?4)
+                    "INSERT INTO tenant_issue_extra(id, visit_id, desc, created_at, deleted)
+                     VALUES(?1,?2,?3,?4,0)
                      ON CONFLICT(id) DO UPDATE SET
-                        visit_id = excluded.visit_id, desc = excluded.desc, created_at = excluded.created_at",
+                        visit_id = excluded.visit_id, desc = excluded.desc, created_at = excluded.created_at,
+                        deleted = 0",
                     params![id, get("visit_id"), get("desc"), ts],
                 )
                 .map_err(|e| format!("写入走访问题失败：{}", db_err(e)))?;
@@ -4665,6 +5080,229 @@ fn write_projection(
             }
         }
         _ => {}
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_inspection_with_refs_in_tx(
+    tx: &Transaction<'_>,
+    signer: Option<&dyn OpSigner>,
+    clock: &mut Clock,
+    device: DeviceId,
+    entry: &InspectionEntry,
+    project_id: &str,
+    building_id: &str,
+    new_building: Option<(&str, &str)>,
+    heads: &mut Vec<LogHead>,
+) -> Result<(), String> {
+    let mut fields = fields_of(&[
+        ("id", entry.id.as_str()),
+        ("project", entry.project.as_str()),
+        ("building", entry.building.as_str()),
+        ("month", entry.month.as_str()),
+        ("date", entry.date.as_str()),
+        ("handling", entry.handling.as_str()),
+        ("project_id", project_id),
+        ("building_id", building_id),
+    ]);
+    fields.insert("deleted".into(), Value::Bool(false));
+    write_op_in_tx_with_heads(
+        tx,
+        signer,
+        clock,
+        device,
+        now_ms(),
+        EntityKind::Inspection,
+        Id128::derive(EntityKind::Inspection.tag(), &[&entry.id]),
+        fields,
+        Some(heads),
+    )?;
+    if let Some((id, name)) = new_building {
+        let entity = Id128::from_hex(id).map_err(|_| "楼栋 ID 无效".to_string())?;
+        let mut building_fields = fields_of(&[
+            ("id", id),
+            ("project_id", project_id),
+            ("name", name),
+            ("systems", ""),
+        ]);
+        building_fields.insert("deleted".into(), Value::Bool(false));
+        write_op_in_tx_with_heads(
+            tx,
+            signer,
+            clock,
+            device,
+            now_ms(),
+            EntityKind::Building,
+            entity,
+            building_fields,
+            Some(heads),
+        )?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_inspection_full_in_tx(
+    tx: &Transaction<'_>,
+    signer: Option<&dyn OpSigner>,
+    clock: &mut Clock,
+    device: DeviceId,
+    inspection_id: &str,
+    date: &str,
+    handling: &str,
+    extra_dates: &str,
+    systems_json: Option<&str>,
+    findings: &[FindingSave],
+    heads: &mut Vec<LogHead>,
+) -> Result<(), String> {
+    let mut fields = fields_of(&[
+        ("id", inspection_id),
+        ("date", date),
+        ("handling", handling),
+        ("extra_dates", extra_dates),
+    ]);
+    fields.insert("edit".into(), Value::Bool(true));
+    write_op_in_tx_with_heads(
+        tx,
+        signer,
+        clock,
+        device,
+        now_ms(),
+        EntityKind::Inspection,
+        Id128::derive(EntityKind::Inspection.tag(), &[inspection_id]),
+        fields,
+        Some(heads),
+    )?;
+    if let Some(json) = systems_json {
+        let sys_fields = fields_of(&[("inspection_id", inspection_id), ("systems_json", json)]);
+        write_op_in_tx_with_heads(
+            tx,
+            signer,
+            clock,
+            device,
+            now_ms(),
+            EntityKind::InspectionSystem,
+            Id128::derive(EntityKind::InspectionSystem.tag(), &[inspection_id]),
+            sys_fields,
+            Some(heads),
+        )?;
+    }
+    for f in findings {
+        let mut ff = fields_of(&[
+            ("id", f.id.as_str()),
+            ("inspection_id", inspection_id),
+            ("system", f.system.as_str()),
+            ("desc", f.desc.as_str()),
+        ]);
+        if f.overlay {
+            ff.insert("overlay".into(), Value::Bool(true));
+        }
+        ff.insert("deleted".into(), Value::Bool(f.deleted));
+        write_op_in_tx_with_heads(
+            tx,
+            signer,
+            clock,
+            device,
+            now_ms(),
+            EntityKind::Finding,
+            Id128::derive(EntityKind::Finding.tag(), &[&f.id]),
+            ff,
+            Some(heads),
+        )?;
+    }
+    Ok(())
+}
+
+fn add_tenant_visit_refs_in_tx(
+    tx: &Transaction<'_>,
+    signer: Option<&dyn OpSigner>,
+    clock: &mut Clock,
+    device: DeviceId,
+    entry: &TenantVisitEntry,
+    project_id: &str,
+    tenant_id: &str,
+    heads: &mut Vec<LogHead>,
+) -> Result<(), String> {
+    let mut fields = fields_of(&[
+        ("id", entry.id.as_str()),
+        ("project", entry.project.as_str()),
+        ("tenant", entry.tenant.as_str()),
+        ("month", entry.month.as_str()),
+        ("date", entry.date.as_str()),
+        ("status", entry.status.as_str()),
+        ("advice", entry.advice.as_str()),
+        ("project_id", project_id),
+        ("tenant_id", tenant_id),
+    ]);
+    fields.insert("deleted".into(), Value::Bool(false));
+    write_op_in_tx_with_heads(
+        tx,
+        signer,
+        clock,
+        device,
+        now_ms(),
+        EntityKind::TenantVisit,
+        Id128::derive(EntityKind::TenantVisit.tag(), &[&entry.id]),
+        fields,
+        Some(heads),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_tenant_visit_full_in_tx(
+    tx: &Transaction<'_>,
+    signer: Option<&dyn OpSigner>,
+    clock: &mut Clock,
+    device: DeviceId,
+    visit_id: &str,
+    date: &str,
+    status: &str,
+    advice: &str,
+    advice_src: &str,
+    issues: &[IssueSave],
+    heads: &mut Vec<LogHead>,
+) -> Result<(), String> {
+    let mut fields = fields_of(&[
+        ("id", visit_id),
+        ("date", date),
+        ("status", status),
+        ("advice", advice),
+        ("advice_src", advice_src),
+    ]);
+    fields.insert("edit".into(), Value::Bool(true));
+    write_op_in_tx_with_heads(
+        tx,
+        signer,
+        clock,
+        device,
+        now_ms(),
+        EntityKind::TenantVisit,
+        Id128::derive(EntityKind::TenantVisit.tag(), &[visit_id]),
+        fields,
+        Some(heads),
+    )?;
+    for issue in issues {
+        let mut ff = fields_of(&[
+            ("id", issue.id.as_str()),
+            ("visit_id", visit_id),
+            ("desc", issue.desc.as_str()),
+        ]);
+        if issue.overlay {
+            ff.insert("overlay".into(), Value::Bool(true));
+        }
+        ff.insert("deleted".into(), Value::Bool(issue.deleted));
+        write_op_in_tx_with_heads(
+            tx,
+            signer,
+            clock,
+            device,
+            now_ms(),
+            EntityKind::TenantIssue,
+            Id128::derive(EntityKind::TenantIssue.tag(), &[&issue.id]),
+            ff,
+            Some(heads),
+        )?;
     }
     Ok(())
 }
@@ -4804,11 +5442,8 @@ fn apply_op_projection(tx: &Transaction<'_>, op: &Op) -> Result<(), String> {
             if deleted {
                 tx.execute("DELETE FROM ledger_manual_extra WHERE id = ?1", params![id])
                     .map_err(|e| format!("删除台账失败：{}", db_err(e)))?;
-                tx.execute(
-                    "DELETE FROM ledger_edit WHERE source_key = ?1",
-                    params![format!("manual:{id}")],
-                )
-                .map_err(|e| format!("清理台账覆盖失败：{}", db_err(e)))?;
+                // 人工三字段（ledger_edit 的 manual:<id>）保留不删：
+                // 并发合并若使 deleted 回到 false，恢复后备注/整改人/销号日期不丢。
                 // 导入基线里的手工台账不在 ledger_manual_extra 中，必须留墓碑才能真的删除。
                 tx.execute(
                     "INSERT OR IGNORE INTO manual_ledger_tombstone(id, created_at) VALUES(?1, ?2)",
@@ -4920,15 +5555,31 @@ fn apply_op_projection(tx: &Transaction<'_>, op: &Op) -> Result<(), String> {
                 )
                 .map_err(|e| format!("写入隐患覆盖失败：{}", db_err(e)))?;
             } else if deleted {
-                tx.execute("DELETE FROM finding_extra WHERE id = ?1", params![id])
-                    .map_err(|e| format!("删除隐患失败：{}", db_err(e)))?;
+                tx.execute(
+                    "INSERT INTO finding_extra(id, inspection_id, system, desc, created_at, deleted)
+                     VALUES(?1,?2,?3,?4,?5,1)
+                     ON CONFLICT(id) DO UPDATE SET
+                        inspection_id = CASE WHEN finding_extra.inspection_id != '' THEN finding_extra.inspection_id ELSE excluded.inspection_id END,
+                        system = CASE WHEN finding_extra.system != '' THEN finding_extra.system ELSE excluded.system END,
+                        desc = CASE WHEN finding_extra.desc != '' THEN finding_extra.desc ELSE excluded.desc END,
+                        deleted = 1",
+                    params![
+                        id,
+                        text_field(op, "inspection_id"),
+                        text_field(op, "system"),
+                        text_field(op, "desc"),
+                        ts
+                    ],
+                )
+                .map_err(|e| format!("记录隐患删除追溯失败：{}", db_err(e)))?;
             } else {
                 tx.execute(
-                    "INSERT INTO finding_extra(id, inspection_id, system, desc, created_at)
-                     VALUES(?1,?2,?3,?4,?5)
+                    "INSERT INTO finding_extra(id, inspection_id, system, desc, created_at, deleted)
+                     VALUES(?1,?2,?3,?4,?5,0)
                      ON CONFLICT(id) DO UPDATE SET
                         inspection_id = excluded.inspection_id,
-                        system = excluded.system, desc = excluded.desc, created_at = excluded.created_at",
+                        system = excluded.system, desc = excluded.desc, created_at = excluded.created_at,
+                        deleted = 0",
                     params![
                         id,
                         text_field(op, "inspection_id"),
@@ -5043,14 +5694,23 @@ fn apply_op_projection(tx: &Transaction<'_>, op: &Op) -> Result<(), String> {
                 )
                 .map_err(|e| format!("写入走访问题覆盖失败：{}", db_err(e)))?;
             } else if deleted {
-                tx.execute("DELETE FROM tenant_issue_extra WHERE id = ?1", params![id])
-                    .map_err(|e| format!("删除走访问题失败：{}", db_err(e)))?;
+                tx.execute(
+                    "INSERT INTO tenant_issue_extra(id, visit_id, desc, created_at, deleted)
+                     VALUES(?1,?2,?3,?4,1)
+                     ON CONFLICT(id) DO UPDATE SET
+                        visit_id = CASE WHEN tenant_issue_extra.visit_id != '' THEN tenant_issue_extra.visit_id ELSE excluded.visit_id END,
+                        desc = CASE WHEN tenant_issue_extra.desc != '' THEN tenant_issue_extra.desc ELSE excluded.desc END,
+                        deleted = 1",
+                    params![id, text_field(op, "visit_id"), text_field(op, "desc"), ts],
+                )
+                .map_err(|e| format!("记录走访问题删除追溯失败：{}", db_err(e)))?;
             } else {
                 tx.execute(
-                    "INSERT INTO tenant_issue_extra(id, visit_id, desc, created_at)
-                     VALUES(?1,?2,?3,?4)
+                    "INSERT INTO tenant_issue_extra(id, visit_id, desc, created_at, deleted)
+                     VALUES(?1,?2,?3,?4,0)
                      ON CONFLICT(id) DO UPDATE SET
-                        visit_id = excluded.visit_id, desc = excluded.desc, created_at = excluded.created_at",
+                        visit_id = excluded.visit_id, desc = excluded.desc, created_at = excluded.created_at,
+                        deleted = 0",
                     params![id, text_field(op, "visit_id"), text_field(op, "desc"), ts],
                 )
                 .map_err(|e| format!("写入走访问题失败：{}", db_err(e)))?;

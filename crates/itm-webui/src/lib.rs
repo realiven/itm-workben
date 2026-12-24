@@ -3,6 +3,7 @@
 #![recursion_limit = "256"]
 
 pub mod adapter;
+pub mod builtin_library;
 pub mod bridge;
 pub mod export;
 pub mod sync_service;
@@ -18,6 +19,11 @@ pub mod shortcut;
 /// 设置 ITM_TRACE_OUT 时额外写一份到指定文件，便于离屏自动化取证。
 pub fn trace(msg: &str) {
     use std::io::Write;
+    // 进程内互斥锁串行化整行写入：高并发协议请求日志与业务 trace 同时写时不会按片段交错撕裂。
+    static TRACE_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    let lock = TRACE_LOCK.get_or_init(|| std::sync::Mutex::new(()));
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+
     let line = format!("[{}] {}\n", local_time_stamp(), msg);
     if let Ok(path) = std::env::var("ITM_TRACE_OUT") {
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {

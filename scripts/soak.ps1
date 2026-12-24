@@ -10,7 +10,7 @@ $ErrorActionPreference = "Stop"
 $ProjectRoot = Split-Path -Parent $PSScriptRoot
 $Root = (Resolve-Path $Root).Path
 $exe = Join-Path $Root "itm-workben-dev.exe"
-if (-not (Test-Path $exe)) { throw "找不到 $exe，先跑 cargo build --release -p itm-ui" }
+if (-not (Test-Path $exe)) { throw "找不到 $exe，先跑 cargo build --release -p itm-webui" }
 
 # 长跑在 target/test-tmp 的隔离副本里跑，避免写 dist 的真实数据、触发同步端口占用。
 $runDir = Join-Path $ProjectRoot "target\test-tmp\soak-run"

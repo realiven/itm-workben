@@ -683,10 +683,11 @@ impl Dataset {
         for (id, meta) in &project_meta {
             projects.insert(id.clone(), meta.0.clone());
         }
+        // 过滤基线未到达/空名幽灵项目：名字 trim 后为空的项不进 projects / 回收站 / 默认选中。
         let projects_list: Vec<(String, String)> = {
             let mut list: Vec<(String, String)> = project_meta
                 .iter()
-                .filter(|(k, _)| !deleted_projects.contains(*k))
+                .filter(|(k, m)| !deleted_projects.contains(*k) && !m.0.trim().is_empty())
                 .map(|(k, m)| (k.clone(), m.0.clone()))
                 .collect();
             list.sort_by(|a, b| crate::sort::natural(&a.1).cmp(&crate::sort::natural(&b.1)));
@@ -695,7 +696,7 @@ impl Dataset {
         let deleted_list: Vec<(String, String)> = {
             let mut list: Vec<(String, String)> = project_meta
                 .iter()
-                .filter(|(k, _)| deleted_projects.contains(*k))
+                .filter(|(k, m)| deleted_projects.contains(*k) && !m.0.trim().is_empty())
                 .map(|(k, m)| (k.clone(), m.0.clone()))
                 .collect();
             list.sort_by(|a, b| crate::sort::natural(&a.1).cmp(&crate::sort::natural(&b.1)));
@@ -749,6 +750,7 @@ impl Dataset {
                 .get(&key)
                 .map(|m| m.0.clone())
                 .or_else(|| projects.get(&key).cloned())
+                .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "未命名项目".to_string())
         };
         let project_key_of = |project_id: &str| -> String { canonical_project_of(project_id) };
@@ -1083,6 +1085,8 @@ impl Dataset {
 
         // ---------- 巡检 ----------
         let mut finding_map = BTreeMap::<String, FindingItem>::new();
+        // 基线异常原始信息：id -> (inspection_id, system, desc)，供已删除追溯行补全空字段。
+        let mut base_finding_origin = BTreeMap::<String, (String, String, String)>::new();
         for entity in &entities {
             if str_field(entity, "kind") != "finding" {
                 continue;
@@ -1090,15 +1094,20 @@ impl Dataset {
             let id = str_field(entity, "id");
             let fields = entity.get("fields").cloned().unwrap_or(Value::Null);
             let is_id = text(&fields, "inspection_system_id");
-            let Some((_, system_name, _)) = inspection_systems_meta.get(&is_id) else {
+            let Some((origin_inspection_id, system_name, _)) = inspection_systems_meta.get(&is_id) else {
                 continue;
             };
+            let desc = text(&fields, "desc");
+            base_finding_origin.insert(
+                id.clone(),
+                (origin_inspection_id.clone(), system_name.clone(), desc.clone()),
+            );
             finding_map.insert(
                 id.clone(),
                 FindingItem {
                     id,
                     system: system_name.clone(),
-                    desc: text(&fields, "desc"),
+                    desc,
                     kind: text(&fields, "legacy_类型"),
                     base: true,
                 },
@@ -1524,43 +1533,156 @@ impl Dataset {
                 });
             }
         }
-        // 已删巡检/走访的记录：保留其异常项/问题项为「源已删除」台账行（可追溯，不丢历史）。
+        // 已删巡检/走访或单条已删异常/问题：保留为「源已删除」台账行（可追溯，不丢历史与人工字段）。
         {
             let mut existing_keys: BTreeSet<String> = ledger_rows.iter().map(|r| r.source_key.clone()).collect();
-            for (fid, _iid, system, desc, proj, building, month, date) in &deleted_findings {
-                let pkey = if proj.is_empty() { active_key.clone() } else { canonical_project_of(proj) };
+            // 基线巡检 id -> (项目 key, 楼栋名, 月份, 日期)（inspection_extra 里没有基线巡检行，需从这里补）。
+            let mut base_ins_meta: BTreeMap<String, (String, String, String, String)> = BTreeMap::new();
+            for ins in &inspections {
+                let id = text(ins, "id");
+                if id.is_empty() {
+                    continue;
+                }
+                let raw_bid = text(ins, "building_id");
+                let bid = building_alias.get(&raw_bid).cloned().unwrap_or(raw_bid);
+                let (bname, pid) = building_lookup
+                    .get(&bid)
+                    .map(|(n, p, _)| (n.clone(), p.clone()))
+                    .unwrap_or_default();
+                base_ins_meta.insert(id, (project_key_of(&pid), bname, text(ins, "month"), text(ins, "date")));
+            }
+            for (fid, iid, system, desc, proj, building, month, date) in &deleted_findings {
+                let origin = base_finding_origin.get(fid);
+                let parent = base_ins_meta.get(iid).or_else(|| {
+                    origin.and_then(|(oi, _, _)| base_ins_meta.get(oi))
+                });
+                let pkey = if !proj.is_empty() {
+                    canonical_project_of(proj)
+                } else if let Some((pk, ..)) = parent {
+                    pk.clone()
+                } else {
+                    active_key.clone()
+                };
                 if pkey != active_key { continue; }
                 let key = format!("anomaly:{fid}");
                 if !existing_keys.insert(key.clone()) { continue; }
+                let building = if !building.is_empty() {
+                    building.clone()
+                } else {
+                    parent.map(|(_, b, ..)| b.clone()).unwrap_or_default()
+                };
+                let month = if !month.is_empty() {
+                    month.clone()
+                } else {
+                    parent.map(|(_, _, m, _)| m.clone()).unwrap_or_default()
+                };
+                let mut found_date = if !date.is_empty() {
+                    date.clone()
+                } else {
+                    parent.map(|(_, _, _, d)| d.clone()).unwrap_or_default()
+                };
+                if let Some((d, _, _)) = inspection_edits.get(iid) {
+                    found_date = d.clone();
+                }
+                let system = if !system.is_empty() {
+                    system.clone()
+                } else {
+                    origin.map(|(_, s, _)| s.clone()).unwrap_or_default()
+                };
+                let desc = if !desc.is_empty() {
+                    desc.clone()
+                } else {
+                    origin.map(|(_, _, d)| d.clone()).unwrap_or_default()
+                };
+                let source_ref = if !iid.is_empty() {
+                    iid.clone()
+                } else {
+                    origin.map(|(oi, _, _)| oi.clone()).unwrap_or_default()
+                };
                 let (remark, repairer, close_date) = merged(&key);
                 ledger_rows.push(LedgerRow {
                     source_key: key,
                     source_kind: LedgerSource::Fire,
-                    source_ref: String::new(),
-                    building: building.clone(),
-                    month: month.clone(),
-                    system: system.clone(),
-                    desc: desc.clone(),
-                    found_date: date.clone(),
+                    source_ref,
+                    building,
+                    month,
+                    system,
+                    desc,
+                    found_date,
                     remark, repairer, close_date,
                     source_deleted: true,
                 });
             }
-            for (qid, _vid, desc, proj, tenant, month, date) in &deleted_issues {
-                let pkey = if proj.is_empty() { active_key.clone() } else { canonical_project_of(proj) };
+            // 基线走访 id -> (项目 key, 单位名, 月份, 日期)
+            let mut base_visit_meta: BTreeMap<String, (String, String, String, String)> = BTreeMap::new();
+            for v in &visits {
+                let id = text(v, "id");
+                if id.is_empty() {
+                    continue;
+                }
+                let raw_tid = text(v, "tenant_id");
+                let tid = tenant_alias.get(&raw_tid).cloned().unwrap_or(raw_tid);
+                let tname = tenant_lookup
+                    .get(&tid)
+                    .map(|(n, _, _)| n.clone())
+                    .unwrap_or_else(|| text(v, "tenant"));
+                let pid = tenant_lookup
+                    .get(&tid)
+                    .map(|(_, p, _)| p.clone())
+                    .unwrap_or_default();
+                let pkey = if pid.is_empty() { active_key.clone() } else { project_key_of(&pid) };
+                base_visit_meta.insert(id, (pkey, tname, text(v, "month"), text(v, "date")));
+            }
+            let base_issue_desc: BTreeMap<String, String> = base_issues
+                .iter()
+                .map(|v| (text(v, "id"), text(v, "desc")))
+                .filter(|(k, _)| !k.is_empty())
+                .collect();
+            for (qid, vid, desc, proj, tenant, month, date) in &deleted_issues {
+                let parent = base_visit_meta.get(vid);
+                let pkey = if !proj.is_empty() {
+                    canonical_project_of(proj)
+                } else if let Some((pk, ..)) = parent {
+                    pk.clone()
+                } else {
+                    active_key.clone()
+                };
                 if pkey != active_key { continue; }
                 let key = format!("tenant_issue:{qid}");
                 if !existing_keys.insert(key.clone()) { continue; }
+                let tenant = if !tenant.is_empty() {
+                    tenant.clone()
+                } else {
+                    parent.map(|(_, t, ..)| t.clone()).unwrap_or_default()
+                };
+                let month = if !month.is_empty() {
+                    month.clone()
+                } else {
+                    parent.map(|(_, _, m, _)| m.clone()).unwrap_or_default()
+                };
+                let mut found_date = if !date.is_empty() {
+                    date.clone()
+                } else {
+                    parent.map(|(_, _, _, d)| d.clone()).unwrap_or_default()
+                };
+                if let Some((d, _, _, _)) = visit_edits.get(vid) {
+                    found_date = d.clone();
+                }
+                let desc = if !desc.is_empty() {
+                    desc.clone()
+                } else {
+                    base_issue_desc.get(qid).cloned().unwrap_or_default()
+                };
                 let (remark, repairer, close_date) = merged(&key);
                 ledger_rows.push(LedgerRow {
                     source_key: key,
                     source_kind: LedgerSource::Tenant,
-                    source_ref: String::new(),
-                    building: tenant.clone(),
-                    month: month.clone(),
+                    source_ref: vid.clone(),
+                    building: tenant,
+                    month,
                     system: String::new(),
-                    desc: desc.clone(),
-                    found_date: date.clone(),
+                    desc,
+                    found_date,
                     remark, repairer, close_date,
                     source_deleted: true,
                 });
@@ -1643,7 +1765,11 @@ impl Dataset {
         });
 
         // 旧记录引用 ID 写回数据库，并刷新首次启用同步的初始 Op。
-        if let Some(store) = store.as_mut() {
+        // 签名身份加载失败（store_error 非空）或未启用签名时不做任何落库写回。
+        if let Some(store) = store
+            .as_mut()
+            .filter(|s| store_error.is_none() && s.sync_enabled())
+        {
             if !inspection_backfill.is_empty()
                 || !visit_backfill.is_empty()
                 || !manual_backfill.is_empty()
@@ -1894,6 +2020,21 @@ impl Dataset {
         }
     }
 
+    /// 业务写库前统一检查：数据库未打开走原错误；库已打开但同步签名身份异常/未启用签名时拒绝落库，
+    /// 防止静默走无签名投影覆盖（不写 op_log、不参与合并与冲突记录）。
+    fn ensure_store_writable(&self) -> Result<(), String> {
+        let Some(store) = self.store.as_ref() else {
+            return Err(store_closed_error(&self.store_error));
+        };
+        if self.store_error.is_some() || !store.sync_enabled() {
+            let detail = self.store_error.as_deref().unwrap_or("本机签名器未启用");
+            return Err(format!(
+                "本机数据保护：同步身份文件异常，本次修改未写入。请备份数据目录并检查 data/sync/identity.bin（{detail}）"
+            ));
+        }
+        Ok(())
+    }
+
     /// 把当前忽略名单写成旧版 JSON 结构（月份 → 名单）并落库（签名 Op）。
     pub fn persist_ignored(&mut self) -> Result<(), String> {
         let mut by_month_b: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -1910,6 +2051,7 @@ impl Dataset {
         }
         let json_b = serde_json::to_string(&by_month_b).map_err(|e| e.to_string())?;
         let json_t = serde_json::to_string(&by_month_t).map_err(|e| e.to_string())?;
+        self.ensure_store_writable()?;
         let Some(store) = self.store.as_mut() else {
             return Err(store_closed_error(&self.store_error));
         };
@@ -1945,7 +2087,7 @@ impl Dataset {
             .iter()
             .any(|(k, n)| Some(k.as_str()) != self_key && n == name)
         {
-            return Err("回收站中已有同名项目，请换一个名称".to_string());
+            return Err("回收站中已有同名项目，请换一个名称（也可到「备份与恢复 → 回收站」恢复或永久删除它）".to_string());
         }
         Ok(())
     }
@@ -1962,6 +2104,7 @@ impl Dataset {
         let name = Self::check_project_name(name)?;
         self.ensure_project_name_unique(&name, Some(&self.project_key))?;
         {
+            self.ensure_store_writable()?;
             let Some(store) = self.store.as_mut() else {
                 return Err(store_closed_error(&self.store_error));
             };
@@ -2014,6 +2157,7 @@ impl Dataset {
         self.ensure_project_name_unique(&name, None)?;
         let key = itm_store::new_entity_id();
         {
+            self.ensure_store_writable()?;
             let Some(store) = self.store.as_mut() else {
                 return Err(store_closed_error(&self.store_error));
             };
@@ -2039,6 +2183,7 @@ impl Dataset {
             return Err("至少保留一个项目".to_string());
         }
         {
+            self.ensure_store_writable()?;
             let Some(store) = self.store.as_mut() else {
                 return Err(store_closed_error(&self.store_error));
             };
@@ -2081,6 +2226,7 @@ impl Dataset {
                 return Err("已存在同名楼栋".to_string());
             }
             {
+                self.ensure_store_writable()?;
                 let Some(store) = self.store.as_mut() else {
                     return Err(store_closed_error(&self.store_error));
                 };
@@ -2112,6 +2258,7 @@ impl Dataset {
             }
             let id = itm_store::new_entity_id();
             {
+                self.ensure_store_writable()?;
                 let Some(store) = self.store.as_mut() else {
                     return Err(store_closed_error(&self.store_error));
                 };
@@ -2158,6 +2305,7 @@ impl Dataset {
         };
         let project_key = self.project_key.clone();
         {
+            self.ensure_store_writable()?;
             let Some(store) = self.store.as_mut() else {
                 return Err(store_closed_error(&self.store_error));
             };
@@ -2186,6 +2334,7 @@ impl Dataset {
         let project_key = self.project_key.clone();
         let id = itm_store::new_entity_id();
         {
+            self.ensure_store_writable()?;
             let Some(store) = self.store.as_mut() else {
                 return Err(store_closed_error(&self.store_error));
             };
@@ -2215,6 +2364,7 @@ impl Dataset {
         }
         let project_key = self.project_key.clone();
         let id = itm_store::new_entity_id();
+        self.ensure_store_writable()?;
         let Some(store) = self.store.as_mut() else {
             return Err(store_closed_error(&self.store_error));
         };
@@ -2249,6 +2399,7 @@ impl Dataset {
         }
         let project_key = self.project_key.clone();
         {
+            self.ensure_store_writable()?;
             let Some(store) = self.store.as_mut() else {
                 return Err(store_closed_error(&self.store_error));
             };
@@ -2291,6 +2442,7 @@ impl Dataset {
             .iter()
             .filter_map(|name| self.tenant_ids.get(name).cloned())
             .collect();
+        self.ensure_store_writable()?;
         let Some(store) = self.store.as_mut() else {
             return Err(store_closed_error(&self.store_error));
         };
@@ -2307,6 +2459,7 @@ impl Dataset {
         };
         let project_key = self.project_key.clone();
         {
+            self.ensure_store_writable()?;
             let Some(store) = self.store.as_mut() else {
                 return Err(store_closed_error(&self.store_error));
             };
@@ -2325,6 +2478,7 @@ impl Dataset {
 
     /// 保存高频短语库（短语 + 建议），整表替换。
     pub fn save_problem_library(&mut self, items: Vec<(String, String)>) -> Result<(), String> {
+        self.ensure_store_writable()?;
         let Some(store) = self.store.as_mut() else {
             return Err(store_closed_error(&self.store_error));
         };
@@ -2338,6 +2492,7 @@ impl Dataset {
     pub fn save_note_library(&mut self, notes: Vec<String>) -> Result<(), String> {
         let items: Vec<(String, String)> =
             notes.into_iter().map(|n| (n, String::new())).collect();
+        self.ensure_store_writable()?;
         let Some(store) = self.store.as_mut() else {
             return Err(store_closed_error(&self.store_error));
         };
@@ -2350,6 +2505,7 @@ impl Dataset {
     /// 恢复内置短语库：删掉本机覆盖，重新读取导入基线。
     pub fn reset_problem_library(&mut self) -> Result<(), String> {
         // 数据库没打开就不能「恢复」：只改内存不落库的话，重启后本机覆盖又会回来。
+        self.ensure_store_writable()?;
         let Some(store) = self.store.as_mut() else {
             return Err(store_closed_error(&self.store_error));
         };
@@ -2368,6 +2524,7 @@ impl Dataset {
 
     /// 恢复内置备注常用语库。
     pub fn reset_note_library(&mut self) -> Result<(), String> {
+        self.ensure_store_writable()?;
         let Some(store) = self.store.as_mut() else {
             return Err(store_closed_error(&self.store_error));
         };
@@ -2394,6 +2551,7 @@ impl Dataset {
         let mut staff = self.staff.clone();
         staff.push(name.to_string());
         let joined = staff.join(" ");
+        self.ensure_store_writable()?;
         let Some(store) = self.store.as_mut() else {
             return Err(store_closed_error(&self.store_error));
         };
@@ -2412,6 +2570,7 @@ impl Dataset {
 
     /// 台账里手动填的新备注，自动收进「备注常用语」库。
     pub fn ensure_note(&mut self, note: &str) -> Result<(), String> {
+        self.ensure_store_writable()?;
         let note = note.trim();
         if note.is_empty() || self.note_library.iter().any(|n| n == note) {
             return Ok(());
@@ -2428,6 +2587,7 @@ impl Dataset {
         close_date: &str,
         repairer: &str,
     ) -> Result<usize, String> {
+        self.ensure_store_writable()?;
         let close_date = close_date.trim();
         let repairer = repairer.trim();
         // 先全量校验并算好每条的新值，确认没有冲突后再一次性落库。
@@ -2467,6 +2627,7 @@ impl Dataset {
         if updates.is_empty() {
             return Ok(0);
         }
+        self.ensure_store_writable()?;
         let Some(store) = self.store.as_mut() else {
             return Err(store_closed_error(&self.store_error));
         };
@@ -2528,6 +2689,7 @@ impl Dataset {
 
     /// 记录照片删除墓碑（先落库再删文件，红线 1）。
     pub fn record_photo_tombstone(&mut self, hash: &str) -> Result<(), String> {
+        self.ensure_store_writable()?;
         let Some(store) = self.store.as_mut() else {
             return Err(store_closed_error(&self.store_error));
         };
@@ -2536,6 +2698,9 @@ impl Dataset {
 
     /// 重新导入同一张照片时撤销墓碑；返回是否真的撤销过。
     pub fn revive_photo_if_tombstoned(&mut self, hash: &str) -> Result<bool, String> {
+        if self.store.is_some() {
+            self.ensure_store_writable()?;
+        }
         let Some(store) = self.store.as_mut() else {
             return Ok(false);
         };
@@ -2549,6 +2714,7 @@ impl Dataset {
 
     /// 给某个位置上的某张照片（按内容哈希）记删除墓碑；`rel` 是相对 photos 根目录、用 `/` 分隔的路径。
     pub fn record_photo_tombstone_at(&mut self, rel: &str, hash: &str) -> Result<(), String> {
+        self.ensure_store_writable()?;
         let Some(store) = self.store.as_mut() else {
             return Err(store_closed_error(&self.store_error));
         };
@@ -2557,6 +2723,9 @@ impl Dataset {
 
     /// 该位置上的这张照片若带删除墓碑（或内容命中不带路径的旧墓碑），撤销墓碑。返回是否撤销过。
     pub fn revive_photo_if_tombstoned_at(&mut self, rel: &str, hash: &str) -> Result<bool, String> {
+        if self.store.is_some() {
+            self.ensure_store_writable()?;
+        }
         let Some(store) = self.store.as_mut() else {
             return Ok(false);
         };
@@ -2588,6 +2757,7 @@ impl Dataset {
         {
             return Err("找不到要删除的手工台账".to_string());
         }
+        self.ensure_store_writable()?;
         let Some(store) = self.store.as_mut() else {
             return Err(store_closed_error(&self.store_error));
         };
@@ -2606,6 +2776,7 @@ impl Dataset {
         if !row.custom {
             return Err("只有新增巡检可以删除".to_string());
         }
+        self.ensure_store_writable()?;
         let Some(store) = self.store.as_mut() else {
             return Err(store_closed_error(&self.store_error));
         };
@@ -2625,6 +2796,7 @@ impl Dataset {
         if !row.custom {
             return Err("只有新增走访可以删除".to_string());
         }
+        self.ensure_store_writable()?;
         let Some(store) = self.store.as_mut() else {
             return Err(store_closed_error(&self.store_error));
         };
@@ -2734,6 +2906,7 @@ impl Dataset {
         repairer: String,
         close_date: String,
     ) -> Result<(), String> {
+        self.ensure_store_writable()?;
         let Some(store) = self.store.as_mut() else {
             return Err(store_closed_error(&self.store_error));
         };
@@ -4197,7 +4370,23 @@ mod tests {
         let f2 = &insp.systems.iter().find(|s| s.name == "应急照明").unwrap().findings[0];
         assert_eq!(f2.desc, "覆盖表新描述", "新增表的旧内容不能盖掉覆盖表的修改");
         assert!(f2.base);
-        assert_eq!(data.ledger.len(), 1);
+        // BUG-007 新语义：被移除的基线项 f1 不再直接消失，而是作为「源已删除」追溯行保留；f2 正常行不变。
+        assert_eq!(data.ledger.len(), 2, "f2 正常台账行 + f1 源已删除追溯行");
+        let live = data
+            .ledger
+            .iter()
+            .find(|r| r.source_key == "anomaly:f2")
+            .expect("f2 正常台账行存在");
+        assert!(!live.source_deleted);
+        assert_eq!(live.desc, "覆盖表新描述");
+        let trace = data
+            .ledger
+            .iter()
+            .find(|r| r.source_key == "anomaly:f1")
+            .expect("f1 已删追溯行存在");
+        assert!(trace.source_deleted);
+        assert_eq!(trace.desc, "基线描述一");
+        assert_eq!(trace.system, "消火栓系统");
     }
 
     #[test]
@@ -4607,5 +4796,460 @@ mod tests {
         data.store_error = Some("数据库已损坏".to_string());
         assert!(data.record_photo_tombstone_at(rel, &hash_a).unwrap_err().contains("数据库已损坏"));
         assert!(!data.revive_photo_if_tombstoned_at(rel, &hash_a).unwrap());
+    }
+
+    struct ViewTmp(PathBuf);
+    impl std::ops::Deref for ViewTmp {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for ViewTmp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn view_tmp(tag: &str) -> ViewTmp {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-tmp");
+        fs::create_dir_all(&base).unwrap();
+        let p = base.join(format!("{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        ViewTmp(p)
+    }
+
+    #[test]
+    fn removed_finding_and_issue_keep_ledger_trace_with_manual_fields_on_reload() {
+        let _guard = ACTIVE_TEST_LOCK.lock().unwrap();
+        set_active_project(None);
+        let root = view_tmp("bug007-ledger-trace");
+        let import = root.join("data").join("import");
+        fs::create_dir_all(&import).unwrap();
+        write_lines(
+            &import.join("entities.ndjson"),
+            &[
+                r#"{"kind":"project","id":"p1","fields":{"name":"测试项目","legacy_key":"测试项目"}}"#,
+                r#"{"kind":"building","id":"b1","fields":{"name":"1号楼","project_id":"p1"}}"#,
+                r#"{"kind":"inspection","id":"i-base","fields":{"building_id":"b1","month":"2026-12","date":"2026-12-10","handling":""}}"#,
+                r#"{"kind":"inspection_system","id":"is-base","fields":{"inspection_id":"i-base","system_name":"消火栓系统","status":"异常"}}"#,
+                r#"{"kind":"finding","id":"f-base","fields":{"inspection_system_id":"is-base","desc":"基线异常甲"}}"#,
+            ],
+        );
+
+        // 建本机巡检（含 2 条异常）与走访（含 2 个问题项），并给待移除项填好人工三字段。
+        {
+            let mut data = Dataset::load(import.clone());
+            assert!(data.error.is_none(), "{:?}", data.error);
+            let pid = data.project_key.clone();
+            let bid = data.buildings[0].id.clone();
+            {
+                let store = data.store.as_mut().unwrap();
+                store
+                    .save_new_inspection_atomic(
+                        &itm_store::InspectionEntry {
+                            id: "i-cust".into(),
+                            project: "测试项目".into(),
+                            building: "1号楼".into(),
+                            month: "2026-12".into(),
+                            date: "2026-12-15".into(),
+                            handling: "跟进".into(),
+                        },
+                        &pid,
+                        &bid,
+                        None,
+                        "",
+                        Some(r#"["消火栓系统"]"#),
+                        &[
+                            itm_store::FindingSave {
+                                id: "f-a".into(),
+                                system: "消火栓系统".into(),
+                                desc: "异常A".into(),
+                                deleted: false,
+                                overlay: false,
+                            },
+                            itm_store::FindingSave {
+                                id: "f-b".into(),
+                                system: "消火栓系统".into(),
+                                desc: "异常B".into(),
+                                deleted: false,
+                                overlay: false,
+                            },
+                        ],
+                    )
+                    .unwrap();
+                let tid = data.tenant_ids.get("甲食堂").cloned().unwrap_or_else(itm_store::new_entity_id);
+                store
+                    .save_new_tenant_visit_atomic(
+                        &itm_store::TenantVisitEntry {
+                            id: "v-cust".into(),
+                            project: "测试项目".into(),
+                            tenant: "甲食堂".into(),
+                            month: "2026-12".into(),
+                            date: "2026-12-16".into(),
+                            status: "异常".into(),
+                            advice: "整改".into(),
+                        },
+                        &pid,
+                        &tid,
+                        "",
+                        &[
+                            itm_store::IssueSave {
+                                id: "q-a".into(),
+                                desc: "问题甲".into(),
+                                deleted: false,
+                                overlay: false,
+                            },
+                            itm_store::IssueSave {
+                                id: "q-b".into(),
+                                desc: "问题乙".into(),
+                                deleted: false,
+                                overlay: false,
+                            },
+                        ],
+                    )
+                    .unwrap();
+                store
+                    .save_ledger_edit(
+                        "anomaly:f-a",
+                        &LedgerEdit {
+                            remark: "已报修备注".into(),
+                            repairer: "李维修".into(),
+                            close_date: "2026-12-22".into(),
+                        },
+                    )
+                    .unwrap();
+                store
+                    .save_ledger_edit(
+                        "tenant_issue:q-a",
+                        &LedgerEdit {
+                            remark: "问题备注甲".into(),
+                            repairer: "张整改".into(),
+                            close_date: "2026-12-23".into(),
+                        },
+                    )
+                    .unwrap();
+            }
+        }
+
+        // 移除异常 A（只留 B）、基线异常 f-base（overlay 删除）与问题 q-a（只留 q-b）。
+        {
+            let mut data = Dataset::load(import.clone());
+            let store = data.store.as_mut().unwrap();
+            store
+                .save_inspection_full(
+                    "i-cust",
+                    "2026-12-15",
+                    "跟进",
+                    "",
+                    Some(r#"["消火栓系统"]"#),
+                    &[
+                        itm_store::FindingSave {
+                            id: "f-a".into(),
+                            system: String::new(),
+                            desc: "异常A".into(),
+                            deleted: true,
+                            overlay: false,
+                        },
+                        itm_store::FindingSave {
+                            id: "f-b".into(),
+                            system: "消火栓系统".into(),
+                            desc: "异常B".into(),
+                            deleted: false,
+                            overlay: false,
+                        },
+                    ],
+                )
+                .unwrap();
+            store
+                .save_inspection_full(
+                    "i-base",
+                    "2026-12-10",
+                    "",
+                    "",
+                    None,
+                    &[itm_store::FindingSave {
+                        id: "f-base".into(),
+                        system: String::new(),
+                        desc: "基线异常甲".into(),
+                        deleted: true,
+                        overlay: true,
+                    }],
+                )
+                .unwrap();
+            store
+                .save_tenant_visit_full(
+                    "v-cust",
+                    "2026-12-16",
+                    "异常",
+                    "整改",
+                    "",
+                    &[
+                        itm_store::IssueSave {
+                            id: "q-a".into(),
+                            desc: "问题甲".into(),
+                            deleted: true,
+                            overlay: false,
+                        },
+                        itm_store::IssueSave {
+                            id: "q-b".into(),
+                            desc: "问题乙".into(),
+                            deleted: false,
+                            overlay: false,
+                        },
+                    ],
+                )
+                .unwrap();
+        }
+
+        // 重新 Dataset::load 验证台账追溯行与正常行并存。
+        {
+            let data = Dataset::load(import.clone());
+            assert!(data.error.is_none(), "{:?}", data.error);
+            let a_rows: Vec<_> = data
+                .ledger
+                .iter()
+                .filter(|r| r.source_key == "anomaly:f-a")
+                .collect();
+            assert_eq!(a_rows.len(), 1, "A 台账行唯一不重复");
+            let ra = a_rows[0];
+            assert!(ra.source_deleted, "A 被移除后应标 source_deleted=true");
+            assert_eq!(ra.source_kind, LedgerSource::Fire);
+            assert_eq!(ra.source_ref, "i-cust");
+            assert_eq!(ra.building, "1号楼");
+            assert_eq!(ra.month, "2026-12");
+            assert_eq!(ra.found_date, "2026-12-15");
+            assert_eq!(ra.system, "消火栓系统", "system 空串删除 Op 不丢原系统");
+            assert_eq!(ra.desc, "异常A");
+            assert_eq!(ra.remark, "已报修备注");
+            assert_eq!(ra.repairer, "李维修");
+            assert_eq!(ra.close_date, "2026-12-22");
+
+            let rb = data
+                .ledger
+                .iter()
+                .find(|r| r.source_key == "anomaly:f-b")
+                .expect("B 正常台账行存在");
+            assert!(!rb.source_deleted);
+            assert_eq!(rb.desc, "异常B");
+
+            let rbase = data
+                .ledger
+                .iter()
+                .find(|r| r.source_key == "anomaly:f-base")
+                .expect("基线已删项也保留追溯行");
+            assert!(rbase.source_deleted);
+            assert_eq!(rbase.source_ref, "i-base");
+            assert_eq!(rbase.system, "消火栓系统");
+            assert_eq!(rbase.desc, "基线异常甲");
+            assert_eq!(rbase.building, "1号楼");
+            assert_eq!(rbase.month, "2026-12");
+            assert_eq!(rbase.found_date, "2026-12-10");
+
+            let rq = data
+                .ledger
+                .iter()
+                .find(|r| r.source_key == "tenant_issue:q-a")
+                .expect("已删问题项保留追溯行");
+            assert!(rq.source_deleted);
+            assert_eq!(rq.source_kind, LedgerSource::Tenant);
+            assert_eq!(rq.source_ref, "v-cust");
+            assert_eq!(rq.building, "甲食堂");
+            assert_eq!(rq.month, "2026-12");
+            assert_eq!(rq.found_date, "2026-12-16");
+            assert_eq!(rq.desc, "问题甲");
+            assert_eq!(rq.remark, "问题备注甲");
+            assert_eq!(rq.close_date, "2026-12-23");
+            let rqb = data
+                .ledger
+                .iter()
+                .find(|r| r.source_key == "tenant_issue:q-b")
+                .expect("问题 B 正常行存在");
+            assert!(!rqb.source_deleted);
+
+            let cust_insp = data.inspections.iter().find(|r| r.id == "i-cust").unwrap();
+            assert_eq!(cust_insp.finding_count(), 1, "巡检详情里只剩 B 异常");
+            let base_insp = data.inspections.iter().find(|r| r.id == "i-base").unwrap();
+            assert_eq!(base_insp.finding_count(), 0, "基线巡检详情里 f-base 已移除");
+            let cust_visit = data.visits.iter().find(|r| r.id == "v-cust").unwrap();
+            assert_eq!(cust_visit.issues.len(), 1, "走访详情里只剩问题乙");
+        }
+
+        // 恢复 A（deleted=false）后重新加载：A 恢复为正常行，人工字段仍在且不重复。
+        {
+            let mut data = Dataset::load(import.clone());
+            data.store
+                .as_mut()
+                .unwrap()
+                .save_inspection_full(
+                    "i-cust",
+                    "2026-12-15",
+                    "跟进",
+                    "",
+                    Some(r#"["消火栓系统"]"#),
+                    &[itm_store::FindingSave {
+                        id: "f-a".into(),
+                        system: "消火栓系统".into(),
+                        desc: "异常A".into(),
+                        deleted: false,
+                        overlay: false,
+                    }],
+                )
+                .unwrap();
+        }
+        {
+            let data = Dataset::load(import);
+            let rows: Vec<_> = data
+                .ledger
+                .iter()
+                .filter(|r| r.source_key == "anomaly:f-a")
+                .collect();
+            assert_eq!(rows.len(), 1);
+            assert!(!rows[0].source_deleted, "恢复后回到正常行 source_deleted=false");
+            assert_eq!(rows[0].remark, "已报修备注");
+            assert_eq!(rows[0].close_date, "2026-12-22");
+            assert_eq!(
+                data.inspections.iter().find(|r| r.id == "i-cust").unwrap().finding_count(),
+                2
+            );
+        }
+    }
+
+    #[test]
+    fn empty_named_project_rows_are_filtered_out_of_projects() {
+        let _guard = ACTIVE_TEST_LOCK.lock().unwrap();
+        set_active_project(None);
+        let root = view_tmp("bug021-empty-project-filter");
+        let import = root.join("data").join("import");
+        fs::create_dir_all(&import).unwrap();
+        write_lines(
+            &import.join("entities.ndjson"),
+            &[
+                r#"{"kind":"project","id":"p1","fields":{"name":"正常项目","legacy_key":"正常项目"}}"#,
+                r#"{"kind":"building","id":"b1","fields":{"name":"1号楼","project_id":"p1"}}"#,
+            ],
+        );
+        let db_path = root.join("data").join("itm.db");
+        drop(Store::open(&db_path).unwrap());
+        let ghost_empty = Id128::derive("project", &["ghost-empty"]).to_hex();
+        let ghost_ws = Id128::derive("project", &["ghost-ws"]).to_hex();
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute(
+                "INSERT INTO project_entity(id, legacy_key, name, deleted, updated_at) VALUES(?1,'', '',0,1)",
+                rusqlite::params![ghost_empty],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO project_entity(id, legacy_key, name, deleted, updated_at) VALUES(?1,'', '   ',0,2)",
+                rusqlite::params![ghost_ws],
+            )
+            .unwrap();
+        }
+
+        let data = Dataset::load(import.clone());
+        assert!(data.error.is_none(), "{:?}", data.error);
+        assert!(data.projects.iter().all(|(_, n)| !n.trim().is_empty()), "projects 不含空名项");
+        assert!(data.deleted_projects.iter().all(|(_, n)| !n.trim().is_empty()));
+        assert_eq!(data.projects.len(), 1, "只保留真正有名项目");
+        assert_eq!(data.projects[0].1, "正常项目");
+        assert_ne!(data.project_key, ghost_empty);
+        assert_ne!(data.project_key, ghost_ws);
+        assert_eq!(data.project_name, "正常项目");
+        assert_eq!(data.stats.projects, 1);
+
+        drop(data);
+
+        // 只有空名项目时（独立无基线数据目录）：projects 为空，project_key 不落到幽灵项目 UUID 上。
+        let root_only = view_tmp("bug021-only-empty-project");
+        let import_only = root_only.join("data").join("import");
+        fs::create_dir_all(&import_only).unwrap();
+        let db_only = root_only.join("data").join("itm.db");
+        drop(Store::open(&db_only).unwrap());
+        let ghost_only = Id128::derive("project", &["ghost-only"]).to_hex();
+        {
+            let conn = rusqlite::Connection::open(&db_only).unwrap();
+            conn.execute(
+                "INSERT INTO project_entity(id, legacy_key, name, deleted, updated_at) VALUES(?1,'', '',0,1)",
+                rusqlite::params![ghost_only],
+            )
+            .unwrap();
+        }
+        set_active_project(Some(ghost_only.clone()));
+        let data2 = Dataset::load(import_only);
+        assert!(data2.projects.is_empty(), "空名幽灵项目全部过滤后列表为空");
+        assert!(data2.project_key.is_empty(), "默认选中不能落到幽灵项目 key");
+        assert_ne!(data2.project_key, ghost_only);
+        drop(data2);
+        set_active_project(None);
+    }
+
+    #[test]
+    fn corrupted_identity_file_blocks_dataset_business_writes_without_writing_db() {
+        let _guard = ACTIVE_TEST_LOCK.lock().unwrap();
+        set_active_project(None);
+        let root = view_tmp("identity-corrupt-write-guard");
+        let import = root.join("data").join("import");
+        fs::create_dir_all(&import).unwrap();
+        write_lines(
+            &import.join("entities.ndjson"),
+            &[r#"{"kind":"project","id":"p1","fields":{"name":"保护测试项目","legacy_key":"保护测试项目"}}"#],
+        );
+        let sync_dir = root.join("data").join("sync");
+        fs::create_dir_all(&sync_dir).unwrap();
+        fs::write(sync_dir.join("identity.bin"), b"corrupted-identity-not-dpapi").unwrap();
+
+        let db_path = root.join("data").join("itm.db");
+        let count_sql = |sql: &str| -> i64 {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.query_row(sql, [], |r| r.get(0)).unwrap()
+        };
+
+        let mut data = Dataset::load(import.clone());
+        assert!(data.error.is_none(), "{:?}", data.error);
+        assert!(data.store.is_some(), "身份异常时 store 句柄仍在但不得写");
+        assert!(data.store_error.is_some(), "身份损坏必须记入 store_error");
+        assert!(!data.store.as_ref().unwrap().sync_enabled());
+        assert!(!data.projects.is_empty(), "只读加载仍然可用");
+
+        let op_before = count_sql("SELECT COUNT(*) FROM op_log");
+        let proj_before = count_sql("SELECT COUNT(*) FROM project_entity");
+        let edit_before = count_sql("SELECT COUNT(*) FROM ledger_edit");
+        let lib_before = count_sql("SELECT COUNT(*) FROM library_edit");
+
+        let check_err = |res: Result<(), String>| {
+            let msg = res.unwrap_err();
+            assert!(msg.contains("本机数据保护"), "{msg}");
+            assert!(msg.contains("identity.bin"), "{msg}");
+            assert!(msg.contains("本次修改未写入"), "{msg}");
+        };
+        check_err(data.create_project("保护期新建项目").map(|_| ()));
+        check_err(data.save_project_info("保护期改名项目", "", "", "", ""));
+        assert_eq!(data.project_name, "保护测试项目", "写失败时内存项目名不变");
+        check_err(data.save_problem_library(vec![("短语".into(), "建议".into())]));
+        assert!(data.problem_library.is_empty(), "写失败时内存词库不变");
+        check_err(data.save_note_library(vec!["新备注".into()]));
+        check_err(data.ensure_note("另一条新备注"));
+        check_err(data.save_edit("anomaly:x", "备注".into(), "维修".into(), "2026-12-24".into()));
+        check_err(data.persist_ignored());
+        check_err(data.batch_close(&["anomaly:x".into()], "2026-12-24", "张三").map(|_| ()));
+        check_err(data.record_photo_tombstone(&"a".repeat(64)));
+        assert!(data.store_error.is_some());
+
+        assert_eq!(count_sql("SELECT COUNT(*) FROM op_log"), op_before, "op_log 未被写入");
+        assert_eq!(count_sql("SELECT COUNT(*) FROM project_entity"), proj_before);
+        assert_eq!(count_sql("SELECT COUNT(*) FROM ledger_edit"), edit_before);
+        assert_eq!(count_sql("SELECT COUNT(*) FROM library_edit"), lib_before);
+        assert_eq!(count_sql("SELECT COUNT(*) FROM photo_tombstone"), 0);
+        drop(data);
+
+        // 身份仍损坏时重新加载也不会触发 ensure_initial_ops 或回填写入。
+        let again = Dataset::load(import);
+        assert!(again.store_error.is_some());
+        drop(again);
+        assert_eq!(count_sql("SELECT COUNT(*) FROM op_log"), op_before);
+        assert_eq!(count_sql("SELECT COUNT(*) FROM project_entity"), proj_before);
+        assert_eq!(count_sql("SELECT COUNT(*) FROM ledger_edit"), edit_before);
     }
 }

@@ -143,6 +143,7 @@ pub struct Importer {
     pub photos: Vec<PhotoFile>,
     pub quarantine: Vec<Quarantine>,
     pub problems: Vec<String>,
+    pub corrupt_files: Vec<String>,
     pub problem_library: Vec<(String, String)>,
     pub note_library: Vec<String>,
     pub counts: Counts,
@@ -176,6 +177,7 @@ impl Importer {
             photos: Vec::new(),
             quarantine: Vec::new(),
             problems: Vec::new(),
+            corrupt_files: Vec::new(),
             problem_library: Vec::new(),
             note_library: Vec::new(),
             counts: Counts::default(),
@@ -984,19 +986,25 @@ impl Importer {
                     }
                 }
                 Ok(_) => self.problems.push("tenant_problem_library.json 格式不是数组".to_string()),
-                Err(e) => self.problems.push(format!("读取词库失败：{e}")),
+                Err(e) => { self.corrupt_files.push("tenant_problem_library.json".into()); self.problems.push(format!("读取词库失败：{e}")); },
             }
         }
         // 承租单位基础里的「检查问题项」：只有短语、没有建议，补充进词库（不覆盖已有建议）。
         if let Ok(paths) = json_files(&self.data.join("tenant_base")) {
             for path in paths {
-                if let Ok(value) = read_json(&path) {
-                    for phrase in string_array(&value, "检查问题项") {
-                        let phrase = phrase.trim().to_string();
-                        if phrase.is_empty() || items.iter().any(|(p, _)| p == &phrase) {
-                            continue;
+                match read_json(&path) {
+                    Ok(value) => {
+                        for phrase in string_array(&value, "检查问题项") {
+                            let phrase = phrase.trim().to_string();
+                            if phrase.is_empty() || items.iter().any(|(p, _)| p == &phrase) {
+                                continue;
+                            }
+                            items.push((phrase, String::new()));
                         }
-                        items.push((phrase, String::new()));
+                    }
+                    Err(e) => {
+                        self.corrupt_files.push(rel(&self.data, &path));
+                        self.problems.push(format!("文件无法解析，已跳过：{e}"));
                     }
                 }
             }
@@ -1018,7 +1026,7 @@ impl Importer {
                     }
                 }
                 Ok(_) => self.problems.push("note_library.json 格式不是数组".to_string()),
-                Err(e) => self.problems.push(format!("读取备注库失败：{e}")),
+                Err(e) => { self.corrupt_files.push("note_library.json".into()); self.problems.push(format!("读取备注库失败：{e}")); },
             }
         }
         Ok(())
@@ -1212,6 +1220,7 @@ impl Importer {
         match read_json(path) {
             Ok(value) => Some(value),
             Err(e) => {
+                self.corrupt_files.push(rel(&self.data, path));
                 self.problems.push(format!("文件无法解析，已跳过：{e}"));
                 None
             }

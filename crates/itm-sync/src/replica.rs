@@ -73,6 +73,11 @@ pub struct SyncProgress {
 /// 进度回调：每完成一小批调用一次。
 pub type ProgressCallback<'a> = &'a mut dyn FnMut(&SyncProgress);
 
+/// 对端身份守卫：在交换任何业务数据（快照/Heads/Op/照片）之前调用。
+/// 参数 1：对端自报电脑名（可能为空串）；参数 2：Noise 握手已验证的对端 Ed25519 公钥字节。
+/// 返回 Err 会立即中止会话并尽量通知对端。
+pub type PeerIdentityGuard<'a> = dyn Fn(&str, &[u8; 32]) -> Result<(), String> + 'a;
+
 impl SyncStats {
     fn add_photos(&mut self, result: crate::photosync::PhotoSyncResult) {
         self.photos_pulled += result.pulled;
@@ -263,7 +268,7 @@ pub fn client_sync(
     conn: &mut Connection,
     snapshot_import: Option<&Path>,
 ) -> Result<SyncStats, String> {
-    client_sync_inner(store, conn, snapshot_import, None, None, None, None)
+    client_sync_inner(store, conn, snapshot_import, None, None, None, None, true, None)
 }
 
 /// 客户端：在 Op 复制之外同步照片原图（按内容寻址分块传输）。
@@ -274,7 +279,7 @@ pub fn client_sync_with_photos(
     photos_root: &Path,
     blobs: &crate::blob::BlobStore,
 ) -> Result<SyncStats, String> {
-    client_sync_inner(store, conn, snapshot_import, Some((photos_root, blobs)), None, None, None)
+    client_sync_inner(store, conn, snapshot_import, Some((photos_root, blobs)), None, None, None, true, None)
 }
 
 /// 带真实进度回调的客户端同步：操作拉/推按条、照片按张 + 字节推进。
@@ -286,7 +291,7 @@ pub fn client_sync_with_progress(
     blobs: &crate::blob::BlobStore,
     progress: ProgressCallback<'_>,
 ) -> Result<SyncStats, String> {
-    client_sync_inner(store, conn, snapshot_import, Some((photos_root, blobs)), None, None, Some(progress))
+    client_sync_inner(store, conn, snapshot_import, Some((photos_root, blobs)), None, None, Some(progress), true, None)
 }
 
 /// 完整客户端同步：额外交换监听端口/电脑名（用于对端回连与双向自动同步），
@@ -303,6 +308,35 @@ pub fn client_sync_full(
     cancel: Option<&AtomicBool>,
     progress: ProgressCallback<'_>,
 ) -> Result<SyncStats, String> {
+    client_sync_full_opts(
+        store,
+        conn,
+        snapshot_import,
+        photos_root,
+        blobs,
+        listen_port,
+        name,
+        cancel,
+        progress,
+        true,
+        None,
+    )
+}
+
+/// 完整客户端同步（可配置）：`include_photos` 控制是否同步照片；`guard` 在业务数据交换前校验对端身份。
+pub fn client_sync_full_opts(
+    store: &mut Store,
+    conn: &mut Connection,
+    snapshot_import: Option<&Path>,
+    photos_root: &Path,
+    blobs: &crate::blob::BlobStore,
+    listen_port: u16,
+    name: &str,
+    cancel: Option<&AtomicBool>,
+    progress: ProgressCallback<'_>,
+    include_photos: bool,
+    guard: Option<&PeerIdentityGuard<'_>>,
+) -> Result<SyncStats, String> {
     client_sync_inner(
         store,
         conn,
@@ -311,6 +345,8 @@ pub fn client_sync_full(
         Some((listen_port, name)),
         cancel,
         Some(progress),
+        include_photos,
+        guard,
     )
 }
 
@@ -322,6 +358,8 @@ fn client_sync_inner(
     hello_info: Option<(u16, &str)>,
     cancel: Option<&AtomicBool>,
     mut progress: Option<ProgressCallback<'_>>,
+    include_photos: bool,
+    guard: Option<&PeerIdentityGuard<'_>>,
 ) -> Result<SyncStats, String> {
     conn.send(&Message::Hello {
         version: PROTOCOL_VERSION,
@@ -335,7 +373,8 @@ fn client_sync_inner(
     }
     let known = exchange_device_keys(store, conn)?;
 
-    if let Some((port, name)) = hello_info {
+    if hello_info.is_some() || guard.is_some() {
+        let (port, name) = hello_info.unwrap_or((0u16, ""));
         conn.send(&Message::HelloInfo {
             listen_port: port,
             name: name.to_string(),
@@ -343,6 +382,12 @@ fn client_sync_inner(
         match conn.recv()? {
             Message::HelloInfo { listen_port, name } => {
                 stats.peer_listen_port = Some(listen_port);
+                if let Some(g) = guard {
+                    if let Err(e) = g(&name, &conn.peer.ed25519_public) {
+                        let _ = conn.send(&Message::Error { code: 1, text: e.clone() });
+                        return Err(e);
+                    }
+                }
                 stats.peer_name = name;
             }
             Message::Error { text, .. } => return Err(text),
@@ -353,8 +398,9 @@ fn client_sync_inner(
 
     let mut snapshot_merged = 0usize;
     if let Some(import_dir) = snapshot_import {
-        // 空库新设备：先拿对端快照（库 + 导入文件），再走常规 Op 复制。
-        if store.op_count()? == 0 && !import_dir.join("entities.ndjson").is_file() {
+        // 本地尚无正式导入基线（含空库或先录了本地操作的新设备）：先拉对端快照补齐基线。
+        // 快照 Op 只合并对端本人签名操作且幂等，本地已有 Op 不会丢；落位成功后下次不再拉。
+        if !import_dir.join("entities.ndjson").is_file() {
             if let Some(cb) = progress.as_deref_mut() {
                 let cb: &mut dyn FnMut(&SyncProgress) = &mut *cb;
                 snapshot_merged = request_snapshot(store, conn, import_dir, cancel, Some(cb))?;
@@ -495,8 +541,9 @@ fn client_sync_inner(
     stats.snapshot_merged = snapshot_merged;
     stats.pulled += snapshot_merged;
 
-    // 固定顺序第 4 步：同步照片原图。
-    if let Some((photos_root, blobs)) = photos {
+    // 固定顺序第 4 步：同步照片原图（未开启照片同步时跳过，直接发 Bye 结束会话）。
+    if include_photos {
+        if let Some((photos_root, blobs)) = photos {
         crate::photosync::check_cancel(cancel)?;
         if let Some(cb) = progress.as_deref_mut() {
             cb(&SyncProgress { phase: "同步照片", total: 0, done: 0, bytes_total: 0, bytes_done: 0 });
@@ -522,6 +569,7 @@ fn client_sync_inner(
                 phase: "同步照片", total: stats.photos_pulled as u64, done: stats.photos_pulled as u64,
                 bytes_total: 0, bytes_done: 0,
             });
+        }
         }
     }
 
@@ -553,7 +601,23 @@ pub fn serve_once_with_progress(
     cancel: Option<&AtomicBool>,
     progress: Option<&mut dyn FnMut(&SyncProgress)>,
 ) -> Result<SyncStats, String> {
-    let result = serve_once_inner(store, blobs, conn, listen_port, name, cancel, progress);
+    serve_once_with_progress_opts(store, blobs, conn, listen_port, name, cancel, progress, true, None)
+}
+
+/// 服务端会话（可配置）：`include_photos` 为 false 时不提供也不拉取照片；
+/// `guard` 在收到对端 HelloInfo（或任何业务请求）时、回复/处理业务数据前校验对端身份。
+pub fn serve_once_with_progress_opts(
+    store: &mut Store,
+    blobs: Option<&crate::blob::BlobStore>,
+    conn: &mut Connection,
+    listen_port: u16,
+    name: &str,
+    cancel: Option<&AtomicBool>,
+    progress: Option<&mut dyn FnMut(&SyncProgress)>,
+    include_photos: bool,
+    guard: Option<&PeerIdentityGuard<'_>>,
+) -> Result<SyncStats, String> {
+    let result = serve_once_inner(store, blobs, conn, listen_port, name, cancel, progress, include_photos, guard);
     if let Err(reason) = &result {
         if reason == "同步已取消" {
             // 对方主动暂停：告知对端是正常暂停而不是连接故障。
@@ -574,8 +638,11 @@ fn serve_once_inner(
     name: &str,
     cancel: Option<&AtomicBool>,
     mut progress: Option<&mut dyn FnMut(&SyncProgress)>,
+    include_photos: bool,
+    guard: Option<&PeerIdentityGuard<'_>>,
 ) -> Result<SyncStats, String> {
     let mut stats = SyncStats::default();
+    let effective_blobs = if include_photos { blobs } else { None };
 
     match conn.recv()? {
         Message::Hello { version, .. } => {
@@ -590,6 +657,7 @@ fn serve_once_inner(
     }
     let known = exchange_device_keys(store, conn)?;
     let mut heads_sent = false;
+    let mut guard_checked = false;
     let mut recv_done = 0u64;
     let mut send_done = 0u64;
     let mut photo_offered = 0u64;
@@ -598,7 +666,25 @@ fn serve_once_inner(
     let mut photo_sent_bytes = 0u64;
     loop {
         crate::photosync::check_cancel(cancel)?;
-        match conn.recv()? {
+        let msg = conn.recv()?;
+        // 防御：对端若不发 HelloInfo 直接请求业务数据，也必须先过 guard。
+        if !guard_checked
+            && matches!(
+                msg,
+                Message::SnapshotWant
+                    | Message::Heads { .. }
+                    | Message::WantOps { .. }
+                    | Message::PushOps { .. }
+            )
+        {
+            if let Some(g) = guard {
+                if let Err(e) = g("", &conn.peer.ed25519_public) {
+                    return Err(e);
+                }
+            }
+            guard_checked = true;
+        }
+        match msg {
             Message::SnapshotWant => send_snapshot(store, conn)?,
             Message::Heads { .. } => {
                 if heads_sent {
@@ -610,6 +696,13 @@ fn serve_once_inner(
                 heads_sent = true;
             }
             Message::HelloInfo { listen_port: peer_port, name: peer_name } => {
+                // 必须在回复 HelloInfo、进入后续任何业务数据交换之前完成身份守卫。
+                if let Some(g) = guard {
+                    if let Err(e) = g(&peer_name, &conn.peer.ed25519_public) {
+                        return Err(e);
+                    }
+                }
+                guard_checked = true;
                 stats.peer_listen_port = Some(peer_port);
                 if !peer_name.is_empty() {
                     stats.peer_name = peer_name;
@@ -637,6 +730,7 @@ fn serve_once_inner(
                 let mut last = None;
                 let mut applied = 0u64;
                 for record in records {
+                    crate::photosync::check_cancel(cancel)?;
                     let op = Op::decode_record(&record).map_err(|e| e.to_string())?;
                     verify_relayed_op(&op, &conn.peer, &known)?;
                     if store
@@ -665,7 +759,7 @@ fn serve_once_inner(
                 }
             }
             Message::BlobWant { hash, chunk } => {
-                let Some(blobs) = blobs else {
+                let Some(blobs) = effective_blobs else {
                     conn.send(&Message::Error {
                         code: 2,
                         text: "对端没有开启对象库".into(),
@@ -708,14 +802,14 @@ fn serve_once_inner(
                     Some(cb) => {
                         let cb: &mut dyn FnMut(&SyncProgress) = &mut *cb;
                         crate::photosync::serve_manifest_full(
-                            blobs, &photos_root, conn, entries, &tombstones, cancel,
+                            effective_blobs, &photos_root, conn, entries, &tombstones, cancel,
                             Some(&mut |done, total, bdone, btotal| cb(&SyncProgress {
                                 phase: "同步照片", total, done, bytes_total: btotal, bytes_done: bdone,
                             })),
                         )?
                     }
                     None => crate::photosync::serve_manifest_full(
-                        blobs, &photos_root, conn, entries, &tombstones, cancel, None,
+                        effective_blobs, &photos_root, conn, entries, &tombstones, cancel, None,
                     )?,
                 };
                 photo_offered = photos.offered as u64;
@@ -1164,6 +1258,7 @@ fn request_snapshot(
         drop(snap_conn);
         let mut merged = 0usize;
         for op in ops {
+            crate::photosync::check_cancel(cancel)?;
             // 只合并握手对端自己的操作；其他设备的操作没有公钥，等直连时再拉。
             if op.device.as_bytes() != &conn.peer.device_id {
                 continue;
@@ -1195,8 +1290,37 @@ fn request_snapshot(
     staged.sort_by_key(|(_, dest)| {
         dest.file_name().and_then(|n| n.to_str()) == Some("entities.ndjson")
     });
-    for (tmp, dest) in &staged {
-        if let Err(e) = std::fs::rename(tmp, dest) {
+    // 外层只在正式 entities.ndjson 不存在时才请求快照；本地 import 目录里可能已有其它同名残留文件
+    // （如上次中断留下的非基线文件）。Windows 上 rename 不覆盖已存在的目标，同名时先把本地旧文件
+    // 挪到 backups/ 保留备份再落位，第二步失败则恢复原文件，绝不让「拉基线」卡死报错。
+    let backups_dir = root.join("backups");
+    for (idx, (tmp, dest)) in staged.iter().enumerate() {
+        if dest.exists() {
+            if let Err(e) = std::fs::create_dir_all(&backups_dir) {
+                for (left_tmp, _) in &staged {
+                    let _ = std::fs::remove_file(left_tmp);
+                }
+                let _ = std::fs::remove_file(&snap);
+                return Err(format!("创建导入备份目录失败：{e}"));
+            }
+            let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("import.json");
+            let backup = backups_dir.join(format!("snapshot-prev-{}-{idx}-{name}", std::process::id()));
+            if let Err(e) = std::fs::rename(dest, &backup) {
+                for (left_tmp, _) in &staged {
+                    let _ = std::fs::remove_file(left_tmp);
+                }
+                let _ = std::fs::remove_file(&snap);
+                return Err(format!("备份已有导入文件失败：{e}"));
+            }
+            if let Err(e) = std::fs::rename(tmp, dest) {
+                let _ = std::fs::rename(&backup, dest);
+                for (left_tmp, _) in &staged {
+                    let _ = std::fs::remove_file(left_tmp);
+                }
+                let _ = std::fs::remove_file(&snap);
+                return Err(format!("替换导入文件失败：{e}"));
+            }
+        } else if let Err(e) = std::fs::rename(tmp, dest) {
             for (left_tmp, _) in &staged {
                 let _ = std::fs::remove_file(left_tmp);
             }

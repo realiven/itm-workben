@@ -3,12 +3,319 @@
 pub mod advice;
 pub mod legacy_report;
 
+pub use legacy_report::open_oriented;
+
 use std::io::Write;
 use std::path::Path;
 
 use rust_xlsxwriter::{Color, DocProperties, ExcelDateTime, Format, Workbook};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
+
+// ==================== 统一图片方向与像素处理（录入 / 展示 / 报告 / 照片包共用） ====================
+
+/// 已处理照片写入 JPEG 的自定义 COM 标记 payload：标识像素已按用户口径处理（或手动旋转定型），
+/// 后续所有展示/导出渠道见到此标记必须尊重像素原方向，绝不自动再旋转。
+const PORTRAIT_COM_MARKER: &[u8] = b"ITM_PORTRAIT_V1";
+/// 解码前最大允许像素总数（1 亿），防止解压炸弹撑爆内存。
+const MAX_DECODE_PIXELS: u64 = 100_000_000;
+/// 录入处理后的最大边长上限：超出才等比缩小，正常照片不缩放不裁剪。
+const MAX_PROCESSED_EDGE: u32 = 6000;
+
+/// 精确检查 JPEG SOI 后的 COM 段是否含本工作台的 `ITM_PORTRAIT_V1` 标记。
+/// 只扫描 SOS 之前的合法 marker 段，不会把压缩数据里的偶然字节误判成标记。
+pub fn has_itm_portrait_marker(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return false;
+    }
+    let mut pos = 2usize;
+    while pos < bytes.len() {
+        if bytes[pos] != 0xFF {
+            return false;
+        }
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            return false;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+        if marker == 0xD8 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            continue;
+        }
+        if marker == 0xDA || marker == 0xD9 {
+            return false;
+        }
+        if pos + 2 > bytes.len() {
+            return false;
+        }
+        let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+        if seg_len < 2 || pos + seg_len > bytes.len() {
+            return false;
+        }
+        if marker == 0xFE && &bytes[pos + 2..pos + seg_len] == PORTRAIT_COM_MARKER {
+            return true;
+        }
+        pos += seg_len;
+    }
+    false
+}
+
+/// 剥离 JPEG 头段中已有的 `ITM_PORTRAIT_V1` COM 段（SOS 之后的压缩数据原样保留）。
+fn strip_portrait_com_markers(jpeg: &[u8]) -> Vec<u8> {
+    if jpeg.len() < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8 {
+        return jpeg.to_vec();
+    }
+    let mut out = vec![0xFF, 0xD8];
+    let mut pos = 2usize;
+    while pos < jpeg.len() {
+        let seg_start = pos;
+        if jpeg[pos] != 0xFF {
+            out.extend_from_slice(&jpeg[pos..]);
+            return out;
+        }
+        let mut mpos = pos;
+        while mpos < jpeg.len() && jpeg[mpos] == 0xFF {
+            mpos += 1;
+        }
+        if mpos >= jpeg.len() {
+            out.extend_from_slice(&jpeg[pos..]);
+            return out;
+        }
+        let marker = jpeg[mpos];
+        if marker == 0xDA || marker == 0xD9 {
+            out.extend_from_slice(&jpeg[pos..]);
+            return out;
+        }
+        if marker == 0xD8 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            out.extend_from_slice(&jpeg[seg_start..mpos + 1]);
+            pos = mpos + 1;
+            continue;
+        }
+        if mpos + 3 > jpeg.len() {
+            out.extend_from_slice(&jpeg[pos..]);
+            return out;
+        }
+        let seg_len = u16::from_be_bytes([jpeg[mpos + 1], jpeg[mpos + 2]]) as usize;
+        if seg_len < 2 || mpos + 1 + seg_len > jpeg.len() {
+            out.extend_from_slice(&jpeg[pos..]);
+            return out;
+        }
+        let end = mpos + 1 + seg_len;
+        let is_ours = marker == 0xFE && &jpeg[mpos + 3..end] == PORTRAIT_COM_MARKER;
+        if !is_ours {
+            out.extend_from_slice(&jpeg[seg_start..end]);
+        }
+        pos = end;
+    }
+    out
+}
+
+/// 在 JPEG SOI（FF D8）之后插入 `ITM_PORTRAIT_V1` COM 标记段（解码器忽略 COM 段不影响显示）。
+/// 供主控在「用户手动旋转像素并重新编码 JPEG」后盖章调用：盖章后的像素在后续展示/导出时会被原样尊重。
+/// 若输入已是带标记的 JPEG，会先剥离旧 COM 标记再插入新段，避免重复叠加。
+pub fn insert_portrait_com_marker(jpeg: &[u8]) -> Result<Vec<u8>, String> {
+    if jpeg.len() < 2 || jpeg[0] != 0xFF || jpeg[1] != 0xD8 {
+        return Err("编码结果不是合法 JPEG".into());
+    }
+    let clean = strip_portrait_com_markers(jpeg);
+    let seg_len = u16::try_from(PORTRAIT_COM_MARKER.len() + 2).map_err(|_| "标记长度溢出".to_string())?;
+    let mut out = Vec::with_capacity(clean.len() + PORTRAIT_COM_MARKER.len() + 4);
+    out.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xFE]);
+    out.extend_from_slice(&seg_len.to_be_bytes());
+    out.extend_from_slice(PORTRAIT_COM_MARKER);
+    out.extend_from_slice(&clean[2..]);
+    Ok(out)
+}
+
+/// 唯一 EXIF Orientation → 像素变换映射表（`legacy_report::open_oriented` 与字节解码共用）。
+pub(crate) fn apply_exif_orientation(
+    img: image::DynamicImage,
+    orientation: u32,
+) -> image::DynamicImage {
+    match orientation {
+        2 => img.fliph(),
+        3 => img.rotate180(),
+        4 => img.flipv(),
+        5 => img.rotate90().fliph(),
+        6 => img.rotate90(),
+        7 => img.rotate90().flipv(),
+        8 => img.rotate270(),
+        _ => img,
+    }
+}
+
+fn exif_orientation_from_bytes(bytes: &[u8]) -> Option<u32> {
+    let exif = exif::Reader::new()
+        .read_from_container(&mut std::io::Cursor::new(bytes))
+        .ok()?;
+    let field = exif.get_field(exif::Tag::Orientation, exif::In::PRIMARY)?;
+    field.value.get_uint(0)
+}
+
+/// 全像素解码前先读文件头尺寸，拦截非图片字节与超大像素解压炸弹。
+fn check_decode_dimensions(bytes: &[u8]) -> Result<(), String> {
+    if bytes.is_empty() {
+        return Err("文件内容为空，不是图片".into());
+    }
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("无法识别图片格式：{e}"))?;
+    let (w, h) = reader
+        .into_dimensions()
+        .map_err(|e| format!("图片损坏或不是有效图片：{e}"))?;
+    if w == 0 || h == 0 {
+        return Err("图片尺寸无效（宽或高为 0）".into());
+    }
+    if u64::from(w).saturating_mul(u64::from(h)) > MAX_DECODE_PIXELS {
+        return Err(format!("图片像素过大（{w}×{h}），超过 1 亿像素安全上限"));
+    }
+    Ok(())
+}
+
+fn decode_oriented_bytes(bytes: &[u8]) -> Result<image::DynamicImage, String> {
+    check_decode_dimensions(bytes)?;
+    let img = image::load_from_memory(bytes).map_err(|e| format!("图片解码失败：{e}"))?;
+    let orientation = exif_orientation_from_bytes(bytes).unwrap_or(1);
+    Ok(apply_exif_orientation(img, orientation))
+}
+
+/// 等比缩进 `max_w × max_h` 框内，不放大、不裁剪，返回目标 (宽, 高)。
+fn fit_in_box_dims(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    if w == 0 || h == 0 || max_w == 0 || max_h == 0 {
+        return (0, 0);
+    }
+    let scale = (f64::from(max_w) / f64::from(w))
+        .min(f64::from(max_h) / f64::from(h))
+        .min(1.0);
+    let tw = (f64::from(w) * scale).round().max(1.0) as u32;
+    let th = (f64::from(h) * scale).round().max(1.0) as u32;
+    (tw, th)
+}
+
+fn resize_fit(img: image::DynamicImage, max_w: u32, max_h: u32) -> (image::DynamicImage, u32, u32) {
+    let (w, h) = (img.width(), img.height());
+    let (tw, th) = fit_in_box_dims(w, h, max_w, max_h);
+    let out = if tw > 0 && th > 0 && (tw, th) != (w, h) {
+        img.resize_exact(tw, th, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+    let (ow, oh) = (out.width(), out.height());
+    (out, ow, oh)
+}
+
+/// 固定参数 JPEG 编码（纯函数：同像素同质量输出字节完全一致，不带旧 EXIF 方向）。
+fn encode_jpeg_fixed(img: &image::DynamicImage, quality: u8) -> Result<Vec<u8>, String> {
+    let rgb = img.to_rgb8();
+    let mut buf = std::io::Cursor::new(Vec::new());
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality);
+    enc.encode(
+        &rgb,
+        rgb.width(),
+        rgb.height(),
+        image::ExtendedColorType::Rgb8,
+    )
+    .map_err(|e| format!("JPEG 编码失败：{e}"))?;
+    Ok(buf.into_inner())
+}
+
+/// 录入时一次性处理照片像素并打 `ITM_PORTRAIT_V1` 标记：
+/// EXIF 摆正 → 横图向左转 90°（`rotate270`）→ 不裁剪（仅最大边超 6000 时等比限到 6000）
+/// → 固定质量编码 JPEG（不携带旧 EXIF 方向）→ 插入 COM 标记。
+/// 已带标记的 JPEG 直接原字节返回（幂等，不重复重编码）。
+pub fn process_photo_pixels_jpeg(bytes: &[u8], quality: u8) -> Result<Vec<u8>, String> {
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 && has_itm_portrait_marker(bytes) {
+        check_decode_dimensions(bytes)?;
+        return Ok(bytes.to_vec());
+    }
+    let mut img = decode_oriented_bytes(bytes)?;
+    if img.width() > img.height() {
+        img = img.rotate270();
+    }
+    let max_edge = img.width().max(img.height());
+    if max_edge > MAX_PROCESSED_EDGE {
+        let scale = f64::from(MAX_PROCESSED_EDGE) / f64::from(max_edge);
+        let tw = (f64::from(img.width()) * scale).round().max(1.0) as u32;
+        let th = (f64::from(img.height()) * scale).round().max(1.0) as u32;
+        img = img.resize_exact(tw, th, image::imageops::FilterType::Triangle);
+    }
+    let jpeg = encode_jpeg_fixed(&img, quality)?;
+    insert_portrait_com_marker(&jpeg)
+}
+
+/// 展示/嵌入统一出口（字节版）：
+/// - 含 `ITM_PORTRAIT_V1` 标记 → 按像素原样使用，绝不旋转（尊重手动旋转后的横/竖图）；
+/// - 不含标记（历史未处理原图/外部拷入）→ EXIF 摆正 → 横图向左转 90°；
+/// 随后等比缩进 `max_w × max_h` 框内（不放大不裁剪），固定 `quality` 编码 JPEG，返回字节与宽高。
+pub fn display_portrait_jpeg_from_bytes(
+    bytes: &[u8],
+    max_w: u32,
+    max_h: u32,
+    quality: u8,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    if max_w == 0 || max_h == 0 {
+        return Err("缩放目标尺寸必须大于 0".into());
+    }
+    check_decode_dimensions(bytes)?;
+    let marked = has_itm_portrait_marker(bytes);
+    let raw = image::load_from_memory(bytes).map_err(|e| format!("图片解码失败：{e}"))?;
+    let oriented = if marked {
+        raw
+    } else {
+        let orientation = exif_orientation_from_bytes(bytes).unwrap_or(1);
+        let upright = apply_exif_orientation(raw, orientation);
+        if upright.width() > upright.height() {
+            upright.rotate270()
+        } else {
+            upright
+        }
+    };
+    let (out, ow, oh) = resize_fit(oriented, max_w, max_h);
+    let jpeg = encode_jpeg_fixed(&out, quality)?;
+    Ok((jpeg, ow, oh))
+}
+
+/// 展示/嵌入统一出口（路径版），规则与 `display_portrait_jpeg_from_bytes` 完全一致。
+pub fn display_portrait_jpeg(
+    src: &Path,
+    max_w: u32,
+    max_h: u32,
+    quality: u8,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    let bytes = std::fs::read(src).map_err(|e| format!("读取照片失败 {}：{e}", src.display()))?;
+    display_portrait_jpeg_from_bytes(&bytes, max_w, max_h, quality)
+}
+
+/// 标准正立竖图（不考虑处理标记）：EXIF 摆正 → 若宽 > 高（横图）则向左转 90°（`rotate270`）→
+/// 已是竖图或正方形不再旋转；只旋转不裁剪。
+pub fn standard_portrait_rgba(src: &Path) -> Result<image::DynamicImage, String> {
+    let bytes = std::fs::read(src).map_err(|e| format!("读取照片失败 {}：{e}", src.display()))?;
+    let img = decode_oriented_bytes(&bytes)?;
+    Ok(if img.width() > img.height() {
+        img.rotate270()
+    } else {
+        img
+    })
+}
+
+/// 在 `standard_portrait_rgba` 基础上等比缩进 `max_w × max_h`（不放大不裁剪），
+/// 固定 `quality` 编码确定性 JPEG 并返回 `(jpeg_bytes, out_w, out_h)`。
+pub fn standard_portrait_jpeg(
+    src: &Path,
+    max_w: u32,
+    max_h: u32,
+    quality: u8,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    if max_w == 0 || max_h == 0 {
+        return Err("缩放目标尺寸必须大于 0".into());
+    }
+    let img = standard_portrait_rgba(src)?;
+    let (out, ow, oh) = resize_fit(img, max_w, max_h);
+    let jpeg = encode_jpeg_fixed(&out, quality)?;
+    Ok((jpeg, ow, oh))
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct LedgerExportRow {
@@ -67,7 +374,7 @@ pub fn write_ledger_xlsx(path: &Path, rows: &[LedgerExportRow]) -> Result<(), St
         .set_company("联齐消防")
         .set_creation_datetime(&created);
     workbook.set_properties(&properties);
-    let mut sheet = workbook.add_worksheet();
+    let sheet = workbook.add_worksheet();
     sheet.set_name("隐患台账").map_err(|e| e.to_string())?;
 
     let header = Format::new()
@@ -484,6 +791,8 @@ pub struct TenantLedgerRow {
     pub dept: String,
     pub date: String,
     pub item: String,
+    /// 第 5 列「存在的安全隐患」，通常为「单位：问题」格式；
+    /// 第二页/Sheet2 用 `bare_problem` 剥离单位前缀后只加一次前缀。
     pub hazard: String,
     pub level: String,
     pub measure: String,
@@ -494,9 +803,25 @@ pub struct TenantLedgerRow {
     pub remark: String,
 }
 
+/// 取不含单位前缀的纯问题文本（BUG-015：防止第二页/Sheet2 拼成「食堂： 1. 食堂：问题」）。
+/// 不新增 `TenantLedgerRow` 字段，避免破坏 `itm-ui` 等外部 crate 的字段全量字面量构造；
+/// 对 `hazard = "{tenant}：{problem}"` 精确剥离前缀，若调用方未带前缀也原样兼容。
+fn bare_problem(row: &TenantLedgerRow) -> String {
+    let h = row.hazard.trim_start();
+    let prefix_fw = format!("{}：", row.tenant);
+    if let Some(rest) = h.strip_prefix(&prefix_fw) {
+        return rest.trim_start().to_string();
+    }
+    let prefix_hw = format!("{}:", row.tenant);
+    if let Some(rest) = h.strip_prefix(&prefix_hw) {
+        return rest.trim_start().to_string();
+    }
+    h.to_string()
+}
+
 pub fn write_tenant_ledger_xlsx(path: &Path, rows: &[TenantLedgerRow]) -> Result<(), String> {
     let mut skip = |_: &str, _: usize, _: usize| {};
-    write_tenant_ledger_xlsx_impl(path, rows, &[], &mut skip)
+    write_tenant_ledger_xlsx_impl(path, rows, &[], &mut skip, &|| false)
 }
 
 /// 承租台账 Excel（含 Sheet2「隐患内容与现场照片」：单位连排隐患 + 照片每行 3 张）。
@@ -516,7 +841,18 @@ pub fn write_tenant_ledger_xlsx_with_progress(
     photo_groups: &[TenantPhotoGroup],
     progress: DocProgress<'_>,
 ) -> Result<(), String> {
-    write_tenant_ledger_xlsx_impl(path, rows, photo_groups, progress)
+    write_tenant_ledger_xlsx_impl(path, rows, photo_groups, progress, &|| false)
+}
+
+/// 校园隐患台账 Excel 导出（带取消检查点）。
+pub fn write_tenant_ledger_xlsx_cancel(
+    path: &Path,
+    rows: &[TenantLedgerRow],
+    photo_groups: &[TenantPhotoGroup],
+    progress: DocProgress<'_>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    write_tenant_ledger_xlsx_impl(path, rows, photo_groups, progress, cancelled)
 }
 
 fn write_tenant_ledger_xlsx_impl(
@@ -524,7 +860,9 @@ fn write_tenant_ledger_xlsx_impl(
     rows: &[TenantLedgerRow],
     photo_groups: &[TenantPhotoGroup],
     progress: DocProgress<'_>,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<(), String> {
+    if cancelled() { return Err("导出已取消".into()); }
     progress("正在生成台账工作表", 0, photo_groups.len());
     let mut workbook = Workbook::new();
     let created = ExcelDateTime::from_ymd(2026, 1, 1)
@@ -618,7 +956,7 @@ fn write_tenant_ledger_xlsx_impl(
         let mut done_photos = 0usize;
         for (gi, g) in photo_groups.iter().enumerate() {
             let list: Vec<(Vec<u8>, u32, u32)> =
-                collect_ledger_thumbs_with_progress(&g.dir, done_photos, total_photos, progress)
+                collect_ledger_thumbs_with_progress(&g.dir, done_photos, total_photos, progress, cancelled)
                     .into_iter()
                     .map(|(_, data, w, h)| (data, w, h))
                     .collect();
@@ -627,74 +965,225 @@ fn write_tenant_ledger_xlsx_impl(
                 thumbs.entry(g.tenant.clone()).or_default().extend(list);
             }
         }
+        if cancelled() { return Err("导出已取消".into()); }
         progress("正在写入台账工作表", total, total);
         let has_content = !thumbs.is_empty() || rows.iter().any(|r| !r.tenant.is_empty());
         if has_content {
+            // 照片目标显示框（像素）：150×200（对齐旧版 3:4 竖图框），列宽 22 字符约 159px 宽，
+            // 保证同一张行内的 3 张图横向也互不压盖。
+            const PHOTO_BOX_W: f64 = 150.0;
+            const PHOTO_BOX_H: f64 = 200.0;
+            // 160 磅行高在 rust_xlsxwriter 中对应 (160 * 4 / 3) = 213 像素 > 200 像素图高，
+            // 每张图完整落在自己所在行内，绝不跨行压下一批图。
+            const PHOTO_ROW_HEIGHT_PT: f64 = 160.0;
             let s2 = workbook.add_worksheet();
             s2.set_name("隐患内容与现场照片").map_err(|e| e.to_string())?;
-            let h2 = Format::new().set_bold().set_align(rust_xlsxwriter::FormatAlign::Center)
+            s2.set_landscape();
+            s2.set_paper_size(9);
+            let h2 = Format::new().set_font_name("仿宋").set_font_size(11.0).set_bold()
+                .set_align(rust_xlsxwriter::FormatAlign::Center)
+                .set_align(rust_xlsxwriter::FormatAlign::VerticalCenter)
                 .set_border(rust_xlsxwriter::FormatBorder::Thin);
-            let c2 = Format::new().set_align(rust_xlsxwriter::FormatAlign::Left)
+            let c2 = Format::new().set_font_name("仿宋").set_font_size(10.5)
+                .set_align(rust_xlsxwriter::FormatAlign::Left)
+                .set_align(rust_xlsxwriter::FormatAlign::VerticalCenter)
+                .set_text_wrap().set_border(rust_xlsxwriter::FormatBorder::Thin);
+            let unit_fmt = Format::new().set_font_name("仿宋").set_font_size(11.0).set_bold()
+                .set_align(rust_xlsxwriter::FormatAlign::Center)
+                .set_align(rust_xlsxwriter::FormatAlign::VerticalCenter)
                 .set_text_wrap().set_border(rust_xlsxwriter::FormatBorder::Thin);
             s2.write_string_with_format(0, 0, "部门/院系", &h2).map_err(|e| e.to_string())?;
             s2.write_string_with_format(0, 1, "存在的安全隐患", &h2).map_err(|e| e.to_string())?;
             s2.merge_range(0, 2, 0, 4, "现场照片", &h2).map_err(|e| e.to_string())?;
-            s2.set_column_width(0, 18.0).map_err(|e| e.to_string())?;
-            s2.set_column_width(1, 52.0).map_err(|e| e.to_string())?;
-            for col in 2..5 { s2.set_column_width(col, 24.0).map_err(|e| e.to_string())?; }
+            s2.set_row_height(0, 30.0).map_err(|e| e.to_string())?;
+            s2.set_column_width(0, 20.0).map_err(|e| e.to_string())?;
+            s2.set_column_width(1, 58.0).map_err(|e| e.to_string())?;
+            for col in 2..5 { s2.set_column_width(col, 22.0).map_err(|e| e.to_string())?; }
 
-            // 按单位连排隐患
+            // 按单位连排纯问题（剥离「单位：」前缀，单位名前缀只出现一次）。
             let mut order: Vec<String> = Vec::new();
             let mut by_tenant: BTreeMap<String, Vec<String>> = BTreeMap::new();
             for row in rows {
                 if row.tenant.is_empty() { continue; }
                 let e = by_tenant.entry(row.tenant.clone()).or_default();
                 if e.is_empty() { order.push(row.tenant.clone()); }
-                e.push(row.hazard.clone());
+                e.push(bare_problem(row));
             }
             let mut r = 1u32;
-            for tenant in &order {
+            for (ti, tenant) in order.iter().enumerate() {
                 let hazards = &by_tenant[tenant];
-                let photos = thumbs.get(tenant);
-                // 单位名 + 每条隐患连排，用 ｜ 分隔（放在合并的隐患单元格里）
+                let start = r;
+                // 单位名 + 每条纯问题连排，用 ｜ 分隔；前缀只加一次（与 Word 第二页同格式）。
                 let text = format!("{}： {}", tenant, hazards.iter().enumerate()
-                    .map(|(i, h)| format!("{}.{}", i + 1, h)).collect::<Vec<_>>().join(" ｜ "));
-                s2.write_string_with_format(r, 0, tenant, &c2).map_err(|e| e.to_string())?;
+                    .map(|(i, h)| format!("{}. {}", i + 1, h)).collect::<Vec<_>>().join(" ｜ "));
                 s2.write_string_with_format(r, 1, &text, &c2).map_err(|e| e.to_string())?;
-                let row_span = match photos {
-                    Some(p) => ((p.len() as u32).div_ceil(3)).max(1) * 2 + 1,
-                    None => 1,
-                };
-                if let Some(p) = photos {
-                    let mut i = 0usize;
-                    let mut pr = r;
-                    while i < p.len() {
-                        let chunk = &p[i..(i + 3).min(p.len())];
+                // 按内容长度估算折行行数，保证长隐患文本不截断。
+                let est_lines = ((text.chars().count() as f64) / 48.0).ceil().max(1.0);
+                let content_h = (est_lines * 16.0 + 12.0).clamp(46.0, 380.0);
+                s2.set_row_height(r, content_h).map_err(|e| e.to_string())?;
+                r += 1;
+
+                if let Some(p) = thumbs.get(tenant) {
+                    for chunk in p.chunks(3) {
+                        // 每张图独占一个照片行，行高足以容纳整张图。
+                        s2.set_row_height(r, PHOTO_ROW_HEIGHT_PT).map_err(|e| e.to_string())?;
                         for (k, (bytes, _, _)) in chunk.iter().enumerate() {
                             let img = rust_xlsxwriter::Image::new_from_buffer(bytes)
-                                .map_err(|e| e.to_string())?
-                                .set_scale_width(150.0 / 96.0 * 0.75)
-                                .set_scale_height(200.0 / 96.0 * 0.75);
-                            s2.insert_image(pr, 2 + k as u16, &img).map_err(|e| e.to_string())?;
+                                .map_err(|e| e.to_string())?;
+                            // set_scale_width/height 是相对 100% 的倍率；乘以 dpi/96 抵消 JPEG DPI，
+                            // 使最终显示像素严格等于 (iw*fit, ih*fit)，用同一个 fit 保证宽高比零拉伸。
+                            let iw = img.width().max(1.0);
+                            let ih = img.height().max(1.0);
+                            let fit = (PHOTO_BOX_W / iw).min(PHOTO_BOX_H / ih);
+                            let scale_w = fit * img.width_dpi() / 96.0;
+                            let scale_h = fit * img.height_dpi() / 96.0;
+                            let img = img.set_scale_width(scale_w).set_scale_height(scale_h);
+                            s2.insert_image(r, 2 + k as u16, &img).map_err(|e| e.to_string())?;
                         }
-                        i += 3;
-                        pr += 2;
+                        r += 1;
                     }
                 }
-                r += row_span;
+                // 单位名纵向合并覆盖内容行与照片行（对齐旧版 ledger_xlsx）。
+                let last = r - 1;
+                if last > start {
+                    s2.merge_range(start, 0, last, 0, tenant.as_str(), &unit_fmt).map_err(|e| e.to_string())?;
+                } else {
+                    s2.write_string_with_format(start, 0, tenant, &unit_fmt).map_err(|e| e.to_string())?;
+                }
+                if ti + 1 < order.len() {
+                    s2.set_row_height(r, 14.0).map_err(|e| e.to_string())?;
+                    r += 1;
+                }
             }
         }
     }
 
+    if cancelled() { return Err("导出已取消".into()); }
     atomic_write(path, |tmp| workbook.save(tmp).map_err(|e| format!("保存 Excel 失败：{e}")))
+}
+
+const FS_FONT: &str = "仿宋";
+/// 校园 12 列横版 A4 版心宽：16838 - 2cm(1134) × 2 = 14570 twips（对齐旧版 ledger_docgen.rs）。
+const TENANT_LEDGER_CONTENT_W: u32 = 14570;
+
+/// 旧版 `ledger_docgen.rs` `column_widths()` 的 12 列宽度：固定列按旧版留白，
+/// 「存在的安全隐患」与「整改措施」平分剩余宽度，总和严格 = 14570。
+fn tenant_ledger_widths() -> [u32; 12] {
+    const FIXED: u32 = 700 + 1300 + 1300 + 1200 + 660 + 1300 + 940 + 940 + 1300 + 700;
+    let main = (TENANT_LEDGER_CONTENT_W - FIXED) / 2;
+    [700, 1300, 1300, 1200, main, 660, main, 1300, 940, 940, 1300, 700]
+}
+
+/// 校园 12 列台账专用样式表：全文默认仿宋，不含宋体（不影响 9 列台账与其他报告）。
+const FS_STYLES: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="仿宋" w:eastAsia="仿宋" w:hAnsi="仿宋"/><w:sz w:val="21"/><w:szCs w:val="21"/></w:rPr></w:rPrDefault>
+<w:pPrDefault><w:pPr><w:spacing w:line="240" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults>
+<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>
+</w:styles>"#;
+
+fn fs_rpr(size: u32, bold: bool) -> String {
+    let b = if bold { "<w:b/>" } else { "" };
+    format!(
+        r#"<w:rPr><w:rFonts w:ascii="{FS_FONT}" w:eastAsia="{FS_FONT}" w:hAnsi="{FS_FONT}"/>{b}<w:sz w:val="{size}"/><w:szCs w:val="{size}"/></w:rPr>"#
+    )
+}
+
+fn fs_run_xml(text: &str, size: u32, bold: bool) -> String {
+    format!(
+        r#"<w:r>{}<w:t xml:space="preserve">{}</w:t></w:r>"#,
+        fs_rpr(size, bold),
+        xml_escape(text)
+    )
+}
+
+/// 仿宋段落（仅校园 12 列台账使用；pPr 子元素顺序符合 CT_PPr：spacing → jc）。
+fn fs_para(text: &str, size: u32, bold: bool, align: &str, before: u32, after: u32) -> String {
+    let jc = if align.is_empty() { String::new() } else { format!(r#"<w:jc w:val="{align}"/>"#) };
+    format!(
+        r#"<w:p><w:pPr><w:spacing w:before="{before}" w:after="{after}" w:line="240" w:lineRule="auto"/>{jc}</w:pPr>{}</w:p>"#,
+        fs_run_xml(text, size, bold)
+    )
+}
+
+/// 副标题：小四仿宋，左空 4 格「单位：项目」，右对齐制表位落「日期：...」，行尾再空 4 格。
+/// 支持 `单位：X\t2026年12月1日`（export.rs 传入格式）、`单位：X\t日期：...`，以及无 tab 的旧文本。
+fn fs_subtitle_para(subtitle: &str) -> String {
+    let s = subtitle.trim();
+    if s.is_empty() {
+        return String::new();
+    }
+    let (left, right) = if let Some((l, r)) = s.split_once('\t') {
+        let l = l.trim();
+        let r = r.trim();
+        let right = if r.is_empty() || r == "—" {
+            "日期：—".to_string()
+        } else if r.starts_with("日期：") {
+            r.to_string()
+        } else {
+            format!("日期：{r}")
+        };
+        (l.to_string(), right)
+    } else if let Some(idx) = s.find("日期：") {
+        let l = s[..idx].trim_end_matches([' ', '\u{3000}']);
+        (l.to_string(), s[idx..].to_string())
+    } else {
+        (s.to_string(), "日期：—".to_string())
+    };
+    let ind = 4 * 240;
+    let tab_pos = TENANT_LEDGER_CONTENT_W - ind;
+    format!(
+        r#"<w:p><w:pPr><w:tabs><w:tab w:val="right" w:pos="{tab_pos}"/></w:tabs><w:spacing w:before="120" w:after="240" w:line="240" w:lineRule="auto"/><w:ind w:left="{ind}" w:right="{ind}"/><w:jc w:val="left"/></w:pPr>{left}<w:r>{rpr}<w:tab/></w:r>{right}</w:p>"#,
+        left = fs_run_xml(&left, 24, false),
+        right = fs_run_xml(&right, 24, false),
+        rpr = fs_rpr(24, false),
+    )
 }
 
 fn cell_size(text: &str, width: u32, bold: bool, size: u32) -> String {
     let b = if bold { "<w:b/>" } else { "" };
     format!(
-        r#"<w:tc><w:tcPr><w:tcW w:w="{width}" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:jc w:val="center"/><w:spacing w:before="40" w:after="40"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="仿宋" w:eastAsia="仿宋" w:hAnsi="仿宋"/><w:sz w:val="{size}"/>{b}</w:rPr><w:t xml:space="preserve">{}</w:t></w:r></w:p></w:tc>"#,
+        r#"<w:tc><w:tcPr><w:tcW w:w="{width}" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:spacing w:before="40" w:after="40" w:line="240" w:lineRule="auto"/><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="仿宋" w:eastAsia="仿宋" w:hAnsi="仿宋"/><w:sz w:val="{size}"/><w:szCs w:val="{size}"/>{b}</w:rPr><w:t xml:space="preserve">{}</w:t></w:r></w:p></w:tc>"#,
         xml_escape(text)
     )
+}
+
+/// 12 列台账表格（首页与无照片版共用）：tblW / tblGrid / tcW 全部使用新列宽，总和 14570。
+fn tenant_ledger_table(rows: &[TenantLedgerRow], header_font: u32, body_font: u32) -> String {
+    let widths = tenant_ledger_widths();
+    let total_w: u32 = widths.iter().sum();
+    let headers = [
+        "序号", "部门/院系", "排查时间", "排查项目", "存在的安全隐患", "隐患等级",
+        "整改措施", "整改时限", "责任人", "整改处理结果", "销号时间", "备注",
+    ];
+    let borders = r#"<w:tblBorders><w:top w:val="single" w:sz="4" w:space="0" w:color="D0D4DA"/><w:left w:val="single" w:sz="4" w:space="0" w:color="D0D4DA"/><w:bottom w:val="single" w:sz="4" w:space="0" w:color="D0D4DA"/><w:right w:val="single" w:sz="4" w:space="0" w:color="D0D4DA"/><w:insideH w:val="single" w:sz="4" w:space="0" w:color="D0D4DA"/><w:insideV w:val="single" w:sz="4" w:space="0" w:color="D0D4DA"/></w:tblBorders>"#;
+    let mut out = String::new();
+    out.push_str(&format!(
+        r#"<w:tbl><w:tblPr><w:tblW w:w="{total_w}" w:type="dxa"/><w:jc w:val="center"/><w:tblInd w:w="0" w:type="dxa"/>{borders}<w:tblLayout w:type="fixed"/><w:tblCellMar><w:top w:w="0" w:type="dxa"/><w:left w:w="105" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/><w:right w:w="105" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid>"#
+    ));
+    for w in widths {
+        out.push_str(&format!(r#"<w:gridCol w:w="{w}"/>"#));
+    }
+    out.push_str("</w:tblGrid>");
+    out.push_str(r#"<w:tr><w:trPr><w:cantSplit/><w:trHeight w:val="760" w:hRule="atLeast"/><w:tblHeader/></w:trPr>"#);
+    for (i, h) in headers.iter().enumerate() {
+        out.push_str(&cell_size(h, widths[i], true, header_font));
+    }
+    out.push_str("</w:tr>");
+    for row in rows {
+        out.push_str(r#"<w:tr><w:trPr><w:cantSplit/><w:trHeight w:val="460" w:hRule="atLeast"/></w:trPr>"#);
+        let cells = [
+            row.seq.to_string(), row.dept.clone(), row.date.clone(), row.item.clone(),
+            row.hazard.clone(), row.level.clone(), row.measure.clone(), row.deadline.clone(),
+            row.owner.clone(), row.result.clone(), row.close_date.clone(), row.remark.clone(),
+        ];
+        for (i, value) in cells.iter().enumerate() {
+            out.push_str(&cell_size(value, widths[i], false, body_font));
+        }
+        out.push_str("</w:tr>");
+    }
+    out.push_str("</w:tbl>");
+    out
 }
 
 fn build_tenant_ledger_document_full(
@@ -704,46 +1193,18 @@ fn build_tenant_ledger_document_full(
     thumbs: &std::collections::BTreeMap<String, Vec<(String, Vec<u8>, u32, u32)>>,
 ) -> (String, Vec<(String, Vec<u8>)>) {
     use std::collections::BTreeMap;
-    // 字号对齐旧版：标题三号(32)、副标题小四(24)、表体五号(21)、表头五号(21)。
-    let header_font = 21u32;
+    // 字号对齐旧版 ledger_docgen.rs：标题三号(32)、副标题/表头小四(24)、表体五号(21)，全文仿宋。
+    let header_font = 24u32;
     let body_font = 21u32;
     let mut body = String::new();
     let mut media: Vec<(String, Vec<u8>)> = Vec::new();
-    body.push_str(&paragraph(title, 32, true, true, None));
-    if !subtitle.is_empty() {
-        body.push_str(&paragraph(subtitle, 24, false, true, None));
-    }
-    body.push_str(&paragraph("", 21, false, false, None));
-    let borders = r#"<w:tblBorders><w:top w:val="single" w:sz="4" w:space="0" w:color="D0D4DA"/><w:left w:val="single" w:sz="4" w:space="0" w:color="D0D4DA"/><w:bottom w:val="single" w:sz="4" w:space="0" w:color="D0D4DA"/><w:right w:val="single" w:sz="4" w:space="0" w:color="D0D4DA"/><w:insideH w:val="single" w:sz="4" w:space="0" w:color="D0D4DA"/><w:insideV w:val="single" w:sz="4" w:space="0" w:color="D0D4DA"/></w:tblBorders>"#;
-    let widths = [340u32, 800, 600, 800, 2300, 400, 2300, 500, 500, 900, 600, 900];
-    body.push_str(r#"<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/>"#);
-    body.push_str(borders);
-    body.push_str(r#"<w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid>"#);
-    for w in widths { body.push_str(&format!(r#"<w:gridCol w:w="{w}"/>"#)); }
-    body.push_str("</w:tblGrid>");
-    body.push_str(r#"<w:tr><w:trPr><w:tblHeader/></w:trPr>"#);
-    let headers = [
-        "序号", "部门/院系", "排查时间", "排查项目", "存在的安全隐患", "隐患等级",
-        "整改措施", "整改时限", "责任人", "整改处理结果", "销号时间", "备注",
-    ];
-    for (i, h) in headers.iter().enumerate() { body.push_str(&cell_size(h, widths[i], true, header_font)); }
-    body.push_str("</w:tr>");
-    for row in rows {
-        body.push_str("<w:tr>");
-        let cells = [
-            row.seq.to_string(), row.dept.clone(), row.date.clone(), row.item.clone(),
-            row.hazard.clone(), row.level.clone(), row.measure.clone(), row.deadline.clone(),
-            row.owner.clone(), row.result.clone(), row.close_date.clone(), row.remark.clone(),
-        ];
-        for (i, value) in cells.iter().enumerate() { body.push_str(&cell_size(value, widths[i], false, body_font)); }
-        body.push_str("</w:tr>");
-    }
-    body.push_str("</w:tbl>");
-    body.push_str(&paragraph("", 18, false, false, None));
+    body.push_str(&fs_para(title, 32, true, "center", 0, 180));
+    body.push_str(&fs_subtitle_para(subtitle));
+    body.push_str(&tenant_ledger_table(rows, header_font, body_font));
 
     // ---- 第二页：按单位连排隐患 + 照片（每行 3 张）----
     body.push_str(r#"<w:p><w:r><w:br w:type="page"/></w:r></w:p>"#);
-    body.push_str(&paragraph(title, 32, true, true, None));
+    body.push_str(&fs_para(title, 32, true, "center", 0, 240));
     // 先按单位聚合成有序分组（首次出现顺序），与 Excel 侧同口径：
     // 调用方不保证按单位排序，若按相邻行切段会把同一单位拆成多段、照片重复输出。
     let mut order: Vec<String> = Vec::new();
@@ -756,14 +1217,15 @@ fn build_tenant_ledger_document_full(
     }
     for (gi, tenant) in order.iter().enumerate() {
         let group = &by_tenant[tenant];
-        if gi > 0 { body.push_str(&paragraph("", 6, false, false, None)); }
-        // 单位行：名称： 1.隐患 ｜ 2.隐患 …
+        if gi > 0 { body.push_str(&fs_para("", 6, false, "", 0, 0)); }
+        // 单位行：名称： 1.问题 ｜ 2.问题 …（只加一次单位前缀，BUG-015）
         let mut line = format!("{}： ", tenant);
         for (k, row) in group.iter().enumerate() {
             if k > 0 { line.push_str(" ｜ "); }
-            line.push_str(&format!("{}. {}", row.seq, row.hazard));
+            line.push_str(&format!("{}. {}", row.seq, bare_problem(row)));
         }
-        body.push_str(&paragraph_indent(&line, 24, 4 * 240));
+        let keep_next = thumbs.get(tenant).map(|l| !l.is_empty()).unwrap_or(false);
+        body.push_str(&fs_paragraph_indent(&line, 24, 4 * 240, keep_next));
         if let Some(list) = thumbs.get(tenant) {
             body.push_str(&ledger_photo_table(list, &mut media));
         }
@@ -778,11 +1240,12 @@ fn build_tenant_ledger_document_full(
     (xml, media)
 }
 
-/// 带左缩进的段落（单位行空 4 格用）。
-fn paragraph_indent(text: &str, size: u32, indent: u32) -> String {
+/// 带左缩进的仿宋段落（第二页单位行空 4 格用；keepNext 保证单位行与照片表同页）。
+fn fs_paragraph_indent(text: &str, size: u32, indent: u32, keep_next: bool) -> String {
+    let kn = if keep_next { "<w:keepNext/>" } else { "" };
     format!(
-        r#"<w:p><w:pPr><w:spacing w:before="0" w:after="120" w:line="240" w:lineRule="auto"/><w:ind w:left="{indent}"/><w:jc w:val="left"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="宋体" w:eastAsia="宋体" w:hAnsi="宋体"/><w:sz w:val="{size}"/></w:rPr><w:t xml:space="preserve">{}</w:t></w:r></w:p>"#,
-        xml_escape(text)
+        r#"<w:p><w:pPr>{kn}<w:spacing w:before="0" w:after="120" w:line="240" w:lineRule="auto"/><w:ind w:left="{indent}"/><w:jc w:val="left"/></w:pPr>{}</w:p>"#,
+        fs_run_xml(text, size, false)
     )
 }
 
@@ -824,55 +1287,10 @@ fn ledger_photo_table(list: &[(String, Vec<u8>, u32, u32)], media: &mut Vec<(Str
 }
 
 fn build_tenant_ledger_document(title: &str, subtitle: &str, rows: &[TenantLedgerRow]) -> String {
-    let header_font = 20u32;
-    let body_font = 18u32;
     let mut body = String::new();
-    body.push_str(&paragraph(title, 36, true, true, None));
-    if !subtitle.is_empty() {
-        body.push_str(&paragraph(subtitle, 20, false, true, Some("6B7280")));
-    }
-    body.push_str(&paragraph("", 18, false, false, None));
-    let borders = r#"<w:tblBorders><w:top w:val="single" w:sz="4" w:space="0" w:color="D0D4DA"/><w:left w:val="single" w:sz="4" w:space="0" w:color="D0D4DA"/><w:bottom w:val="single" w:sz="4" w:space="0" w:color="D0D4DA"/><w:right w:val="single" w:sz="4" w:space="0" w:color="D0D4DA"/><w:insideH w:val="single" w:sz="4" w:space="0" w:color="D0D4DA"/><w:insideV w:val="single" w:sz="4" w:space="0" w:color="D0D4DA"/></w:tblBorders>"#;
-    let widths = [340u32, 800, 600, 800, 2300, 400, 2300, 500, 500, 900, 600, 900];
-    body.push_str(&format!(
-        r#"<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/>{borders}<w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid>"#
-    ));
-    for w in widths {
-        body.push_str(&format!(r#"<w:gridCol w:w="{w}"/>"#));
-    }
-    body.push_str("</w:tblGrid>");
-    body.push_str(r#"<w:tr><w:trPr><w:tblHeader/></w:trPr>"#);
-    let headers = [
-        "序号", "部门/院系", "排查时间", "排查项目", "存在的安全隐患", "隐患等级",
-        "整改措施", "整改时限", "责任人", "整改处理结果", "销号时间", "备注",
-    ];
-    for (i, h) in headers.iter().enumerate() {
-        body.push_str(&cell_size(h, widths[i], true, header_font));
-    }
-    body.push_str("</w:tr>");
-    for row in rows {
-        body.push_str("<w:tr>");
-        let cells = [
-            row.seq.to_string(),
-            row.dept.clone(),
-            row.date.clone(),
-            row.item.clone(),
-            row.hazard.clone(),
-            row.level.clone(),
-            row.measure.clone(),
-            row.deadline.clone(),
-            row.owner.clone(),
-            row.result.clone(),
-            row.close_date.clone(),
-            row.remark.clone(),
-        ];
-        for (i, value) in cells.iter().enumerate() {
-            body.push_str(&cell_size(value, widths[i], false, body_font));
-        }
-        body.push_str("</w:tr>");
-    }
-    body.push_str("</w:tbl>");
-    body.push_str(&paragraph("", 18, false, false, None));
+    body.push_str(&fs_para(title, 32, true, "center", 0, 180));
+    body.push_str(&fs_subtitle_para(subtitle));
+    body.push_str(&tenant_ledger_table(rows, 24, 21));
     body.push_str(r#"<w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr>"#);
     format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -911,6 +1329,19 @@ pub fn write_tenant_ledger_docx_with_progress(
     photo_groups: &[TenantPhotoGroup],
     progress: DocProgress<'_>,
 ) -> Result<(), String> {
+    write_tenant_ledger_docx_cancel(path, title, subtitle, rows, photo_groups, progress, &|| false)
+}
+
+/// 校园隐患台账 Word 导出（带取消检查点）。
+pub fn write_tenant_ledger_docx_cancel(
+    path: &Path,
+    title: &str,
+    subtitle: &str,
+    rows: &[TenantLedgerRow],
+    photo_groups: &[TenantPhotoGroup],
+    progress: DocProgress<'_>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), String> {
     // 先把各单位的照片缩略成 JPEG（竖版），供内嵌。
     use std::collections::BTreeMap;
     let mut thumbs: BTreeMap<String, Vec<(String, Vec<u8>, u32, u32)>> = BTreeMap::new();
@@ -945,19 +1376,22 @@ pub fn write_tenant_ledger_docx_with_progress(
     for (gi, g) in photo_groups.iter().enumerate() {
         let mut list = Vec::new();
         for (name, data, w, h) in
-            collect_ledger_thumbs_with_progress(&g.dir, done_photos, total_photos, progress)
+            collect_ledger_thumbs_with_progress(&g.dir, done_photos, total_photos, progress, cancelled)
         {
             list.push((name, data, w, h));
         }
+        if cancelled() { return Err("导出已取消".into()); }
         done_photos += per_group.get(gi).copied().unwrap_or(0);
         if !list.is_empty() {
             thumbs.entry(g.tenant.clone()).or_default().extend(list);
         }
     }
+    if cancelled() { return Err("导出已取消".into()); }
     progress("正在生成台账文档", total, total);
     let (document_xml, media) = build_tenant_ledger_document_full(title, subtitle, rows, &thumbs);
     let content_types = content_types_with_jpeg();
     let doc_rels = doc_rels_with_images(media.len());
+    if cancelled() { return Err("导出已取消".into()); }
     atomic_write(path, |tmp| {
         let file = std::fs::File::create(tmp).map_err(|e| format!("创建 Word 失败：{e}"))?;
         let mut zip = ZipWriter::new(file);
@@ -975,7 +1409,7 @@ pub fn write_tenant_ledger_docx_with_progress(
             add("[Content_Types].xml", &content_types)?;
             add("_rels/.rels", ROOT_RELS)?;
             add("word/_rels/document.xml.rels", &doc_rels)?;
-            add("word/styles.xml", STYLES)?;
+            add("word/styles.xml", FS_STYLES)?;
             add("word/document.xml", &document_xml)?;
         }
         for (i, (_, bytes)) in media.iter().enumerate() {
@@ -988,12 +1422,6 @@ pub fn write_tenant_ledger_docx_with_progress(
     })
 }
 
-/// 收集台账照片缩略图：按文件名自然序，转竖版 JPEG，最大边 2400 等比。
-fn collect_ledger_thumbs(dir: &Path) -> Vec<(String, Vec<u8>, u32, u32)> {
-    let mut skip = |_: &str, _: usize, _: usize| {};
-    collect_ledger_thumbs_with_progress(dir, 0, 1, &mut skip)
-}
-
 /// 收集并压缩台账照片，逐张回报进度。
 /// `base`/`total` 用于把多家的进度拼成全局进度（photo i of N overall）。
 fn collect_ledger_thumbs_with_progress(
@@ -1001,6 +1429,7 @@ fn collect_ledger_thumbs_with_progress(
     done_base: usize,
     total_all: usize,
     progress: DocProgress<'_>,
+    cancelled: &dyn Fn() -> bool,
 ) -> Vec<(String, Vec<u8>, u32, u32)> {
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir(dir) else { return out };
@@ -1009,13 +1438,15 @@ fn collect_ledger_thumbs_with_progress(
         if !p.is_file() { return None; }
         let ext = p.extension()?.to_string_lossy().to_ascii_lowercase();
         if !matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "bmp") { return None; }
-        Some(p.file_name()?.to_string_lossy().into_owned())
+        let name = p.file_name()?.to_string_lossy().into_owned();
+        if name.starts_with('.') { return None; }
+        Some(name)
     }).collect();
     names.sort_by(|a, b| natural_cmp(a, b));
-    let here = names.len();
     for (i, name) in names.iter().enumerate() {
         // 每张照片都报：一家几十张照片时，进度才会持续往前走而不是一跳一大格。
         if total_all > 1 {
+            if cancelled() { break; }
             progress(
                 &format!("正在压缩照片（{} / {}）：{}", done_base + i + 1, total_all, name),
                 done_base + i + 1,
@@ -1023,18 +1454,12 @@ fn collect_ledger_thumbs_with_progress(
             );
         }
         let src = dir.join(name);
-        let Ok(mut img) = image::open(&src) else { continue };
-        // 竖版：横图向左旋转 90°（对齐旧版 portrait），不裁剪
-        if img.width() > img.height() { img = img.rotate270(); }
-        let (w, h) = (img.width(), img.height());
-        let scale = (2380f64 / w as f64).min(2380f64 / h as f64).min(1.0);
-        let (tw, th) = (((w as f64 * scale).round().max(1.0)) as u32, ((h as f64 * scale).round().max(1.0)) as u32);
-        if (tw, th) != (w, h) { img = img.resize_exact(tw, th, image::imageops::FilterType::Triangle); }
-        let mut buf = std::io::Cursor::new(Vec::new());
-        if img.write_to(&mut buf, image::ImageFormat::Jpeg).is_err() { continue; }
-        out.push((name.clone(), buf.into_inner(), tw, th));
+        // BUG-016 修复：统一走 display_portrait_jpeg（含 EXIF 摆正 + 向左转竖 + 标记判断），
+        // 与消防/承租 Word 报告、网页缩略图方向完全一致。
+        if let Ok((bytes, tw, th)) = display_portrait_jpeg(&src, 2380, 2380, 86) {
+            out.push((name.clone(), bytes, tw, th));
+        }
     }
-    let _ = here;
     out
 }
 
@@ -1108,7 +1533,7 @@ pub fn write_tenant_ledger_docx(
         add("[Content_Types].xml", CONTENT_TYPES)?;
         add("_rels/.rels", ROOT_RELS)?;
         add("word/_rels/document.xml.rels", DOC_RELS)?;
-        add("word/styles.xml", STYLES)?;
+        add("word/styles.xml", FS_STYLES)?;
         add("word/document.xml", &build_tenant_ledger_document(title, subtitle, rows))?;
         zip.finish().map_err(|e| format!("完成 Word 失败：{e}"))?;
         Ok(())

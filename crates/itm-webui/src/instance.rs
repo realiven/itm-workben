@@ -41,14 +41,32 @@ pub enum Acquire {
 }
 
 /// 按数据目录生成互斥体名：不同测试隔离目录互不影响，同一份数据绝不双开。
-pub fn mutex_name(data_dir: &Path) -> String {
-    let canonical = data_dir.to_string_lossy().to_lowercase();
+fn normalized_path_key(data_dir: &Path) -> String {
+    // 先解析为基于 current_dir 的普通绝对路径并去掉 . 段，避免 D:\app\data 与 D:\app\.\data 生成不同互斥锁。
+    let abs = std::path::absolute(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    let mut parts = Vec::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => { parts.pop(); }
+            other => parts.push(other.as_os_str().to_string_lossy().to_string()),
+        }
+    }
+    parts.join("\\").trim_end_matches('\\').to_lowercase()
+}
+
+pub fn instance_tag(data_dir: &Path) -> String {
+    let canonical = normalized_path_key(data_dir);
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for b in canonical.as_bytes() {
         hash ^= *b as u64;
         hash = hash.wrapping_mul(0x1000_0000_01b3);
     }
-    format!("Local\\ITMWorkbench.SingleInstance.{hash:016x}")
+    format!("{hash:016x}")
+}
+
+pub fn mutex_name(data_dir: &Path) -> String {
+    format!("Local\\ITMWorkbench.SingleInstance.{}", instance_tag(data_dir))
 }
 
 /// 尝试抢占单实例锁；已有实例时向托盘窗口发消息唤起已有页面。
@@ -85,17 +103,20 @@ fn acquire_inner(data_dir: &Path, retry: Duration) -> Result<Acquire, String> {
         }
         unsafe { let _ = CloseHandle(handle); }
         if Instant::now() >= deadline {
-            activate_existing();
+            activate_existing(data_dir);
             return Ok(Acquire::AlreadyRunning);
         }
         std::thread::sleep(Duration::from_millis(100));
     }
 }
 
-/// 通知已有实例显示页面（不会新开窗口）。
-fn activate_existing() {
+/// 通知同一数据目录的已有实例显示页面（按数据目录专属窗口标题精确匹配，绝不串台弹到其他实例）。
+fn activate_existing(data_dir: &Path) {
     unsafe {
-        let hwnd = FindWindowW(&windows::core::HSTRING::from(TRAY_CLASS_NAME), None);
+        let title = format!("ITMWebTray_{}", instance_tag(data_dir));
+        let class_w = windows::core::HSTRING::from(TRAY_CLASS_NAME);
+        let title_w = windows::core::HSTRING::from(title.as_str());
+        let hwnd = FindWindowW(&class_w, &title_w);
         if hwnd.0 != 0 {
             let _ = PostMessageW(hwnd, WM_APP_TRAY_ACTIVATE, WPARAM(0), LPARAM(0));
         }

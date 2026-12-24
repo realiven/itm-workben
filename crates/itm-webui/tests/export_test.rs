@@ -87,11 +87,25 @@ fn export_ledger_and_tenant_reports() {
     assert!(name.ends_with(".xlsx"));
     assert!(data_dir("lt").parent().unwrap().join("outputs").join(name).exists());
 
-    // 造一条异常承租记录，确保有可导出隐患
-    let _ = call(&state, "/api/tenant/records/save", json!({
+    // 造一条异常承租记录，确保有可导出隐患（先确保「台账测试单位」在当前项目名册中）
+    {
+        let tb = call(&state, "/api/tenant/base", json!({}));
+        // /api/tenant/base 走 query project
+        let req = Request { method: "GET".into(), path: "/api/tenant/base".into(), query: [("project".to_string(), project.clone())].into_iter().collect(), body: Value::Null, raw_body: Vec::new() };
+        let resp: Response = state.dispatch(&req).unwrap();
+        let tbj: Value = serde_json::from_slice(&resp.body).unwrap();
+        let mut units: Vec<String> = tbj["data"]["承租单位"].as_array()
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect()).unwrap_or_default();
+        let _ = tb;
+        if !units.iter().any(|u| u == "台账测试单位") { units.push("台账测试单位".to_string()); }
+        let sr = call(&state, "/api/tenant/base/save", json!({"project": project, "data": {"承租单位": units}}));
+        assert_eq!(sr["ok"], true, "添加台账测试单位入名册失败: {sr}");
+    }
+    let save_tenant = call(&state, "/api/tenant/records/save", json!({
         "project": project, "month": month, "date": "",
         "records": {"台账测试单位": {"状态": "异常", "问题项": ["消防栓箱门无法打开"], "整改建议": "立即修复", "整改建议来源": "auto", "日期": "2026-12-19"}}
     }));
+    assert_eq!(save_tenant["ok"], true, "异常承租记录保存失败: {save_tenant}");
     let r = call(&state, "/api/tenant/export/ledger", json!({"project": project, "month": month, "sort": "", "task": "t-tl-docx"}));
     assert_eq!(r["ok"], true, "校园台账 Word 导出失败: {r}");
     let r = call(&state, "/api/tenant/export/ledger-xlsx", json!({"project": project, "month": month, "sort": "", "task": "t-tl-xlsx"}));

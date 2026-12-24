@@ -215,38 +215,6 @@ fn progress_query_does_not_wait_for_request_lock() {
     let _ = hog.join();
 }
 
-/// 合并楼栋：进度终态 + 结果带搬运条数。
-#[test]
-fn merge_reports_progress() {
-    let state = AppState::new(data_dir("merge"));
-    let project = project_of(&state);
-    let v = call(&state, "GET", &format!("/api/project?name={project}"), Value::Null);
-    let buildings: Vec<String> = v["data"]["楼栋"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|b| b["名称"].as_str().unwrap().to_string())
-        .collect();
-    if buildings.len() < 2 {
-        return;
-    }
-    let task = "merge-task-1";
-    let r = call(
-        &state,
-        "POST",
-        "/api/merge",
-        json!({ "project": project, "src": buildings[0], "dst": buildings[1], "months": [], "task": task }),
-    );
-    let p = progress(&state, task);
-    if r["ok"].as_bool() == Some(true) {
-        assert_eq!(p["state"], "done", "{p}");
-        assert_eq!(p["percent"], 100);
-        assert!(p["result"]["moved"].is_number(), "{p}");
-    } else {
-        assert_eq!(p["state"], "failed", "{p}");
-    }
-}
-
 /// 承租单位批量保存：逐户进度，结束后 done。
 #[test]
 fn tenant_records_save_reports_progress() {

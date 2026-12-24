@@ -32,6 +32,15 @@ fn tenant_issue_does_not_duplicate_on_resave() {
     let state = AppState::new(root.clone());
     let project = call(&state, "GET", "/api/projects", Value::Null)["data"][0].as_str().unwrap().to_string();
 
+    // 先把测试单位加入当前项目名册（BUG-028 修复后未入名册单位不能录走访）
+    {
+        let mut units: Vec<String> = call(&state, "GET", "/api/tenant/base", json!({"project": &project}))["data"]["承租单位"].as_array()
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect()).unwrap_or_default();
+        if !units.iter().any(|u| u == "复用测试单位") { units.push("复用测试单位".to_string()); }
+        let r = call(&state, "POST", "/api/tenant/base/save", json!({"project": &project, "data": {"承租单位": units}}));
+        assert_eq!(r["ok"], true, "测试单位加入名册失败: {r}");
+    }
+
     // 第一次保存：2 个问题项
     let r1 = call(&state, "POST", "/api/tenant/records/save", json!({
         "project": project, "month": "2026-11", "date": "2026-11-20",

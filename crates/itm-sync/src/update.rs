@@ -312,6 +312,52 @@ pub fn load_package(pkg_dir: &Path, public: &[u8; 32]) -> Result<UpdateManifest,
     Ok(manifest)
 }
 
+fn clear_readonly_and_remove(path: &Path) {
+    if let Ok(md) = fs::metadata(path) {
+        let mut perms = md.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(path, perms);
+        }
+    }
+    let _ = fs::remove_file(path);
+}
+
+/// 安全地把回滚备份 `backup` 放回 `target`：
+/// 1) `target` 已存在时先 rename 到同目录 `<文件名>.pre-rollback` 旁路名（Windows 允许 rename 正在运行的 exe，但不允许 remove）；
+/// 2) 再把 `backup` rename 到 `target`；成功后删除旁路文件；
+/// 3) 第二步失败时把旁路文件 rename 回 `target` 恢复原文件，备份仍留在 `rollback_dir`。
+fn restore_backup_file(backup: &Path, target: &Path) -> Result<(), String> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{e}"))?;
+    }
+    if !target.exists() {
+        return fs::rename(backup, target)
+            .map_err(|e| format!("恢复旧文件失败 {}：{e}", target.display()));
+    }
+    let mut side_name = target
+        .file_name()
+        .map(|s| s.to_os_string())
+        .unwrap_or_default();
+    side_name.push(".pre-rollback");
+    let sideline = target.with_file_name(side_name);
+    if sideline.exists() {
+        clear_readonly_and_remove(&sideline);
+    }
+    fs::rename(target, &sideline)
+        .map_err(|e| format!("移开现有文件失败 {}：{e}", target.display()))?;
+    match fs::rename(backup, target) {
+        Ok(()) => {
+            clear_readonly_and_remove(&sideline);
+            Ok(())
+        }
+        Err(e) => {
+            let _ = fs::rename(&sideline, target);
+            Err(format!("恢复旧文件失败 {}：{e}", target.display()))
+        }
+    }
+}
+
 fn restore_from_rollback(root: &Path, rollback_dir: &Path) -> Result<(), String> {
     let manifest_bytes = fs::read(rollback_dir.join(MANIFEST_FILE))
         .map_err(|e| format!("读取回滚清单失败：{e}"))?;
@@ -321,13 +367,9 @@ fn restore_from_rollback(root: &Path, rollback_dir: &Path) -> Result<(), String>
         let target = root.join(&file.path);
         let backup = rollback_dir.join("old").join(&file.path);
         if backup.exists() {
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{e}"))?;
-            }
-            if target.exists() {
-                let _ = fs::remove_file(&target);
-            }
-            fs::rename(&backup, &target).map_err(|e| format!("恢复旧文件失败 {}：{e}", file.path))?;
+            restore_backup_file(&backup, &target).map_err(|e| {
+                format!("{e}（回滚备份保留在 {}）", rollback_dir.display())
+            })?;
         } else if target.exists() {
             // 更新新增的文件，回滚时删除；删除失败不阻断其余恢复。
             let _ = fs::remove_file(&target);
@@ -353,15 +395,9 @@ fn restore_interrupted(root: &Path, rollback_dir: &Path) -> Result<usize, String
         let backup = rollback_dir.join("old").join(&file.path);
         let new_mark = rollback_dir.join("new").join(&file.path);
         if backup.is_file() {
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{e}"))?;
-            }
-            if target.exists() {
-                // 正在运行的 exe 删不掉，只能尽力；失败会在下面 rename 时如实报错。
-                let _ = fs::remove_file(&target);
-            }
-            fs::rename(&backup, &target)
-                .map_err(|e| format!("恢复旧文件失败 {}：{e}", file.path))?;
+            restore_backup_file(&backup, &target).map_err(|e| {
+                format!("{e}（回滚备份保留在 {}）", rollback_dir.display())
+            })?;
             restored += 1;
         } else if new_mark.is_file() && target.exists() {
             // 更新新增的文件，回滚时删除；删除失败不阻断其余恢复。
@@ -376,19 +412,25 @@ fn rollback_commit(
     root: &Path,
     rollback_dir: &Path,
     processed: &[(String, bool)],
-) {
+) -> Result<(), String> {
+    let mut errors: Vec<String> = Vec::new();
     for (path, had_old) in processed.iter().rev() {
         let target = root.join(path);
-        if target.exists() {
-            let _ = fs::remove_file(&target);
-        }
         if *had_old {
             let backup = rollback_dir.join("old").join(path);
-            if let Some(parent) = target.parent() {
-                let _ = fs::create_dir_all(parent);
+            if let Err(e) = restore_backup_file(&backup, &target) {
+                errors.push(e);
             }
-            let _ = fs::rename(&backup, &target);
+        } else if target.exists() {
+            if let Err(e) = fs::remove_file(&target) {
+                errors.push(format!("清理新增文件失败 {}：{e}", target.display()));
+            }
         }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("；"))
     }
 }
 
@@ -488,6 +530,7 @@ pub fn install_update(root: &Path, pkg_dir: &Path, public: &[u8; 32]) -> Result<
 
     let mut processed: Vec<(String, bool)> = Vec::new();
     let mut swap_error: Option<String> = None;
+    let mut rollback_failed = false;
     for file in &manifest.files {
         let target = root.join(&file.path);
         let backup = rollback_dir.join("old").join(&file.path);
@@ -501,8 +544,13 @@ pub fn install_update(root: &Path, pkg_dir: &Path, public: &[u8; 32]) -> Result<
                         .map_err(|err| format!("备份旧文件失败 {}：{err}", file.path))
                 })
             {
-                rollback_commit(root, &rollback_dir, &processed);
-                swap_error = Some(e);
+                swap_error = Some(match rollback_commit(root, &rollback_dir, &processed) {
+                    Ok(()) => e,
+                    Err(re) => {
+                        rollback_failed = true;
+                        format!("{e}；回滚已替换文件时出错：{re}")
+                    }
+                });
                 break;
             }
         }
@@ -520,25 +568,42 @@ pub fn install_update(root: &Path, pkg_dir: &Path, public: &[u8; 32]) -> Result<
             Ok(())
         })();
         if let Err(e) = place_result {
+            let mut notes: Vec<String> = Vec::new();
             if had_old {
                 if let Some(parent) = target.parent() {
                     let _ = fs::create_dir_all(parent);
                 }
-                let _ = fs::remove_file(&target);
-                let _ = fs::rename(&backup, &target);
+                if let Err(re) = restore_backup_file(&backup, &target) {
+                    rollback_failed = true;
+                    notes.push(re);
+                }
             } else {
                 // 新增文件已 rename 到目标位置、但写 new 标记失败：清掉它，
                 // 否则它既不在回滚清单里，中断恢复时也认不出是「新增已放置」。
                 let _ = fs::remove_file(&target);
             }
-            rollback_commit(root, &rollback_dir, &processed);
-            swap_error = Some(e);
+            if let Err(re) = rollback_commit(root, &rollback_dir, &processed) {
+                rollback_failed = true;
+                notes.push(re);
+            }
+            swap_error = Some(if notes.is_empty() {
+                e
+            } else {
+                format!("{e}；回滚已替换文件时出错：{}", notes.join("；"))
+            });
             break;
         }
         processed.push((file.path.clone(), had_old));
     }
     if let Some(e) = swap_error {
         let _ = fs::remove_dir_all(&stage_dir);
+        if rollback_failed {
+            // 回滚未完全成功时绝不能删掉仅剩的旧文件备份，也不删「安装中」标记（下次启动继续恢复）。
+            return Err(format!(
+                "{e}；部分旧文件未能恢复，旧文件备份已保留在 {}（重启后将自动继续恢复）",
+                rollback_dir.display()
+            ));
+        }
         let _ = fs::remove_dir_all(&rollback_dir);
         let _ = fs::remove_file(updates_dir.join(INSTALLING_FILE));
         return Err(e);
@@ -551,7 +616,8 @@ pub fn install_update(root: &Path, pkg_dir: &Path, public: &[u8; 32]) -> Result<
         // 恢复失败时保留回滚目录，下次启动还能继续恢复；并把恢复的真实错误返回。
         if let Err(restore_err) = restore_from_rollback(root, &rollback_dir) {
             return Err(format!(
-                "写待确认标记失败：{e}；回滚恢复也失败：{restore_err}"
+                "写待确认标记失败：{e}；回滚恢复也失败：{restore_err}（旧文件备份保留在 {}）",
+                rollback_dir.display()
             ));
         }
         let _ = fs::remove_dir_all(&rollback_dir);
@@ -1945,4 +2011,101 @@ mod tests {
         // 已确认后看门狗再检查也不会回滚。
         assert_eq!(rollback_pending(&root).unwrap(), None);
         assert_eq!(fs::read(root.join("app.exe")).unwrap(), b"new-exe");
-    }}
+    }
+
+    /// 只读目标文件（旧逻辑先 remove_file 会失败导致 rename 覆盖失败）走旁路 rename 可安全回滚。
+    #[test]
+    fn rollback_replaces_readonly_target_via_sideline() {
+        let dir = tmp();
+        let root = dir.path().join("app");
+        let rb = dir.path().join("rollback-test");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(rb.join("old")).unwrap();
+        fs::write(root.join("app.exe"), b"new-exe").unwrap();
+        let mut perms = fs::metadata(root.join("app.exe")).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(root.join("app.exe"), perms).unwrap();
+
+        fs::write(rb.join("old/app.exe"), b"old-exe").unwrap();
+        let manifest = UpdateManifest::new(
+            "1.0.1",
+            "stable",
+            vec![UpdateFile {
+                path: "app.exe".into(),
+                size: 7,
+                sha256: Sha256::digest(b"new-exe").into(),
+            }],
+        );
+        fs::write(rb.join(MANIFEST_FILE), manifest.encode()).unwrap();
+
+        restore_from_rollback(&root, &rb).unwrap();
+        assert_eq!(fs::read(root.join("app.exe")).unwrap(), b"old-exe");
+        assert!(!root.join("app.exe.pre-rollback").exists(), "成功后不应残留旁路文件");
+    }
+
+    /// restore_interrupted 同样走安全旁路替换，旧文件备份恢复原位。
+    #[test]
+    fn restore_interrupted_replaces_existing_target_safely() {
+        let dir = tmp();
+        let root = dir.path().join("app");
+        let rb = dir.path().join("rollback-interrupted");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(rb.join("old")).unwrap();
+        fs::create_dir_all(rb.join("new")).unwrap();
+        fs::write(root.join("app.exe"), b"half-new-exe").unwrap();
+        fs::write(rb.join("old/app.exe"), b"old-exe").unwrap();
+        let manifest = UpdateManifest::new(
+            "1.0.1",
+            "stable",
+            vec![UpdateFile {
+                path: "app.exe".into(),
+                size: 12,
+                sha256: Sha256::digest(b"half-new-exe").into(),
+            }],
+        );
+        fs::write(rb.join(MANIFEST_FILE), manifest.encode()).unwrap();
+        let n = restore_interrupted(&root, &rb).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(fs::read(root.join("app.exe")).unwrap(), b"old-exe");
+        assert!(!root.join("app.exe.pre-rollback").exists());
+    }
+
+    /// 回滚失败时保留回滚目录与标记、错误带备份路径；解除占用后再次 startup_check 能恢复成功。
+    #[cfg(windows)]
+    #[test]
+    fn rollback_failure_keeps_backup_dir_until_unlocked() {
+        let dir = tmp();
+        let root = dir.path().join("app");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("app.exe"), b"old-exe").unwrap();
+        let seed = [41u8; 32];
+        let public = make_package(dir.path(), "1.0.1", &[("app.exe", b"new-exe")], &seed);
+        let report = install_update(&root, &dir.path().join("pkg-src"), &public).unwrap();
+        let updates = updates_root(&root);
+        let rb = updates.join(ROLLBACK_DIR).join(&report.rollback_id);
+        assert!(rb.is_dir());
+
+        // 对回滚备份文件加「不共享删除」锁（std File::open 默认共享删除，需显式去掉 FILE_SHARE_DELETE），
+        // 使 target→旁路 rename 成功、backup→target rename 失败，验证能自动把旁路恢复原文件且不丢备份。
+        use std::os::windows::fs::OpenOptionsExt;
+        let locked = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2)
+            .open(rb.join("old/app.exe"))
+            .unwrap();
+        let err = startup_check(&root, "1.0.0").unwrap_err();
+        assert!(err.contains("回滚备份保留在"), "{err}");
+        assert!(rb.exists(), "回滚失败时备份目录必须保留");
+        assert!(rb.join("old/app.exe").is_file(), "失败的备份文件不能被挪丢");
+        assert!(updates.join(PENDING_FILE).exists(), "回滚失败时待确认标记必须保留");
+        assert_eq!(fs::read(root.join("app.exe")).unwrap(), b"new-exe", "第二步失败应把旁路恢复原目标文件");
+        assert!(!root.join("app.exe.pre-rollback").exists(), "恢复后不应残留旁路文件");
+        drop(locked);
+
+        let msg = startup_check(&root, "1.0.0").unwrap().unwrap();
+        assert!(msg.contains("回滚"), "{msg}");
+        assert_eq!(fs::read(root.join("app.exe")).unwrap(), b"old-exe");
+        assert!(!rb.exists(), "回滚成功后才清理备份目录");
+        assert_eq!(pending_version(&root), None);
+    }
+}

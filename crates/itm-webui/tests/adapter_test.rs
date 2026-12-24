@@ -63,7 +63,7 @@ fn startup_chain_returns_real_data() {
     // 6. 版本
     let v = get(&state, "/api/version", &[]);
     assert_eq!(v["ok"], true);
-    assert_eq!(v["data"]["data_version"], 21);
+    assert_eq!(v["data"]["data_version"], itm_store::SCHEMA_VERSION);
 }
 
 #[test]

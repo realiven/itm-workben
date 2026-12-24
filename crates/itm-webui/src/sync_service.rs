@@ -15,11 +15,13 @@ use itm_sync::discover::{
 };
 use itm_sync::identity::DeviceIdentity;
 use itm_sync::protocol::Message;
-use itm_sync::replica::{client_sync_full, serve_once_with_progress, SyncProgress};
+use itm_sync::replica::{
+    client_sync_full_opts, serve_once_with_progress_opts, PeerIdentityGuard, SyncProgress,
+};
 use itm_sync::transport::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -183,11 +185,13 @@ impl Drop for SessionGuard<'_> {
                 if st.phase.is_empty() {
                     st.phase = "完成".into();
                 }
-                st.step = 4;
                 if !st.failed && !st.cancelled {
+                    st.step = 4;
                     st.percent = 100.0;
                 }
             }
+            self.svc.invalidate_peers_cache();
+            self.svc.refresh_conflicts_count();
             self.svc.sync_gate.store(false, Ordering::SeqCst);
         }
     }
@@ -220,6 +224,14 @@ pub struct SyncService {
     /// 关闭自动同步/暂停时置位，正在进行的同步会话在下一个检查点立即中止。
     cancel_flag: AtomicBool,
     data_version: AtomicU64,
+    /// peer 表数据库查询缓存（只缓存 `store.peers()` 的返回行，地址簿/在线态仍实时拼装），
+    /// 避免每次状态轮询都 `Store::open` + `quick_check`。
+    peers_cache: Mutex<Option<Vec<itm_store::PeerRow>>>,
+    /// 未处理冲突条数缓存：仅启动加载、同步会话结束或外部调用 `refresh_conflicts_count` 时开库刷新，
+    /// `status_json` 只读内存值。
+    conflict_count_cache: AtomicU64,
+    /// TOFU 持久绑定表：key（`name:<小写电脑名>` 或匿名时的 `key:<公钥hex>`） -> Ed25519 公钥 hex。
+    trusted_keys: Arc<Mutex<BTreeMap<String, String>>>,
 }
 
 impl SyncService {
@@ -242,6 +254,15 @@ impl SyncService {
         let initial_cancel = !config.enabled;
         let name = hostname();
         let peer_routes = load_routes(&root.join("sync").join("peers.json"));
+        let conflict_count_init = itm_store::Store::open(&root.join("itm.db"))
+            .ok()
+            .and_then(|s| s.conflict_count().ok())
+            .unwrap_or(0) as u64;
+        let trusted_keys_init: BTreeMap<String, String> =
+            std::fs::read_to_string(root.join("sync").join("trusted_keys.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
         Ok(Arc::new(Self {
             root,
             config: Mutex::new(config),
@@ -265,7 +286,75 @@ impl SyncService {
             sync_gate: AtomicBool::new(false),
             cancel_flag: AtomicBool::new(initial_cancel),
             data_version: AtomicU64::new(0),
+            peers_cache: Mutex::new(None),
+            conflict_count_cache: AtomicU64::new(conflict_count_init),
+            trusted_keys: Arc::new(Mutex::new(trusted_keys_init)),
         }))
+    }
+
+    fn invalidate_peers_cache(&self) {
+        *self.peers_cache.lock().unwrap() = None;
+    }
+
+    /// 刷新未处理冲突数缓存：开一次库查完即关；供启动、同步会话结束及主控处理冲突后调用。
+    pub fn refresh_conflicts_count(&self) {
+        if let Ok(store) = itm_store::Store::open(&self.root.join("itm.db")) {
+            if let Ok(n) = store.conflict_count() {
+                self.conflict_count_cache.store(n as u64, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn sync_photos_enabled(&self) -> bool {
+        self.config.lock().unwrap().sync_photos
+    }
+
+    /// 构造 TOFU 身份守卫闭包：在交换任何业务数据前校验「电脑名 -> Ed25519 公钥」绑定。
+    /// 首次见到该名字时写入 `data/sync/trusted_keys.json`；同名不同密钥立即拒绝并记日志/历史。
+    fn make_identity_guard<'a>(&'a self) -> impl Fn(&str, &[u8; 32]) -> Result<(), String> + 'a {
+        move |peer_name: &str, pubkey: &[u8; 32]| -> Result<(), String> {
+            let trimmed = peer_name.trim();
+            let pub_hex = itm_sync::blob::hex(pubkey);
+            // 对端未自报电脑名时按公钥本身作 key，避免不同匿名电脑共用 "anon" 互相误伤。
+            let key = if !trimmed.is_empty() {
+                format!("name:{}", trimmed.to_lowercase())
+            } else {
+                format!("key:{pub_hex}")
+            };
+            let mut map = self.trusted_keys.lock().unwrap();
+            if let Some(bound_hex) = map.get(&key) {
+                if bound_hex != &pub_hex {
+                    drop(map);
+                    let msg = format!(
+                        "安全拒绝：电脑「{trimmed}」的身份密钥与此前配对绑定的不一致。为防止假冒设备篡改数据已拒绝同步。若对方确实重装了系统或更换电脑，请先在同步设备列表解绑原设备后再重新同步。"
+                    );
+                    crate::trace(&format!("TOFU 身份绑定拒绝：{key} 公钥与已绑定记录不一致"));
+                    self.push_history("安全拒绝", &msg);
+                    return Err(msg);
+                }
+                return Ok(());
+            }
+            map.insert(key, pub_hex);
+            let dir = self.root.join("sync");
+            let path = dir.join("trusted_keys.json");
+            let write_res = (|| -> Result<(), String> {
+                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                let text = serde_json::to_string_pretty(&*map).map_err(|e| e.to_string())?;
+                let tmp = dir.join("trusted_keys.json.tmp");
+                std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+                if std::fs::rename(&tmp, &path).is_err() {
+                    // Windows 上目标已存在时 rename 可能失败，先删旧文件再改名。
+                    let _ = std::fs::remove_file(&path);
+                    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            })();
+            drop(map);
+            if let Err(e) = write_res {
+                crate::trace(&format!("写入 trusted_keys.json 失败（不阻塞首次同步）：{e}"));
+            }
+            Ok(())
+        }
     }
 
     /// 启动常驻服务：TCP 监听 + UDP 发现应答 + 启动后自动发现并同步一轮。
@@ -563,14 +652,9 @@ impl SyncService {
                 st.push_detail("首次连接：自动信任并记住该设备");
             }
         }
-        if !paired {
-            store.save_peer(
-                &conn.peer.device_id,
-                &conn.peer.ed25519_public,
-                &conn.peer.x25519_public,
-                &conn.remote_addr,
-            )?;
-        }
+        // 安全时序（BUG-019 补强）：绝不在同步会话与 TOFU 密钥守卫通过之前写 `peer` 表！
+        // 否则换密钥的冒充设备即使被守卫拒绝，也会留下同名僵尸 peer 条目；
+        // 首次信任的设备在下方同步成功分支（serve_once 返回 Ok）统一 save_peer 落库。
         // 先记住这次连上的地址：即使同步中途被用户暂停/取消，下次自动同步也能找到对端。
         let early_addr = {
             let ip = host_of(&conn.remote_addr);
@@ -583,7 +667,9 @@ impl SyncService {
         let mut cb = |p: &SyncProgress| {
             apply_progress(state, p);
         };
-        let result = serve_once_with_progress(
+        let include_photos = self.sync_photos_enabled();
+        let identity_guard = self.make_identity_guard();
+        let result = serve_once_with_progress_opts(
             &mut store,
             Some(&blobs),
             &mut conn,
@@ -591,6 +677,8 @@ impl SyncService {
             &self.local_name,
             Some(&self.cancel_flag),
             Some(&mut cb),
+            include_photos,
+            Some(&identity_guard as &PeerIdentityGuard<'_>),
         );
         match result {
             Ok(stats) => {
@@ -609,8 +697,9 @@ impl SyncService {
                     &conn.peer.device_id,
                     &conn.peer.ed25519_public,
                     &conn.peer.x25519_public,
-                    &peer_addr,
+                    if peer_name.is_empty() { &peer_addr } else { &peer_name },
                 )?;
+                self.invalidate_peers_cache();
                 let msg = if stats.pulled == 0 && stats.photos_pulled == 0 {
                     "同步完成，数据已是最新".to_string()
                 } else {
@@ -663,8 +752,9 @@ impl SyncService {
                         st.push_detail("同步已暂停");
                     } else {
                         st.failed = true;
-                        st.last_error = e.clone();
-                        st.push_detail(&format!("同步失败：{e}"));
+                        let friendly = friendly_sync_error(&e);
+                        st.last_error = friendly.clone();
+                        st.push_detail(&format!("同步失败：{friendly}"));
                     }
                 }
                 drop(guard);
@@ -691,10 +781,6 @@ impl SyncService {
             }
         }
         Err("正在同步中".into())
-    }
-
-    fn sync_addr(self: &Arc<Self>, addr: &str) -> Result<String, String> {
-        self.sync_addr_mode(addr, false)
     }
 
     fn sync_addr_mode(self: &Arc<Self>, addr: &str, user_initiated: bool) -> Result<String, String> {
@@ -774,8 +860,9 @@ impl SyncService {
                         st.push_detail("同步已暂停");
                     } else {
                         st.failed = true;
-                        st.last_error = e.clone();
-                        st.push_detail(&format!("同步失败：{e}"));
+                        let friendly = friendly_sync_error(&e);
+                        st.last_error = friendly.clone();
+                        st.push_detail(&format!("同步失败：{friendly}"));
                     }
                 }
                 if !cancelled && !busy && !peer_off {
@@ -827,14 +914,8 @@ impl SyncService {
                 st.push_detail("首次连接：自动信任并记住该设备");
             }
         }
-        if !paired {
-            store.save_peer(
-                &conn.peer.device_id,
-                &conn.peer.ed25519_public,
-                &conn.peer.x25519_public,
-                &conn.remote_addr,
-            )?;
-        }
+        // 同上（出站）：不在 client_sync_full_opts 的 TOFU 守卫执行前预写 peer 行，
+        // 防止换密钥被拒绝后数据库残留僵尸配对设备；成功连接后由下方统一 save_peer。
         let forced_remote = self.config.lock().unwrap().manual_peers.iter().any(|p| p == addr)
             || !is_lan_addr(addr);
         // 连上就记住地址：即使首次同步中途暂停，下次自动同步也能凭地址簿继续完成。
@@ -849,7 +930,9 @@ impl SyncService {
         let mut cb = |p: &SyncProgress| {
             apply_progress(state, p);
         };
-        let stats = client_sync_full(
+        let include_photos = self.sync_photos_enabled();
+        let identity_guard = self.make_identity_guard();
+        let stats = client_sync_full_opts(
             &mut store,
             &mut conn,
             Some(&self.root.join("import")),
@@ -859,6 +942,8 @@ impl SyncService {
             &self.local_name,
             Some(&self.cancel_flag),
             &mut cb,
+            include_photos,
+            Some(&identity_guard as &PeerIdentityGuard<'_>),
         )
         .map_err(|e| e.to_string())?;
         let peer_name = if stats.peer_name.is_empty() {
@@ -877,8 +962,9 @@ impl SyncService {
             &conn.peer.device_id,
             &conn.peer.ed25519_public,
             &conn.peer.x25519_public,
-            &peer_addr,
+            if peer_name.is_empty() { &peer_addr } else { &peer_name },
         )?;
+        self.invalidate_peers_cache();
         self.record_peer_addr_with_kind(&device_hex, &peer_addr, &peer_name, forced_remote);
         let msg = if stats.pulled == 0 && stats.pushed == 0 && stats.photos_pulled == 0 {
             "同步完成，数据已是最新".to_string()
@@ -1401,7 +1487,32 @@ impl SyncService {
                 None => return Err("未找到该配对设备，请用设备 ID 或同步中心显示的地址解绑".into()),
             }
         };
+        // 解除配对前先记住该设备的电脑名，用于同步清除对应的 TOFU 密钥绑定：
+        // 这样「用户主动解绑设备」后对方若确实重装换了密钥可重新配对；
+        // 而用户未解绑时对方私下换密钥仍会被 TOFU 一律拒绝。
+        let removed_peer_name = store.peers().ok().and_then(|rows| {
+            rows.into_iter().find(|r| r.device == dev).map(|r| r.name)
+        }).unwrap_or_default();
         store.remove_peer(&dev)?;
+        self.invalidate_peers_cache();
+        if !removed_peer_name.trim().is_empty() {
+            let tkey = format!("name:{}", removed_peer_name.trim().to_lowercase());
+            let mut map = self.trusted_keys.lock().unwrap();
+            if map.remove(&tkey).is_some() {
+                let dir = self.root.join("sync");
+                let path = dir.join("trusted_keys.json");
+                if let Ok(text) = serde_json::to_string_pretty(&*map) {
+                    let tmp = dir.join("trusted_keys.json.tmp");
+                    if std::fs::write(&tmp, text).is_ok() {
+                        if std::fs::rename(&tmp, &path).is_err() {
+                            let _ = std::fs::remove_file(&path);
+                            let _ = std::fs::rename(&tmp, &path);
+                        }
+                    }
+                }
+                crate::trace(&format!("已随解除配对清除 TOFU 密钥绑定：{tkey}"));
+            }
+        }
         let dev_hex = hex16(&dev);
         self.peer_addrs.lock().unwrap().remove(&dev_hex);
         let mut routes = self.peer_routes.lock().unwrap();
@@ -1415,11 +1526,34 @@ impl SyncService {
     }
 
     fn push_history(&self, action: &str, detail: &str) {
+        // 只对失败/错误/安全拒绝类条目做系统错误清洗与连续去重；正常同步完成或主动暂停提示保留原文。
+        let is_error = action.contains("失败") || action.contains("错误") || action == "安全拒绝";
+        let cleaned;
+        let text: &str = if is_error {
+            if detail.contains("取消") || detail.contains("已暂停") || detail.contains("已停止") {
+                detail
+            } else {
+                cleaned = friendly_sync_error(detail);
+                cleaned.as_str()
+            }
+        } else {
+            detail
+        };
         let mut h = self.history.lock().unwrap();
+        if is_error {
+            if let Some(last) = h.last() {
+                let last_kind = last.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                let last_detail = last.get("detail").and_then(|v| v.as_str()).unwrap_or("");
+                if last_kind == action && last_detail == text {
+                    // 连续完全相同的失败不重复入列，防止对端离线时刷屏挤爆 100 条历史上限。
+                    return;
+                }
+            }
+        }
         h.push(json!({
             "ts": now_secs(), "time": format_clock(now_secs()), "kind": action,
-            "peer": "", "note": detail, "items": [],
-            "action": action, "detail": detail
+            "peer": "", "note": text, "items": [],
+            "action": action, "detail": text
         }));
         if h.len() > 100 { h.remove(0); }
     }
@@ -1573,7 +1707,8 @@ impl SyncService {
             "photos_skipped": st.photos_skipped,
             "photos_notice": st.photos_notice,
             "deleted": 0,
-            "conflicts": 0,
+            "conflicts": self.conflict_count_cache.load(Ordering::Relaxed),
+            "data_version": self.data_version.load(Ordering::SeqCst),
             "clock_skew": 0,
             "conflict_files": 0,
             "manifest_files": 0,
@@ -1592,10 +1727,21 @@ impl SyncService {
     }
 
     pub fn list_peers(&self) -> Result<Vec<serde_json::Value>, String> {
-        let mut store = itm_store::Store::open(&self.root.join("itm.db"))?;
+        // 只缓存数据库查询返回的 `Vec<PeerRow>`；地址簿/在线/进度状态每次仍实时拼装。
+        let rows: Vec<itm_store::PeerRow> = {
+            let cached = self.peers_cache.lock().unwrap();
+            if let Some(hit) = cached.as_ref() {
+                hit.clone()
+            } else {
+                drop(cached);
+                let store = itm_store::Store::open(&self.root.join("itm.db"))?;
+                let fetched = store.peers()?;
+                *self.peers_cache.lock().unwrap() = Some(fetched.clone());
+                fetched
+            }
+        };
         let addrs = self.peer_addrs.lock().unwrap().clone();
         let routes = self.peer_routes.lock().unwrap().clone();
-        let rows = store.peers()?;
         Ok(rows.into_iter().map(|p| {
             let dev = hex16(&p.device);
             let route = routes.get(&dev);
@@ -1603,7 +1749,29 @@ impl SyncService {
                 .or_else(|| route.map(|r| if !r.lan.is_empty() { r.lan.clone() } else { r.remote.clone() }))
                 .filter(|a| !a.is_empty())
                 .unwrap_or_else(|| p.name.clone());
-            let name = route.map(|r| r.name.clone()).filter(|n| !n.is_empty()).unwrap_or(p.name.clone());
+            let route_name = route.map(|r| r.name.clone()).filter(|n| !n.is_empty());
+            let name = if let Some(rn) = route_name {
+                rn
+            } else if p.name.contains(':') {
+                // 旧库曾把地址串（IP:端口）写进 name（save_peer 的 ON CONFLICT 不更新 name）：
+                // 优先用发现到的电脑名或当前会话对端名展示，不改 device 主键与数据库语义。
+                let from_disc = parse_hex16(&dev)
+                    .map(|d| self.discovered_name(&d))
+                    .filter(|n| !n.is_empty() && !n.contains(':'));
+                match from_disc {
+                    Some(n) => n,
+                    None => {
+                        let st = self.state.lock().unwrap();
+                        if st.peer_device == dev && !st.peer_name.is_empty() && !st.peer_name.contains(':') {
+                            st.peer_name.clone()
+                        } else {
+                            p.name.clone()
+                        }
+                    }
+                }
+            } else {
+                p.name.clone()
+            };
             json!({
                 "name": name,
                 "device": dev,
@@ -1769,8 +1937,55 @@ fn now_millis() -> u64 {
 }
 
 fn format_clock(secs: u64) -> String {
-    let t = secs % 86400;
+    // 中国标准时间固定 UTC+8（无夏令时）；此前直接用 UTC 秒数格式化，比北京时间慢 8 小时。
+    let local_secs = secs.saturating_add(8 * 3600);
+    let t = local_secs % 86400;
     format!("{:02}:{:02}:{:02}", t / 3600, (t % 3600) / 60, t % 60)
+}
+
+/// 把底层网络/系统错误（含 `os error NNNN`）翻译成中文人话，保留必要上下文。
+fn friendly_sync_error(raw: &str) -> String {
+    let s = raw.trim();
+    if s.contains("取消") || s.contains("已暂停") || s.contains("已停止") {
+        return s.to_string();
+    }
+    if s.contains("10061") || s.contains("ConnectionRefused") || s.contains("连接被拒绝") {
+        return "对方未开机或同步未开启（连接被拒绝）".to_string();
+    }
+    if s.contains("10060") || s.contains("TimedOut") || s.contains("timed out") {
+        return "连接超时，对方可能不在同一网络或未开机".to_string();
+    }
+    if s.contains("10054") || s.contains("ConnectionReset") {
+        return "连接被对方关闭".to_string();
+    }
+    if s.contains("10051") || s.contains("10065") {
+        return "无法连接到对方电脑（网络不通）".to_string();
+    }
+    if s.contains("os error") {
+        // 去掉所有「(os error NNNN)」英文系统错误码段，保留其前后的中文/地址上下文。
+        let mut out = String::with_capacity(s.len());
+        let mut rest = s;
+        while let Some(start) = rest.find("(os error") {
+            out.push_str(&rest[..start]);
+            if let Some(close) = rest[start..].find(')') {
+                rest = &rest[start + close + 1..];
+            } else {
+                rest = "";
+                break;
+            }
+        }
+        out.push_str(rest);
+        let trimmed = out
+            .trim()
+            .trim_end_matches(&[' ', '(', '（', '：', ':'][..])
+            .to_string();
+        return if trimmed.is_empty() {
+            "同步连接失败，请稍后重试".to_string()
+        } else {
+            trimmed
+        };
+    }
+    s.to_string()
 }
 
 fn hostname() -> String {

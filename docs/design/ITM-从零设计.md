@@ -78,7 +78,7 @@ itm-sync        Noise 会话、发现、配对、协议、反熵、blob 传输
 itm-docs        DOCX / XLSX / Typst-PDF 流式生成、模板
 itm-jobs        持久化任务队列：导出/导入/备份/恢复/合并
 itm-platform    单实例、托盘、窗口/界面资源生命周期、更新、凭据库、日志
-itm-ui          原生界面框架：窗口、布局、控件、虚拟化、输入法、无障碍、渲染
+itm-webui       现行界面框架（WebView2 + 原生窗口；原 itm-ui 自绘界面已于 2026-12-24 移除）
 itm-app         应用服务门面：命令、校验、事件分发、诊断（同进程调用）
 ```
 

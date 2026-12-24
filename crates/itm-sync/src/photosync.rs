@@ -10,7 +10,7 @@ use crate::blob::{self, BlobStore, CHUNK_SIZE};
 use crate::protocol::{Message, PhotoEntry};
 use crate::transport::Connection;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -142,6 +142,250 @@ pub fn purge_thumb_cache(path: &Path) {
     }
 }
 
+const PHOTO_INDEX_NAME: &str = ".photo-index.json";
+
+/// 本地照片索引缓存：与 `itm-webui` `photo_store::PhotoIndex` 格式一致（`{"files":{文件名:hash}}`）。
+/// `read_photo` 优先按这里的哈希去 `blobs` 取字节，因此同步落盘/覆盖/删除必须同步维护它。
+/// `itm-sync` 不依赖 serde_json，这里用最小 JSON 读写解析。
+#[derive(Clone, Debug, Default)]
+struct LocalPhotoIndex {
+    files: std::collections::BTreeMap<String, String>,
+}
+
+impl LocalPhotoIndex {
+    fn load(dir: &Path) -> Self {
+        let Ok(text) = fs::read_to_string(dir.join(PHOTO_INDEX_NAME)) else {
+            return Self::default();
+        };
+        Self {
+            files: parse_index_files(&text),
+        }
+    }
+
+    fn save(&self, dir: &Path) -> Result<(), String> {
+        fs::create_dir_all(dir).map_err(|e| format!("创建照片目录失败：{e}"))?;
+        let mut text = String::from("{\"files\":{");
+        for (i, (k, v)) in self.files.iter().enumerate() {
+            if i > 0 {
+                text.push(',');
+            }
+            text.push('"');
+            text.push_str(&json_escape(k));
+            text.push_str("\":\"");
+            text.push_str(&json_escape(v));
+            text.push('"');
+        }
+        text.push_str("}}");
+        let path = dir.join(PHOTO_INDEX_NAME);
+        let tmp = dir.join(format!("{PHOTO_INDEX_NAME}.tmp"));
+        let write_res = (|| -> Result<(), String> {
+            let mut f = File::create(&tmp).map_err(|e| e.to_string())?;
+            f.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+            f.sync_all().map_err(|e| e.to_string())?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if fs::rename(&tmp, &path).is_err() {
+            // Windows 上目标已存在时 rename 会失败，先删旧索引再改名；索引只是缓存，失败不阻断同步。
+            if let Err(e) = fs::remove_file(&path).and_then(|_| fs::rename(&tmp, &path)) {
+                let _ = fs::remove_file(&tmp);
+                return Err(e.to_string());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 4);
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn skip_ws(bytes: &[u8], pos: &mut usize) {
+    while *pos < bytes.len() && matches!(bytes[*pos], b' ' | b'\t' | b'\r' | b'\n') {
+        *pos += 1;
+    }
+}
+
+fn parse_json_string(bytes: &[u8], pos: &mut usize) -> Option<String> {
+    skip_ws(bytes, pos);
+    if *pos >= bytes.len() || bytes[*pos] != b'"' {
+        return None;
+    }
+    *pos += 1;
+    let mut out = String::new();
+    while *pos < bytes.len() {
+        let b = bytes[*pos];
+        *pos += 1;
+        match b {
+            b'"' => return Some(out),
+            b'\\' => {
+                if *pos >= bytes.len() {
+                    return None;
+                }
+                let esc = bytes[*pos];
+                *pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{08}'),
+                    b'f' => out.push('\u{0c}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        if *pos + 4 > bytes.len() {
+                            return None;
+                        }
+                        let hex_str = std::str::from_utf8(&bytes[*pos..*pos + 4]).ok()?;
+                        let code = u32::from_str_radix(hex_str, 16).ok()?;
+                        *pos += 4;
+                        out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
+                    }
+                    _ => return None,
+                }
+            }
+            _ => {
+                let start = *pos - 1;
+                let ch_len = match b {
+                    0x00..=0x7f => 1,
+                    0xc0..=0xdf => 2,
+                    0xe0..=0xef => 3,
+                    0xf0..=0xf7 => 4,
+                    _ => return None,
+                };
+                if start + ch_len > bytes.len() {
+                    return None;
+                }
+                let s = std::str::from_utf8(&bytes[start..start + ch_len]).ok()?;
+                out.push_str(s);
+                *pos = start + ch_len;
+            }
+        }
+    }
+    None
+}
+
+fn parse_index_files(text: &str) -> std::collections::BTreeMap<String, String> {
+    let mut empty_map = std::collections::BTreeMap::new();
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+    skip_ws(bytes, &mut pos);
+    if pos >= bytes.len() || bytes[pos] != b'{' {
+        return empty_map;
+    }
+    pos += 1;
+    let mut files_open = None;
+    loop {
+        skip_ws(bytes, &mut pos);
+        if pos >= bytes.len() || bytes[pos] == b'}' {
+            return empty_map;
+        }
+        let Some(key) = parse_json_string(bytes, &mut pos) else {
+            return empty_map;
+        };
+        skip_ws(bytes, &mut pos);
+        if pos >= bytes.len() || bytes[pos] != b':' {
+            return empty_map;
+        }
+        pos += 1;
+        skip_ws(bytes, &mut pos);
+        if key == "files" {
+            if pos < bytes.len() && bytes[pos] == b'{' {
+                files_open = Some(pos + 1);
+            }
+            break;
+        }
+        if pos < bytes.len() && bytes[pos] == b'"' {
+            if parse_json_string(bytes, &mut pos).is_none() {
+                return empty_map;
+            }
+        } else {
+            while pos < bytes.len() && bytes[pos] != b',' && bytes[pos] != b'}' {
+                pos += 1;
+            }
+        }
+        skip_ws(bytes, &mut pos);
+        if pos < bytes.len() && bytes[pos] == b',' {
+            pos += 1;
+        } else {
+            return empty_map;
+        }
+    }
+    let Some(mut p) = files_open else {
+        return empty_map;
+    };
+    loop {
+        skip_ws(bytes, &mut p);
+        if p >= bytes.len() {
+            return empty_map;
+        }
+        if bytes[p] == b'}' {
+            break;
+        }
+        let Some(fname) = parse_json_string(bytes, &mut p) else {
+            return empty_map;
+        };
+        skip_ws(bytes, &mut p);
+        if p >= bytes.len() || bytes[p] != b':' {
+            return empty_map;
+        }
+        p += 1;
+        let Some(h) = parse_json_string(bytes, &mut p) else {
+            return empty_map;
+        };
+        empty_map.insert(fname, h);
+        skip_ws(bytes, &mut p);
+        if p < bytes.len() && bytes[p] == b',' {
+            p += 1;
+        } else if p < bytes.len() && bytes[p] == b'}' {
+            break;
+        } else {
+            return std::collections::BTreeMap::new();
+        }
+    }
+    empty_map
+}
+
+fn index_set_hash(dir: &Path, filename: &str, hash_hex: &str) {
+    let mut idx = LocalPhotoIndex::load(dir);
+    idx.files.insert(filename.to_string(), hash_hex.to_string());
+    if let Err(e) = idx.save(dir) {
+        eprintln!("更新照片索引 {} 失败：{e}", dir.join(PHOTO_INDEX_NAME).display());
+    }
+}
+
+fn index_remove_hash(dir: &Path, filename: &str) {
+    let mut idx = LocalPhotoIndex::load(dir);
+    idx.files.remove(filename);
+    if let Err(e) = idx.save(dir) {
+        eprintln!("更新照片索引 {} 失败：{e}", dir.join(PHOTO_INDEX_NAME).display());
+    }
+}
+
+fn index_set_for_dest(dest: &Path, hash_hex: &str) {
+    if let (Some(parent), Some(name)) = (dest.parent(), dest.file_name().and_then(|n| n.to_str())) {
+        index_set_hash(parent, name, hash_hex);
+    }
+}
+
 /// 照片清单扫描结果：`entries` 是能同步的照片，`skipped` 是读不了/写不进对象库的张数。
 #[derive(Clone, Debug, Default)]
 pub struct ManifestScan {
@@ -220,8 +464,15 @@ pub fn collect_manifest(
                     }
                 };
                 if is_tombstoned(tombstones, &rel, &meta.hash) {
-                    let _ = fs::remove_file(item.path());
-                    purge_thumb_cache(&item.path());
+                    let path = item.path();
+                    if fs::remove_file(&path).is_ok() || !path.exists() {
+                        if let (Some(parent), Some(fname)) =
+                            (path.parent(), path.file_name().and_then(|n| n.to_str()))
+                        {
+                            index_remove_hash(parent, fname);
+                        }
+                    }
+                    purge_thumb_cache(&path);
                     continue;
                 }
                 entries.push(PhotoEntry {
@@ -310,6 +561,21 @@ fn alternate_dest(dest: &Path, hash_hex: &str, hash: &[u8; 32]) -> Result<Option
     Err("同名照片过多，无法落盘".into())
 }
 
+/// 判断相对路径文件名是否为 `alternate_dest` 为处理同名不同内容冲突而生成的派生别名：
+/// 形如 `<原名>-sync-<8位hex>.jpg` 或 `<原名>-sync-<8位hex>-<序号>.jpg`。
+fn is_sync_alias_file(rel: &str) -> bool {
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(name);
+    let Some(idx) = stem.rfind("-sync-") else { return false; };
+    let rest = &stem[idx + 6..];
+    let is_hex8 = |s: &str| s.len() == 8 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if is_hex8(rest) { return true; }
+    if let Some((h, n)) = rest.split_once('-') {
+        return is_hex8(h) && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
+}
+
 /// 把对象库中的照片放到照片目录；同名不同内容时另存为 `-sync-<哈希前缀>`，绝不覆盖。
 /// 例外：同一位置上的旧内容已带删除墓碑（照片在本机被旋转或重新录入后同步过来），
 /// 这时用新内容替换旧文件。
@@ -332,10 +598,15 @@ pub fn materialize_blob(
     let mut dest = photos_root.join(&rel);
     if dest.is_file() {
         match sha256_file(&dest) {
-            Ok(h) if h == entry.hash => return Ok(false),
+            Ok(h) if h == entry.hash => {
+                // 顺手校准索引：老数据可能只有磁盘文件、索引缺失或仍指向旧 hash。
+                index_set_for_dest(&dest, &hash_hex);
+                return Ok(false);
+            }
             Ok(h) if is_tombstoned(tombstones, &entry.path, &blob::hex(&h)) => {
                 copy_atomic(&blobs.path_for(&hash_hex), &dest, &entry.hash)?;
                 purge_thumb_cache(&dest);
+                index_set_for_dest(&dest, &hash_hex);
                 return Ok(true);
             }
             _ => {}
@@ -348,6 +619,8 @@ pub fn materialize_blob(
         }
     }
     copy_atomic(&blobs.path_for(&hash_hex), &dest, &entry.hash)?;
+    purge_thumb_cache(&dest);
+    index_set_for_dest(&dest, &hash_hex);
     Ok(true)
 }
 
@@ -489,7 +762,6 @@ fn serve_manifest_inner(
     conn.send(&Message::PhotoManifest {
         entries: server_entries.clone(),
     })?;
-    let mut known_hashes: HashSet<[u8; 32]> = server_entries.iter().map(|e| e.hash).collect();
     let mut received = 0usize;
     let total = client_entries.len() as u64;
     let bytes_total: u64 = client_entries.iter().map(|e| e.size).sum();
@@ -510,12 +782,13 @@ fn serve_manifest_inner(
             if let Some(cb) = progress.as_deref_mut() { cb(received as u64, total, bytes_done, bytes_total); }
             continue;
         }
-        // 同内容已在本地另一个路径存在（例如同名冲突另存的副本）时不再重复复制。
-        if known_hashes.contains(&entry.hash) {
+        // 冲突派生别名文件若字节已在本地对象库，不再为别名复制多余本地副本（防止两端别名互抄各多一份重复图）。
+        if blobs.has(&hash_hex) && is_sync_alias_file(&entry.path) {
             bytes_done += entry.size;
             if let Some(cb) = progress.as_deref_mut() { cb(received as u64, total, bytes_done, bytes_total); }
             continue;
         }
+        // 同内容在本地其它路径已有时不重复走网络下载，但仍需补齐目标路径上的文件（BUG-022）。
         if blobs.has(&hash_hex) {
             if materialize_blob(blobs, photos_root, entry, tombstones)? {
                 received += 1;
@@ -531,10 +804,10 @@ fn serve_manifest_inner(
                 };
                 fetch_blob_from_peer(blobs, conn, entry, false, cancel, Some(&mut on_bytes))?;
             }
-            materialize_blob(blobs, photos_root, entry, tombstones)?;
-            received += 1;
+            if materialize_blob(blobs, photos_root, entry, tombstones)? {
+                received += 1;
+            }
         }
-        known_hashes.insert(entry.hash);
         bytes_done += entry.size;
         if let Some(cb) = progress.as_deref_mut() { cb(received as u64, total, bytes_done, bytes_total); }
     }
@@ -592,7 +865,6 @@ fn client_sync_photos_inner(
     let local = scan.entries;
     let local_total = local.len() as u64;
     let local_bytes_total: u64 = local.iter().map(|e| e.size).sum();
-    let mut known_hashes: HashSet<[u8; 32]> = local.iter().map(|e| e.hash).collect();
     check_manifest_frame(&local)?;
     conn.send(&Message::PhotoManifest { entries: local })?;
     let mut remote = Vec::new();
@@ -639,12 +911,13 @@ fn client_sync_photos_inner(
         if is_tombstoned(tombstones, &entry.path, &hash_hex) {
             continue;
         }
-        // 本地已有同内容照片（可能在不同路径）就不再下载/复制一份。
-        if known_hashes.contains(&entry.hash) {
+        // 冲突派生别名且本地对象库已有同字节：不下载也不额外落盘别名副本。
+        if blobs.has(&hash_hex) && is_sync_alias_file(&entry.path) {
             bytes_done += entry.size;
             if let Some(cb) = progress.as_deref_mut() { cb(received as u64, photo_total, bytes_done, bytes_total); }
             continue;
         }
+        // 本地对象库已有同内容字节时不重复网络下载，但仍要把目标路径补齐，保证目录位置收敛。
         let fetched = !blobs.has(&hash_hex);
         if fetched {
             let base = bytes_done;
@@ -662,7 +935,6 @@ fn client_sync_photos_inner(
         if fetched || materialized {
             received += 1;
         }
-        known_hashes.insert(entry.hash);
         bytes_done += entry.size;
         if let Some(cb) = progress.as_deref_mut() { cb(received as u64, photo_total, bytes_done, bytes_total); }
     }

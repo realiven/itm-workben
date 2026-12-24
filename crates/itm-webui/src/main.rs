@@ -268,6 +268,7 @@ fn main() -> wry::Result<()> {
             include_bytes!("../assets/app-64.rgba").to_vec(), 64, 64,
         ).ok())
         .with_inner_size(tao::dpi::LogicalSize::new(1200.0, 760.0))
+        .with_visible(false)
         .build(&event_loop)
         .unwrap();
     // ITM_TEST_GEOMETRY=1：离屏实例也计算窗口尺寸/位置（验证不被任务栏遮挡），
@@ -329,13 +330,17 @@ fn main() -> wry::Result<()> {
         }
     }
 
+    // 定位完成（含离屏移到屏幕外）后再显示窗口，避免先以默认位置在屏幕内闪一下再跳动。
+    window.set_visible(true);
+
     // 托盘：仅非离屏实例启用。关窗只释放界面，进程与后台同步保留；托盘"关闭"才全关。
     let (tray_tx, tray_rx) = mpsc::channel::<TrayEvent>();
     // ITM_TEST_TRAY=1 允许离屏测试托盘逻辑（自动化验证用，不打扰用户）。
     let tray_enabled = (!offscreen && selftest.is_none())
         || std::env::var("ITM_TEST_TRAY").map(|v| v == "1").unwrap_or(false);
     let _tray_handle = if tray_enabled {
-        match spawn_tray(tray_tx) {
+        let tray_title = format!("ITMWebTray_{}", itm_webui::instance::instance_tag(&data_dir));
+        match spawn_tray(tray_tx, tray_title) {
             Ok(h) => { trace("托盘已启动"); Some(h) }
             Err(e) => { trace(&format!("托盘启动失败：{e}")); None }
         }
@@ -366,12 +371,8 @@ fn main() -> wry::Result<()> {
     };
 
     let mut webview: Option<WebView> = Some(build_webview(&window, &state)?);
-    // 界面已成功创建：确认新版本正常启动，清掉待确认标记与回滚备份。
-    match itm_sync::update::confirm_update(&root, current_version) {
-        Ok(Some(msg)) => trace(&format!("更新确认：{msg}")),
-        Ok(None) => {}
-        Err(e) => trace(&format!("更新确认失败：{e}")),
-    }
+    // 更新确认不在 WebView 刚创建时提前执行（此刻首屏 JS 尚未加载成功、看门狗不应解散），
+    // 改为前端首次成功拉到 /api/projects（界面真正可用）后再确认（见 handle_request）。
     // 桌面快捷方式：首次启动自检（单实例已保证每进程一次；离屏/自检不碰用户桌面）。
     // 用户手动删掉后不再自动补建，帮助页按钮可随时显式重建。
     // ITM_TEST_SHORTCUT=1 供离屏实测验证启动钩子，桌面由 ITM_SHORTCUT_DESKTOP 重定向。
@@ -532,25 +533,52 @@ fn handle_request(
     let method = request.method().as_str().to_string();
     let uri = request.uri().to_string();
     let (path, query) = parse_uri(&uri);
-    if let Ok(p) = std::env::var("ITM_TRACE_OUT") {
-        use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
-            let _ = writeln!(f, "REQ {} {} -> path={}", method, uri, path);
-        }
-    }
+    // 统一走 itm_webui::trace（内部互斥锁 + 单次整行写盘），避免多线程并发 writeln! 撕裂日志行。
+    trace(&format!("REQ {method} {uri} -> path={path}"));
 
-    let raw_body = request.body().clone();
-    let body: Value = if raw_body.is_empty() {
+    // 直接取得 body 所有权，避免大图/备份上传再额外复制一份字节缓冲。
+    let raw_body = request.into_body();
+    let is_binary_upload = path == "/api/restore";
+    let body: Value = if raw_body.is_empty() || is_binary_upload {
         Value::Null
     } else {
-        serde_json::from_slice(&raw_body).unwrap_or(Value::Null)
+        match serde_json::from_slice(&raw_body) {
+            Ok(v) => v,
+            Err(_) => {
+                // 非空 JSON 解析失败绝不静默当空对象继续执行（BUG-042），返回明确 400。
+                let err_json = serde_json::json!({"ok": false, "error": "请求数据格式错误（JSON 无法解析），请刷新页面后重试"});
+                let bytes = serde_json::to_vec(&err_json).unwrap_or_default();
+                return wry::http::Response::builder()
+                    .status(400)
+                    .header("Content-Type", "application/json; charset=utf-8")
+                    .header("Cache-Control", "no-cache")
+                    .body(std::borrow::Cow::Owned(bytes))
+                    .unwrap();
+            }
+        }
     };
 
     let resp = route(&method, &path, &query, &body, &raw_body, state);
 
-    // 照片内容按文件名/内容稳定，允许浏览器缓存，避免每次切页/重开都重新下载原图。
+    // 更新确认时机：前端已成功加载首页项目数据（说明新版本的界面与 API 真正工作）后再确认，
+    // 此前看门狗与回滚备份一直保留守护（修复过早 confirm_update 删回滚保护的风险）。
+    if path == "/api/projects" && resp.status == 200 {
+        static UPDATE_CONFIRMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !UPDATE_CONFIRMED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let root = state.data_dir.parent().unwrap_or(&state.data_dir).to_path_buf();
+            std::thread::spawn(move || {
+                match itm_sync::update::confirm_update(&root, env!("CARGO_PKG_VERSION")) {
+                    Ok(Some(msg)) => trace(&format!("首屏数据加载成功后确认更新：{msg}")),
+                    Ok(None) => {}
+                    Err(e) => trace(&format!("更新确认失败：{e}")),
+                }
+            });
+        }
+    }
+
+    // 图片不强制缓存 24 小时（同名覆盖/手动旋转后必须立即看到新像素；本地缩略图磁盘缓存已保证快速响应）。
     let cache = if resp.content_type.starts_with("image/") {
-        "private, max-age=86400"
+        "private, no-cache"
     } else {
         "no-cache"
     };
@@ -607,132 +635,148 @@ fn route(
 fn serve_photo(path: &str, query: &HashMap<String, String>, state: &AppState) -> Response {
     let tenant = path.starts_with("/tphoto/") || path.starts_with("/tthumb/");
     let want_thumb = path.starts_with("/thumb/") || path.starts_with("/tthumb/");
-    // 只剥一次前缀，避免 /photo/thumb/... 被连续 trim 误剥。
     let rel = ["/photo/", "/thumb/", "/tphoto/", "/tthumb/"]
         .iter()
         .find_map(|p| path.strip_prefix(p))
         .unwrap_or("");
     let parts: Vec<&str> = rel.split(['/', '\\']).collect();
-    // 路径已做百分号解码：必须逐段拦住 ..、盘符、空段和控制字符，
-    // 不能只靠 Path::starts_with（它逐段词法比较，不解析 ..）。
+    // 路径净化：拦空段、`.`、`..`、含尾随空格/点的变形段、盘符冒号与控制字符（双保险防 Windows 路径规范化绕过）。
     if parts.is_empty()
         || parts.iter().any(|p| {
-            p.is_empty() || *p == "." || *p == ".." || p.contains(':') || p.chars().any(|c| c.is_control())
+            p.is_empty() || p.trim_end_matches([' ', '.']).is_empty()
+                || p.trim_end_matches([' ', '.']) != *p && (p.ends_with(' ') || p.ends_with('.'))
+                || *p == "." || *p == ".." || p.contains(':') || p.chars().any(|c| c.is_control())
         })
     {
-        return Response::bytes(403, "text/plain", b"forbidden".to_vec());
+        return Response::bytes(403, "text/plain; charset=utf-8", b"forbidden".to_vec());
     }
     let root = state.data_dir.join("photos");
     let direct = parts.iter().fold(root.clone(), |acc, part| acc.join(part));
     if !direct.starts_with(&root) || direct == root {
-        return Response::bytes(403, "text/plain", b"forbidden".to_vec());
+        return Response::bytes(403, "text/plain; charset=utf-8", b"forbidden".to_vec());
     }
-    // 现行目录布局是 photos/<项目ID>/<月>/<楼栋ID或单位ID>/<文件>，而界面 URL 用项目名/楼栋名。
-    // 先按 Dataset 把名字映射回稳定 ID 目录，找不到再回退直接路径（兼容旧布局/无索引目录）。
     let mapped = resolve_photo_path(state, &parts, tenant);
-    let read_photo_at = |full: &std::path::Path| -> Option<Vec<u8>> {
+    let full = match &mapped {
+        Some(m) if m != &direct && (m.exists() || !direct.exists()) => m.clone(),
+        _ => direct.clone(),
+    };
+
+    let read_photo_at = |p: &std::path::Path| -> Option<Vec<u8>> {
         let blobs_root = state.data_dir.join("blobs");
-        let bytes = if let Ok(blobs) = itm_sync::blob::BlobStore::new(&blobs_root) {
-            let name = full.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            itm_webui::photo_store::read_photo(&blobs, full.parent().unwrap_or(&root), name)
-        } else { None };
-        bytes.or_else(|| std::fs::read(full).ok())
-    };
-    let (full, bytes) = match mapped {
-        Some(m) if m != direct => match read_photo_at(&m) {
-            Some(bytes) => (m, Some(bytes)),
-            None => (direct.clone(), read_photo_at(&direct)),
-        },
-        _ => (direct.clone(), read_photo_at(&direct)),
+        if let Ok(blobs) = itm_sync::blob::BlobStore::new(&blobs_root) {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if let Some(bytes) = itm_webui::photo_store::read_photo(&blobs, p.parent().unwrap_or(&root), name) {
+                return Some(bytes);
+            }
+        }
+        std::fs::read(p).ok()
     };
 
-    match bytes {
+    if want_thumb {
+        let want_w = query
+            .get("w")
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|w| (64..=2400).contains(w))
+            .unwrap_or(900);
+        // 1. 先查精确缓存（带源文件长度+mtime 签名），命中只读几 KB 小图，完全不读原图（修复先读原图再丢的浪费）。
+        if let Some((cache_path, _)) = thumb_cache_path(&full, want_w) {
+            if let Ok(b) = std::fs::read(&cache_path) {
+                if !b.is_empty() {
+                    return Response::bytes(200, "image/jpeg", b);
+                }
+            }
+        }
+        // 2. 缓存未命中：读一次原图字节，统一走 itm-docs 展示规则（带已处理标记像素原样不旋转，历史未处理图 EXIF 摆正+横图向左转）。
+        let Some(raw) = read_photo_at(&full).or_else(|| read_photo_at(&direct)) else {
+            return Response::bytes(404, "text/plain; charset=utf-8", b"photo not found".to_vec());
+        };
+        let max_h = want_w.saturating_mul(2).max(480);
+        match itm_docs::display_portrait_jpeg_from_bytes(&raw, want_w, max_h, 85) {
+            Ok((thumb_bytes, _, _)) => {
+                if let Some((cache_path, _)) = thumb_cache_path(&full, want_w) {
+                    write_thumb_cache_atomic(&cache_path, &thumb_bytes);
+                    prune_thumb_cache_dir(cache_path.parent().unwrap_or(&full), 1200, 1000);
+                }
+                return Response::bytes(200, "image/jpeg", thumb_bytes);
+            }
+            Err(e) => {
+                trace(&format!("缩略图生成失败 {}：{e}", full.display()));
+                return Response::bytes(422, "text/plain; charset=utf-8", b"invalid image data".to_vec());
+            }
+        }
+    }
+
+    match read_photo_at(&full).or_else(|| read_photo_at(&direct)) {
         Some(bytes) => {
-            let mut out = bytes;
-            let mut ct = match full.extension().and_then(|e| e.to_str()) {
-                Some("png") => "image/png",
-                Some("bmp") => "image/bmp",
-                _ => "image/jpeg",
+            // Content-Type 按真实字节魔数判断（防止 .png 名字里装 JPEG 导致类型不匹配）。
+            let ct = if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+                "image/jpeg"
+            } else if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+                "image/png"
+            } else if bytes.starts_with(&[b'B', b'M']) {
+                "image/bmp"
+            } else {
+                "application/octet-stream"
             };
-            if want_thumb {
-                let want_w = query
-                    .get("w")
-                    .and_then(|v| v.parse::<u32>().ok())
-                    .filter(|w| (64..=2400).contains(w))
-                    .unwrap_or(900);
-                if let Some(thumb) = photo_thumb(&full, want_w) {
-                    out = thumb;
-                    ct = "image/jpeg";
-                }
-            }
-            Response::bytes(200, ct, out)
+            Response::bytes(200, ct, bytes)
         }
-        None => Response::bytes(404, "text/plain", b"not found".to_vec()),
+        None => Response::bytes(404, "text/plain; charset=utf-8", b"not found".to_vec()),
     }
 }
 
-/// 照片缩略图：优先复用旧版已生成的 .thumbs 缓存；没有则按需生成并写回缓存。
-/// 口径与导出/照片包一致：一律竖版，横图向左旋转 90°，不裁剪。
-fn photo_thumb(full: &std::path::Path, want_w: u32) -> Option<Vec<u8>> {
-    let dir = full.parent()?.join(".thumbs");
+/// 计算带源文件签名（长度 + mtime）的缩略图缓存路径：源文件一旦覆盖/旋转，签名变化，绝不命中旧图。
+fn thumb_cache_path(full: &std::path::Path, want_w: u32) -> Option<(std::path::PathBuf, String)> {
+    let dir = full.parent()?;
     let stem = full.file_stem()?.to_string_lossy().to_string();
-    let prefix = format!("{stem}_");
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        let mut fit: Option<std::path::PathBuf> = None;
-        for e in entries.flatten() {
-            let name = e.file_name().to_string_lossy().to_string();
-            if !name.starts_with(&prefix) || !name.to_lowercase().ends_with(".jpg") {
-                continue;
-            }
-            if name.contains("_w450") || name.contains(&format!("_w{want_w}")) {
-                if let Ok(b) = std::fs::read(e.path()) {
-                    return Some(b);
-                }
-            } else if name.contains("_fit2400") {
-                fit = Some(e.path());
-            }
-        }
-        if let Some(p) = fit {
-            if let Ok(b) = std::fs::read(p) {
-                return Some(b);
-            }
-        }
-    }
-    let out_path = dir.join(format!("{stem}_w{want_w}.jpg"));
-    if let Ok(b) = std::fs::read(&out_path) {
-        return Some(b);
-    }
-    let Ok(mut img) = image::open(full) else { return None };
-    if img.width() > img.height() {
-        img = img.rotate270();
-    }
-    let (w, h) = (img.width(), img.height());
-    if w == 0 || h == 0 {
-        return None;
-    }
-    let scale = (want_w as f64 / w as f64).min(1.0);
-    let (tw, th) = (
-        ((w as f64 * scale).round().max(1.0)) as u32,
-        ((h as f64 * scale).round().max(1.0)) as u32,
-    );
-    if (tw, th) != (w, h) {
-        img = img.resize_exact(tw, th, image::imageops::FilterType::Triangle);
-    }
-    let mut buf = std::io::Cursor::new(Vec::new());
-    if img.write_to(&mut buf, image::ImageFormat::Jpeg).is_err() {
-        return None;
-    }
-    let bytes = buf.into_inner();
-    let _ = std::fs::create_dir_all(&dir);
-    let tmp = dir.join(format!("{stem}_w{want_w}.tmp"));
-    if std::fs::write(&tmp, &bytes).is_ok() {
-        let _ = std::fs::rename(&tmp, &out_path);
-    }
-    Some(bytes)
+    let sig = std::fs::metadata(full)
+        .ok()
+        .map(|m| {
+            let secs = m.modified().ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            format!("{}-{}", m.len(), secs)
+        })
+        .unwrap_or_else(|| "0-0".to_string());
+    let fname = format!("{stem}_w{want_w}_{sig}.jpg");
+    Some((dir.join(".thumbs").join(&fname), fname))
 }
 
-/// 把界面照片 URL 里的「项目名 / 月 / 楼栋名或承租单位名 / 文件」映射到磁盘稳定 ID 目录。
-/// 找不到对应实体时返回 None，由调用方回退直接路径。
+fn write_thumb_cache_atomic(cache_path: &std::path::Path, bytes: &[u8]) {
+    if let Some(dir) = cache_path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = cache_path.with_extension(format!("tmp{}", std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0)));
+    if std::fs::write(&tmp, bytes).is_ok() {
+        if std::fs::rename(&tmp, cache_path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// 磁盘缩略图缓存上限与淘汰：超过 hard_limit 时按修改时间最老淘汰到 keep_target 个（防止无限膨胀）。
+fn prune_thumb_cache_dir(thumb_dir: &std::path::Path, hard_limit: usize, keep_target: usize) {
+    let Ok(rd) = std::fs::read_dir(thumb_dir) else { return };
+    let mut items: Vec<(std::time::SystemTime, std::path::PathBuf)> = rd.flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if p.extension().map(|x| x.to_string_lossy().to_lowercase()) == Some("jpg".into()) {
+                let mt = e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+                Some((mt, p))
+            } else { None }
+        })
+        .collect();
+    if items.len() <= hard_limit { return; }
+    items.sort_by_key(|(t, _)| *t);
+    let remove_count = items.len().saturating_sub(keep_target);
+    for (_, p) in items.into_iter().take(remove_count) {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
 fn resolve_photo_path(
     state: &AppState,
     parts: &[&str],

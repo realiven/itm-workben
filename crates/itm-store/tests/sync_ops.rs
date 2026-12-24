@@ -1202,3 +1202,674 @@ fn restore_deleted_inspection_and_visit_brings_back_children() {
         assert_eq!(s.all_tenant_issue_overlays().unwrap().len(), 1);
     }
 }
+
+struct NamedTmp(std::path::PathBuf);
+impl std::ops::Deref for NamedTmp {
+    type Target = std::path::Path;
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+impl Drop for NamedTmp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// 临时目录放在 target/test-tmp/<测试名-进程号>/ 下，测试结束自动清理。
+fn named_tmp(tag: &str) -> NamedTmp {
+    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-tmp");
+    std::fs::create_dir_all(&base).unwrap();
+    let path = base.join(format!("{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&path);
+    std::fs::create_dir_all(&path).unwrap();
+    NamedTmp(path)
+}
+
+fn active_finding_ids(store: &Store) -> std::collections::BTreeSet<String> {
+    store
+        .all_findings_extra_full()
+        .unwrap()
+        .into_iter()
+        .map(|(id, ..)| id)
+        .collect()
+}
+
+fn active_issue_ids(store: &Store) -> std::collections::BTreeSet<String> {
+    store
+        .all_tenant_issues_extra_full()
+        .unwrap()
+        .into_iter()
+        .map(|(id, ..)| id)
+        .collect()
+}
+
+#[test]
+fn removed_single_finding_and_issue_leave_ledger_trace_and_can_restore() {
+    let dir = named_tmp("removed-single-finding-trace");
+    let mut a = open(&dir, "a.db", 0x31);
+    let mut b = open(&dir, "b.db", 0x32);
+
+    a.add_inspection(&inspection("i-f1")).unwrap();
+    a.add_tenant_visit(&visit("v-q1")).unwrap();
+    a.add_finding("f-a", "i-f1", "消火栓", "异常A").unwrap();
+    a.add_finding("f-b", "i-f1", "消火栓", "异常B").unwrap();
+    a.add_tenant_issue("q-a", "v-q1", "问题A").unwrap();
+    a.add_tenant_issue("q-b", "v-q1", "问题B").unwrap();
+    sync_all(&mut a, &mut b);
+
+    a.save_ledger_edit(
+        "anomaly:f-a",
+        &LedgerEdit {
+            remark: "已联系维保".into(),
+            repairer: "张三".into(),
+            close_date: "2026-12-22".into(),
+        },
+    )
+    .unwrap();
+    a.save_ledger_edit(
+        "tenant_issue:q-a",
+        &LedgerEdit {
+            remark: "已清理通道".into(),
+            repairer: "李四".into(),
+            close_date: "2026-12-23".into(),
+        },
+    )
+    .unwrap();
+
+    // 模拟编辑移除：新增异常 system 传空串、deleted=true、overlay=false；基线覆盖项走 overlay=true。
+    a.save_inspection_full(
+        "i-f1",
+        "2026-12-20",
+        "处理中",
+        "",
+        Some(r#"["消火栓"]"#),
+        &[
+            FindingSave {
+                id: "f-a".into(),
+                system: String::new(),
+                desc: "异常A".into(),
+                deleted: true,
+                overlay: false,
+            },
+            FindingSave {
+                id: "f-b".into(),
+                system: "消火栓".into(),
+                desc: "异常B".into(),
+                deleted: false,
+                overlay: false,
+            },
+            FindingSave {
+                id: "f-ov-del".into(),
+                system: String::new(),
+                desc: "基线被删描述".into(),
+                deleted: true,
+                overlay: true,
+            },
+            FindingSave {
+                id: "f-ov-live".into(),
+                system: "喷淋".into(),
+                desc: "基线保留描述".into(),
+                deleted: false,
+                overlay: true,
+            },
+        ],
+    )
+    .unwrap();
+    a.save_tenant_visit_full(
+        "v-q1",
+        "2026-12-21",
+        "异常",
+        "整改",
+        "",
+        &[
+            IssueSave {
+                id: "q-a".into(),
+                desc: "问题A".into(),
+                deleted: true,
+                overlay: false,
+            },
+            IssueSave {
+                id: "q-b".into(),
+                desc: "问题B".into(),
+                deleted: false,
+                overlay: false,
+            },
+        ],
+    )
+    .unwrap();
+    sync_all(&mut a, &mut b);
+    // 已删项保留在投影中但不出现在活跃查询，ensure_initial_ops 也不能把它当存活项补发。
+    assert_eq!(b.ensure_initial_ops().unwrap(), 0);
+    sync_all(&mut a, &mut b);
+
+    for s in [&a, &b] {
+        assert_eq!(
+            active_finding_ids(s),
+            std::collections::BTreeSet::from(["f-b".to_string()])
+        );
+        assert_eq!(
+            active_issue_ids(s),
+            std::collections::BTreeSet::from(["q-b".to_string()])
+        );
+        let df = s.deleted_findings_for_ledger().unwrap();
+        let fa = df.iter().find(|r| r.0 == "f-a").expect("f-a 删除追溯行存在");
+        assert_eq!(fa.1, "i-f1");
+        assert_eq!(fa.2, "消火栓", "删除 Op 的 system 为空串时不能抹掉原系统名");
+        assert_eq!(fa.3, "异常A");
+        assert!(df.iter().any(|r| r.0 == "f-ov-del"), "overlay 已删项也要进追溯查询");
+        assert!(!df.iter().any(|r| r.0 == "f-b" || r.0 == "f-ov-live"));
+
+        let di = s.deleted_issues_for_ledger().unwrap();
+        let qa = di.iter().find(|r| r.0 == "q-a").expect("q-a 删除追溯行存在");
+        assert_eq!(qa.1, "v-q1");
+        assert_eq!(qa.2, "问题A");
+        assert!(!di.iter().any(|r| r.0 == "q-b"));
+
+        let le = s.ledger_edit("anomaly:f-a").unwrap().unwrap();
+        assert_eq!(le.remark, "已联系维保");
+        assert_eq!(le.repairer, "张三");
+        assert_eq!(le.close_date, "2026-12-22");
+        assert_eq!(
+            s.ledger_edit("tenant_issue:q-a").unwrap().unwrap().close_date,
+            "2026-12-23"
+        );
+    }
+    assert_eq!(
+        a.deleted_findings_for_ledger().unwrap(),
+        b.deleted_findings_for_ledger().unwrap(),
+        "同步后两端删除追溯结果一致"
+    );
+
+    // 显式恢复 deleted=false：追溯表清掉该行，活跃子表恢复，人工字段仍在。
+    a.save_inspection_full(
+        "i-f1",
+        "2026-12-20",
+        "处理中",
+        "",
+        Some(r#"["消火栓"]"#),
+        &[FindingSave {
+            id: "f-a".into(),
+            system: "消火栓".into(),
+            desc: "异常A".into(),
+            deleted: false,
+            overlay: false,
+        }],
+    )
+    .unwrap();
+    a.save_tenant_visit_full(
+        "v-q1",
+        "2026-12-21",
+        "异常",
+        "整改",
+        "",
+        &[IssueSave {
+            id: "q-a".into(),
+            desc: "问题A".into(),
+            deleted: false,
+            overlay: false,
+        }],
+    )
+    .unwrap();
+    sync_all(&mut a, &mut b);
+    for s in [&a, &b] {
+        assert!(s.all_findings_extra_full().unwrap().iter().any(|r| r.0 == "f-a"));
+        assert!(s.all_tenant_issues_extra_full().unwrap().iter().any(|r| r.0 == "q-a"));
+        assert!(!s.deleted_findings_for_ledger().unwrap().iter().any(|r| r.0 == "f-a"));
+        assert!(!s.deleted_issues_for_ledger().unwrap().iter().any(|r| r.0 == "q-a"));
+        assert_eq!(
+            s.ledger_edit("anomaly:f-a").unwrap().unwrap().remark,
+            "已联系维保"
+        );
+    }
+
+    // 父巡检整单软删时：活跃子表全部不可见，未单删的子项仍作为源已删除追溯行返回。
+    a.delete_inspection("i-f1").unwrap();
+    sync_all(&mut a, &mut b);
+    assert!(a.all_findings_extra_full().unwrap().is_empty());
+    let df_after_parent_del = b.deleted_findings_for_ledger().unwrap();
+    assert!(df_after_parent_del.iter().any(|r| r.0 == "f-a"));
+    assert!(df_after_parent_del.iter().any(|r| r.0 == "f-b"));
+}
+
+#[test]
+fn manual_ledger_delete_keeps_human_fields_across_restore_and_concurrent_merge() {
+    let dir = named_tmp("manual-ledger-keep-human");
+    let mut a = open(&dir, "a.db", 0x35);
+    let mut b = open(&dir, "b.db", 0x36);
+    let pid = Id128::derive("project", &["手工保留项目"]).to_hex();
+    let entry = ManualLedger {
+        id: "m-keep".into(),
+        project: "手工保留项目".into(),
+        building: "1号楼".into(),
+        month: "2026-12".into(),
+        system: "消火栓".into(),
+        desc: "手工隐患".into(),
+        found_date: "2026-12-01".into(),
+    };
+    a.add_manual_ledger_refs(&entry, &pid).unwrap();
+    a.save_ledger_edit(
+        "manual:m-keep",
+        &LedgerEdit {
+            remark: "原始人工备注".into(),
+            repairer: "王师傅".into(),
+            close_date: "2026-12-10".into(),
+        },
+    )
+    .unwrap();
+    sync_all(&mut a, &mut b);
+
+    // 并发：A 删手工台账，B 改人工备注（不同实体，修改不能丢，人工字段不能被删除连带清掉）。
+    a.delete_manual_ledger("m-keep").unwrap();
+    b.save_ledger_edit(
+        "manual:m-keep",
+        &LedgerEdit {
+            remark: "B 并发更新备注".into(),
+            repairer: "王师傅".into(),
+            close_date: "2026-12-10".into(),
+        },
+    )
+    .unwrap();
+    sync_all(&mut a, &mut b);
+    for s in [&a, &b] {
+        assert!(s.all_manual_ledger().unwrap().is_empty());
+        assert!(s.all_manual_ledger_tombstones().unwrap().contains(&"m-keep".to_string()));
+        let edit = s.ledger_edit("manual:m-keep").unwrap().expect("删除后人工字段仍在");
+        assert_eq!(edit.remark, "B 并发更新备注");
+        assert_eq!(edit.repairer, "王师傅");
+        assert_eq!(edit.close_date, "2026-12-10");
+    }
+
+    // 并发 deleted 翻转：A 恢复、B 删除，随后显式恢复收敛到 deleted=false，人工字段仍在。
+    a.add_manual_ledger_refs(&entry, &pid).unwrap();
+    b.delete_manual_ledger("m-keep").unwrap();
+    sync_all(&mut a, &mut b);
+    a.add_manual_ledger_refs(&entry, &pid).unwrap();
+    sync_all(&mut a, &mut b);
+    for s in [&a, &b] {
+        assert_eq!(s.all_manual_ledger().unwrap().len(), 1, "恢复后手工行复活");
+        assert!(s.all_manual_ledger_tombstones().unwrap().is_empty());
+        let edit = s.ledger_edit("manual:m-keep").unwrap().expect("恢复后人工字段不丢");
+        assert_eq!(edit.remark, "B 并发更新备注");
+        assert_eq!(edit.repairer, "王师傅");
+        assert_eq!(edit.close_date, "2026-12-10");
+    }
+
+    // 无签名本地模式（apply_op_projection 路径）同样保留 ledger_edit。
+    let mut u = Store::open(&dir.join("unsigned.db")).unwrap();
+    u.add_manual_ledger(&entry).unwrap();
+    u.save_ledger_edit(
+        "manual:m-keep",
+        &LedgerEdit {
+            remark: "离线人工备注".into(),
+            repairer: "赵".into(),
+            close_date: "2026-12-11".into(),
+        },
+    )
+    .unwrap();
+    u.delete_manual_ledger("m-keep").unwrap();
+    assert!(u.all_manual_ledger().unwrap().is_empty());
+    assert_eq!(
+        u.ledger_edit("manual:m-keep").unwrap().unwrap().remark,
+        "离线人工备注"
+    );
+    u.add_manual_ledger(&entry).unwrap();
+    assert_eq!(u.all_manual_ledger().unwrap().len(), 1);
+    assert_eq!(
+        u.ledger_edit("manual:m-keep").unwrap().unwrap().close_date,
+        "2026-12-11"
+    );
+}
+
+#[test]
+fn concurrent_delete_and_business_edit_records_conflict_and_resolves_cleanly() {
+    // adopt=true：恢复实体并保留并发业务修改，两端冲突清零，重放/再编辑不复活。
+    {
+        let dir = named_tmp("del-edit-adopt");
+        let mut a = open(&dir, "a.db", 0x41);
+        let mut b = open(&dir, "b.db", 0x42);
+        a.add_inspection(&inspection("i-dc")).unwrap();
+        a.save_inspection_edit("i-dc", "2026-12-20", "原处理").unwrap();
+        sync_all(&mut a, &mut b);
+
+        a.delete_inspection("i-dc").unwrap();
+        b.save_inspection_edit("i-dc", "2026-12-21", "B 第一次离线修改").unwrap();
+        b.save_inspection_edit("i-dc", "2026-12-22", "B 离线终稿处理").unwrap();
+        sync_all(&mut a, &mut b);
+
+        assert_eq!(a.all_inspection_tombstones().unwrap(), b.all_inspection_tombstones().unwrap());
+        assert_eq!(a.all_inspection_tombstones().unwrap(), vec!["i-dc".to_string()]);
+        assert_eq!(a.all_inspections_extra(), b.all_inspections_extra());
+        let ca = a.conflicts().unwrap();
+        let cb = b.conflicts().unwrap();
+        assert!(!ca.is_empty(), "并发删除与修改必须进冲突收件箱");
+        assert_eq!(ca, cb, "两端冲突列表完全一致");
+        assert_eq!(ca.len(), 1, "同一字段多次离线修改合并为一条对删除的冲突");
+        let c = &ca[0];
+        assert_eq!(c.field, "deleted");
+        assert_eq!(c.kind, "inspection");
+        assert_eq!(c.winner_value, "是");
+        assert_eq!(c.loser_value, "否");
+
+        a.resolve_conflict(&c.entity_id, &c.field, &c.loser_device, c.loser_seq, true)
+            .unwrap();
+        assert!(a.conflicts().unwrap().is_empty());
+        sync_all(&mut a, &mut b);
+        assert!(b.conflicts().unwrap().is_empty(), "采纳结果同步后两端冲突均清零");
+        assert!(a.all_inspection_tombstones().unwrap().is_empty());
+        assert!(b.all_inspection_tombstones().unwrap().is_empty());
+        assert_eq!(
+            a.all_inspection_edits_full().unwrap().get("i-dc").unwrap().1,
+            "B 离线终稿处理",
+            "采纳恢复后，被压在软删下的并发修改立即生效"
+        );
+        assert_eq!(
+            a.all_inspection_edits_full().unwrap(),
+            b.all_inspection_edits_full().unwrap()
+        );
+
+        // 触发一次后续重放重建：旧的并发删除/修改 Op 重放不得复活已处理冲突。
+        a.save_inspection_edit("i-dc", "2026-12-23", "恢复后再改").unwrap();
+        sync_all(&mut a, &mut b);
+        assert!(a.conflicts().unwrap().is_empty());
+        assert!(b.conflicts().unwrap().is_empty());
+    }
+
+    // adopt=false：本机保留删除胜者，conflict_resolution 落库且重放后本机不复活提示。
+    {
+        let dir = named_tmp("del-edit-keep");
+        let mut a = open(&dir, "a.db", 0x43);
+        let mut b = open(&dir, "b.db", 0x44);
+        a.add_inspection(&inspection("i-dk")).unwrap();
+        sync_all(&mut a, &mut b);
+        a.delete_inspection("i-dk").unwrap();
+        b.save_inspection_edit("i-dk", "2026-12-22", "B 离线处理").unwrap();
+        sync_all(&mut a, &mut b);
+        let c = a.conflicts().unwrap().into_iter().next().expect("有冲突");
+        a.resolve_conflict(&c.entity_id, &c.field, &c.loser_device, c.loser_seq, false)
+            .unwrap();
+        assert!(a.conflicts().unwrap().is_empty());
+        assert_eq!(a.all_inspection_tombstones().unwrap(), vec!["i-dk".to_string()]);
+
+        // 触发同实体投影重建（B 基于已看到的删除做因果后续编辑），本机 keep 决议继续生效。
+        b.save_inspection_edit("i-dk", "2026-12-23", "B 后续再改").unwrap();
+        sync_all(&mut a, &mut b);
+        assert!(a.conflicts().unwrap().is_empty(), "重放/重建不复活已 keep 的冲突");
+        let conn = rusqlite::Connection::open(dir.join("a.db")).unwrap();
+        let choice: String = conn
+            .query_row(
+                "SELECT choice FROM conflict_resolution WHERE field = 'deleted'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(choice, "keep");
+    }
+}
+
+#[test]
+fn causal_delete_edit_sequences_and_unchanged_echoes_are_not_conflicts() {
+    let dir = named_tmp("del-edit-causal-no-conflict");
+    // 场景 1：先改后删（删除方 deps 已看到修改）。
+    let mut a = open(&dir, "a1.db", 0x45);
+    let mut b = open(&dir, "b1.db", 0x46);
+    a.add_inspection(&inspection("i-c1")).unwrap();
+    sync_all(&mut a, &mut b);
+    b.save_inspection_edit("i-c1", "2026-12-21", "先改").unwrap();
+    sync_all(&mut a, &mut b);
+    a.delete_inspection("i-c1").unwrap();
+    sync_all(&mut a, &mut b);
+    assert!(a.conflicts().unwrap().is_empty());
+    assert!(b.conflicts().unwrap().is_empty());
+
+    // 场景 2：先删后改（修改方 deps 已看到删除）。
+    a.add_inspection(&inspection("i-c2")).unwrap();
+    sync_all(&mut a, &mut b);
+    a.delete_inspection("i-c2").unwrap();
+    sync_all(&mut a, &mut b);
+    b.save_inspection_edit("i-c2", "2026-12-22", "删后改").unwrap();
+    sync_all(&mut a, &mut b);
+    assert!(a.conflicts().unwrap().is_empty(), "已看到删除后的编辑不算并发冲突");
+    assert!(b.conflicts().unwrap().is_empty());
+
+    // 场景 3：并发但业务值与共同基线完全相同（表单原样回传），不算实质修改。
+    a.add_inspection(&inspection("i-c3")).unwrap();
+    a.save_inspection_edit("i-c3", "2026-12-20", "正常").unwrap();
+    sync_all(&mut a, &mut b);
+    a.delete_inspection("i-c3").unwrap();
+    b.save_inspection_edit("i-c3", "2026-12-20", "正常").unwrap();
+    sync_all(&mut a, &mut b);
+    assert_eq!(a.all_inspection_tombstones().unwrap(), b.all_inspection_tombstones().unwrap());
+    assert!(a.conflicts().unwrap().is_empty(), "并发原值回传不产生误报冲突");
+    assert!(b.conflicts().unwrap().is_empty());
+}
+
+#[test]
+fn atomic_new_record_saves_commit_once_or_roll_back_completely() {
+    let dir = named_tmp("atomic-new-record-tx");
+    let mut a = open(&dir, "a.db", 0x51);
+    let mut b = open(&dir, "b.db", 0x52);
+    let pid = Id128::derive("project", &["原子项目"]).to_hex();
+    let bid = Id128::derive("building", &[&pid, "原子楼"]).to_hex();
+    let tid = Id128::derive("tenant", &[&pid, "原子食堂"]).to_hex();
+
+    // 正常路径：巡检 refs + full + 异常同一事务落库并可同步。
+    let ins_entry = InspectionEntry {
+        id: "i-atomic-ok".into(),
+        project: "原子项目".into(),
+        building: "原子楼".into(),
+        month: "2026-12".into(),
+        date: "2026-12-20".into(),
+        handling: "处理正常".into(),
+    };
+    a.save_new_inspection_atomic(
+        &ins_entry,
+        &pid,
+        &bid,
+        None,
+        "2026-12-21",
+        Some(r#"["消火栓"]"#),
+        &[FindingSave {
+            id: "f-atomic-ok".into(),
+            system: "消火栓".into(),
+            desc: "水压不足".into(),
+            deleted: false,
+            overlay: false,
+        }],
+    )
+    .unwrap();
+    assert_eq!(a.all_inspections_extra().unwrap().len(), 1);
+    assert_eq!(
+        a.all_inspection_edits_full().unwrap().get("i-atomic-ok").unwrap().2,
+        "2026-12-21"
+    );
+    assert_eq!(a.all_findings_extra_full().unwrap().len(), 1);
+
+    // 正常路径：走访 refs + full（含 advice_src）+ 问题项同一事务落库。
+    let visit_entry = TenantVisitEntry {
+        id: "v-atomic-ok".into(),
+        project: "原子项目".into(),
+        tenant: "原子食堂".into(),
+        month: "2026-12".into(),
+        date: "2026-12-20".into(),
+        status: "异常".into(),
+        advice: "限期整改".into(),
+    };
+    a.save_new_tenant_visit_atomic(
+        &visit_entry,
+        &pid,
+        &tid,
+        "人工录入",
+        &[IssueSave {
+            id: "q-atomic-ok".into(),
+            desc: "灭火器缺失".into(),
+            deleted: false,
+            overlay: false,
+        }],
+    )
+    .unwrap();
+    assert_eq!(
+        a.all_tenant_visit_edits_full().unwrap().get("v-atomic-ok").unwrap().3,
+        "人工录入"
+    );
+    sync_all(&mut a, &mut b);
+    assert_eq!(b.all_inspections_extra().unwrap().len(), 1);
+    assert_eq!(b.all_tenant_visits_extra().unwrap().len(), 1);
+    assert_eq!(b.all_findings_extra_full().unwrap().len(), 1);
+    assert_eq!(b.all_tenant_issues_extra_full().unwrap().len(), 1);
+
+    // 回滚场景 1：refs 之后的新楼栋 hex 非法失败，整笔（含已执行的 refs op）回滚。
+    let ops_before = a.op_count().unwrap();
+    let bad_ins = InspectionEntry {
+        id: "i-atomic-bad-bid".into(),
+        ..ins_entry.clone()
+    };
+    let err = a.save_new_inspection_atomic(
+        &bad_ins,
+        &pid,
+        &bid,
+        Some(("not-hex-uuid", "坏楼栋")),
+        "",
+        Some(r#"["消火栓"]"#),
+        &[],
+    )
+    .unwrap_err();
+    assert!(err.contains("楼栋 ID 无效"), "{err}");
+    assert_eq!(a.op_count().unwrap(), ops_before, "失败事务不得留下 op_log");
+    assert!(a.all_inspections_extra().unwrap().iter().all(|e| e.id != "i-atomic-bad-bid"));
+
+    // 回滚场景 2：第二阶段（full / findings）写库失败，第一阶段 refs 也不留空壳。
+    {
+        let conn = rusqlite::Connection::open(dir.join("a.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_atomic_finding BEFORE INSERT ON finding_extra
+             WHEN NEW.id = 'f-boom' BEGIN SELECT RAISE(FAIL, 'forced finding failure'); END;
+             CREATE TRIGGER fail_atomic_issue BEFORE INSERT ON tenant_issue_extra
+             WHEN NEW.id = 'q-boom' BEGIN SELECT RAISE(FAIL, 'forced issue failure'); END;",
+        )
+        .unwrap();
+    }
+    let boom_ins = InspectionEntry {
+        id: "i-atomic-fail-full".into(),
+        ..ins_entry
+    };
+    assert!(a
+        .save_new_inspection_atomic(
+            &boom_ins,
+            &pid,
+            &bid,
+            None,
+            "",
+            Some(r#"["消火栓"]"#),
+            &[FindingSave {
+                id: "f-boom".into(),
+                system: "消火栓".into(),
+                desc: "触发回滚".into(),
+                deleted: false,
+                overlay: false,
+            }],
+        )
+        .is_err());
+    assert_eq!(a.op_count().unwrap(), ops_before);
+    assert!(a.all_inspections_extra().unwrap().iter().all(|e| e.id != "i-atomic-fail-full"));
+    assert!(!a.all_inspection_edits_full().unwrap().contains_key("i-atomic-fail-full"));
+    assert!(active_finding_ids(&a).iter().all(|id| id != "f-boom"));
+
+    let boom_visit = TenantVisitEntry {
+        id: "v-atomic-fail-full".into(),
+        ..visit_entry
+    };
+    assert!(a
+        .save_new_tenant_visit_atomic(
+            &boom_visit,
+            &pid,
+            &tid,
+            "不应落库",
+            &[IssueSave {
+                id: "q-boom".into(),
+                desc: "触发回滚".into(),
+                deleted: false,
+                overlay: false,
+            }],
+        )
+        .is_err());
+    assert_eq!(a.op_count().unwrap(), ops_before);
+    assert!(a.all_tenant_visits_extra().unwrap().iter().all(|e| e.id != "v-atomic-fail-full"));
+    assert!(!a.all_tenant_visit_edits_full().unwrap().contains_key("v-atomic-fail-full"));
+    assert!(active_issue_ids(&a).iter().all(|id| id != "q-boom"));
+    // 回滚后本机链头未前进，后续正常写操作序号仍连续可用。
+    a.save_inspection_edit("i-atomic-ok", "2026-12-22", "回滚后正常编辑").unwrap();
+    sync_all(&mut a, &mut b);
+    assert_eq!(a.heads().unwrap(), b.heads().unwrap());
+}
+
+#[test]
+fn unsigned_local_soft_delete_is_backfilled_as_deleted_op_on_initial_sync() {
+    let dir = named_tmp("unsigned-soft-delete-backfill");
+    let db_a = dir.join("a.db");
+    {
+        let mut u = Store::open(&db_a).unwrap();
+        u.add_inspection(&inspection("i-unsigned")).unwrap();
+        u.add_finding("f-u-del", "i-unsigned", "消火栓", "离线删除异常").unwrap();
+        u.add_finding("f-u-live", "i-unsigned", "消火栓", "离线保留异常").unwrap();
+        u.save_inspection_full(
+            "i-unsigned",
+            "2026-12-20",
+            "正常",
+            "",
+            None,
+            &[FindingSave {
+                id: "f-u-del".into(),
+                system: String::new(),
+                desc: "离线删除异常".into(),
+                deleted: true,
+                overlay: false,
+            }],
+        )
+        .unwrap();
+        u.add_tenant_visit(&visit("v-u")).unwrap();
+        u.add_tenant_issue("q-u-del", "v-u", "离线删除问题").unwrap();
+        // 走 visit full 删除 q-u-del
+        u.save_tenant_visit_full(
+            "v-u",
+            "2026-12-21",
+            "异常",
+            "整改",
+            "",
+            &[IssueSave {
+                id: "q-u-del".into(),
+                desc: "离线删除问题".into(),
+                deleted: true,
+                overlay: false,
+            }],
+        )
+        .unwrap();
+        assert_eq!(u.op_count().unwrap(), 0, "无签名模式不写 op_log");
+        assert_eq!(active_finding_ids(&u).len(), 1);
+        assert_eq!(active_issue_ids(&u).len(), 0);
+        assert!(u.deleted_findings_for_ledger().unwrap().iter().any(|r| r.0 == "f-u-del"));
+        assert!(u.deleted_issues_for_ledger().unwrap().iter().any(|r| r.0 == "q-u-del"));
+    }
+
+    let mut a = Store::open(&db_a).unwrap();
+    a.enable_sync(Box::new(FakeSigner {
+        device: DeviceId::from_bytes([0x63; 16]),
+    }))
+    .unwrap();
+    assert!(a.ensure_initial_ops().unwrap() >= 5);
+    // 重复执行幂等：不重复签发已覆盖实体（含已删子项）。
+    assert_eq!(a.ensure_initial_ops().unwrap(), 0);
+
+    let mut b = open(&dir, "b.db", 0x64);
+    for op in a.ops_after(a.device_id(), 0, 1000).unwrap() {
+        b.apply_remote_op(&op).unwrap();
+    }
+    assert_eq!(
+        active_finding_ids(&b),
+        std::collections::BTreeSet::from(["f-u-live".to_string()])
+    );
+    assert!(active_issue_ids(&b).is_empty());
+    assert!(b.deleted_findings_for_ledger().unwrap().iter().any(|r| r.0 == "f-u-del"));
+    assert!(b.deleted_issues_for_ledger().unwrap().iter().any(|r| r.0 == "q-u-del"));
+    assert_eq!(a.deleted_findings_for_ledger().unwrap(), b.deleted_findings_for_ledger().unwrap());
+}
