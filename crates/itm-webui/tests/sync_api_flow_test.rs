@@ -1,13 +1,11 @@
-//! 同步中心四步流程的 API 契约测试：discover → connect → peer/sync → config/save + run。
+//! 全自动同步 API 契约测试：无需人工确认/勾选，一次 run 即完成配对与双向同步。
 //! 使用 target/test-tmp 下独立目录与随机端口，关闭真实局域网广播，只走回环 TCP。
 
 use itm_webui::adapter::AppState;
 use itm_webui::bridge::Request;
-use itm_sync::discover::DiscoveredPeer;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -33,17 +31,6 @@ fn call(state: &AppState, method: &str, path: &str, body: Value) -> Value {
     serde_json::from_slice(&resp.body).unwrap()
 }
 
-fn confirm_loop(state: &Arc<AppState>, stop: Arc<AtomicBool>) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline && !stop.load(Ordering::SeqCst) {
-        let status = call(state, "GET", "/api/sync2/status", Value::Null);
-        if let Some(token) = status["data"]["pending_pairing"]["token"].as_str() {
-            let _ = call(state, "POST", "/api/sync2/pair/confirm", json!({ "token": token }));
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
 fn wait_until<F: Fn() -> bool>(timeout: Duration, cond: F) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -53,8 +40,26 @@ fn wait_until<F: Fn() -> bool>(timeout: Duration, cond: F) -> bool {
     cond()
 }
 
+fn add_inspection(root: &PathBuf, id: &str) {
+    let identity = itm_sync::identity::DeviceIdentity::load_or_create(&root.join("sync")).unwrap();
+    let mut store = itm_store::Store::open(&root.join("itm.db")).unwrap();
+    store.enable_sync(Box::new(identity.keys.clone())).unwrap();
+    store.add_inspection(&itm_store::InspectionEntry {
+        id: id.into(), project: "亳州学院".into(), building: "图书馆".into(),
+        month: "2026-12".into(), date: "2026-12-20".into(), handling: "正常".into(),
+    }).unwrap();
+    store.ensure_initial_ops().unwrap();
+}
+
+fn has_inspection(root: &PathBuf, id: &str) -> bool {
+    let identity = itm_sync::identity::DeviceIdentity::load_or_create(&root.join("sync")).unwrap();
+    let mut store = itm_store::Store::open(&root.join("itm.db")).unwrap();
+    store.enable_sync(Box::new(identity.keys.clone())).unwrap();
+    store.all_inspections_extra().unwrap().iter().any(|e| e.id == id)
+}
+
 #[test]
-fn sync_center_api_four_steps() {
+fn auto_sync_api_contract() {
     unsafe {
         std::env::set_var("ITM_NO_AUTODISCOVER", "1");
         std::env::set_var("ITM_DISCOVERY_PORT", free_port().to_string());
@@ -72,72 +77,64 @@ fn sync_center_api_four_steps() {
     let sb = b.sync.as_ref().unwrap().clone();
     sa.start().unwrap();
     sb.start().unwrap();
+    add_inspection(&root_a, "api-a1");
+    add_inspection(&root_b, "api-b1");
     let addr_b = format!("127.0.0.1:{port_b}");
-    let identity_b = itm_sync::identity::DeviceIdentity::load_or_create(&root_b.join("sync")).unwrap();
-    let identity_a = itm_sync::identity::DeviceIdentity::load_or_create(&root_a.join("sync")).unwrap();
-    let dev_b = itm_webui::sync_service::hex16(&identity_b.keys.device_id());
-    let dev_a = itm_webui::sync_service::hex16(&identity_a.keys.device_id());
 
-    // 第 1 步：发现接口可用，注入发现结果后 status 展示且未配对
+    // 默认就是开启自动同步。
+    let status = call(&a, "GET", "/api/sync2/status", Value::Null);
+    assert_eq!(status["data"]["enabled"], true, "默认应开启自动同步");
+    assert_eq!(status["data"]["peer_count"], 0);
+    assert!(status["data"]["pending_pairing"].is_null(), "不再有人工配对码");
+
+    // 发现接口可用（不会自动连接，但同步服务默认已就绪）。
     let disc = call(&a, "POST", "/api/sync2/discover", json!({}));
     assert_eq!(disc["ok"], true);
-    *sa.discovered.lock().unwrap() = vec![DiscoveredPeer {
-        device_id: identity_b.keys.device_id(),
-        addr: addr_b.clone(),
-        name: "会议室电脑".into(),
-        tcp_port: port_b,
-        machine: "OTHER-PC".into(),
-        auto_pair: true,
-    }];
-    let status = call(&a, "GET", "/api/sync2/status", Value::Null);
-    assert_eq!(status["data"]["discovered"][0]["name"], "会议室电脑");
-    assert_eq!(status["data"]["discovered"][0]["paired"], false);
-    assert_eq!(status["data"]["peer_count"], 0);
 
-    // 第 2 步：连接接口
-    let stop = Arc::new(AtomicBool::new(false));
-    let ca = a.clone();
-    let cb = b.clone();
-    let ta = std::thread::spawn({ let s = stop.clone(); move || confirm_loop(&ca, s) });
-    let tb = std::thread::spawn({ let s = stop.clone(); move || confirm_loop(&cb, s) });
-    let conn = call(&a, "POST", "/api/sync2/connect", json!({ "addr": addr_b }));
-    assert_eq!(conn["ok"], true);
+    // 一次 run 即自动配对 + 双向同步，无需勾选/确认。
+    let r = call(&a, "POST", "/api/sync2/run", json!({ "addr": addr_b }));
+    assert_eq!(r["ok"], true);
     assert!(wait_until(Duration::from_secs(10), || {
-        sa.list_peers().map(|p| !p.is_empty()).unwrap_or(false)
-            && sb.list_peers().map(|p| !p.is_empty()).unwrap_or(false)
-    }), "connect 接口应完成双端配对");
-    stop.store(true, Ordering::SeqCst);
-    ta.join().unwrap();
-    tb.join().unwrap();
+        has_inspection(&root_a, "api-b1") && has_inspection(&root_b, "api-a1")
+            && sa.status_json()["last_sync"].as_u64().unwrap_or(0) > 0
+    }), "一次 run 应完成双向同步");
+
     let status = call(&a, "GET", "/api/sync2/status", Value::Null);
+    assert_eq!(status["data"]["percent"], 100);
+    assert_eq!(status["data"]["step"], 4);
+    assert_eq!(status["data"]["phase"], "完成");
+    assert!(status["data"]["details"].as_array().map(|v| !v.is_empty()).unwrap_or(false));
+    assert!(status["data"]["last_result"].as_str().unwrap_or("").contains("同步完成"));
     assert_eq!(status["data"]["peer_count"], 1);
     assert_eq!(status["data"]["computers"].as_array().unwrap().iter()
-        .find(|c| c["device"] == dev_b).unwrap()["sync"], false, "新连接默认未勾选同步");
+        .find(|c| c["isSelf"] == false).unwrap()["sync"], true);
+    // 数据版本变化：界面下一次 GET 会自动重载新数据。
+    assert!(sa.data_version() > 0);
+    assert!(sb.data_version() > 0);
 
-    // 第 3 步：勾选同步接口
-    let r = call(&a, "POST", "/api/sync2/peer/sync", json!({ "device": dev_b, "sync": true }));
-    assert_eq!(r["ok"], true);
-    let r = call(&b, "POST", "/api/sync2/peer/sync", json!({ "device": dev_a, "sync": true }));
-    assert_eq!(r["ok"], true);
-    let status = call(&a, "GET", "/api/sync2/status", Value::Null);
-    assert_eq!(status["data"]["computers"].as_array().unwrap().iter()
-        .find(|c| c["device"] == dev_b).unwrap()["sync"], true);
+    // 同步控制接口在同步进行中仍可用（用于查询进度/暂停）。
+    sa.state.lock().unwrap().running = true;
+    let ok_ctrl = call(&a, "POST", "/api/sync2/peer/sync", json!({ "device": "x", "sync": true }));
+    assert_eq!(ok_ctrl["ok"], true, "同步控制接口不应被锁: {ok_ctrl}");
+    sa.state.lock().unwrap().running = false;
 
-    // 第 4 步：开启同步总开关 + 立即同步
-    let r = call(&a, "POST", "/api/sync2/config/save", json!({ "enabled": true, "auto_discover": true }));
+    // 同步过来的数据必须在下一次页面 GET 时自动生效（适配层按 data_version 重载视图）。
+    let created = call(&b, "POST", "/api/project/create", json!({ "name": "同步测试项目" }));
+    assert_eq!(created["ok"], true, "B 创建项目失败: {created}");
+    let r = call(&a, "POST", "/api/sync2/run", json!({ "addr": addr_b }));
     assert_eq!(r["ok"], true);
-    assert_eq!(r["data"]["enabled"], true);
-    let r = call(&a, "POST", "/api/sync2/run", json!({}));
-    assert_eq!(r["ok"], true);
-    assert!(wait_until(Duration::from_secs(8), || {
-        sa.status_json()["last_sync"].as_u64().unwrap_or(0) > 0
-    }), "开启同步后应完成一轮同步");
+    assert!(wait_until(Duration::from_secs(10), || {
+        let projects = call(&a, "GET", "/api/projects", Value::Null);
+        projects["data"].as_array().map(|arr| arr.iter().any(|v| v == "同步测试项目")).unwrap_or(false)
+    }), "同步后 A 的页面数据应实时生效（无需重启）");
 
-    // 关闭总开关：发现与连接通道仍可用，数据交换停止
+    // 关闭自动同步：状态如实反映。
     let r = call(&a, "POST", "/api/sync2/config/save", json!({ "enabled": false }));
     assert_eq!(r["ok"], true);
     assert_eq!(r["data"]["enabled"], false);
-    assert_eq!(call(&a, "POST", "/api/sync2/discover", json!({}))["ok"], true);
+    let r = call(&a, "POST", "/api/sync2/config/save", json!({ "enabled": true }));
+    assert_eq!(r["ok"], true);
+    assert_eq!(r["data"]["enabled"], true);
 
     sa.stop();
     sb.stop();

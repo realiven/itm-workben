@@ -228,12 +228,22 @@ fn main() -> wry::Result<()> {
     }
     let state = Arc::new(AppState::new(data_dir.clone()));
     trace("Dataset 已加载");
+    // 启动时清掉上次同步中断留下的对象库临时分块（用户暂停/取消同步后可能残留）。
+    if let Ok(blobs) = itm_sync::blob::BlobStore::new(&data_dir.join("blobs")) {
+        let removed = blobs.cleanup_temp();
+        if removed > 0 {
+            trace(&format!("清理对象库临时分块 {removed} 个"));
+        }
+    }
 
     // 离屏/自动化测试：ITM_OFFSCREEN=1 时窗口移到屏幕外，不打扰用户。
     let offscreen = std::env::var("ITM_OFFSCREEN").map(|v| v == "1").unwrap_or(false);
 
     // 启动同步服务（幂等；仅非离屏实例监听端口，避免测试占用 7837/7838）。
-    let sync_enabled = !offscreen || std::env::var("ITM_TEST_TRAY").map(|v| v == "1").unwrap_or(false);
+    // ITM_FORCE_SYNC=1 供双实例离屏自动化验证使用（不启托盘，只启同步监听）。
+    let sync_enabled = !offscreen
+        || std::env::var("ITM_TEST_TRAY").map(|v| v == "1").unwrap_or(false)
+        || std::env::var("ITM_FORCE_SYNC").map(|v| v == "1").unwrap_or(false);
     if sync_enabled {
         if let Some(sync) = &state.sync {
             match sync.start() {

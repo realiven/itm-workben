@@ -16,6 +16,7 @@ use ring::signature::{Ed25519KeyPair, UnparsedPublicKey, ED25519};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 impl OpSigner for StaticIdentity {
     fn device(&self) -> DeviceId {
@@ -46,6 +47,12 @@ pub struct SyncStats {
     pub photos_skipped: usize,
     /// 单张照片失败的示例原因，供界面汇总提示。
     pub photos_notice: Option<String>,
+    /// 握手 HelloInfo 拿到的对端监听端口（服务端据此记录可回连地址）。
+    pub peer_listen_port: Option<u16>,
+    /// 握手 HelloInfo 拿到的对端电脑名。
+    pub peer_name: String,
+    /// 空库新设备从对端快照合并进来的操作条数（计入 pulled）。
+    pub snapshot_merged: usize,
 }
 
 /// 同步进度快照：分阶段给界面用，能真实推进（不是按时间估算）。
@@ -256,7 +263,7 @@ pub fn client_sync(
     conn: &mut Connection,
     snapshot_import: Option<&Path>,
 ) -> Result<SyncStats, String> {
-    client_sync_inner(store, conn, snapshot_import, None, None)
+    client_sync_inner(store, conn, snapshot_import, None, None, None, None)
 }
 
 /// 客户端：在 Op 复制之外同步照片原图（按内容寻址分块传输）。
@@ -267,7 +274,7 @@ pub fn client_sync_with_photos(
     photos_root: &Path,
     blobs: &crate::blob::BlobStore,
 ) -> Result<SyncStats, String> {
-    client_sync_inner(store, conn, snapshot_import, Some((photos_root, blobs)), None)
+    client_sync_inner(store, conn, snapshot_import, Some((photos_root, blobs)), None, None, None)
 }
 
 /// 带真实进度回调的客户端同步：操作拉/推按条、照片按张 + 字节推进。
@@ -279,7 +286,32 @@ pub fn client_sync_with_progress(
     blobs: &crate::blob::BlobStore,
     progress: ProgressCallback<'_>,
 ) -> Result<SyncStats, String> {
-    client_sync_inner(store, conn, snapshot_import, Some((photos_root, blobs)), Some(progress))
+    client_sync_inner(store, conn, snapshot_import, Some((photos_root, blobs)), None, None, Some(progress))
+}
+
+/// 完整客户端同步：额外交换监听端口/电脑名（用于对端回连与双向自动同步），
+/// 按「初始数据 → 拉取记录 → 推送记录 → 同步照片」固定顺序推进进度；
+/// 用户关闭自动同步时通过 `cancel` 标志立即中止。
+pub fn client_sync_full(
+    store: &mut Store,
+    conn: &mut Connection,
+    snapshot_import: Option<&Path>,
+    photos_root: &Path,
+    blobs: &crate::blob::BlobStore,
+    listen_port: u16,
+    name: &str,
+    cancel: Option<&AtomicBool>,
+    progress: ProgressCallback<'_>,
+) -> Result<SyncStats, String> {
+    client_sync_inner(
+        store,
+        conn,
+        snapshot_import,
+        Some((photos_root, blobs)),
+        Some((listen_port, name)),
+        cancel,
+        Some(progress),
+    )
 }
 
 fn client_sync_inner(
@@ -287,24 +319,48 @@ fn client_sync_inner(
     conn: &mut Connection,
     snapshot_import: Option<&Path>,
     photos: Option<(&Path, &crate::blob::BlobStore)>,
+    hello_info: Option<(u16, &str)>,
+    cancel: Option<&AtomicBool>,
     mut progress: Option<ProgressCallback<'_>>,
 ) -> Result<SyncStats, String> {
     conn.send(&Message::Hello {
         version: PROTOCOL_VERSION,
         device: *store.device_id().as_bytes(),
     })?;
+    let mut stats = SyncStats::default();
     match conn.recv()? {
         Message::Hello { version, .. } => check_version(version)?,
         Message::Error { text, .. } => return Err(text),
         _ => return Err("握手后首条消息不是 Hello".into()),
     }
-
     let known = exchange_device_keys(store, conn)?;
 
+    if let Some((port, name)) = hello_info {
+        conn.send(&Message::HelloInfo {
+            listen_port: port,
+            name: name.to_string(),
+        })?;
+        match conn.recv()? {
+            Message::HelloInfo { listen_port, name } => {
+                stats.peer_listen_port = Some(listen_port);
+                stats.peer_name = name;
+            }
+            Message::Error { text, .. } => return Err(text),
+            _ => return Err("期望 HelloInfo".into()),
+        }
+    }
+    crate::photosync::check_cancel(cancel)?;
+
+    let mut snapshot_merged = 0usize;
     if let Some(import_dir) = snapshot_import {
         // 空库新设备：先拿对端快照（库 + 导入文件），再走常规 Op 复制。
         if store.op_count()? == 0 && !import_dir.join("entities.ndjson").is_file() {
-            request_snapshot(store, conn, import_dir)?;
+            if let Some(cb) = progress.as_deref_mut() {
+                let cb: &mut dyn FnMut(&SyncProgress) = &mut *cb;
+                snapshot_merged = request_snapshot(store, conn, import_dir, cancel, Some(cb))?;
+            } else {
+                snapshot_merged = request_snapshot(store, conn, import_dir, cancel, None)?;
+            }
         }
     }
 
@@ -328,7 +384,6 @@ fn client_sync_inner(
         }
     }
 
-    let mut stats = SyncStats::default();
     // 预计算本阶段总量，供进度条显示真实比例。
     let pull_total: u64 = remote.iter()
         .map(|h| h.seq.saturating_sub(local_map.get(&h.device).copied().unwrap_or(0)))
@@ -337,7 +392,13 @@ fn client_sync_inner(
         .map(|h| h.seq.saturating_sub(remote_map.get(&h.device).copied().unwrap_or(0)))
         .sum();
 
-    // 拉取对端比本地新的设备链。
+    // 固定顺序第 2 步：拉取对端比本地新的设备链。
+    if let Some(cb) = progress.as_deref_mut() {
+        cb(&SyncProgress {
+            phase: "拉取记录", total: pull_total, done: 0,
+            bytes_total: 0, bytes_done: 0,
+        });
+    }
     for head in &remote {
         let have = local_map.get(&head.device).copied().unwrap_or(0);
         if head.seq <= have {
@@ -345,6 +406,7 @@ fn client_sync_inner(
         }
         let mut after = have;
         loop {
+            crate::photosync::check_cancel(cancel)?;
             conn.send(&Message::WantOps {
                 device: head.device,
                 after,
@@ -370,14 +432,26 @@ fn client_sync_inner(
             }
             if let Some(cb) = progress.as_deref_mut() {
                 cb(&SyncProgress {
-                    phase: "拉取操作", total: pull_total, done: stats.pulled as u64,
+                    phase: "拉取记录", total: pull_total, done: stats.pulled as u64,
                     bytes_total: 0, bytes_done: 0,
                 });
             }
         }
     }
+    if let Some(cb) = progress.as_deref_mut() {
+        cb(&SyncProgress {
+            phase: "拉取记录", total: pull_total, done: pull_total,
+            bytes_total: 0, bytes_done: 0,
+        });
+    }
 
-    // 推送本地比对方新的设备链。
+    // 固定顺序第 3 步：推送本地比对方新的设备链。
+    if let Some(cb) = progress.as_deref_mut() {
+        cb(&SyncProgress {
+            phase: "推送记录", total: push_total, done: 0,
+            bytes_total: 0, bytes_done: 0,
+        });
+    }
     for head in &heads {
         let have = remote_map.get(&head.device).copied().unwrap_or(0);
         if head.seq <= have {
@@ -386,6 +460,7 @@ fn client_sync_inner(
         let device = DeviceId::from_bytes(head.device);
         let mut after = have;
         loop {
+            crate::photosync::check_cancel(cancel)?;
             let ops = store.ops_after(device, after, MAX_BATCH_OPS)?;
             if ops.is_empty() {
                 break;
@@ -403,28 +478,51 @@ fn client_sync_inner(
             stats.pushed += batch_len;
             if let Some(cb) = progress.as_deref_mut() {
                 cb(&SyncProgress {
-                    phase: "推送操作", total: push_total, done: stats.pushed as u64,
+                    phase: "推送记录", total: push_total, done: stats.pushed as u64,
                     bytes_total: 0, bytes_done: 0,
                 });
             }
         }
     }
+    if let Some(cb) = progress.as_deref_mut() {
+        cb(&SyncProgress {
+            phase: "推送记录", total: push_total, done: push_total,
+            bytes_total: 0, bytes_done: 0,
+        });
+    }
 
+    // 快照合并的操作也计入本次拉取，否则空设备首次同步会显示「拉取 0 条」且不触发界面刷新。
+    stats.snapshot_merged = snapshot_merged;
+    stats.pulled += snapshot_merged;
+
+    // 固定顺序第 4 步：同步照片原图。
     if let Some((photos_root, blobs)) = photos {
+        crate::photosync::check_cancel(cancel)?;
         if let Some(cb) = progress.as_deref_mut() {
             cb(&SyncProgress { phase: "同步照片", total: 0, done: 0, bytes_total: 0, bytes_done: 0 });
         }
         let tombstones = store.photo_tombstones_with_path()?;
         let photos = match progress.as_deref_mut() {
-            Some(cb) => crate::photosync::client_sync_photos_with_progress(
-                conn, photos_root, blobs, &tombstones,
-                &mut |done, total, bdone, btotal| cb(&SyncProgress {
-                    phase: "同步照片", total, done, bytes_total: btotal, bytes_done: bdone,
-                }),
+            Some(cb) => {
+                let cb: &mut dyn FnMut(&SyncProgress) = &mut *cb;
+                crate::photosync::client_sync_photos_full(
+                    conn, photos_root, blobs, &tombstones, cancel,
+                    Some(&mut |done, total, bdone, btotal| cb(&SyncProgress {
+                        phase: "同步照片", total, done, bytes_total: btotal, bytes_done: bdone,
+                    })),
+                )?
+            }
+            None => crate::photosync::client_sync_photos_full(
+                conn, photos_root, blobs, &tombstones, cancel, None,
             )?,
-            None => crate::photosync::client_sync_photos(conn, photos_root, blobs, &tombstones)?,
         };
         stats.add_photos(photos);
+        if let Some(cb) = progress.as_deref_mut() {
+            cb(&SyncProgress {
+                phase: "同步照片", total: stats.photos_pulled as u64, done: stats.photos_pulled as u64,
+                bytes_total: 0, bytes_done: 0,
+            });
+        }
     }
 
     conn.send(&Message::Bye)?;
@@ -440,10 +538,30 @@ pub fn serve_once(
     blobs: Option<&crate::blob::BlobStore>,
     conn: &mut Connection,
 ) -> Result<SyncStats, String> {
-    let result = serve_once_inner(store, blobs, conn);
+    serve_once_with_progress(store, blobs, conn, 0, "", None, None)
+}
+
+/// 带进度回调与自身监听信息的服务端会话：把接收/发送/照片进度实时回报给界面，
+/// 并通过 HelloInfo 把自己的监听端口与电脑名告诉客户端，双方都能回连；
+/// 用户关闭自动同步时通过 `cancel` 标志立即中止。
+pub fn serve_once_with_progress(
+    store: &mut Store,
+    blobs: Option<&crate::blob::BlobStore>,
+    conn: &mut Connection,
+    listen_port: u16,
+    name: &str,
+    cancel: Option<&AtomicBool>,
+    progress: Option<&mut dyn FnMut(&SyncProgress)>,
+) -> Result<SyncStats, String> {
+    let result = serve_once_inner(store, blobs, conn, listen_port, name, cancel, progress);
     if let Err(reason) = &result {
-        let text = reason.chars().take(2048).collect::<String>();
-        let _ = conn.send(&Message::Error { code: 1, text });
+        if reason == "同步已取消" {
+            // 对方主动暂停：告知对端是正常暂停而不是连接故障。
+            let _ = conn.send(&Message::Error { code: 9, text: "对方电脑同步已暂停".into() });
+        } else {
+            let text = reason.chars().take(2048).collect::<String>();
+            let _ = conn.send(&Message::Error { code: 1, text });
+        }
     }
     result
 }
@@ -452,6 +570,10 @@ fn serve_once_inner(
     store: &mut Store,
     blobs: Option<&crate::blob::BlobStore>,
     conn: &mut Connection,
+    listen_port: u16,
+    name: &str,
+    cancel: Option<&AtomicBool>,
+    mut progress: Option<&mut dyn FnMut(&SyncProgress)>,
 ) -> Result<SyncStats, String> {
     let mut stats = SyncStats::default();
 
@@ -468,7 +590,14 @@ fn serve_once_inner(
     }
     let known = exchange_device_keys(store, conn)?;
     let mut heads_sent = false;
+    let mut recv_done = 0u64;
+    let mut send_done = 0u64;
+    let mut photo_offered = 0u64;
+    let mut photo_offered_bytes = 0u64;
+    let mut photo_sent_entries = 0u64;
+    let mut photo_sent_bytes = 0u64;
     loop {
+        crate::photosync::check_cancel(cancel)?;
         match conn.recv()? {
             Message::SnapshotWant => send_snapshot(store, conn)?,
             Message::Heads { .. } => {
@@ -480,13 +609,33 @@ fn serve_once_inner(
                 })?;
                 heads_sent = true;
             }
+            Message::HelloInfo { listen_port: peer_port, name: peer_name } => {
+                stats.peer_listen_port = Some(peer_port);
+                if !peer_name.is_empty() {
+                    stats.peer_name = peer_name;
+                }
+                conn.send(&Message::HelloInfo {
+                    listen_port,
+                    name: name.to_string(),
+                })?;
+            }
             Message::WantOps { device, after } => {
+                crate::photosync::check_cancel(cancel)?;
                 let ops = store.ops_after(DeviceId::from_bytes(device), after, MAX_BATCH_OPS)?;
+                let count = ops.len() as u64;
                 let records = batch_records(&ops)?;
                 conn.send(&Message::OpsBatch { records })?;
+                send_done += count;
+                if let Some(cb) = progress.as_deref_mut() {
+                    cb(&SyncProgress {
+                        phase: "发送记录", total: 0, done: send_done,
+                        bytes_total: 0, bytes_done: 0,
+                    });
+                }
             }
             Message::PushOps { records } => {
                 let mut last = None;
+                let mut applied = 0u64;
                 for record in records {
                     let op = Op::decode_record(&record).map_err(|e| e.to_string())?;
                     verify_relayed_op(&op, &conn.peer, &known)?;
@@ -495,6 +644,7 @@ fn serve_once_inner(
                         .map_err(|e| friendly_apply_error(&op, e))?
                     {
                         stats.pulled += 1;
+                        applied += 1;
                     }
                     last = Some((op.device, op.seq));
                 }
@@ -503,6 +653,15 @@ fn serve_once_inner(
                         device: *device.as_bytes(),
                         seq,
                     })?;
+                }
+                if applied > 0 {
+                    recv_done += applied;
+                    if let Some(cb) = progress.as_deref_mut() {
+                        cb(&SyncProgress {
+                            phase: "接收记录", total: 0, done: recv_done,
+                            bytes_total: 0, bytes_done: 0,
+                        });
+                    }
                 }
             }
             Message::BlobWant { hash, chunk } => {
@@ -515,7 +674,22 @@ fn serve_once_inner(
                 };
                 let hex = crate::blob::hex(&hash);
                 match blobs.read_chunk(&hex, chunk as u64) {
-                    Ok(data) => conn.send(&Message::BlobChunk { hash, chunk, data })?,
+                    Ok(data) => {
+                        let len = data.len() as u64;
+                        conn.send(&Message::BlobChunk { hash, chunk, data })?;
+                        photo_sent_bytes += len;
+                        if chunk == 0 { photo_sent_entries += 1; }
+                        if photo_offered > 0 {
+                            if let Some(cb) = progress.as_deref_mut() {
+                                cb(&SyncProgress {
+                                    phase: "同步照片", total: photo_offered,
+                                    done: photo_sent_entries.min(photo_offered),
+                                    bytes_total: photo_offered_bytes,
+                                    bytes_done: photo_sent_bytes.min(photo_offered_bytes.max(photo_sent_bytes)),
+                                });
+                            }
+                        }
+                    }
                     Err(e) => conn.send(&Message::Error { code: 2, text: e })?,
                 }
             }
@@ -527,9 +701,32 @@ fn serve_once_inner(
                     .to_path_buf();
                 let photos_root = root.join("photos");
                 let tombstones = store.photo_tombstones_with_path()?;
-                let photos =
-                    crate::photosync::serve_manifest(blobs, &photos_root, conn, entries, &tombstones)?;
+                if let Some(cb) = progress.as_deref_mut() {
+                    cb(&SyncProgress { phase: "同步照片", total: 0, done: 0, bytes_total: 0, bytes_done: 0 });
+                }
+                let photos = match progress.as_deref_mut() {
+                    Some(cb) => {
+                        let cb: &mut dyn FnMut(&SyncProgress) = &mut *cb;
+                        crate::photosync::serve_manifest_full(
+                            blobs, &photos_root, conn, entries, &tombstones, cancel,
+                            Some(&mut |done, total, bdone, btotal| cb(&SyncProgress {
+                                phase: "同步照片", total, done, bytes_total: btotal, bytes_done: bdone,
+                            })),
+                        )?
+                    }
+                    None => crate::photosync::serve_manifest_full(
+                        blobs, &photos_root, conn, entries, &tombstones, cancel, None,
+                    )?,
+                };
+                photo_offered = photos.offered as u64;
+                photo_offered_bytes = photos.offered_bytes;
                 stats.add_photos(photos);
+                if let Some(cb) = progress.as_deref_mut() {
+                    cb(&SyncProgress {
+                        phase: "同步照片", total: stats.photos_pulled as u64,
+                        done: stats.photos_pulled as u64, bytes_total: 0, bytes_done: 0,
+                    });
+                }
             }
             Message::PhotoPhaseDone | Message::BlobDone { .. } => {}
             Message::Ping => conn.send(&Message::Pong)?,
@@ -754,7 +951,10 @@ fn request_snapshot(
     store: &mut Store,
     conn: &mut Connection,
     import_dir: &Path,
+    cancel: Option<&AtomicBool>,
+    mut progress: Option<&mut dyn FnMut(&SyncProgress)>,
 ) -> Result<usize, String> {
+    crate::photosync::check_cancel(cancel)?;
     conn.send(&Message::SnapshotWant)?;
     let (db_size, db_sha256, db_chunks, files) = match conn.recv()? {
         Message::SnapshotMeta {
@@ -766,6 +966,14 @@ fn request_snapshot(
         Message::Error { text, .. } => return Err(text),
         _ => return Err("期望 SnapshotMeta".into()),
     };
+    let files_total: u64 = files.iter().map(|f| f.size).sum();
+    let total_bytes = db_size.saturating_add(files_total);
+    if let Some(cb) = progress.as_deref_mut() {
+        cb(&SyncProgress {
+            phase: "拉取初始数据", total: 0, done: 0,
+            bytes_total: total_bytes, bytes_done: 0,
+        });
+    }
     let chunk_len = SNAPSHOT_CHUNK_SIZE as u64;
     let expected_chunks = if db_size == 0 { 0 } else { db_size.div_ceil(chunk_len) };
     if db_size > MAX_SNAPSHOT_DB || db_chunks as u64 != expected_chunks {
@@ -804,6 +1012,7 @@ fn request_snapshot(
         let mut hasher = Sha256::new();
         let mut received = 0u64;
         for index in 0..db_chunks {
+            crate::photosync::check_cancel(cancel)?;
             let remaining = db_size - index as u64 * chunk_len;
             let want = remaining.min(chunk_len) as usize;
             match conn.recv()? {
@@ -820,6 +1029,12 @@ fn request_snapshot(
                     }
                     hasher.update(&data);
                     file.write_all(&data).map_err(|e| format!("写快照失败：{e}"))?;
+                    if let Some(cb) = progress.as_deref_mut() {
+                        cb(&SyncProgress {
+                            phase: "拉取初始数据", total: 0, done: 0,
+                            bytes_total: total_bytes, bytes_done: received,
+                        });
+                    }
                 }
                 Message::Error { text, .. } => return Err(text),
                 _ => return Err("期望 SnapshotChunk".into()),
@@ -844,6 +1059,7 @@ fn request_snapshot(
     // 这样失败重试时本地仍是「空库 + 无基线」，下次同步会重新拉快照，不会永久丢基线。
     std::fs::create_dir_all(import_dir).map_err(|e| format!("创建导入目录失败：{e}"))?;
     let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut files_received = 0u64;
     for expected in &files {
         let tmp = import_dir.join(format!("{}.snap.tmp", expected.name));
         let written = (|| -> Result<(), String> {
@@ -854,6 +1070,7 @@ fn request_snapshot(
             let mut received = 0u64;
             let mut chunk_index = 0u32;
             while received < expected.size {
+                crate::photosync::check_cancel(cancel)?;
                 match conn.recv()? {
                     Message::SnapshotFileData { name, chunk, data } => {
                         if name != expected.name {
@@ -875,6 +1092,13 @@ fn request_snapshot(
                         file.write_all(&data).map_err(|e| format!("写导入文件失败：{e}"))?;
                         received += data.len() as u64;
                         chunk_index += 1;
+                        if let Some(cb) = progress.as_deref_mut() {
+                            cb(&SyncProgress {
+                                phase: "拉取初始数据", total: 0, done: 0,
+                                bytes_total: total_bytes,
+                                bytes_done: db_size + files_received + received,
+                            });
+                        }
                     }
                     Message::Error { text, .. } => return Err(text),
                     _ => return Err("期望 SnapshotFileData".into()),
@@ -898,6 +1122,7 @@ fn request_snapshot(
             let _ = std::fs::remove_file(&snap);
             return Err(e);
         }
+        files_received += expected.size;
         staged.push((tmp, import_dir.join(&expected.name)));
     }
     match conn.recv()? {
@@ -980,6 +1205,12 @@ fn request_snapshot(
         }
     }
     let _ = std::fs::remove_file(&snap);
+    if let Some(cb) = progress.as_deref_mut() {
+        cb(&SyncProgress {
+            phase: "拉取初始数据", total: merged as u64, done: merged as u64,
+            bytes_total: total_bytes, bytes_done: total_bytes,
+        });
+    }
     Ok(merged)
 }
 

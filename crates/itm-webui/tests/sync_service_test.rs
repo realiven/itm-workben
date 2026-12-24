@@ -1,115 +1,256 @@
-//! 验证 SyncService 编排：两个实例通过真实 TCP + Noise XX 收敛。
-//! 内核同步本身由 itm-sync 的 two_nodes 测试覆盖；这里验证编排层（服务/状态/配对确认）正确。
+//! 验证 SyncService 编排：开箱即用全自动同步（自动配对 + 双向收敛 + 真实进度）。
+//! 内核同步本身由 itm-sync 的 two_nodes / sync_progress 测试覆盖。
 
-use itm_webui::sync_service::{SyncConfig, SyncService};
+use itm_webui::sync_service::{hex16, SyncConfig, SyncService};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn tmp_root(tag: &str) -> PathBuf {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/test-tmp").join(format!("webui-sync-{}-{}", tag, std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(root.join("sync")).unwrap();
-    std::fs::create_dir_all(root.join("import")).unwrap();
-    std::fs::create_dir_all(root.join("photos")).unwrap();
-    std::fs::create_dir_all(root.join("blobs")).unwrap();
+    for sub in ["sync", "import", "photos", "blobs"] {
+        std::fs::create_dir_all(root.join(sub)).unwrap();
+    }
     root
 }
 
-/// 等待某实例的 pending pairing 出现并确认（模拟前端点"确认校验码"）。
-fn confirm_loop(svc: Arc<SyncService>, stop: Arc<std::sync::atomic::AtomicBool>) {
-    let deadline = Instant::now() + Duration::from_secs(8);
-    while Instant::now() < deadline && !stop.load(std::sync::atomic::Ordering::SeqCst) {
-        if let Some(p) = svc.pending_pairing_json() {
-            let token = p["token"].as_str().unwrap_or("").to_string();
-            let _ = svc.confirm_pairing(&token);
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+fn free_port() -> u16 {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap().port()
 }
 
-#[test]
-fn two_sync_services_converge() {
-    // 动态选一个空闲端口，避免与本机正在运行的发布版（默认 7837）冲突。
-    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = probe.local_addr().unwrap().port();
-    drop(probe);
-    let dprobe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let dport = dprobe.local_addr().unwrap().port();
-    drop(dprobe);
-    unsafe { std::env::set_var("ITM_SYNC_PORT", port.to_string()); }
-    unsafe { std::env::set_var("ITM_DISCOVERY_PORT", dport.to_string()); }
-    let root_a = tmp_root("a");
-    let root_b = tmp_root("b");
+fn free_udp_port() -> u16 {
+    let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    s.local_addr().unwrap().port()
+}
 
-    // B 启用同步并监听；A 不监听，只做客户端。测试关闭自动广播，绝不碰真实局域网。
-    let b = SyncService::new(root_b.clone()).unwrap();
-    let mut cfg_b = SyncConfig::default();
-    cfg_b.enabled = true;
-    cfg_b.auto_discover = false;
-    b.save_config(cfg_b).unwrap();
-    b.start().unwrap();
-    let a = SyncService::new(root_a.clone()).unwrap();
+fn make_service(tag: &str) -> (Arc<SyncService>, PathBuf, u16) {
+    unsafe { std::env::set_var("ITM_NO_AUTODISCOVER", "1"); }
+    let port = free_port();
+    let root = tmp_root(tag);
+    let svc = SyncService::with_ports(root.clone(), port, free_udp_port()).unwrap();
+    let mut cfg = SyncConfig::default();
+    cfg.enabled = true;
+    cfg.auto_discover = false;
+    svc.save_config(cfg).unwrap();
+    svc.start().unwrap();
+    (svc, root, port)
+}
 
-    // A 加一条巡检记录（模拟界面保存）。
-    {
-        let identity = itm_sync::identity::DeviceIdentity::load_or_create(&root_a.join("sync")).unwrap();
-        let mut store = itm_store::Store::open(&root_a.join("itm.db")).unwrap();
-        store.enable_sync(Box::new(identity.keys.clone())).unwrap();
-        store.add_inspection(&itm_store::InspectionEntry {
-            id: "sync-test-i1".into(), project: "亳州学院".into(),
-            building: "图书馆".into(), month: "2026-12".into(),
-            date: "2026-12-20".into(), handling: "正常".into(),
-        }).unwrap();
-        store.ensure_initial_ops().unwrap();
-    }
+fn add_inspection(root: &PathBuf, id: &str) {
+    let identity = itm_sync::identity::DeviceIdentity::load_or_create(&root.join("sync")).unwrap();
+    let mut store = itm_store::Store::open(&root.join("itm.db")).unwrap();
+    store.enable_sync(Box::new(identity.keys.clone())).unwrap();
+    store.add_inspection(&itm_store::InspectionEntry {
+        id: id.into(), project: "亳州学院".into(), building: "图书馆".into(),
+        month: "2026-12".into(), date: "2026-12-20".into(), handling: "正常".into(),
+    }).unwrap();
+    store.ensure_initial_ops().unwrap();
+}
 
-    // A 的连接放线程里；主线程同时确认 A、B 两端的 SAS 配对码。
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let stop_b = stop.clone();
-    let b_conf = b.clone();
-    let bt = std::thread::spawn(move || confirm_loop(b_conf, stop_b));
-    let a_conf = a.clone();
-    let stop_a = stop.clone();
-    let at = std::thread::spawn(move || confirm_loop(a_conf, stop_a));
+fn has_inspection(root: &PathBuf, id: &str) -> bool {
+    let identity = itm_sync::identity::DeviceIdentity::load_or_create(&root.join("sync")).unwrap();
+    let mut store = itm_store::Store::open(&root.join("itm.db")).unwrap();
+    store.enable_sync(Box::new(identity.keys.clone())).unwrap();
+    store.all_inspections_extra().unwrap().iter().any(|e| e.id == id)
+}
 
-    // 第 2 步：连接（只配对）；第 3 步：两端勾选同步；第 4 步：发起同步。
-    let a_conn = a.clone();
-    let addr = format!("127.0.0.1:{port}");
-    let conn_addr = addr.clone();
-    assert!(std::thread::spawn(move || a_conn.connect_peer(&conn_addr)).join().unwrap().is_ok());
-    // 等待两端都完成配对落库（A 返回只代表 A 端完成，B 端 SAS 确认和 save_peer 可能稍后）。
-    let deadline = Instant::now() + Duration::from_secs(8);
-    while Instant::now() < deadline && b.list_peers().unwrap_or_default().is_empty() {
+fn wait_until<F: Fn() -> bool>(timeout: Duration, cond: F) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if cond() { return true; }
         std::thread::sleep(Duration::from_millis(40));
     }
+    cond()
+}
+
+/// 一次连接自动完成配对 + 双向同步；对端记录真实监听端口，反向也能主动同步。
+#[test]
+fn auto_pair_bidirectional_sync_and_real_listen_port() {
+    let (a, root_a, port_a) = make_service("a");
+    let (b, root_b, port_b) = make_service("b");
+    add_inspection(&root_a, "a-i1");
+    add_inspection(&root_b, "b-i1");
+    let identity_b = itm_sync::identity::DeviceIdentity::load_or_create(&root_b.join("sync")).unwrap();
     let identity_a = itm_sync::identity::DeviceIdentity::load_or_create(&root_a.join("sync")).unwrap();
-    let identity_b = itm_sync::identity::DeviceIdentity::load_or_create(&root_b.join("sync")).unwrap();
-    a.set_peer_sync(&itm_webui::sync_service::hex16(&identity_b.keys.device_id()), true).unwrap();
-    b.set_peer_sync(&itm_webui::sync_service::hex16(&identity_a.keys.device_id()), true).unwrap();
-    let a_sync = a.clone();
-    let sync_thread = std::thread::spawn(move || a_sync.sync_now(&addr));
-    let result = sync_thread.join().unwrap();
-    stop.store(true, std::sync::atomic::Ordering::SeqCst);
-    bt.join().unwrap();
-    at.join().unwrap();
+    let dev_b = hex16(&identity_b.keys.device_id());
+    let dev_a = hex16(&identity_a.keys.device_id());
 
-    assert!(result.is_ok(), "同步应成功: {:?}", result.err());
-    let msg = result.unwrap();
+    // 无需任何确认/勾选：直接同步即自动配对并双向交换数据。
+    let res = a.sync_now(&format!("127.0.0.1:{port_b}"));
+    assert!(res.is_ok(), "自动同步应成功: {:?}", res.err());
+    let msg = res.unwrap();
     assert!(msg.contains("同步完成"), "应返回同步完成: {msg}");
+    assert!(wait_until(Duration::from_secs(5), || has_inspection(&root_a, "b-i1")),
+        "A 应拉到 B 的记录");
+    assert!(wait_until(Duration::from_secs(5), || has_inspection(&root_b, "a-i1")),
+        "B 应收到 A 的记录");
+    assert!(a.list_peers().unwrap().iter().any(|p| p["device"] == dev_b), "A 应自动记住 B");
+    assert!(b.list_peers().unwrap().iter().any(|p| p["device"] == dev_a), "B 应自动记住 A");
 
-    // 验证收敛：B 的库里应有 A 的那条巡检。
-    let identity_b = itm_sync::identity::DeviceIdentity::load_or_create(&root_b.join("sync")).unwrap();
-    let mut store_b = itm_store::Store::open(&root_b.join("itm.db")).unwrap();
-    store_b.enable_sync(Box::new(identity_b.keys.clone())).unwrap();
-    let inspections = store_b.all_inspections_extra().unwrap();
-    assert!(inspections.iter().any(|e| e.id == "sync-test-i1"), "B 应收到 A 的巡检记录");
+    // A 作为发起方的状态：完整进度字段与结果。
+    let st_out = a.status_json();
+    assert_eq!(st_out["direction"], "out");
+    assert_eq!(st_out["percent"], 100);
+    assert_eq!(st_out["step"], 4);
+    assert_eq!(st_out["phase"], "完成");
+    assert!(st_out["last_result"].as_str().unwrap_or("").contains("同步完成"));
+    assert!(st_out["details"].as_array().map(|v| !v.is_empty()).unwrap_or(false), "应有进度明细: {st_out}");
+    assert!(st_out["elapsed_ms"].as_u64().unwrap_or(0) > 0, "应记录耗时: {st_out}");
+    assert!(st_out["eta_secs"].is_u64(), "应提供剩余时间字段: {st_out}");
 
-    // 状态查询应反映真实结果（A 是推送方，pushed > 0）。
-    let status = a.status_json();
-    assert!(status["pushed"].as_u64().unwrap_or(0) > 0, "状态应反映推送数: {status}");
+    // B 记录的必须是 A 的同步监听端口（不是 A 连过来时的临时端口），否则反向永远连不上。
+    let routes_b = std::fs::read_to_string(root_b.join("sync").join("peers.json")).unwrap();
+    let routes_b: serde_json::Value = serde_json::from_str(&routes_b).unwrap();
+    assert_eq!(routes_b[&dev_a]["lan"], format!("127.0.0.1:{port_a}"),
+        "B 应记录 A 的真实监听端口: {routes_b}");
+    // B 主动同步回 A 也必须成功（验证地址簿修复）。
+    let back = b.sync_with_peer(&dev_a);
+    assert!(back.is_ok(), "B 应能主动回连 A 同步: {:?}", back.err());
+    let st = a.status_json();
+    assert_eq!(st["running"], false);
+    assert_eq!(st["direction"], "in", "A 此时作为接收方");
+    assert!(st["last_result"].as_str().unwrap_or("").contains("同步完成"));
+    assert!(a.data_version() > 0, "同步后数据版本应变化以触发界面刷新");
+    assert!(b.data_version() > 0, "接收端数据版本也应变化");
 
+    a.stop();
+    b.stop();
+    let _ = std::fs::remove_dir_all(&root_a);
+    let _ = std::fs::remove_dir_all(&root_b);
+}
+
+/// 进度阶段必须按固定顺序出现：拉取记录 → 推送记录，且百分比单调递增。
+#[test]
+fn progress_is_ordered_and_monotonic() {
+    let (a, root_a, _) = make_service("prog-a");
+    let (b, root_b, port_b) = make_service("prog-b");
+    for i in 0..60 { add_inspection(&root_a, &format!("pa-{i}")); }
+    for i in 0..40 { add_inspection(&root_b, &format!("pb-{i}")); }
+
+    let a_sync = a.clone();
+    let addr = format!("127.0.0.1:{port_b}");
+    let t = std::thread::spawn(move || a_sync.sync_now(&addr));
+    let mut percents = Vec::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline && !t.is_finished() {
+        let st = a.status_json();
+        if st["running"] == true {
+            percents.push(st["percent"].as_u64().unwrap_or(0));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(t.join().unwrap().is_ok(), "同步应成功");
+    for w in percents.windows(2) {
+        assert!(w[1] >= w[0], "进度百分比不能回退: {percents:?}");
+    }
+    let st = a.status_json();
+    let details = st["details"].as_array().unwrap();
+    let text = details.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join("\n");
+    let pull_at = text.find("开始拉取记录").expect("应有拉取阶段明细");
+    let push_at = text.find("开始推送记录").expect("应有推送阶段明细");
+    assert!(pull_at < push_at, "必须先拉取记录再推送记录:\n{text}");
+    assert_eq!(st["percent"], 100);
+    assert_eq!(st["phase"], "完成");
+
+    a.stop();
+    b.stop();
+    let _ = std::fs::remove_dir_all(&root_a);
+    let _ = std::fs::remove_dir_all(&root_b);
+}
+
+/// 开关关闭后立即停止同步（拒绝新会话/对方连入），重新打开立即恢复自动同步。
+#[test]
+fn disable_stops_sync_and_enable_resumes() {
+    let (a, root_a, _port_a) = make_service("tog-a");
+    let (b, root_b, port_b) = make_service("tog-b");
+    add_inspection(&root_b, "tog-b1");
+    let addr_b = format!("127.0.0.1:{port_b}");
+    assert!(a.sync_now(&addr_b).is_ok());
+    assert!(wait_until(Duration::from_secs(5), || has_inspection(&root_a, "tog-b1")));
+
+    // 关闭开关：状态立即变为关闭，本机不再发起同步，也拒绝对方连入。
+    let mut cfg = a.config.lock().unwrap().clone();
+    cfg.enabled = false;
+    a.apply_config(cfg).unwrap();
+    assert_eq!(a.status_json()["enabled"], false);
+    let err = a.sync_now(&addr_b).unwrap_err();
+    assert!(err.contains("未开启"), "关闭后本机不应再发起同步: {err}");
+    let identity_a = itm_sync::identity::DeviceIdentity::load_or_create(&root_a.join("sync")).unwrap();
+    let dev_a = hex16(&identity_a.keys.device_id());
+    let back = b.sync_with_peer(&dev_a);
+    assert!(back.is_err(), "关闭后应拒绝对方同步: {back:?}");
+
+    // 重新打开：自动恢复同步，新数据继续收敛。
+    add_inspection(&root_b, "tog-b2");
+    let mut cfg = a.config.lock().unwrap().clone();
+    cfg.enabled = true;
+    a.apply_config(cfg).unwrap();
+    assert_eq!(a.status_json()["enabled"], true);
+    assert!(wait_until(Duration::from_secs(8), || has_inspection(&root_a, "tog-b2")),
+        "重新打开后应自动恢复同步");
+
+    a.stop();
+    b.stop();
+    let _ = std::fs::remove_dir_all(&root_a);
+    let _ = std::fs::remove_dir_all(&root_b);
+}
+
+/// 照片原图也随同一会话同步，并落盘到对端 data/photos 对应路径。
+#[test]
+fn photos_sync_in_auto_session() {
+    let (a, root_a, _) = make_service("ph-a");
+    let (b, root_b, port_b) = make_service("ph-b");
+    let rel = "测试项目/2026-12/1号楼/现场照片.jpg";
+    let src = root_a.join("photos").join(rel);
+    std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+    let bytes: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&src, &bytes).unwrap();
+
+    assert!(a.sync_now(&format!("127.0.0.1:{port_b}")).is_ok(), "同步应成功");
+    let dst = root_b.join("photos").join(rel);
+    assert!(wait_until(Duration::from_secs(8), || dst.is_file()),
+        "B 应收到照片原图: {}", dst.display());
+    assert_eq!(std::fs::read(&dst).unwrap(), bytes, "照片内容应逐字节一致");
+    // 照片由服务端 B 从客户端 A 拉取，因此 B 的统计里应记录收到照片。
+    assert!(wait_until(Duration::from_secs(5), || {
+        b.status_json()["photos_pulled"].as_u64().unwrap_or(0) >= 1
+    }), "接收端状态应记录照片数: {}", b.status_json());
+    let st = a.status_json();
+    assert!(st["details"].as_array().unwrap().iter()
+        .any(|v| v.as_str().unwrap_or("").contains("同步照片")), "明细应包含照片阶段");
+
+    a.stop();
+    b.stop();
+    let _ = std::fs::remove_dir_all(&root_a);
+    let _ = std::fs::remove_dir_all(&root_b);
+}
+
+/// 两端同时发起同步也不能互相等待/丢数据：至多一个报「正在同步」，最终双向收敛。
+#[test]
+fn simultaneous_sync_from_both_sides_still_converges() {
+    let (a, root_a, port_a) = make_service("both-a");
+    let (b, root_b, port_b) = make_service("both-b");
+    add_inspection(&root_a, "both-a-i1");
+    add_inspection(&root_b, "both-b-i1");
+
+    let a_sync = a.clone();
+    let b_sync = b.clone();
+    let addr_b = format!("127.0.0.1:{port_b}");
+    let addr_a = format!("127.0.0.1:{port_a}");
+    let ta = std::thread::spawn(move || a_sync.sync_now(&addr_b));
+    let tb = std::thread::spawn(move || b_sync.sync_now(&addr_a));
+    let ra = ta.join().unwrap();
+    let rb = tb.join().unwrap();
+    assert!(ra.is_ok() || rb.is_ok(), "至少一端应成功: A={ra:?} B={rb:?}");
+    assert!(wait_until(Duration::from_secs(8), || {
+        has_inspection(&root_a, "both-b-i1") && has_inspection(&root_b, "both-a-i1")
+    }), "两端应最终双向收敛");
+
+    a.stop();
+    b.stop();
     let _ = std::fs::remove_dir_all(&root_a);
     let _ = std::fs::remove_dir_all(&root_b);
 }

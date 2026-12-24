@@ -84,9 +84,16 @@
       <div class="sidebar-qr-caption">消防安全场所码·亳州学院</div>
     </div>
     <div class="sidebar-foot">
+      <div class="sync-switch-row" id="syncSwitchRow" title="关闭后立即暂停同步，打开后立即恢复自动同步">
+        <label class="sync-switch">
+          <input type="checkbox" id="syncGlobalToggle" checked>
+          <span class="sync-switch-track"><i></i></span>
+        </label>
+        <span class="sync-switch-label" id="syncSwitchLabel">自动同步</span>
+      </div>
       <button class="sync-bar" id="syncBar" type="button" title="点击查看同步详情">
         <span class="sync-dot" id="syncDot"></span>
-        <span class="sync-bar-text" id="syncBarText">同步未启用</span>
+        <span class="sync-bar-text" id="syncBarText">自动同步 · 等待其他电脑</span>
       </button>
       <div class="version" id="versionText">⚙️ 版本获取中…</div>
       <div class="local-note" id="zoomHint" title="按住 Ctrl 并滚动鼠标滚轮可缩放界面，Ctrl+0 恢复 100%">本机运行 · 数据在本机 · 缩放 100%</div>

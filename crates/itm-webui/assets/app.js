@@ -1302,6 +1302,11 @@ function currentViewKey() {
 
 async function render() {
   const renderSeq = ++_renderSeq;
+  // 同步完成时如果正在编辑，先记下待刷新；保存/取消后再次进入 render 时自动补刷新。
+  if (_pendingSyncRefresh && !hasUnsavedWork()) {
+    _pendingSyncRefresh = false;
+    try { await reloadProjects(); } catch (e) { /* 忽略 */ }
+  }
   clearPhotoPasteTarget();
   clearPhotoPasteFallback();
   _activeDraftFlush = null;
@@ -6715,11 +6720,7 @@ async function renderDataPage(main) {
   };
 }
 
-// ---------- 局域网直连同步（只在左下角「同步」弹窗里用） ----------
-// 备份与恢复页不再重复一套同步界面：状态、配对、异网 IP、设置、记录
-// 全部收在这里，同一件事只显示一处、只轮询一处。
-let _s2Speed = { at: 0, bytes: 0, text: '' };
-
+// ---------- 自动同步界面辅助 ----------
 function s2FmtBytes(n) {
   n = Number(n) || 0;
   if (n >= 1024 * 1024 * 1024) return (n / 1073741824).toFixed(1) + ' GB';
@@ -6728,197 +6729,58 @@ function s2FmtBytes(n) {
   return Math.round(n) + ' B';
 }
 
-function s2ProgressMeta(d) {
-  const parts = [];
-  if (d.total) parts.push(`${d.done || 0}/${d.total} 项`);
-  const total = Number(d.bytes_total) || 0;
-  const done = Number(d.bytes_done) || 0;
-  if (total > 0) parts.push(`${s2FmtBytes(done)} / ${s2FmtBytes(total)}`);
-  const now = Date.now();
-  let text = '';
-  if (_s2Speed.at && done > _s2Speed.bytes) {
-    const dt = Math.max((now - _s2Speed.at) / 1000, 0.5);
-    text = s2FmtBytes((done - _s2Speed.bytes) / dt) + '/s';
-  } else if (_s2Speed.at && now - _s2Speed.at < 5000) {
-    text = _s2Speed.text;
-  }
-  if (done > 0 || total > 0) _s2Speed = { at: now, bytes: done, text };
-  if (text) parts.push(text);
-  return parts.length ? ' · ' + parts.join(' · ') : '';
+function syncFmtDuration(secs) {
+  secs = Math.max(0, Math.round(Number(secs) || 0));
+  const h = Math.floor(secs / 3600);
+  const m = Math.floor((secs % 3600) / 60);
+  const s = secs % 60;
+  const mm = String(m).padStart(2, '0');
+  const ss = String(s).padStart(2, '0');
+  return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
 }
 
-// 四步流程的本地发现缓存与状态快照
-let _sdDiscovered = [];
-let _sdLastStatus = {};
-
-// 同步界面：只显示必要状态，出错才提示，不堆引导文案。
-function renderSyncCenterChrome(d) {
-  _sdLastStatus = d || {};
-  const summary = $('#sdSummary');
-  if (summary) {
-    const bits = [];
-    if (d.paused) bits.push('⏸ 已暂停');
-    else if (d.running) bits.push('🔄 同步中');
-    else if (!d.enabled) bits.push('未开启');
-    else if ((d.online_count || 0) > 0) bits.push(`已连接 ${d.online_count} 台`);
-    else bits.push('已开启');
-    if (d.last_error && !d.running && d.enabled) bits.push('上次失败');
-    summary.textContent = bits.join(' · ');
-    summary.className = 'sync-summary ' + (d.paused ? 'is-paused' : d.running ? 'is-running' : (d.last_error && d.enabled) || d.server_failure ? 'is-bad' : '');
-  }
-  const local = $('#sdLocal');
-  if (local) {
-    const ips = Array.isArray(d.local_ips) && d.local_ips.length ? d.local_ips.join(' / ') : '未获取到本机 IP';
-    local.textContent = `${d.name || '本机'} · ${ips}`;
-  }
-  const alert = $('#sdAlert');
-  if (alert) {
-    const msg = d.server_failure || '';
-    if (msg) { alert.textContent = msg; alert.style.display = ''; }
-    else { alert.textContent = ''; alert.style.display = 'none'; }
-  }
-  const toggle = $('#sdEnableToggle');
-  if (toggle && toggle.checked !== !!d.enabled) toggle.checked = !!d.enabled;
+function syncFmtDurationMs(ms) {
+  return syncFmtDuration((Number(ms) || 0) / 1000);
 }
 
-// 第 1 步：发现附近设备（只列出来，不自动连接、不自动配对）
-function renderNearbyDevices() {
-  const box = $('#sdNearbyList');
-  if (!box) return;
-  const status = _sdLastStatus || {};
-  const pairedIds = new Set((status.peers || []).map((p) => p.device));
-  const list = _sdDiscovered.filter((p) => !pairedIds.has(p.device_id));
-  if (!list.length) {
-    box.innerHTML = '<div class="muted" style="padding:6px 0">没有发现新电脑，可再点一次「发现设备」</div>';
-    return;
-  }
-  box.innerHTML = list.map((p) => `<div class="sd-near-row">
-    <span class="pc-name" title="${esc(p.name || p.addr)}">${esc(p.name || '未命名电脑')}</span>
-    <span class="pc-ip">${esc(p.addr)}</span>
-    <span class="pill pill-muted">未连接</span>
-    <button class="btn sm primary" type="button" data-connect="${esc(p.addr)}">连接</button>
-  </div>`).join('');
-  box.querySelectorAll('[data-connect]').forEach((btn) => {
-    btn.onclick = () => connectDiscoveredPeer(btn.dataset.connect, btn);
-  });
+function syncEtaText(d) {
+  const eta = Number(d && d.eta_secs) || 0;
+  if (eta > 0) return syncFmtDuration(eta);
+  if (Number(d && d.bytes_total) > 0 && Number(d && d.bytes_done) >= Number(d && d.bytes_total)) return '即将完成';
+  if ((Number(d && d.percent) || 0) >= 95) return '即将完成';
+  return '估算中…';
 }
 
-async function discoverDevicesInDialog(silent) {
-  const btn = $('#sdDiscover');
-  if (btn) { btn.disabled = true; btn.textContent = '正在查找…'; }
-  try {
-    const r = await api('/api/sync2/discover', {});
-    if (!r.ok) {
-      if (!silent) toast(r.error || '查找失败', true);
-      return;
-    }
-    const d = r.data || {};
-    _sdDiscovered = Array.isArray(d.peers) ? d.peers : [];
-    renderNearbyDevices();
-    if (!silent) {
-      const fresh = _sdDiscovered.filter((p) => !p.paired);
-      toast(fresh.length ? `发现 ${fresh.length} 台新电脑` : '没有发现新电脑');
-    }
-  } finally {
-    if (btn) { btn.disabled = false; btn.textContent = '发现设备'; }
+function syncPhaseText(d) {
+  const phase = (d && d.phase) || '准备中';
+  const parts = [phase];
+  if (phase === '拉取记录' || phase === '推送记录' || phase === '接收记录' || phase === '发送记录') {
+    if (Number(d.total) > 0) parts.push(`${d.done || 0}/${d.total} 条`);
+    else if (Number(d.done) > 0) parts.push(`已处理 ${d.done} 条`);
+  } else if (phase === '拉取初始数据') {
+    if (Number(d.bytes_total) > 0) parts.push(`${s2FmtBytes(d.bytes_done)} / ${s2FmtBytes(d.bytes_total)}`);
+  } else if (phase === '同步照片') {
+    if (Number(d.total) > 0) parts.push(`${d.done || 0}/${d.total} 张`);
+    if (Number(d.bytes_total) > 0) parts.push(`${s2FmtBytes(d.bytes_done)} / ${s2FmtBytes(d.bytes_total)}`);
   }
+  return parts.join(' · ');
 }
 
-// 第 2 步：连接一台附近电脑（Noise XX 握手 + 双端核对配对码，不传业务数据）
-async function connectDiscoveredPeer(addr, btn) {
-  if (btn) { btn.disabled = true; btn.textContent = '连接中…'; }
-  try {
-    const r = await api('/api/sync2/connect', { addr });
-    if (!r.ok) { toast(r.error || '连接失败', true); return; }
-    toast('已发起连接，请在两台电脑核对配对码');
-    // 等配对码出现并自动展示，用户确认后设备会进入下方列表
-    for (let i = 0; i < 20; i++) {
-      await new Promise((res) => setTimeout(res, 400));
-      if (!$('#syncDetailBody')) return;
-      const s = await api('/api/sync2/status');
-      if (s.ok && s.data && s.data.pending_pairing) break;
-    }
-    await refreshSyncDetail();
-  } finally {
-    if (btn) { btn.disabled = false; btn.textContent = '连接'; }
-  }
+function syncStepHtml(step) {
+  const labels = ['连接设备', '同步记录', '同步照片', '完成'];
+  const cur = Math.max(1, Math.min(4, Number(step) || 1));
+  return labels.map((label, i) => {
+    const n = i + 1;
+    const cls = n < cur ? 'done' : (n === cur ? 'active' : '');
+    const mark = n < cur ? '✓' : String(n);
+    return `<span class="sync-step ${cls}"><i>${mark}</i>${esc(label)}</span>`;
+  }).join('');
 }
 
-// 第 3 步：勾选/取消勾选某台设备是否参与同步
-async function togglePeerSync(device, checked) {
-  const r = await api('/api/sync2/peer/sync', { device, sync: checked });
-  if (!r.ok) { toast(r.error || '保存失败', true); await refreshSyncDetail(); return; }
-  if (checked && (_sdLastStatus || {}).enabled) {
-    // 总开关已开，勾选后立刻对齐，不用再点「立即同步」。
-    await api('/api/sync2/run', {});
-  }
-  await refreshSyncDetail();
-}
-
-// 第 4 步：开启/关闭同步总开关
-async function toggleSyncMaster(checked) {
-  const r = await api('/api/sync2/config/save', { enabled: checked, auto_discover: true });
-  if (!r.ok) { toast(r.error || '设置失败', true); await refreshSyncDetail(); return; }
-  if (checked) {
-    toast('同步已开启，正在与已勾选的电脑对齐…');
-    await api('/api/sync2/run', {});
-  } else {
-    toast('同步已关闭，本机数据仍安全保存在本地');
-  }
-  await refreshSyncDetail();
-}
-
-// 远程连接：一次填多个虚拟 IP，逐个配对，结果逐条显示。
-async function connectAddrsInDialog() {
-  const box = $('#sdAddrs');
-  const text = ((box && box.value) || '').trim();
-  if (!text) {
-    toast('请先填对方电脑的虚拟 IP', true);
-    return;
-  }
-  const btn = $('#sdConnect');
-  const out = $('#sdAddrResults');
-  if (btn) { btn.disabled = true; btn.textContent = '正在连接…'; }
-  if (out) out.innerHTML = '<div class="muted">正在逐个连接，连不上的最多等 3 秒…</div>';
-  try {
-    const r = await api('/api/sync2/direct/connect-addrs', { addrs: text });
-    if (!r.ok) {
-      toast(r.error || '连接失败', true);
-      if (out) out.innerHTML = '';
-      return;
-    }
-    const d = r.data || {};
-    if (box && Array.isArray(d.manual_peers)) box.value = d.manual_peers.join(', ');
-    const rows = (d.results || []).map((x) => {
-      const label = x.self ? '本机' : (x.ok ? '已连上' : '未连上');
-      const cls = x.self ? 'pill-muted' : (x.ok ? 'pill-ok' : 'pill-muted');
-      const note = x.self ? '本机地址，已跳过' : (x.ok ? (x.note || '已发起连接') : (x.error || ''));
-      return `<div class="sync-test-row">
-        <span class="pill ${cls}">${label}</span>
-        <b>${esc(x.addr)}</b>
-        <span class="muted">${esc(note)}</span>
-      </div>`;
-    }).join('');
-    if (out) out.innerHTML = rows || '<div class="muted">没有识别到地址</div>';
-    if (d.ok_count) toast(`已发起连接 ${d.ok_count} 台，核对配对码后勾选同步`);
-    else if (d.self_count) toast('已跳过本机地址');
-    else toast('没有连上，请确认对方已打开软件、地址正确', true);
-    refreshSyncDetail();
-  } catch (e) {
-    toast('连接失败，请稍后重试', true);
-  } finally {
-    if (btn) { btn.disabled = false; btn.textContent = '连接'; }
-  }
-}
-
-async function runSyncFromDialog() {
-  const r = await api('/api/sync2/run', {});
-  if (!r.ok) {
-    toast(r.error || '启动同步失败', true);
-    return;
-  }
-  toast('已开始同步');
-  refreshSyncDetail();
+function syncPeerLabel(d) {
+  const name = (d && (d.peer_name || d.peer)) || '对端电脑';
+  const addr = d && d.peer_addr ? `（${d.peer_addr}）` : '';
+  return `${name}${addr}`;
 }
 
 // ---------- 通用进度组件：非瞬时操作都用它，锁界面 + 进度条 + 明细 ----------
@@ -7123,7 +6985,7 @@ function showModal(html, opts) {
 function closeModal() {
   $('#modalMask').classList.add('hidden');
   _modalDismissable = false;
-  stopSyncDetailTimer();
+  stopSyncDialogTimers();
   // 弹窗里注册的草稿落盘/粘贴落点随弹窗一起失效，避免关窗后 Ctrl+V
   // 还往上一个承租单位传照片。
   _activeDraftFlush = null;
@@ -8407,31 +8269,104 @@ function initVersionBox() {
     .catch(() => {});
 }
 
-// ---------- 左下角同步状态 ----------
+// ---------- 左下角同步状态 + 底部悬浮同步进度 + 极简自动同步弹窗 ----------
 let _syncBarTimer = null;
+let _syncFastTimer = null;
 let _syncBarVisibilityBound = false;
-let _syncBarLastSig = '';
+let _syncStatus = {};
+let _syncHudWasRunning = false;
+let _syncHudActive = false;
+let _syncHudHideTimer = null;
+let _syncDialogTimer = null;
+let _syncProbeTimer = null;
+let _syncDialogSeq = 0;
+let _pendingSyncRefresh = false;
+let _syncTickBusy = false;
+
+async function fetchSyncStatus() {
+  try {
+    const r = await api('/api/sync2/status');
+    if (r && r.ok && r.data) return r.data;
+  } catch (e) { /* 服务重启时忽略 */ }
+  return null;
+}
+
+function stopSyncDialogTimers() {
+  if (_syncDialogTimer) { clearInterval(_syncDialogTimer); _syncDialogTimer = null; }
+  if (_syncProbeTimer) { clearInterval(_syncProbeTimer); _syncProbeTimer = null; }
+  _syncDialogSeq += 1;
+}
+
+async function syncTickNow(force) {
+  if (_syncTickBusy) return;
+  if (!force && document.hidden) return;
+  _syncTickBusy = true;
+  try {
+    const d = await fetchSyncStatus();
+    if (d) {
+      _syncStatus = d;
+      renderSyncBar(d);
+      handleSyncState(d);
+      if ($('#syncDetailBody')) renderSyncDialog(d);
+      else if (_syncDialogTimer || _syncProbeTimer) stopSyncDialogTimers();
+    }
+  } finally {
+    _syncTickBusy = false;
+  }
+}
 
 function initSyncBar() {
   const bar = $('#syncBar');
   if (!bar) return;
   bar.onclick = () => showSyncDetail();
-  const tick = async () => {
-    // 窗口在后台时不轮询，省电省请求；切回前台时下面会立刻补一次。
-    if (document.hidden) return;
-    try {
-      const r = await api('/api/sync2/status');
-      if (r.ok) renderSyncBar(r.data || {});
-    } catch (e) { /* 服务重启时忽略 */ }
-  };
-  tick();
+  const toggle = $('#syncGlobalToggle');
+  if (toggle) {
+    toggle.onchange = () => applySyncEnabled(toggle.checked);
+  }
+  syncTickNow(true);
   if (_syncBarTimer) clearInterval(_syncBarTimer);
-  _syncBarTimer = setInterval(tick, 10000);
+  _syncBarTimer = setInterval(() => syncTickNow(false), 1000);
   if (!_syncBarVisibilityBound) {
     _syncBarVisibilityBound = true;
     document.addEventListener('visibilitychange', () => {
-      if (!document.hidden) tick();
+      if (!document.hidden) syncTickNow(true);
     });
+  }
+}
+
+let _syncToggleBusy = false;
+/// 任意界面都可点的同步开关：关闭立即暂停，打开立即恢复并同步。
+async function applySyncEnabled(enabled) {
+  if (_syncToggleBusy) return;
+  _syncToggleBusy = true;
+  const sideToggle = $('#syncGlobalToggle');
+  const dlgToggle = $('#sdEnableToggle');
+  if (sideToggle) sideToggle.disabled = true;
+  if (dlgToggle) dlgToggle.disabled = true;
+  try {
+    const r = await api('/api/sync2/config/save', { enabled: !!enabled, auto_discover: true });
+    if (!r.ok) {
+      toast(r.error || '设置失败', true);
+      if (sideToggle) sideToggle.checked = !enabled;
+      if (dlgToggle) dlgToggle.checked = !enabled;
+      syncTickNow(true);
+      return;
+    }
+    toast(enabled ? '自动同步已开启，正在恢复同步…' : '自动同步已关闭，已立即暂停同步');
+    if (!enabled) {
+      // 关闭后立即收起底部同步进度（不再等下一轮状态）。
+      const hud = $('#syncHud');
+      if (hud) hud.classList.add('hidden');
+      _syncHudActive = false;
+      _syncHudWasRunning = false;
+      if (_syncHudHideTimer) { clearTimeout(_syncHudHideTimer); _syncHudHideTimer = null; }
+      stopSyncFastPoll();
+    }
+    await syncTickNow(true);
+  } finally {
+    _syncToggleBusy = false;
+    if (sideToggle) sideToggle.disabled = false;
+    if (dlgToggle) dlgToggle.disabled = false;
   }
 }
 
@@ -8439,28 +8374,33 @@ function renderSyncBar(d) {
   const dot = $('#syncDot');
   const text = $('#syncBarText');
   if (!dot || !text) return;
-  // 状态没变就不动 DOM，避免每 10 秒都触发一次无意义的重排。
-  const sig = JSON.stringify(d || {});
-  if (sig === _syncBarLastSig) return;
-  _syncBarLastSig = sig;
+  // 侧边栏常驻开关状态与后端保持一致（任意界面都能看到/点击）。
+  const sideToggle = $('#syncGlobalToggle');
+  if (sideToggle && !_syncToggleBusy && sideToggle.checked !== !!d.enabled) {
+    sideToggle.checked = !!d.enabled;
+  }
+  const sideLabel = $('#syncSwitchLabel');
+  if (sideLabel) {
+    const want = d.enabled ? '自动同步已开启' : '自动同步已关闭';
+    if (sideLabel.textContent !== want) sideLabel.textContent = want;
+  }
+  const sideRow = $('#syncSwitchRow');
+  if (sideRow) {
+    const cls = 'sync-switch-row' + (d.enabled ? ' is-on' : ' is-off');
+    if (sideRow.className !== cls) sideRow.className = cls;
+  }
   let label;
   let cls = 'sync-dot';
   if (d.paused) {
-    // 更新程序期间同步确实是停着的，直接说清楚，不要一直显示「等待连接」。
     label = '同步已暂停（更新程序）';
     cls += ' wait';
-  } else if (d.pending_pairing || (d.pending_pairings && d.pending_pairings.length)) {
-    label = '发现新电脑 · 点此核对配对码';
-    cls += ' wait';
   } else if (d.running) {
-    label = `正在同步${d.total ? ` ${d.done}/${d.total}` : ''}`;
+    label = `同步中 ${d.percent || 0}% · ${d.phase || '同步中'}`;
     cls += ' syncing';
   } else if (!d.enabled) {
-    label = '同步未开启';
+    label = '自动同步已关闭';
     cls += ' off';
   } else if (d.sync_failed) {
-    // 同步真的失败了（不是对方关机），优先于「已连接」显示，
-    // 避免用户误以为数据已经同步而删掉本机数据（QA-004）。
     label = '同步失败 · 点击查看';
     cls += ' error';
   } else if ((d.online_count || 0) > 0) {
@@ -8470,51 +8410,268 @@ function renderSyncBar(d) {
     label = '同步 · 等待其他电脑上线';
     cls += ' wait';
   } else {
-    label = '同步 · 等待连接';
+    label = '自动同步 · 等待其他电脑';
     cls += ' wait';
   }
-  // 只有状态真的变化才写 DOM：文案没变时什么都不动，避免隔一会儿闪一下。
   if (dot.className !== cls) dot.className = cls;
   if (text.textContent !== label) text.textContent = label;
 }
 
-let _syncDetailTimer = null;
-let _syncDetailSeq = 0;
-// 同步详情打开时，每 3 秒轻探测一次（只连端口，不传数据）。
-let _s2ProbeOnline = {};
-let _s2ProbeTimer = null;
-
-function stopSyncDetailTimer() {
-  if (_syncDetailTimer) {
-    clearInterval(_syncDetailTimer);
-    _syncDetailTimer = null;
-  }
-  if (_s2ProbeTimer) {
-    clearInterval(_s2ProbeTimer);
-    _s2ProbeTimer = null;
-  }
-  _s2ProbeOnline = {};
-  _syncDetailSeq += 1;
+function startSyncFastPoll() {
+  if (_syncFastTimer) return;
+  _syncFastTimer = setInterval(() => { if (!document.hidden) syncTickNow(true); }, 250);
 }
 
-async function probePeers() {
+function stopSyncFastPoll() {
+  if (_syncFastTimer) { clearInterval(_syncFastTimer); _syncFastTimer = null; }
+}
+
+function handleSyncState(d) {
+  const running = !!d.running && !!d.enabled && !d.paused;
+  if (running) {
+    if (_syncHudHideTimer) { clearTimeout(_syncHudHideTimer); _syncHudHideTimer = null; }
+    showSyncHud(d);
+    startSyncFastPoll();
+    _syncHudWasRunning = true;
+  } else {
+    stopSyncFastPoll();
+    if (_syncHudWasRunning && _syncHudActive) {
+      _syncHudWasRunning = false;
+      finishSyncHud(d);
+    }
+  }
+}
+
+function ensureSyncHud() {
+  let hud = $('#syncHud');
+  if (!hud) {
+    hud = document.createElement('div');
+    hud.id = 'syncHud';
+    hud.className = 'sync-hud hidden';
+    hud.innerHTML = `
+      <div class="sync-hud-head">
+        <span class="sync-hud-spinner" id="shSpinner"></span>
+        <div class="sync-hud-title-wrap">
+          <div class="sync-hud-title" id="shTitle">正在同步，请不要关闭页面</div>
+          <div class="sync-hud-sub" id="shSub">正在连接附近电脑…</div>
+        </div>
+        <div class="sync-hud-pct" id="shPct">0%</div>
+      </div>
+      <div class="sync-steps" id="shSteps"></div>
+      <div class="sync-progress-track"><i id="shBar" style="width:0%"></i></div>
+      <div class="sync-hud-meta">
+        <span class="sync-hud-phase" id="shPhase">连接对端</span>
+        <span>已用 <b id="shElapsed">00:00</b></span>
+        <span>剩余 <b id="shEta">估算中…</b></span>
+        <span id="shSpeedWrap" hidden>速度 <b id="shSpeed">—</b></span>
+      </div>
+      <div class="sync-hud-details" id="shDetails"></div>`;
+    document.body.appendChild(hud);
+  }
+  return hud;
+}
+
+function syncSetText(sel, text) {
+  const el = $(sel);
+  if (el && el.textContent !== text) el.textContent = text;
+}
+
+function showSyncHud(d) {
+  const hud = ensureSyncHud();
+  _syncHudActive = true;
+  hud.classList.remove('hidden', 'is-done', 'is-error');
+  const pct = Math.max(0, Math.min(100, Number(d.percent) || 0));
+  syncSetText('#shTitle', '正在同步，请不要关闭页面');
+  syncSetText('#shSub', d.direction === 'in'
+    ? `${syncPeerLabel(d)} 正在向本机同步`
+    : `正在与 ${syncPeerLabel(d)} 同步`);
+  syncSetText('#shPct', pct + '%');
+  const steps = $('#shSteps');
+  if (steps) {
+    const html = syncStepHtml(d.step);
+    if (steps.dataset.sig !== html) { steps.dataset.sig = html; steps.innerHTML = html; }
+  }
+  const bar = $('#shBar');
+  if (bar) bar.style.width = pct + '%';
+  syncSetText('#shPhase', syncPhaseText(d));
+  syncSetText('#shElapsed', syncFmtDurationMs(d.elapsed_ms));
+  syncSetText('#shEta', syncEtaText(d));
+  const speed = Number(d.speed_bps) || 0;
+  const speedWrap = $('#shSpeedWrap');
+  if (speedWrap) {
+    speedWrap.hidden = speed <= 0;
+    if (speed > 0) syncSetText('#shSpeed', s2FmtBytes(speed) + '/s');
+  }
+  const detailBox = $('#shDetails');
+  if (detailBox) renderSyncHudDetails(detailBox, d);
+  const spinner = $('#shSpinner');
+  if (spinner) spinner.style.display = '';
+}
+
+function renderSyncHudDetails(detailBox, d) {
+  const lines = Array.isArray(d && d.details) ? d.details : [];
+  const html = lines.slice(-6).map((x) => `<div>${esc(x)}</div>`).join('') || '<div class="muted">准备中…</div>';
+  if (detailBox.dataset.sig !== html) {
+    detailBox.dataset.sig = html;
+    detailBox.innerHTML = html;
+  }
+}
+
+function finishSyncHud(d) {
+  const hud = $('#syncHud');
+  if (!hud) { _syncHudActive = false; return; }
+  // 用户主动关闭/暂停导致的中止：不显示「同步完成/失败」，直接收起。
+  if (d.cancelled || !d.enabled || d.paused) {
+    hud.classList.add('hidden');
+    _syncHudActive = false;
+    return;
+  }
+  const failed = !!d.sync_failed;
+  const user = !!d.user_initiated;
+  const changed = !!d.data_changed;
+  // 后台自动同步：没收到新数据（例如只是把本机改动推给对方）或连接失败时安静收起，
+  // 不弹「同步完成/失败」打扰用户；状态栏仍会如实显示「同步失败 · 点击查看」。
+  if (!user && (failed || !changed)) {
+    hud.classList.add('hidden');
+    _syncHudActive = false;
+    if (!failed && changed) refreshAfterSync();
+    return;
+  }
+  hud.classList.remove('hidden');
+  hud.classList.toggle('is-error', failed);
+  hud.classList.toggle('is-done', !failed);
+  syncSetText('#shTitle', failed ? '同步失败' : '同步完成');
+  syncSetText('#shSub', failed
+    ? (d.last_error || '同步没有完成，请点击左下角查看详情')
+    : (d.last_result || '数据已更新，页面正在自动刷新'));
+  syncSetText('#shPct', failed ? '失败' : '100%');
+  const bar = $('#shBar');
+  if (bar) bar.style.width = '100%';
+  const steps = $('#shSteps');
+  if (steps) {
+    const html = syncStepHtml(failed ? Math.max(1, Number(d.step) || 1) : 4);
+    steps.dataset.sig = html;
+    steps.innerHTML = html;
+  }
+  syncSetText('#shPhase', failed ? '未能完成同步' : '所有数据已对齐');
+  syncSetText('#shEta', failed ? '—' : '00:00');
+  const detailBox = $('#shDetails');
+  if (detailBox) renderSyncHudDetails(detailBox, d);
+  const spinner = $('#shSpinner');
+  if (spinner) spinner.style.display = 'none';
+
+  if (!failed) {
+    if (changed || user) {
+      const summary = String(d.last_result || '').replace(/^同步完成[:：]\s*/, '');
+      toast(summary ? `同步完成：${summary}` : '同步完成');
+    }
+    if (changed) refreshAfterSync();
+  } else {
+    toast(`同步失败：${d.last_error || '请稍后重试'}`, true);
+  }
+  if ($('#syncDetailBody')) loadSyncHistory();
+  const hold = failed ? 2400 : 1400;
+  if (_syncHudHideTimer) clearTimeout(_syncHudHideTimer);
+  _syncHudHideTimer = setTimeout(() => {
+    const el = $('#syncHud');
+    if (el) el.classList.add('hidden');
+    _syncHudActive = false;
+    _syncHudHideTimer = null;
+    if ($('#syncDetailBody')) syncTickNow(true);
+  }, hold);
+}
+
+async function refreshAfterSync() {
+  if (hasUnsavedWork()) {
+    _pendingSyncRefresh = true;
+    toast('已收到同步的新数据；保存或关闭当前编辑后会自动刷新');
+    return;
+  }
+  _pendingSyncRefresh = false;
+  try { await reloadProjects(); } catch (e) { /* 忽略 */ }
+  if (S.page === 'login') return;
+  await render();
+}
+
+// ---------- 同步弹窗（开箱即用：没有发现/连接/确认/勾选步骤） ----------
+async function showSyncDetail() {
+  stopSyncDialogTimers();
+  const seq = ++_syncDialogSeq;
+  const d = (await fetchSyncStatus()) || {};
+  if (seq !== _syncDialogSeq) return;
+  _syncStatus = d;
+  const addrs = Array.isArray(d.manual_peers) ? d.manual_peers.join(' ') : '';
+  showModal(`
+    <div class="card-row" style="align-items:center">
+      <h3 style="margin:0">🔄 自动同步</h3>
+      <div class="spacer"></div>
+      <span id="sdSummary" class="sync-summary" style="margin-top:0"></span>
+    </div>
+    <div class="muted" style="margin-top:4px" id="sdLocal"></div>
+    <div class="alert warn" id="sdAlert" hidden style="margin-top:10px"></div>
+    <div id="sdStatus" class="sync-status-card"></div>
+    <div id="syncDetailBody">
+      <div id="sdDevices"></div>
+      <div class="card" style="margin-top:12px">
+        <div class="card-title">最近同步记录</div>
+        <div class="sync-hist-list" id="sdHistory"><div class="muted">加载中…</div></div>
+      </div>
+    </div>
+    <details class="sync-fold" style="margin-top:12px">
+      <summary>跨网络连接（虚拟 IP）</summary>
+      <div class="sd-remote-row" style="margin-top:8px">
+        <input id="sdAddrs" class="inp" type="text" style="width:240px;min-width:0" placeholder="对方虚拟 IP，多个用逗号隔开" value="${esc(addrs)}">
+        <button class="btn primary" id="sdConnect">添加并同步</button>
+      </div>
+      <div id="sdAddrResults" style="margin-top:8px"></div>
+    </details>
+    <div class="toolbar" style="margin-top:12px">
+      <label class="check-item"><input type="checkbox" id="sdEnableToggle" ${d.enabled ? 'checked' : ''}><span>自动同步</span></label>
+      <button class="btn" id="sdSync">立即同步</button>
+      <span class="spacer"></span>
+      <button class="btn" id="sdClose">关闭</button>
+    </div>
+  `);
+  const closeBtn = $('#sdClose');
+  if (closeBtn) closeBtn.onclick = () => { stopSyncDialogTimers(); closeModal(); };
+  const connectBtn = $('#sdConnect');
+  if (connectBtn) connectBtn.onclick = () => connectAddrsInDialog();
+  const syncBtn = $('#sdSync');
+  if (syncBtn) syncBtn.onclick = () => triggerSyncNow();
+  const toggle = $('#sdEnableToggle');
+  if (toggle) toggle.onchange = () => toggleSyncMaster(toggle.checked);
+
+  renderSyncDialog(d);
+  loadSyncHistory();
+  _syncDialogTimer = setInterval(() => {
+    if (!document.hidden) syncTickNow(true);
+  }, 1000);
+  _syncProbeTimer = setInterval(() => {
+    if (!document.hidden) probeSyncPeers();
+  }, 5000);
+  probeSyncPeers();
+}
+
+async function probeSyncPeers() {
   try {
     const r = await api('/api/sync2/peers/probe', {});
-    if (!r.ok) return;
-    const map = {};
-    (r.data && r.data.results || []).forEach((x) => {
-      if (x && x.addr) map[x.addr] = !!x.online;
-    });
-    _s2ProbeOnline = map;
-    await refreshSyncDetail();
+    if (r && r.ok && $('#syncDetailBody')) syncTickNow(true);
   } catch (e) { /* 页面关闭时忽略 */ }
+}
+
+async function loadSyncHistory() {
+  try {
+    const hist = await api('/api/sync2/history');
+    const box = $('#sdHistory');
+    if (!box) return;
+    const items = hist && hist.ok && Array.isArray(hist.data) ? hist.data.slice(0, 30) : [];
+    box.innerHTML = syncHistHtml(items, _syncStatus || {});
+  } catch (e) { /* 忽略 */ }
 }
 
 function syncHistHtml(items, status = {}) {
   if (!items.length) return '<div class="muted">还没有同步记录。</div>';
   const deviceList = Array.isArray(status.computers) ? status.computers : [];
-  // 历史记录里现在会存对端机器名（peer），这里补上它当前的 IP；
-  // 设备已移除时只显示名字，至少不会是一条看不懂的空记录。
   const deviceLabel = (name) => {
     const list = deviceList.filter((c) => (c.name || '') === name);
     if (!list.length) return name;
@@ -8566,235 +8723,179 @@ function syncHistHtml(items, status = {}) {
   }).join('');
 }
 
-function syncDetailBodyHtml(d, items, part) {
+function syncDevicesHtml(d) {
   const computers = Array.isArray(d.computers) ? d.computers : [];
-  // 后端已按设备合并双路径，每台电脑一行；勾选框对应第 3 步「勾选同步」。
-  const pcRows = computers.map((c, i) => {
-    const isSelf = !!c.isSelf;
-    const online = isSelf ? true : (_s2ProbeOnline[c.addr] !== undefined ? _s2ProbeOnline[c.addr] : !!c.online);
-    const tag = isSelf ? '本机' : (online ? (c.lanOnline ? '局域' : '远程') : '离线');
-    const tagCls = isSelf ? 'pill-muted' : (online ? 'pill-ok' : 'pill-bad');
-    const remote = c.remoteOnline ? (c.remoteAddr || c.remote) : '';
-    const lan = c.lanOnline ? (c.lanAddr || c.lan) : '';
-    const remoteHtml = remote ? esc(remote) : '<span class="pc-none">无</span>';
-    const lanHtml = lan ? esc(lan) : '<span class="pc-none">无</span>';
-    const checkCell = isSelf
-      ? '<span class="pc-none">—</span>'
-      : `<input type="checkbox" class="sd-sync-check" data-sync-device="${esc(c.device || '')}" ${c.sync ? 'checked' : ''} title="勾选后才会同步这台电脑的数据">`;
-    const del = !isSelf
-      ? `<button class="peer-del-btn" type="button" data-addr="${esc(c.device || c.addr || '')}" title="只是从配对列表移除，不会删除任何数据">移除</button>`
-      : '';
-    return `<div class="pc-row">
-      <span class="pc-chk">${checkCell}</span>
-      <span class="pc-no${(online || isSelf) ? '' : ' is-off'}">${i + 1}</span>
-      <span class="pc-name" title="${esc(c.name || c.addr)}">${esc(c.name || c.addr)}</span>
-      <span class="pill ${tagCls}">${tag}</span>
-      <span class="pc-ip">${remoteHtml}</span>
-      <span class="pc-ip">${lanHtml}</span>
-      <span class="pc-act">${del}</span>
-    </div>`;
-  }).join('');
   const others = computers.filter((c) => !c.isSelf);
-  const connected = others.filter((c) => c.online).length;
-  const checkedCount = others.filter((c) => c.sync).length;
-  const pct = d.total ? Math.round((d.done * 100) / d.total) : 0;
-  let stateHtml;
-  if (d.running) {
-    stateHtml = `<div class="muted">${esc(d.phase || '正在同步')}${s2ProgressMeta(d)}</div>
-      <div class="progress-track" style="margin-top:6px"><i style="width:${pct}%"></i></div>`;
-  } else if (d.paused) {
-    stateHtml = '<div class="alert info" style="margin:0">⏸ 已暂停：正在更新程序。更新完成或失败后会自动继续同步；已传完的文件不会重传，未传完的下一轮接着补。</div>';
-  } else {
-    const check = d.last_sync
-      ? `上次有数据变化：${esc(d.last_sync_text || '')}`
-      : '还没有同步过；连接、勾选并开启同步后会自动对齐。';
-    stateHtml = `<div class="muted">${check}</div>
-      ${d.last_result ? `<div class="muted">${esc(d.last_result)}</div>` : ''}
-      ${d.last_error ? `<div class="alert warn" style="margin:8px 0 0">${esc(d.last_error)}</div>` : ''}`;
-  }
-  const listHtml = `
-    <div class="card" style="margin-top:12px">
-      <div class="card-row" style="align-items:baseline">
-        <div class="card-title" style="margin:0">已连接电脑（${others.length}）</div>
-        <div class="spacer"></div>
-        <div class="muted">在线 ${connected} · 已勾选 ${checkedCount}</div>
-      </div>
-      <div class="pc-row pc-head">
-        <span>同步</span><span></span><span>设备名称</span><span>状态</span><span>远程 IP</span><span>局域网 IP</span><span></span>
-      </div>
-      ${pcRows || '<div class="muted">还没有已连接的电脑</div>'}
-      ${d.server_failure ? `<div class="alert warn" style="margin-top:8px">${esc(d.server_failure)}</div>` : ''}
-    </div>`;
-  if (part === 'list') return listHtml;
-  return `
-    <div class="card" style="margin-top:12px">
-      <div class="card-title">当前状态</div>
-      ${stateHtml}
+  const discovered = Array.isArray(d.discovered) ? d.discovered : [];
+  const pairedIds = new Set(others.map((c) => c.device));
+  const fresh = discovered.filter((p) => !pairedIds.has(p.device_id));
+  const rows = [];
+  others.forEach((c) => {
+    const syncing = !!c.syncing || (d.running && d.peer_name && (c.name || '') === d.peer_name);
+    const online = !!c.online || syncing;
+    const tag = syncing ? '同步中' : (online ? (c.lanOnline ? '在线 · 局域网' : '在线 · 远程') : '离线');
+    const tagCls = syncing ? 'pill-warn' : (online ? 'pill-ok' : 'pill-bad');
+    const ips = [];
+    if (c.lanAddr) ips.push('局域网 ' + c.lanAddr);
+    if (c.remoteAddr) ips.push('远程 ' + c.remoteAddr);
+    rows.push(`<div class="pc-row">
+      <span class="pc-name" title="${esc(c.name || '')}">${esc(c.name || '未命名电脑')}</span>
+      <span class="pill ${tagCls}">${tag}</span>
+      <span class="pc-ip">${esc(ips.join(' · ') || '地址未知')}</span>
+      <span class="pc-act"><button class="peer-del-btn" type="button" data-addr="${esc(c.device || '')}" title="只是从配对列表移除，不会删除任何数据">移除</button></span>
+    </div>`);
+  });
+  fresh.forEach((p) => {
+    rows.push(`<div class="pc-row pc-row-new">
+      <span class="pc-name" title="${esc(p.name || '')}">${esc(p.name || '附近电脑')}</span>
+      <span class="pill pill-muted">发现新电脑 · 自动连接</span>
+      <span class="pc-ip">${esc(p.addr || '')}</span>
+      <span class="pc-act"></span>
+    </div>`);
+  });
+  const body = rows.length
+    ? rows.join('')
+    : '<div class="muted" style="padding:8px 0">还没有其他电脑：在另一台电脑打开工作台，连同一个 WiFi 或虚拟网络即可自动同步。</div>';
+  return `<div class="card" style="margin-top:12px">
+    <div class="card-row" style="align-items:baseline">
+      <div class="card-title" style="margin:0">同步电脑（${others.length}）</div>
+      <div class="spacer"></div>
+      <div class="muted">在线 ${others.filter((c) => c.online).length} 台</div>
     </div>
-
-    <div class="card" style="margin-top:12px">
-      <div class="card-title">最近同步记录</div>
-      <div class="sync-hist-list">${syncHistHtml(items, d)}</div>
-    </div>`;
+    <div class="pc-row pc-head"><span>设备名称</span><span>状态</span><span>地址</span><span></span></div>
+    ${body}
+  </div>`;
 }
 
-/// 第 2 步：首次连接必须双端核对 Noise XX 派生的校验码（不静默信任局域网设备）。
-/// 支持多槽位：同时连接多台电脑时各自显示自己的配对码，互不覆盖。
-function renderPairConfirm(d) {
-  const box = $('#pairConfirmBox');
-  if (!box) return;
-  const list = Array.isArray(d && d.pending_pairings) ? d.pending_pairings
-    : (d && d.pending_pairing ? [d.pending_pairing] : []);
-  const sig = list.map((p) => p.token + '|' + p.code).join(',');
-  if (!sig) {
-    if (box.dataset.rendered) { box.innerHTML = ''; box.dataset.rendered = ''; }
-    return;
-  }
-  if (box.dataset.rendered === sig) return;
-  box.dataset.rendered = sig;
-  box.innerHTML = list.map((p) => `<div class="alert warn" style="margin-top:10px">
-    <div><b>🔐 核对配对码</b> <span class="muted">${esc(p.addr || '')}</span></div>
-    <div style="font-size:24px;font-weight:700;letter-spacing:4px;margin:6px 0">${esc(p.code)}</div>
-    <div class="toolbar" style="gap:8px">
-      <button class="btn primary pair-ok-btn" type="button" data-token="${esc(p.token)}">确认配对</button>
-      <span class="muted">${p.expires_in || 180} 秒内有效</span>
-    </div>
-  </div>`).join('');
-  box.querySelectorAll('.pair-ok-btn').forEach((btn) => {
-    btn.onclick = async () => {
-      btn.disabled = true;
-      const r = await api('/api/sync2/pair/confirm', { token: btn.dataset.token });
-      if (!r.ok) { toast(r.error || '确认失败', true); btn.disabled = false; return; }
-      toast('已确认配对！请回到第 3 步勾选要同步的电脑');
-      box.dataset.rendered = '';
-      refreshSyncDetail();
-    };
-  });
-}
-
-async function refreshSyncDetail() {
-  const seq = ++_syncDetailSeq;
-  const [s, hist] = await Promise.all([
-    api('/api/sync2/status'),
-    api('/api/sync2/history'),
-  ]);
-  // 弹窗关了 / 又发起了新一次刷新：丢弃这次结果，避免旧数据覆盖新数据。
-  if (seq !== _syncDetailSeq) return;
-  const body = $('#syncDetailBody');
-  const listBox = $('#syncDeviceList');
-  if (!body || !listBox) { stopSyncDetailTimer(); return; }
-  const d = s.ok ? (s.data || {}) : {};
-  // 同步后端最新发现结果到附近设备列表（不丢用户正在连接的按钮状态）
-  if (Array.isArray(d.discovered)) {
-    _sdDiscovered = d.discovered.map((p) => ({ ...p, paired: !!p.paired }));
-  }
-  renderPairConfirm(d);
-  renderSyncCenterChrome(d);
-  renderNearbyDevices();
-  const items = hist.ok && Array.isArray(hist.data) ? hist.data.slice(0, 30) : [];
-  const nextListHtml = syncDetailBodyHtml(d, items, 'list');
-  const listChanged = listBox.dataset.rendered !== nextListHtml;
-  if (listChanged) {
-    listBox.innerHTML = nextListHtml;
-    listBox.dataset.rendered = nextListHtml;
-  }
-  const nextHtml = syncDetailBodyHtml(d, items, 'body');
-  if (!listChanged && body.dataset.rendered === nextHtml) return;
-  const scroller = body.closest('.modal') || document.scrollingElement;
-  const keep = scroller ? scroller.scrollTop : 0;
-  body.innerHTML = nextHtml;
-  body.dataset.rendered = nextHtml;
-  if (scroller) scroller.scrollTop = keep;
-  // 第 3 步：逐设备勾选同步
-  listBox.querySelectorAll('.sd-sync-check').forEach((chk) => {
-    chk.onchange = () => togglePeerSync(chk.dataset.syncDevice, chk.checked);
-  });
-  // 移除已配对设备（整台设备，按设备 ID 一次移除）
-  listBox.querySelectorAll('.peer-del-btn').forEach((btn) => {
+function bindSyncDeviceRemove(box) {
+  box.querySelectorAll('.peer-del-btn').forEach((btn) => {
     btn.onclick = async () => {
       const addr = String(btn.dataset.addr || '');
       if (!addr) return;
-      const ok = await askConfirm(`移除这台已配对电脑？\n\n只是把它从配对列表里去掉，不会删除本机或对方的数据。以后在同一 WiFi 下重新连接即可再次配对。`, { okText: '移除', danger: true });
+      const ok = await askConfirm(`移除这台已配对电脑？\n\n只是把它从配对列表里去掉，不会删除本机或对方的数据。以后在同一个网络下打开工作台会自动重新配对。`, { okText: '移除', danger: true });
       if (!ok) return;
       const r = await api('/api/sync2/peer/remove', { addr });
       if (!r.ok) { toast(r.error || '移除失败', true); return; }
       toast('已移除');
-      body.dataset.rendered = '';
-      listBox.dataset.rendered = '';
-      refreshSyncDetail();
+      syncTickNow(true);
     };
   });
 }
 
-async function showSyncDetail() {
-  stopSyncDetailTimer();
-  const s = await api('/api/sync2/status');
-  const d = s.ok ? (s.data || {}) : {};
-  const addrs = Array.isArray(d.manual_peers) ? d.manual_peers.join(' ') : '';
-  showModal(`
-    <div class="card-row" style="align-items:center">
-      <h3 style="margin:0">🔄 同步</h3>
-      <div class="spacer"></div>
-      <span id="sdSummary" class="sync-summary"></span>
-    </div>
-    <div class="muted" style="margin-top:4px" id="sdLocal"></div>
-    <div class="alert warn" id="sdAlert" hidden style="margin-top:10px"></div>
-    <div id="pairConfirmBox"></div>
-
-    <div class="card" style="margin-top:12px">
-      <div class="card-row" style="align-items:center">
-        <div class="card-title" style="margin:0">附近设备</div>
-        <div class="spacer"></div>
-        <button class="btn primary sm" id="sdDiscover" type="button">发现设备</button>
-      </div>
-      <div id="sdNearbyList" style="margin-top:6px"></div>
-    </div>
-
-    <div id="syncDeviceList"><div class="muted" style="margin-top:12px">正在读取…</div></div>
-
-    <details class="sync-fold" style="margin-top:12px">
-      <summary>远程连接（虚拟 IP）</summary>
-      <div class="sd-remote-row" style="margin-top:8px">
-        <input id="sdAddrs" class="inp" type="text" style="width:220px;min-width:0" placeholder="对方虚拟 IP，多个用逗号隔开" value="${esc(addrs)}">
-        <button class="btn primary" id="sdConnect">连接</button>
-      </div>
-      <div id="sdAddrResults" style="margin-top:8px"></div>
-    </details>
-
-    <div id="syncDetailBody"></div>
-
-    <div class="toolbar" style="margin-top:12px">
-      <label class="check-item"><input type="checkbox" id="sdEnableToggle" ${d.enabled ? 'checked' : ''}><span>开启同步</span></label>
-      <button class="btn" id="sdSync">立即同步</button>
-      <span class="spacer"></span>
-      <button class="btn" id="sdClose">关闭</button>
-    </div>
-  `);
-
-  const closeBtn = $('#sdClose');
-  if (closeBtn) closeBtn.onclick = closeModal;
-  const connectBtn = $('#sdConnect');
-  if (connectBtn) connectBtn.onclick = connectAddrsInDialog;
-  const discoverBtn = $('#sdDiscover');
-  if (discoverBtn) discoverBtn.onclick = () => discoverDevicesInDialog();
-  const syncBtn = $('#sdSync');
-  if (syncBtn) syncBtn.onclick = runSyncFromDialog;
-  const toggle = $('#sdEnableToggle');
-  if (toggle) toggle.onchange = () => toggleSyncMaster(toggle.checked);
-
-  renderSyncCenterChrome(d);
-  // 附近设备发现要广播等 1.8 秒，后台进行，不阻塞弹窗先显示出来。
-  discoverDevicesInDialog(true);
-  await refreshSyncDetail();
+function renderSyncDialog(d) {
   if (!$('#syncDetailBody')) return;
-  // 弹窗打开期间的事件驱动刷新：关闭弹窗立即停，不在后台周期轮询。
-  _syncDetailTimer = setInterval(() => { if (!document.hidden) refreshSyncDetail(); }, 5000);
-  // 已配对设备的在线状态每 5 秒刷新；附近设备只在打开弹窗时发现一次（或用户手动点「发现设备」），
-  // 不再每 5 秒重复广播 1.8 秒。
-  _s2ProbeTimer = setInterval(() => {
-    if (document.hidden) return;
-    probePeers();
-  }, 5000);
+  const summary = $('#sdSummary');
+  if (summary) {
+    let bits;
+    let cls = 'sync-summary';
+    if (d.paused) { bits = '⏸ 已暂停'; cls += ' is-paused'; }
+    else if (d.running) { bits = `🔄 同步中 ${d.percent || 0}%`; cls += ' is-running'; }
+    else if (!d.enabled) { bits = '未开启'; }
+    else if (d.sync_failed) { bits = '上次同步失败'; cls += ' is-bad'; }
+    else if ((d.online_count || 0) > 0) bits = `已连接 ${d.online_count} 台`;
+    else bits = '自动同步已开启';
+    if (summary.textContent !== bits) summary.textContent = bits;
+    if (summary.className !== cls) summary.className = cls;
+  }
+  const local = $('#sdLocal');
+  if (local) {
+    const ips = Array.isArray(d.local_ips) && d.local_ips.length ? d.local_ips.join(' / ') : '未获取到本机 IP';
+    const text = `${d.name || '本机'} · ${ips}`;
+    if (local.textContent !== text) local.textContent = text;
+  }
+  const alert = $('#sdAlert');
+  if (alert) {
+    const msg = d.server_failure || '';
+    if (msg) { alert.textContent = msg; alert.style.display = ''; }
+    else { alert.style.display = 'none'; }
+  }
+  const toggle = $('#sdEnableToggle');
+  if (toggle && !_syncToggleBusy && toggle.checked !== !!d.enabled) toggle.checked = !!d.enabled;
+
+  const statusBox = $('#sdStatus');
+  if (statusBox) {
+    let html;
+    if (d.running) {
+      const pct = Math.max(0, Math.min(100, Number(d.percent) || 0));
+      html = `<div class="sync-mini-head"><b>正在同步，请不要关闭页面</b><span>${esc(syncPhaseText(d))}</span></div>
+        <div class="sync-progress-track" style="margin-top:8px"><i style="width:${pct}%"></i></div>
+        <div class="sync-mini-meta"><span>${pct}%</span><span>已用 ${syncFmtDurationMs(d.elapsed_ms)}</span><span>剩余 ${syncEtaText(d)}</span></div>`;
+    } else if (d.paused) {
+      html = '<div class="alert info" style="margin:0">⏸ 已暂停：正在更新程序。更新完成或失败后会自动继续同步；已传完的数据不会重传。</div>';
+    } else if (!d.enabled) {
+      html = '<div class="muted">自动同步已关闭，本机数据仍安全保存在本地。打开开关后会自动发现附近电脑并双向同步。</div>';
+    } else {
+      const lines = [];
+      lines.push('<div class="sync-auto-line"><b>✓ 自动同步已开启</b><span class="muted">打开软件后会自动发现附近电脑、自动配对并双向同步，不需要手动操作。</span></div>');
+      if (d.last_sync) {
+        lines.push(`<div class="muted">上次同步：${esc(d.last_sync_text || '刚刚')}${d.last_result ? ' · ' + esc(d.last_result) : ''}</div>`);
+      } else {
+        lines.push('<div class="muted">还没有同步过；让另一台电脑打开工作台并连到同一个网络即可自动同步。</div>');
+      }
+      if (d.last_error) lines.push(`<div class="alert warn" style="margin:8px 0 0">上次失败：${esc(d.last_error)}</div>`);
+      html = lines.join('');
+    }
+    if (statusBox.dataset.sig !== html) { statusBox.dataset.sig = html; statusBox.innerHTML = html; }
+  }
+
+  const devBox = $('#sdDevices');
+  if (devBox) {
+    const html = syncDevicesHtml(d);
+    if (devBox.dataset.sig !== html) {
+      devBox.dataset.sig = html;
+      devBox.innerHTML = html;
+      bindSyncDeviceRemove(devBox);
+    }
+  }
+}
+
+async function triggerSyncNow() {
+  const r = await api('/api/sync2/run', {});
+  if (!r.ok) { toast(r.error || '启动同步失败', true); return; }
+  toast('正在查找附近电脑并同步…');
+  syncTickNow(true);
+}
+
+async function toggleSyncMaster(checked) {
+  await applySyncEnabled(checked);
+}
+
+async function connectAddrsInDialog() {
+  const box = $('#sdAddrs');
+  const text = ((box && box.value) || '').trim();
+  if (!text) { toast('请先填对方电脑的虚拟 IP', true); return; }
+  const btn = $('#sdConnect');
+  const out = $('#sdAddrResults');
+  if (btn) { btn.disabled = true; btn.textContent = '正在添加…'; }
+  try {
+    const r = await api('/api/sync2/direct/connect-addrs', { addrs: text });
+    if (!r.ok) {
+      toast(r.error || '连接失败', true);
+      if (out) out.innerHTML = '';
+      return;
+    }
+    const d = r.data || {};
+    if (box && Array.isArray(d.manual_peers)) box.value = d.manual_peers.join(', ');
+    const rows = (d.results || []).map((x) => {
+      const label = x.self ? '本机' : (x.ok ? '已添加' : '无效');
+      const cls = x.self ? 'pill-muted' : (x.ok ? 'pill-ok' : 'pill-bad');
+      const note = x.self ? '本机地址，已跳过' : (x.ok ? (x.note || '已加入自动同步') : (x.error || ''));
+      return `<div class="sync-test-row">
+        <span class="pill ${cls}">${label}</span>
+        <b>${esc(x.addr)}</b>
+        <span class="muted">${esc(note)}</span>
+      </div>`;
+    }).join('');
+    if (out) out.innerHTML = rows || '<div class="muted">没有识别到地址</div>';
+    if (d.ok_count) toast(`已加入自动同步，正在连接…`);
+    else if (d.self_count) toast('已跳过本机地址');
+    else toast('没有有效地址，请检查格式', true);
+    syncTickNow(true);
+  } catch (e) {
+    toast('添加失败，请稍后重试', true);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '添加并同步'; }
+  }
 }
 
 // 关标签页/刷新前提示未保存的承租检查数据

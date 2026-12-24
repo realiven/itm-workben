@@ -14,6 +14,16 @@ use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// 用户关闭自动同步时立即中止正在进行的同步（返回统一取消原因）。
+pub fn check_cancel(cancel: Option<&AtomicBool>) -> Result<(), String> {
+    if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+        Err("同步已取消".into())
+    } else {
+        Ok(())
+    }
+}
 
 /// 单张照片大小上限（与设计文档单 blob 上限一致）。
 pub const MAX_PHOTO_SIZE: u64 = 512 * 1024 * 1024;
@@ -346,6 +356,8 @@ fn fetch_blob_from_peer(
     conn: &mut Connection,
     entry: &PhotoEntry,
     send_done: bool,
+    cancel: Option<&AtomicBool>,
+    mut on_bytes: Option<&mut dyn FnMut(u64)>,
 ) -> Result<(), String> {
     validate_entry(entry)?;
     let hash_hex = blob::hex(&entry.hash);
@@ -356,7 +368,9 @@ fn fetch_blob_from_peer(
     if chunks == 0 || chunks > u32::MAX as u64 {
         return Err("照片大小非法".into());
     }
+    let mut got = 0u64;
     for index in 0..chunks {
+        check_cancel(cancel)?;
         conn.send(&Message::BlobWant {
             hash: entry.hash,
             chunk: index as u32,
@@ -383,6 +397,10 @@ fn fetch_blob_from_peer(
             return Err(format!("照片分块大小非法：{}", entry.path));
         }
         blobs.write_part(&hash_hex, index, &data)?;
+        got += data.len() as u64;
+        if let Some(cb) = on_bytes.as_deref_mut() {
+            cb(got);
+        }
     }
     if send_done {
         conn.send(&Message::BlobDone { hash: entry.hash })?;
@@ -400,6 +418,9 @@ pub struct PhotoSyncResult {
     pub pulled: usize,
     pub skipped: usize,
     pub first_error: Option<String>,
+    /// 服务端自己发出的照片清单张数/字节数（供分块发送时回报真实进度）。
+    pub offered: usize,
+    pub offered_bytes: u64,
 }
 
 /// 服务端：响应客户端照片清单，先发自己的清单，再把客户端有而本地缺的照片拉过来。
@@ -410,6 +431,44 @@ pub fn serve_manifest(
     client_entries: Vec<PhotoEntry>,
     tombstones: &PhotoTombstones,
 ) -> Result<PhotoSyncResult, String> {
+    serve_manifest_inner(blobs, photos_root, conn, client_entries, tombstones, None, None)
+}
+
+/// 带真实进度的服务端照片同步：逐张回调 (done, total, bytes_done, bytes_total)。
+pub fn serve_manifest_with_progress(
+    blobs: Option<&BlobStore>,
+    photos_root: &Path,
+    conn: &mut Connection,
+    client_entries: Vec<PhotoEntry>,
+    tombstones: &PhotoTombstones,
+    progress: &mut dyn FnMut(u64, u64, u64, u64),
+) -> Result<PhotoSyncResult, String> {
+    serve_manifest_inner(blobs, photos_root, conn, client_entries, tombstones, None, Some(progress))
+}
+
+/// 完整服务端照片同步：支持取消标志 + 进度回调。
+pub fn serve_manifest_full(
+    blobs: Option<&BlobStore>,
+    photos_root: &Path,
+    conn: &mut Connection,
+    client_entries: Vec<PhotoEntry>,
+    tombstones: &PhotoTombstones,
+    cancel: Option<&AtomicBool>,
+    progress: Option<&mut dyn FnMut(u64, u64, u64, u64)>,
+) -> Result<PhotoSyncResult, String> {
+    serve_manifest_inner(blobs, photos_root, conn, client_entries, tombstones, cancel, progress)
+}
+
+fn serve_manifest_inner(
+    blobs: Option<&BlobStore>,
+    photos_root: &Path,
+    conn: &mut Connection,
+    client_entries: Vec<PhotoEntry>,
+    tombstones: &PhotoTombstones,
+    cancel: Option<&AtomicBool>,
+    mut progress: Option<&mut dyn FnMut(u64, u64, u64, u64)>,
+) -> Result<PhotoSyncResult, String> {
+    check_cancel(cancel)?;
     let mut result = PhotoSyncResult::default();
     let Some(blobs) = blobs else {
         conn.send(&Message::PhotoManifest { entries: Vec::new() })?;
@@ -425,24 +484,36 @@ pub fn serve_manifest(
     result.first_error = scan.first_error;
     let server_entries = scan.entries;
     check_manifest_frame(&server_entries)?;
+    result.offered = server_entries.len();
+    result.offered_bytes = server_entries.iter().map(|e| e.size).sum();
     conn.send(&Message::PhotoManifest {
         entries: server_entries.clone(),
     })?;
     let mut known_hashes: HashSet<[u8; 32]> = server_entries.iter().map(|e| e.hash).collect();
     let mut received = 0usize;
+    let total = client_entries.len() as u64;
+    let bytes_total: u64 = client_entries.iter().map(|e| e.size).sum();
+    let mut bytes_done = 0u64;
     for entry in &client_entries {
+        check_cancel(cancel)?;
         let hash_hex = blob::hex(&entry.hash);
         if is_tombstoned(tombstones, &entry.path, &hash_hex) {
+            bytes_done += entry.size;
+            if let Some(cb) = progress.as_deref_mut() { cb(received as u64, total, bytes_done, bytes_total); }
             continue;
         }
         if server_entries
             .iter()
             .any(|e| e.path == entry.path && e.hash == entry.hash)
         {
+            bytes_done += entry.size;
+            if let Some(cb) = progress.as_deref_mut() { cb(received as u64, total, bytes_done, bytes_total); }
             continue;
         }
         // 同内容已在本地另一个路径存在（例如同名冲突另存的副本）时不再重复复制。
         if known_hashes.contains(&entry.hash) {
+            bytes_done += entry.size;
+            if let Some(cb) = progress.as_deref_mut() { cb(received as u64, total, bytes_done, bytes_total); }
             continue;
         }
         if blobs.has(&hash_hex) {
@@ -450,11 +521,22 @@ pub fn serve_manifest(
                 received += 1;
             }
         } else {
-            fetch_blob_from_peer(blobs, conn, entry, false)?;
+            let base = bytes_done;
+            let received_now = received as u64;
+            {
+                let mut on_bytes = |got: u64| {
+                    if let Some(cb) = progress.as_deref_mut() {
+                        cb(received_now, total, base + got, bytes_total);
+                    }
+                };
+                fetch_blob_from_peer(blobs, conn, entry, false, cancel, Some(&mut on_bytes))?;
+            }
             materialize_blob(blobs, photos_root, entry, tombstones)?;
             received += 1;
         }
         known_hashes.insert(entry.hash);
+        bytes_done += entry.size;
+        if let Some(cb) = progress.as_deref_mut() { cb(received as u64, total, bytes_done, bytes_total); }
     }
     result.pulled = received;
     conn.send(&Message::PhotoPhaseDone)?;
@@ -468,7 +550,7 @@ pub fn client_sync_photos(
     blobs: &BlobStore,
     tombstones: &PhotoTombstones,
 ) -> Result<PhotoSyncResult, String> {
-    client_sync_photos_inner(conn, photos_root, blobs, tombstones, None)
+    client_sync_photos_inner(conn, photos_root, blobs, tombstones, None, None)
 }
 
 /// 带真实进度的照片同步：逐张回调 (done, total, bytes_done, bytes_total)。
@@ -479,7 +561,19 @@ pub fn client_sync_photos_with_progress(
     tombstones: &PhotoTombstones,
     progress: &mut dyn FnMut(u64, u64, u64, u64),
 ) -> Result<PhotoSyncResult, String> {
-    client_sync_photos_inner(conn, photos_root, blobs, tombstones, Some(progress))
+    client_sync_photos_inner(conn, photos_root, blobs, tombstones, None, Some(progress))
+}
+
+/// 完整客户端照片同步：支持取消标志 + 进度回调。
+pub fn client_sync_photos_full(
+    conn: &mut Connection,
+    photos_root: &Path,
+    blobs: &BlobStore,
+    tombstones: &PhotoTombstones,
+    cancel: Option<&AtomicBool>,
+    progress: Option<&mut dyn FnMut(u64, u64, u64, u64)>,
+) -> Result<PhotoSyncResult, String> {
+    client_sync_photos_inner(conn, photos_root, blobs, tombstones, cancel, progress)
 }
 
 fn client_sync_photos_inner(
@@ -487,18 +581,25 @@ fn client_sync_photos_inner(
     photos_root: &Path,
     blobs: &BlobStore,
     tombstones: &PhotoTombstones,
+    cancel: Option<&AtomicBool>,
     mut progress: Option<&mut dyn FnMut(u64, u64, u64, u64)>,
 ) -> Result<PhotoSyncResult, String> {
+    check_cancel(cancel)?;
     let mut result = PhotoSyncResult::default();
     let scan = collect_manifest(photos_root, blobs, tombstones)?;
     result.skipped = scan.skipped;
     result.first_error = scan.first_error;
     let local = scan.entries;
+    let local_total = local.len() as u64;
+    let local_bytes_total: u64 = local.iter().map(|e| e.size).sum();
     let mut known_hashes: HashSet<[u8; 32]> = local.iter().map(|e| e.hash).collect();
     check_manifest_frame(&local)?;
     conn.send(&Message::PhotoManifest { entries: local })?;
     let mut remote = Vec::new();
+    let mut sent_entries = 0u64;
+    let mut sent_bytes = 0u64;
     loop {
+        check_cancel(cancel)?;
         match conn.recv()? {
             Message::PhotoManifest { entries } => {
                 for entry in &entries {
@@ -509,7 +610,15 @@ fn client_sync_photos_inner(
             Message::BlobWant { hash, chunk } => {
                 let hash_hex = blob::hex(&hash);
                 match blobs.read_chunk(&hash_hex, chunk as u64) {
-                    Ok(data) => conn.send(&Message::BlobChunk { hash, chunk, data })?,
+                    Ok(data) => {
+                        let len = data.len() as u64;
+                        conn.send(&Message::BlobChunk { hash, chunk, data })?;
+                        sent_bytes += len;
+                        if chunk == 0 { sent_entries += 1; }
+                        if let Some(cb) = progress.as_deref_mut() {
+                            cb(sent_entries, local_total, sent_bytes, local_bytes_total);
+                        }
+                    }
                     Err(e) => conn.send(&Message::Error { code: 2, text: e })?,
                 }
             }
@@ -524,6 +633,7 @@ fn client_sync_photos_inner(
     let bytes_total: u64 = remote.iter().map(|e| e.size).sum();
     let mut bytes_done = 0u64;
     for entry in &remote {
+        check_cancel(cancel)?;
         validate_entry(entry)?;
         let hash_hex = blob::hex(&entry.hash);
         if is_tombstoned(tombstones, &entry.path, &hash_hex) {
@@ -537,7 +647,16 @@ fn client_sync_photos_inner(
         }
         let fetched = !blobs.has(&hash_hex);
         if fetched {
-            fetch_blob_from_peer(blobs, conn, entry, true)?;
+            let base = bytes_done;
+            let received_now = received as u64;
+            {
+                let mut on_bytes = |got: u64| {
+                    if let Some(cb) = progress.as_deref_mut() {
+                        cb(received_now, photo_total, base + got, bytes_total);
+                    }
+                };
+                fetch_blob_from_peer(blobs, conn, entry, true, cancel, Some(&mut on_bytes))?;
+            }
         }
         let materialized = materialize_blob(blobs, photos_root, entry, tombstones)?;
         if fetched || materialized {

@@ -1,16 +1,21 @@
-//! 无 UI 的同步服务编排：严格四步流程「发现设备 → 连接设备 → 勾选同步 → 开启同步」。
+//! 无 UI 的同步服务编排：开箱即用的全自动局域网同步。
 //!
-//! 安全内核（对齐新版 ADR-0003 / 0006 / 0007）：
-//! - Noise XX 握手 + Ed25519 公钥固定（已配对设备密钥变化即拒绝）。
-//! - 首次连接必须前端显式确认 SAS 校验码，不静默信任（治旧版「发现即可信」）。
-//! - 发现只填地址、绝不自动配对、绝不自动同步；连接只建立配对关系、不传业务数据。
-//! - 只有「已配对 + 已勾选同步 + 已开启同步」的设备才交换业务数据，收发双向生效。
-//! - 唯一监听端口是同步端口，且必须先完成加密握手；局域网优先，远程虚拟 IP 兜底。
+//! 设计目标（2026-12-24 用户要求「开箱即用、全自动、简单高效」）：
+//! - 启动即监听并自动发现附近电脑；发现后自动完成 Noise XX 握手、首次信任（TOFU）
+//!   并直接双向同步，不再需要人工发现/连接/核对配对码/勾选/开启。
+//! - 已配对设备公钥固定：对端密钥变化一律拒绝，防止中间人替换身份。
+//! - 固定顺序同步：连接 → 核对身份 → 初始数据 → 拉取记录 → 推送记录 → 照片。
+//! - 全程实时进度：阶段、百分比、条数/字节、速度、已用时间、预计剩余时间、明细日志。
+//! - 同一时刻只允许一个同步会话（本机发起或接收都算），并发请求明确报「正在同步中」，
+//!   避免两端同时发起造成互相等待或数据竞争。
+//! - 局域网优先，远程虚拟 IP 兜底；本地写入 150ms 去抖后自动推送。
 
-use itm_sync::discover::{bind_responder, machine_token, respond_step_with, DiscoveredPeer};
+use itm_sync::discover::{
+    bind_responder, discover_with_port_full, machine_token, respond_step_peer, DiscoveredPeer,
+};
 use itm_sync::identity::DeviceIdentity;
 use itm_sync::protocol::Message;
-use itm_sync::replica::serve_once;
+use itm_sync::replica::{client_sync_full, serve_once_with_progress, SyncProgress};
 use itm_sync::transport::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -19,12 +24,12 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const SYNC_PORT: u16 = 7837;
 pub const DISCOVERY_PORT: u16 = 7838;
 const DISCOVER_TIMEOUT: Duration = Duration::from_millis(1800);
-const PAIR_TIMEOUT: Duration = Duration::from_secs(180);
+const MAX_DETAIL_LINES: usize = 40;
 
 /// 实际监听端口：默认 7837，测试可用 ITM_SYNC_PORT 指定空闲端口避免与在用版冲突。
 pub fn sync_port() -> u16 {
@@ -48,9 +53,9 @@ fn default_true() -> bool { true }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SyncConfig {
-    /// 第 4 步：开启同步总开关。
+    /// 自动同步总开关（默认开启）。
     pub enabled: bool,
-    /// 是否参与局域网发现（应答 PROBE 时告知对端 auto_pair）。
+    /// 是否参与局域网发现与自动同步。
     #[serde(default = "default_true")]
     pub auto_discover: bool,
     #[serde(default = "default_true")]
@@ -65,7 +70,7 @@ impl Default for SyncConfig {
     }
 }
 
-/// 已配对设备的双路径地址簿 + 第 3 步的逐设备同步勾选。
+/// 已配对设备的双路径地址簿。
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PeerAddrInfo {
     #[serde(default)]
@@ -76,21 +81,12 @@ pub struct PeerAddrInfo {
     pub name: String,
     #[serde(default)]
     pub kind: String,
-    /// None = 旧版已配对设备（视为已勾选，升级不中断）；Some(false) = 新连接待勾选。
+    /// 兼容旧配置保留；新版本所有已配对设备都自动同步（始终视为 true）。
     #[serde(default)]
     pub sync: Option<bool>,
 }
 
-/// 待确认的配对（SAS 校验码 + 一次性 token），按 token 多槽位存放，
-/// 并发连接不会互相顶掉。
-#[derive(Clone, Debug)]
-struct PendingPairing {
-    code: String,
-    token: String,
-    addr: String,
-    created: Instant,
-}
-
+/// 同步状态快照（界面 300ms 轮询读取）。
 #[derive(Clone, Debug, Default)]
 pub struct SyncStatsSnapshot {
     pub last_result: String,
@@ -100,28 +96,115 @@ pub struct SyncStatsSnapshot {
     pub pulled: usize,
     pub pushed: usize,
     pub photos_pulled: usize,
+    pub photos_skipped: usize,
+    pub photos_notice: String,
+    /// 当前阶段（连接对端 / 核对身份 / 拉取初始数据 / 拉取记录 / 推送记录 / 同步照片 / 完成）。
     pub phase: String,
     pub running: bool,
     pub failed: bool,
+    /// 用户关闭自动同步/暂停时中止当前会话（不是失败）。
+    pub cancelled: bool,
     pub started_at: u64,
+    pub started_ms: u64,
+    pub finished_ms: u64,
     pub total: u64,
     pub done: u64,
     pub bytes_total: u64,
     pub bytes_done: u64,
+    pub peer_name: String,
+    pub peer_addr: String,
+    pub peer_device: String,
+    /// "out" 本机发起；"in" 对方发起。
+    pub direction: String,
+    /// 0–100 的总体进度（单调递增，完成时 100）。
+    pub percent: f64,
+    /// 界面步骤序号：1 连接、2 记录、3 照片、4 完成。
+    pub step: u8,
+    /// 本次会话是否由用户手动触发（用于决定失败/完成是否弹提示）。
+    pub user_initiated: bool,
+    /// 本次会话是否真的收到了对端的新数据（决定是否需要刷新页面）。
+    pub data_changed: bool,
+    /// 最近 40 条进度明细（带时间）。
+    pub details: Vec<String>,
+}
+
+impl SyncStatsSnapshot {
+    fn reset_session(&mut self, direction: &str, peer_name: &str, peer_addr: &str, user_initiated: bool) {
+        let now_ms = now_millis();
+        self.running = true;
+        self.failed = false;
+        self.cancelled = false;
+        self.phase = "连接对端".into();
+        self.step = 1;
+        self.started_at = now_secs();
+        self.started_ms = now_ms;
+        self.finished_ms = 0;
+        self.total = 0;
+        self.done = 0;
+        self.bytes_total = 0;
+        self.bytes_done = 0;
+        self.pulled = 0;
+        self.pushed = 0;
+        self.photos_pulled = 0;
+        self.photos_skipped = 0;
+        self.photos_notice.clear();
+        self.percent = 2.0;
+        self.direction = direction.into();
+        self.peer_name = peer_name.into();
+        self.peer_addr = peer_addr.into();
+        self.peer_device.clear();
+        self.user_initiated = user_initiated;
+        self.data_changed = false;
+        self.details.clear();
+    }
+
+    fn push_detail(&mut self, text: &str) {
+        self.details.push(format!("{} {}", format_clock(now_secs()), text));
+        if self.details.len() > MAX_DETAIL_LINES {
+            let drain = self.details.len() - MAX_DETAIL_LINES;
+            self.details.drain(0..drain);
+        }
+    }
+}
+
+/// 一次同步会话的守卫：无论正常返回、出错还是 panic，都会释放互斥并复位运行状态。
+struct SessionGuard<'a> {
+    svc: &'a SyncService,
+    active: bool,
+}
+
+impl Drop for SessionGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            {
+                let mut st = self.svc.state.lock().unwrap();
+                st.running = false;
+                st.finished_ms = now_millis();
+                if st.phase.is_empty() {
+                    st.phase = "完成".into();
+                }
+                st.step = 4;
+                if !st.failed && !st.cancelled {
+                    st.percent = 100.0;
+                }
+            }
+            self.svc.sync_gate.store(false, Ordering::SeqCst);
+        }
+    }
 }
 
 pub struct SyncService {
     root: PathBuf,
     pub config: Mutex<SyncConfig>,
     pub state: Mutex<SyncStatsSnapshot>,
-    /// 最近一次局域网发现的设备（只用于展示，不自动连接/配对）。
+    /// 最近一次局域网发现的设备（只用于展示；发现后自动连接同步）。
     pub discovered: Mutex<Vec<DiscoveredPeer>>,
-    pending: Mutex<HashMap<String, PendingPairing>>,
-    approved: Mutex<HashSet<String>>,
     peer_addrs: Mutex<HashMap<String, String>>,
     peer_routes: Mutex<HashMap<String, PeerAddrInfo>>,
-    probe_cache: Mutex<HashMap<String, (bool, u64)>>,
+    /// 在线状态缓存（探测或成功同步后更新），status_json 只读缓存，绝不在状态接口里做网络探测。
+    online_cache: Mutex<HashMap<String, (bool, u64)>>,
     change_seq: AtomicU64,
+    retry_seq: AtomicU64,
     local_machine: String,
     sync_port: u16,
     discover_port: u16,
@@ -132,11 +215,20 @@ pub struct SyncService {
     local_device_hex: String,
     local_name: String,
     started: AtomicBool,
+    /// 同一时刻只允许一个同步会话（本机发起或接收）。
+    sync_gate: AtomicBool,
+    /// 关闭自动同步/暂停时置位，正在进行的同步会话在下一个检查点立即中止。
+    cancel_flag: AtomicBool,
     data_version: AtomicU64,
 }
 
 impl SyncService {
     pub fn data_version(&self) -> u64 { self.data_version.load(Ordering::SeqCst) }
+
+    /// 是否有同步会话正在进行（界面锁定与后端拒绝写操作共用）。
+    pub fn is_running(&self) -> bool {
+        self.sync_gate.load(Ordering::SeqCst) || self.state.lock().unwrap().running
+    }
 
     pub fn new(root: PathBuf) -> Result<Arc<Self>, String> {
         Self::with_ports(root, sync_port(), discovery_port())
@@ -147,6 +239,7 @@ impl SyncService {
         let local_device = identity.keys.device_id();
         let device_hex = hex16(&local_device);
         let config = load_config(&root.join("sync").join("config.json"));
+        let initial_cancel = !config.enabled;
         let name = hostname();
         let peer_routes = load_routes(&root.join("sync").join("peers.json"));
         Ok(Arc::new(Self {
@@ -154,12 +247,11 @@ impl SyncService {
             config: Mutex::new(config),
             state: Mutex::new(SyncStatsSnapshot::default()),
             discovered: Mutex::new(Vec::new()),
-            pending: Mutex::new(HashMap::new()),
-            approved: Mutex::new(HashSet::new()),
             peer_addrs: Mutex::new(HashMap::new()),
             peer_routes: Mutex::new(peer_routes),
-            probe_cache: Mutex::new(HashMap::new()),
+            online_cache: Mutex::new(HashMap::new()),
             change_seq: AtomicU64::new(0),
+            retry_seq: AtomicU64::new(0),
             local_machine: name.clone(),
             sync_port: port,
             discover_port,
@@ -170,11 +262,14 @@ impl SyncService {
             local_device_hex: device_hex,
             local_name: name,
             started: AtomicBool::new(false),
+            sync_gate: AtomicBool::new(false),
+            cancel_flag: AtomicBool::new(initial_cancel),
             data_version: AtomicU64::new(0),
         }))
     }
 
-    /// 启动常驻服务：TCP 监听 + UDP 发现应答 + 启动一次发现。幂等；失败可再调用重试。
+    /// 启动常驻服务：TCP 监听 + UDP 发现应答 + 启动后自动发现并同步一轮。
+    /// 幂等；失败可再调用重试。
     pub fn start(self: &Arc<Self>) -> Result<(), String> {
         if self.started.load(Ordering::SeqCst) {
             return Ok(());
@@ -183,9 +278,7 @@ impl SyncService {
             return Ok(());
         }
         let cfg = self.config.lock().unwrap().clone();
-        // 发现与连接通道常开（即使总开关未开，也能被附近电脑发现并完成第 2 步连接）；
-        // 「开启同步」总开关只控制是否交换业务数据。
-        // TCP 监听
+        self.refresh_cancel_flag();
         let listener = match TcpListener::bind(("0.0.0.0", self.sync_port)) {
             Ok(l) => l,
             Err(e) => {
@@ -197,7 +290,7 @@ impl SyncService {
         };
         *self.server_status.lock().unwrap() = format!("同步服务已监听 0.0.0.0:{}", self.sync_port);
 
-        // UDP 发现应答：旧 responder 退出需要一点时间，短暂重试；失败必须如实上报，不能静默吞掉。
+        // UDP 发现应答：旧 responder 退出需要一点时间，短暂重试；失败如实上报。
         let mut sock = None;
         let mut bind_err = String::new();
         for _ in 0..10 {
@@ -219,56 +312,110 @@ impl SyncService {
                 format!("同步服务已监听 TCP {}（局域网发现不可用：{bind_err}）", self.sync_port);
         }
 
-        // TCP accept 线程（每个连接独立处理，避免一个卡住的握手/配对阻塞其他设备）。
+        // TCP accept 线程（每个连接独立处理，避免一个卡住的握手阻塞其他设备）。
         let svc = self.clone();
         std::thread::spawn(move || svc.accept_loop(listener));
 
-        // 启动时只发现一次（不自动连接、不自动配对）。
-        if cfg.auto_discover && !no_autodiscover() {
+        // 启动后自动发现并同步一轮（用户不需要点任何按钮）。
+        if cfg.enabled && cfg.auto_discover && !no_autodiscover() {
             let svc = self.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(300));
                 if svc.started.load(Ordering::SeqCst) {
-                    if let Err(e) = svc.discover() {
-                        *svc.server_failure.lock().unwrap() = e;
-                    }
+                    svc.auto_sync_now();
                 }
             });
         }
         Ok(())
     }
 
-    /// 关闭同步监听：置回未启动、停止 UDP 应答、唤醒 accept 线程、清空待确认配对。
+    /// 关闭同步监听：置回未启动、停止 UDP 应答、唤醒 accept 线程。
     pub fn stop(&self) {
         if !self.started.swap(false, Ordering::SeqCst) {
             return;
         }
+        self.retry_seq.fetch_add(1, Ordering::SeqCst);
         *self.server_status.lock().unwrap() = "同步已关闭".into();
         *self.server_failure.lock().unwrap() = String::new();
-        self.pending.lock().unwrap().clear();
-        self.approved.lock().unwrap().clear();
         let _ = TcpStream::connect(("127.0.0.1", self.sync_port));
     }
 
-    /// 配置变更后立即生效（含 auto_discover 开关），不再需要重启程序。
+    /// 配置变更后立即生效：开启时自动发现并同步；关闭时立即中止当前同步并停止业务数据交换。
     pub fn apply_config(self: &Arc<Self>, cfg: SyncConfig) -> Result<(), String> {
-        let was_enabled = self.config.lock().unwrap().enabled;
         self.save_config(cfg.clone())?;
+        self.refresh_cancel_flag();
         if cfg.enabled {
-            if was_enabled {
-                *self.server_failure.lock().unwrap() = String::new();
-            }
-            self.start()?;
-            if cfg.auto_discover && !no_autodiscover() {
-                let svc = self.clone();
-                std::thread::spawn(move || { let _ = svc.discover(); });
-            }
-        } else {
-            // 关闭总开关只停止数据交换；发现与连接通道保持可用，方便重新勾选/连接。
             *self.server_failure.lock().unwrap() = String::new();
-            *self.server_status.lock().unwrap() = format!("同步已关闭，发现与连接仍可用 0.0.0.0:{}", self.sync_port);
+            self.start()?;
+            let svc = self.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(120));
+                svc.auto_sync_now();
+            });
+        } else {
+            self.retry_seq.fetch_add(1, Ordering::SeqCst);
+            *self.server_failure.lock().unwrap() = String::new();
+            *self.server_status.lock().unwrap() =
+                format!("自动同步已关闭（发现与连接仍可用）0.0.0.0:{}", self.sync_port);
         }
         Ok(())
+    }
+
+    fn refresh_cancel_flag(&self) {
+        let cancel = self.paused.load(Ordering::SeqCst) || !self.config.lock().unwrap().enabled;
+        self.cancel_flag.store(cancel, Ordering::SeqCst);
+    }
+
+    /// 自动同步一轮：广播发现 → 同步所有已知设备；失败则按退避策略重试。
+    pub fn auto_sync_now(self: &Arc<Self>) {
+        self.sync_round(false);
+    }
+
+    /// 用户点「立即同步」：广播发现 + 同步，失败/完成会给出明确提示。
+    pub fn user_sync_now(self: &Arc<Self>) {
+        self.sync_round(true);
+    }
+
+    fn sync_round(self: &Arc<Self>, user: bool) {
+        if self.paused.load(Ordering::SeqCst) || !self.config.lock().unwrap().enabled {
+            return;
+        }
+        if !self.started.load(Ordering::SeqCst) {
+            return;
+        }
+        if self.config.lock().unwrap().auto_discover && !no_autodiscover() {
+            let _ = self.discover();
+        }
+        let ok = self.sync_all_paired_inner(user);
+        if ok == 0 && self.has_known_peers() {
+            self.schedule_retry(1);
+        }
+    }
+
+    fn has_known_peers(&self) -> bool {
+        if self.peer_routes.lock().unwrap().values()
+            .any(|r| !r.lan.is_empty() || !r.remote.is_empty()) {
+            return true;
+        }
+        !self.config.lock().unwrap().manual_peers.is_empty()
+    }
+
+    /// 所有已知设备：已配对设备 + 已发现/已记录的地址（新设备首次连接会自动配对）。
+    fn known_device_ids(&self) -> Vec<String> {
+        let mut set: HashSet<String> = HashSet::new();
+        if let Ok(peers) = self.list_peers() {
+            for p in peers {
+                if let Some(d) = p.get("device").and_then(|v| v.as_str()) {
+                    if parse_hex16(d).is_some() { set.insert(d.to_string()); }
+                }
+            }
+        }
+        for k in self.peer_routes.lock().unwrap().keys() {
+            if parse_hex16(k).is_some() { set.insert(k.clone()); }
+        }
+        let mut v: Vec<String> = set.into_iter().collect();
+        v.sort();
+        v
     }
 
     fn respond_loop(self: Arc<Self>, mut sock: UdpSocket) {
@@ -280,8 +427,37 @@ impl SyncService {
         let mut failures: u32 = 0;
         while self.started.load(Ordering::SeqCst) {
             let auto_pair = self.config.lock().unwrap().auto_discover && !no_autodiscover();
-            match respond_step_with(&sock, id, my_sync_port, &name, &machine, auto_pair) {
-                Ok(_) => failures = 0,
+            match respond_step_peer(&sock, id, my_sync_port, &name, &machine, auto_pair) {
+                Ok(Some(probe)) => {
+                    failures = 0;
+                    // 同一台电脑的多个实例不互相连接。
+                    if !probe.machine.is_empty() && probe.machine == machine {
+                        continue;
+                    }
+                    let peer = DiscoveredPeer {
+                        device_id: probe.device_id,
+                        addr: probe.addr.clone(),
+                        name: if probe.name.is_empty() { "附近电脑".into() } else { probe.name },
+                        tcp_port: probe.tcp_port,
+                        machine: probe.machine,
+                        auto_pair: true,
+                    };
+                    self.remember_discovered(&peer);
+                    let svc = self.clone();
+                    let dev = hex16(&peer.device_id);
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(60));
+                        if svc.config.lock().unwrap().enabled && !svc.paused.load(Ordering::SeqCst) {
+                            if let Err(e) = svc.sync_with_peer(&dev) {
+                                if e != "正在同步中" {
+                                    svc.push_history("发送失败", &e);
+                                    svc.schedule_retry(1);
+                                }
+                            }
+                        }
+                    });
+                }
+                Ok(None) => { failures = 0; }
                 Err(e) => {
                     failures += 1;
                     *self.server_failure.lock().unwrap() = e;
@@ -329,36 +505,16 @@ impl SyncService {
             backoff = Duration::from_millis(200);
             let svc = self.clone();
             std::thread::spawn(move || {
-                match svc.handle_incoming(identity, conn) {
-                    Ok(msg) => {
-                        svc.push_history("接收", &msg);
-                        {
-                            let mut st = svc.state.lock().unwrap();
-                            st.last_result = msg;
-                            st.last_error.clear();
-                            st.failed = false;
-                            st.last_sync_secs = now_secs();
-                        }
-                        *svc.server_failure.lock().unwrap() = String::new();
-                        svc.data_version.fetch_add(1, Ordering::SeqCst);
-                    }
-                    Err(e) => {
-                        *svc.server_failure.lock().unwrap() = e.clone();
-                        let mut st = svc.state.lock().unwrap();
-                        st.failed = true;
-                        st.last_error = e.clone();
-                        st.running = false;
-                        st.phase.clear();
-                        drop(st);
-                        svc.push_history("接收失败", &e);
-                    }
+                if let Err(e) = svc.handle_incoming(identity, conn) {
+                    *svc.server_failure.lock().unwrap() = e.clone();
+                    svc.push_history("接收失败", &e);
                 }
             });
         }
     }
 
-    /// 入站：首次连接只建立配对关系（不传业务数据）；已配对且已勾选同步才执行同步。
-    fn handle_incoming(&self, identity: DeviceIdentity, mut conn: Connection) -> Result<String, String> {
+    /// 入站同步：首次连接自动信任并配对，随后直接在同一连接内完成双向同步。
+    fn handle_incoming(&self, identity: DeviceIdentity, mut conn: Connection) -> Result<(), String> {
         let device_hex = hex16(&conn.peer.device_id);
         if device_hex == self.local_device_hex {
             return Err("忽略本机连接".into());
@@ -366,217 +522,400 @@ impl SyncService {
         let mut store = self.open_store(&identity)?;
         let paired = if let Some(existing) = store.peer_by_id(&conn.peer.device_id)? {
             if existing.ed25519_pub != conn.peer.ed25519_public {
-                return Err("对端身份密钥发生变化，请重新配对".into());
+                let msg = "对端身份密钥发生变化，已拒绝同步（请确认是否更换了电脑/重装系统）";
+                let _ = conn.send(&Message::Error { code: 1, text: msg.into() });
+                return Err(msg.into());
             }
             true
         } else {
             false
         };
-        if !paired {
-            let token = self.begin_pairing(&conn)?;
-            self.wait_pairing_approval(&token)?;
-            store.save_peer(
-                &conn.peer.device_id,
-                &conn.peer.ed25519_public,
-                &conn.peer.x25519_public,
-                &conn.remote_addr,
-            )?;
-            self.record_peer_addr(&device_hex, &conn.remote_addr, &self.discovered_name(&conn.peer.device_id));
-            let _ = conn.send(&Message::Bye);
-            return Ok(format!("已连接新设备 {}，请勾选同步并开启同步", short_id(&device_hex)));
-        }
-        if !self.peer_sync_enabled(&device_hex) {
-            let _ = conn.send(&Message::Bye);
-            return Ok(format!("已连接 {}，本机未勾选与该设备同步", short_id(&device_hex)));
-        }
         if !self.config.lock().unwrap().enabled {
-            let _ = conn.send(&Message::Bye);
-            return Ok(format!("已连接 {}，本机尚未开启同步", short_id(&device_hex)));
-        }
-        if !self.started.load(Ordering::SeqCst) {
-            return Err("同步服务已关闭".into());
-        }
-        {
-            let mut st = self.state.lock().unwrap();
-            st.running = true;
-            st.phase = "接收中".into();
-            st.started_at = now_secs();
-            st.total = 0;
-            st.done = 0;
-            st.bytes_total = 0;
-            st.bytes_done = 0;
-        }
-        let blobs = itm_sync::blob::BlobStore::new(&self.root.join("blobs"))?;
-        let result = serve_once(&mut store, Some(&blobs), &mut conn);
-        {
-            let mut st = self.state.lock().unwrap();
-            st.running = false;
-            st.phase.clear();
-        }
-        let stats = result?;
-        store.save_peer(
-            &conn.peer.device_id,
-            &conn.peer.ed25519_public,
-            &conn.peer.x25519_public,
-            &conn.remote_addr,
-        )?;
-        self.record_peer_addr(&device_hex, &conn.remote_addr, &self.discovered_name(&conn.peer.device_id));
-        Ok(format!("接收完成：拉取 {} 条，照片 {} 张", stats.pulled, stats.photos_pulled))
-    }
-
-    /// 第 2 步「连接设备」：Noise XX 握手 + SAS 配对确认 + 保存配对关系，不同步业务数据。
-    pub fn connect_peer(self: &Arc<Self>, addr: &str) -> Result<String, String> {
-        let identity = DeviceIdentity::load_or_create(&self.root.join("sync"))?;
-        let mut conn = Connection::connect(addr, &identity.keys, None)?;
-        let device_hex = hex16(&conn.peer.device_id);
-        if device_hex == self.local_device_hex {
-            return Err("这是本机地址，已跳过".into());
-        }
-        let mut store = self.open_store(&identity)?;
-        let paired = if let Some(existing) = store.peer_by_id(&conn.peer.device_id)? {
-            if existing.ed25519_pub != conn.peer.ed25519_public {
-                return Err("对端身份密钥发生变化，请重新配对".into());
-            }
-            true
-        } else {
-            false
-        };
-        if !paired {
-            let token = self.begin_pairing(&conn)?;
-            self.wait_pairing_approval(&token)?;
-            store.save_peer(
-                &conn.peer.device_id,
-                &conn.peer.ed25519_public,
-                &conn.peer.x25519_public,
-                &conn.remote_addr,
-            )?;
-        }
-        let forced_remote = self.config.lock().unwrap().manual_peers.iter().any(|p| p == addr);
-        self.record_peer_addr_with_kind(&device_hex, &conn.remote_addr, &self.discovered_name(&conn.peer.device_id), forced_remote);
-        let _ = conn.send(&Message::Bye);
-        Ok(if paired {
-            format!("已连接 {}", short_id(&device_hex))
-        } else {
-            format!("已连接新设备 {}，请勾选同步并开启同步", short_id(&device_hex))
-        })
-    }
-
-    /// 客户端主动同步到指定地址（未配对时先配对但不传数据，未勾选时不传数据）。
-    pub fn sync_now(self: &Arc<Self>, addr: &str) -> Result<String, String> {
-        {
-            let mut st = self.state.lock().unwrap();
-            if st.running { return Err("正在同步中".into()); }
-            st.running = true;
-            st.phase = "连接中".into();
-            st.started_at = now_secs();
+            let _ = conn.send(&Message::Error { code: 1, text: "对方电脑未开启同步".into() });
+            return Ok(());
         }
         if self.paused.load(Ordering::SeqCst) {
-            let mut st = self.state.lock().unwrap();
-            st.running = false;
-            st.phase.clear();
-            return Err("同步已暂停".into());
+            let _ = conn.send(&Message::Error { code: 1, text: "对方电脑同步已暂停".into() });
+            return Ok(());
         }
-        let result = self.do_sync(addr);
+        if self.sync_gate.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+            let _ = conn.send(&Message::Error { code: 9, text: "对方电脑正在同步，请稍后重试".into() });
+            return Ok(());
+        }
+        let guard = SessionGuard { svc: self, active: true };
+        let peer_name = {
+            let n = self.discovered_name(&conn.peer.device_id);
+            if n.is_empty() { "附近电脑".to_string() } else { n }
+        };
+        let remote_ip = host_of(&conn.remote_addr);
+        let peer_addr_display = if remote_ip.is_empty() { conn.remote_addr.clone() } else { remote_ip.clone() };
         {
             let mut st = self.state.lock().unwrap();
-            st.running = false;
-            st.phase.clear();
-            match &result {
-                Ok(m) => {
-                    st.last_result = m.clone();
+            st.reset_session("in", &peer_name, &peer_addr_display, false);
+            st.peer_device = device_hex.clone();
+            st.phase = "核对身份".into();
+            st.step = 1;
+            st.percent = 6.0;
+            st.push_detail(&format!("对方发起同步：{}（{}）", peer_name, peer_addr_display));
+            if paired {
+                st.push_detail("已配对设备，身份校验通过");
+            } else {
+                st.push_detail("首次连接：自动信任并记住该设备");
+            }
+        }
+        if !paired {
+            store.save_peer(
+                &conn.peer.device_id,
+                &conn.peer.ed25519_public,
+                &conn.peer.x25519_public,
+                &conn.remote_addr,
+            )?;
+        }
+        // 先记住这次连上的地址：即使同步中途被用户暂停/取消，下次自动同步也能找到对端。
+        let early_addr = {
+            let ip = host_of(&conn.remote_addr);
+            if ip.is_empty() { conn.remote_addr.clone() } else { format!("{ip}:{}", self.sync_port) }
+        };
+        let early_forced = self.config.lock().unwrap().manual_peers.iter().any(|p| p == &early_addr);
+        self.record_peer_addr_with_kind(&device_hex, &early_addr, &peer_name, early_forced);
+        let blobs = itm_sync::blob::BlobStore::new(&self.root.join("blobs"))?;
+        let state = &self.state;
+        let mut cb = |p: &SyncProgress| {
+            apply_progress(state, p);
+        };
+        let result = serve_once_with_progress(
+            &mut store,
+            Some(&blobs),
+            &mut conn,
+            self.sync_port,
+            &self.local_name,
+            Some(&self.cancel_flag),
+            Some(&mut cb),
+        );
+        match result {
+            Ok(stats) => {
+                // 记录对端真实监听地址（握手 HelloInfo 带来的端口，而不是临时源端口），
+                // 这样本机稍后也能主动回连对端，双向同步才真正可用。
+                let listen_port = stats.peer_listen_port.unwrap_or(self.sync_port);
+                let peer_addr = if remote_ip.is_empty() {
+                    conn.remote_addr.clone()
+                } else {
+                    format!("{remote_ip}:{listen_port}")
+                };
+                let peer_name = if stats.peer_name.is_empty() { peer_name.clone() } else { stats.peer_name.clone() };
+                let forced_remote = self.config.lock().unwrap().manual_peers.iter().any(|p| p == &peer_addr);
+                self.record_peer_addr_with_kind(&device_hex, &peer_addr, &peer_name, forced_remote);
+                store.save_peer(
+                    &conn.peer.device_id,
+                    &conn.peer.ed25519_public,
+                    &conn.peer.x25519_public,
+                    &peer_addr,
+                )?;
+                let msg = if stats.pulled == 0 && stats.photos_pulled == 0 {
+                    "同步完成，数据已是最新".to_string()
+                } else {
+                    format!("同步完成：收到 {} 条，照片 {} 张", stats.pulled, stats.photos_pulled)
+                };
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.pulled = stats.pulled;
+                    st.pushed = 0;
+                    st.photos_pulled = stats.photos_pulled;
+                    st.photos_skipped = stats.photos_skipped;
+                    st.photos_notice = stats.photos_notice.clone().unwrap_or_default();
+                    st.phase = "完成".into();
+                    st.step = 4;
+                    st.percent = 100.0;
+                    st.last_result = msg.clone();
                     st.last_error.clear();
                     st.failed = false;
                     st.last_sync_secs = now_secs();
+                    if stats.pulled > 0 || stats.photos_pulled > 0 {
+                        st.data_changed = true;
+                    }
+                    let elapsed = elapsed_secs_of(st.started_ms, now_millis());
+                    st.push_detail(&format!(
+                        "同步完成：收到 {} 条记录、{} 张照片，用时 {:.1} 秒",
+                        stats.pulled, stats.photos_pulled, elapsed
+                    ));
+                    if let Some(notice) = &stats.photos_notice {
+                        st.push_detail(notice);
+                    }
+                }
+                if stats.pulled > 0 || stats.photos_pulled > 0 {
                     self.data_version.fetch_add(1, Ordering::SeqCst);
                 }
-                Err(e) => { st.last_error = e.clone(); st.failed = true; }
+                *self.server_failure.lock().unwrap() = String::new();
+                self.push_history("接收", &msg);
+                drop(guard);
+                Ok(())
+            }
+            Err(e) => {
+                let cancelled = e == "同步已取消" || self.cancel_flag.load(Ordering::SeqCst);
+                {
+                    let mut st = self.state.lock().unwrap();
+                    if cancelled {
+                        st.cancelled = true;
+                        st.failed = false;
+                        st.last_error.clear();
+                        st.phase = "已暂停".into();
+                        st.last_result = "自动同步已暂停".into();
+                        st.push_detail("同步已暂停");
+                    } else {
+                        st.failed = true;
+                        st.last_error = e.clone();
+                        st.push_detail(&format!("同步失败：{e}"));
+                    }
+                }
+                drop(guard);
+                if cancelled { Ok(()) } else { Err(e) }
             }
         }
-        *self.server_failure.lock().unwrap() = String::new();
-        let _ = result.as_ref().map(|m| self.push_history("发送", m)).map_err(|e| self.push_history("发送失败", e));
+    }
+
+    /// 兼容旧接口：连接一台设备并同步（自动配对，不传业务数据的「仅连接」模式已取消）。
+    pub fn connect_peer(self: &Arc<Self>, addr: &str) -> Result<String, String> {
+        self.sync_now(addr)
+    }
+
+    /// 客户端主动同步到指定地址；若两端同时发起导致对端忙，随机退避后自动重试。
+    pub fn sync_now(self: &Arc<Self>, addr: &str) -> Result<String, String> {
+        for attempt in 0..4u32 {
+            match self.sync_addr_mode(addr, true) {
+                Ok(msg) => return Ok(msg),
+                Err(e) if e.contains("正在同步") && attempt < 3 => {
+                    let delay = 150 + (rand_u64() % 350) * (attempt as u64 + 1);
+                    std::thread::sleep(Duration::from_millis(delay));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err("正在同步中".into())
+    }
+
+    fn sync_addr(self: &Arc<Self>, addr: &str) -> Result<String, String> {
+        self.sync_addr_mode(addr, false)
+    }
+
+    fn sync_addr_mode(self: &Arc<Self>, addr: &str, user_initiated: bool) -> Result<String, String> {
+        if !self.config.lock().unwrap().enabled {
+            return Err("同步未开启，请先开启自动同步".into());
+        }
+        if self.paused.load(Ordering::SeqCst) {
+            return Err("同步已暂停".into());
+        }
+        if !self.started.load(Ordering::SeqCst) {
+            return Err("同步服务未启动".into());
+        }
+        if self.sync_gate.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+            return Err("正在同步中".into());
+        }
+        let guard = SessionGuard { svc: self, active: true };
+        let identity = match DeviceIdentity::load_or_create(&self.root.join("sync")) {
+            Ok(i) => i,
+            Err(e) => return Err(e),
+        };
+        let known_name = self.name_for_addr(addr);
+        {
+            let mut st = self.state.lock().unwrap();
+            st.reset_session("out", &known_name, addr, user_initiated);
+            st.push_detail(&format!("开始同步：{}（{}）", if known_name.is_empty() { "对端电脑" } else { &known_name }, addr));
+        }
+        let result = self.do_sync(&identity, addr);
+        match &result {
+            Ok(msg) => {
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.phase = "完成".into();
+                    st.step = 4;
+                    st.percent = 100.0;
+                    st.last_result = msg.clone();
+                    st.last_error.clear();
+                    st.failed = false;
+                    st.last_sync_secs = now_secs();
+                    if st.pulled > 0 || st.photos_pulled > 0 {
+                        st.data_changed = true;
+                    }
+                    let elapsed = elapsed_secs_of(st.started_ms, now_millis());
+                    st.push_detail(&format!("同步完成，用时 {elapsed:.1} 秒"));
+                    if !st.photos_notice.is_empty() {
+                        let notice = st.photos_notice.clone();
+                        st.push_detail(&notice);
+                    }
+                }
+                self.retry_seq.fetch_add(1, Ordering::SeqCst);
+                *self.server_failure.lock().unwrap() = String::new();
+                self.push_history("发送", msg);
+            }
+            Err(e) => {
+                let busy = e.contains("正在同步");
+                let peer_off = e.contains("未开启同步") || e.contains("同步已暂停");
+                let cancelled = e == "同步已取消" || self.cancel_flag.load(Ordering::SeqCst);
+                {
+                    let mut st = self.state.lock().unwrap();
+                    if busy || peer_off {
+                        st.cancelled = true;
+                        st.failed = false;
+                        st.last_error.clear();
+                        st.phase = "等待对端".into();
+                        st.last_result = if peer_off {
+                            "对方未开启同步，稍后自动重试".into()
+                        } else {
+                            "对方正在同步，稍后自动重试".into()
+                        };
+                        let line = st.last_result.clone();
+                        st.push_detail(&line);
+                    } else if cancelled {
+                        st.cancelled = true;
+                        st.failed = false;
+                        st.last_error.clear();
+                        st.phase = "已暂停".into();
+                        st.last_result = "自动同步已暂停".into();
+                        st.push_detail("同步已暂停");
+                    } else {
+                        st.failed = true;
+                        st.last_error = e.clone();
+                        st.push_detail(&format!("同步失败：{e}"));
+                    }
+                }
+                if !cancelled && !busy && !peer_off {
+                    self.push_history("发送失败", e);
+                }
+            }
+        }
+        drop(guard);
         result
     }
 
-    fn do_sync(&self, addr: &str) -> Result<String, String> {
-        if !self.config.lock().unwrap().enabled {
-            return Err("同步未启用，请先开启同步".into());
+    fn do_sync(&self, identity: &DeviceIdentity, addr: &str) -> Result<String, String> {
+        let mut store = self.open_store(identity)?;
+        {
+            let mut st = self.state.lock().unwrap();
+            st.phase = "连接对端".into();
+            st.step = 1;
+            st.percent = 4.0;
         }
-        let identity = DeviceIdentity::load_or_create(&self.root.join("sync"))?;
-        let mut store = self.open_store(&identity)?;
         let mut conn = Connection::connect(addr, &identity.keys, None)?;
         let device_hex = hex16(&conn.peer.device_id);
         if device_hex == self.local_device_hex {
             return Err("这是本机地址，已跳过".into());
         }
+        {
+            let mut st = self.state.lock().unwrap();
+            st.peer_device = device_hex.clone();
+            if st.peer_name.is_empty() {
+                let n = self.discovered_name(&conn.peer.device_id);
+                if !n.is_empty() { st.peer_name = n; }
+            }
+        }
         let paired = if let Some(existing) = store.peer_by_id(&conn.peer.device_id)? {
             if existing.ed25519_pub != conn.peer.ed25519_public {
-                return Err("对端身份密钥发生变化，请重新配对".into());
+                return Err("对端身份密钥发生变化，已拒绝同步（请确认是否更换了电脑/重装系统）".into());
             }
             true
         } else {
             false
         };
-        let forced_remote = self.config.lock().unwrap().manual_peers.iter().any(|p| p == addr);
+        {
+            let mut st = self.state.lock().unwrap();
+            st.phase = "核对身份".into();
+            st.step = 1;
+            st.percent = 8.0;
+            if paired {
+                st.push_detail("设备身份校验通过");
+            } else {
+                st.push_detail("首次连接：自动信任并记住该设备");
+            }
+        }
         if !paired {
-            let token = self.begin_pairing(&conn)?;
-            self.wait_pairing_approval(&token)?;
             store.save_peer(
                 &conn.peer.device_id,
                 &conn.peer.ed25519_public,
                 &conn.peer.x25519_public,
                 &conn.remote_addr,
             )?;
-            self.record_peer_addr_with_kind(&device_hex, &conn.remote_addr, &self.discovered_name(&conn.peer.device_id), forced_remote);
-            let _ = conn.send(&Message::Bye);
-            return Ok(format!("已连接新设备 {}，请勾选同步并开启同步", short_id(&device_hex)));
         }
-        if !self.peer_sync_enabled(&device_hex) {
-            let _ = conn.send(&Message::Bye);
-            return Ok(format!("已连接 {}，尚未勾选与该设备同步", short_id(&device_hex)));
-        }
-        {
-            let mut st = self.state.lock().unwrap();
-            st.phase = "同步中".into();
-            st.total = 0;
-            st.done = 0;
-            st.bytes_total = 0;
-            st.bytes_done = 0;
-        }
+        let forced_remote = self.config.lock().unwrap().manual_peers.iter().any(|p| p == addr)
+            || !is_lan_addr(addr);
+        // 连上就记住地址：即使首次同步中途暂停，下次自动同步也能凭地址簿继续完成。
+        let early_host = host_of(addr);
+        let early_port = split_host_port(addr).map(|(_, p)| p).unwrap_or(self.sync_port);
+        let early_addr = if early_host.is_empty() { addr.to_string() } else { format!("{early_host}:{early_port}") };
+        let early_name = self.name_for_addr(addr);
+        self.record_peer_addr_with_kind(&device_hex, &early_addr, &early_name, forced_remote);
         let blobs = itm_sync::blob::BlobStore::new(&self.root.join("blobs"))?;
         let photos_root = self.root.join("photos");
-        let stats = {
-            let state = &self.state;
-            let mut cb = |p: &itm_sync::replica::SyncProgress| {
-                let mut st = state.lock().unwrap();
-                st.phase = p.phase.to_string();
-                st.total = p.total;
-                st.done = p.done;
-                st.bytes_total = p.bytes_total;
-                st.bytes_done = p.bytes_done;
-            };
-            itm_sync::replica::client_sync_with_progress(
-                &mut store, &mut conn, Some(&self.root.join("import")), &photos_root, &blobs, &mut cb,
-            ).map_err(|e| e.to_string())?
+        let state = &self.state;
+        let mut cb = |p: &SyncProgress| {
+            apply_progress(state, p);
         };
+        let stats = client_sync_full(
+            &mut store,
+            &mut conn,
+            Some(&self.root.join("import")),
+            &photos_root,
+            &blobs,
+            self.sync_port,
+            &self.local_name,
+            Some(&self.cancel_flag),
+            &mut cb,
+        )
+        .map_err(|e| e.to_string())?;
+        let peer_name = if stats.peer_name.is_empty() {
+            self.name_for_addr(addr)
+        } else {
+            stats.peer_name.clone()
+        };
+        {
+            let mut st = self.state.lock().unwrap();
+            st.peer_device = device_hex.clone();
+        }
+        let listen_port = stats.peer_listen_port.unwrap_or_else(|| split_host_port(addr).map(|(_, p)| p).unwrap_or(self.sync_port));
+        let host = host_of(addr);
+        let peer_addr = if host.is_empty() { addr.to_string() } else { format!("{host}:{listen_port}") };
         store.save_peer(
             &conn.peer.device_id,
             &conn.peer.ed25519_public,
             &conn.peer.x25519_public,
-            &conn.remote_addr,
+            &peer_addr,
         )?;
-        self.record_peer_addr_with_kind(&device_hex, &conn.remote_addr, &self.discovered_name(&conn.peer.device_id), forced_remote);
-        let mut st = self.state.lock().unwrap();
-        st.pulled = stats.pulled;
-        st.pushed = stats.pushed;
-        st.photos_pulled = stats.photos_pulled;
-        Ok(format!("同步完成：拉取 {} / 推送 {} 条，照片 {} 张", stats.pulled, stats.pushed, stats.photos_pulled))
+        self.record_peer_addr_with_kind(&device_hex, &peer_addr, &peer_name, forced_remote);
+        let msg = if stats.pulled == 0 && stats.pushed == 0 && stats.photos_pulled == 0 {
+            "同步完成，数据已是最新".to_string()
+        } else {
+            format!(
+                "同步完成：拉取 {} / 推送 {} 条，照片 {} 张",
+                stats.pulled, stats.pushed, stats.photos_pulled
+            )
+        };
+        {
+            let mut st = self.state.lock().unwrap();
+            st.pulled = stats.pulled;
+            st.pushed = stats.pushed;
+            st.photos_pulled = stats.photos_pulled;
+            st.photos_skipped = stats.photos_skipped;
+            st.photos_notice = stats.photos_notice.clone().unwrap_or_default();
+            st.peer_name = peer_name;
+            st.peer_addr = peer_addr;
+            if stats.pulled == 0 && stats.pushed == 0 && stats.photos_pulled == 0 {
+                st.push_detail("没有需要同步的新数据");
+            } else {
+                st.push_detail(&format!(
+                    "同步结果：拉取 {} 条、推送 {} 条、照片 {} 张",
+                    stats.pulled, stats.pushed, stats.photos_pulled
+                ));
+            }
+        }
+        if stats.pulled > 0 || stats.photos_pulled > 0 {
+            self.data_version.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(msg)
     }
 
     fn open_store(&self, identity: &DeviceIdentity) -> Result<itm_store::Store, String> {
-        // 多台设备同时点「连接」时会并发打开同一个 SQLite 库；忙锁时短重试即可，
-        // 平时第一次就成功，零额外开销。
+        // 多台设备同时连接时可能并发打开同一个 SQLite 库；忙锁时短重试即可。
         let mut last_err = String::new();
-        for _ in 0..10 {
+        for _ in 0..20 {
             let opened = itm_store::Store::open(&self.root.join("itm.db"))
                 .and_then(|mut s| { s.enable_sync(Box::new(identity.keys.clone()))?; Ok(s) });
             match opened {
@@ -604,65 +943,12 @@ impl SyncService {
         store.peer_by_id(device_id).ok().flatten().is_some()
     }
 
-    // ---- 第 2 步：SAS 确认（多槽位，并发连接互不顶掉） ----
-    fn begin_pairing(&self, conn: &Connection) -> Result<String, String> {
-        let token = format!("{:016x}", rand_u64());
-        self.pending.lock().unwrap().insert(token.clone(), PendingPairing {
-            code: conn.pairing_code.clone(),
-            token: token.clone(),
-            addr: conn.remote_addr.clone(),
-            created: Instant::now(),
-        });
-        Ok(token)
-    }
+    // ---- 兼容旧接口：自动配对后不再需要人工确认 ----
+    pub fn confirm_pairing(&self, _token: &str) -> Result<(), String> { Ok(()) }
+    pub fn pending_pairing_json(&self) -> Option<serde_json::Value> { None }
+    pub fn pending_pairings_json(&self) -> Vec<serde_json::Value> { Vec::new() }
 
-    fn wait_pairing_approval(&self, token: &str) -> Result<(), String> {
-        let deadline = Instant::now() + PAIR_TIMEOUT;
-        while Instant::now() < deadline {
-            let approved = {
-                let pending = self.pending.lock().unwrap();
-                if !pending.contains_key(token) {
-                    return Err("配对请求已失效，请重新连接".into());
-                }
-                self.approved.lock().unwrap().contains(token)
-            };
-            if approved {
-                self.pending.lock().unwrap().remove(token);
-                self.approved.lock().unwrap().remove(token);
-                return Ok(());
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        self.pending.lock().unwrap().remove(token);
-        self.approved.lock().unwrap().remove(token);
-        Err("配对超时：未在 180 秒内确认校验码".into())
-    }
-
-    /// 前端提交配对确认。token 必须与当前某个待确认配对一致（防误触/重放）。
-    pub fn confirm_pairing(&self, token: &str) -> Result<(), String> {
-        let pending = self.pending.lock().unwrap();
-        match pending.get(token) {
-            Some(p) if p.created.elapsed() < PAIR_TIMEOUT => {
-                self.approved.lock().unwrap().insert(token.to_string());
-                Ok(())
-            }
-            _ => Err("没有待确认的配对，或校验码已过期".into()),
-        }
-    }
-
-    pub fn pending_pairing_json(&self) -> Option<serde_json::Value> {
-        self.pending_pairings_json().into_iter().next()
-    }
-
-    pub fn pending_pairings_json(&self) -> Vec<serde_json::Value> {
-        let pending = self.pending.lock().unwrap();
-        pending.values().map(|p| json!({
-            "code": p.code, "token": p.token, "addr": p.addr,
-            "expires_in": PAIR_TIMEOUT.as_secs().saturating_sub(p.created.elapsed().as_secs())
-        })).collect()
-    }
-
-    // ---- 双路径地址簿与第 3 步勾选 ----
+    // ---- 地址簿与发现 ----
     fn discovered_name(&self, device_id: &[u8; 16]) -> String {
         self.discovered.lock().unwrap().iter()
             .find(|p| p.device_id == *device_id)
@@ -670,20 +956,56 @@ impl SyncService {
             .unwrap_or_default()
     }
 
-    fn record_peer_addr(&self, device_hex: &str, addr: &str, name: &str) {
-        self.record_peer_addr_with_kind(device_hex, addr, name, false);
+    fn name_for_addr(&self, addr: &str) -> String {
+        let routes = self.peer_routes.lock().unwrap();
+        for r in routes.values() {
+            if r.lan == addr || r.remote == addr {
+                return r.name.clone();
+            }
+        }
+        String::new()
+    }
+
+    /// 把发现到的设备合并进列表并记住地址（不自动配对/同步，由调用方决定）。
+    fn remember_discovered(&self, peer: &DiscoveredPeer) {
+        {
+            let mut list = self.discovered.lock().unwrap();
+            if let Some(existing) = list.iter_mut().find(|p| p.device_id == peer.device_id) {
+                *existing = peer.clone();
+            } else {
+                list.push(peer.clone());
+            }
+        }
+        let dev_hex = hex16(&peer.device_id);
+        let kind_remote = !is_lan_addr(&peer.addr);
+        let mut routes = self.peer_routes.lock().unwrap();
+        let entry = routes.entry(dev_hex.clone()).or_insert_with(|| PeerAddrInfo {
+            sync: Some(true),
+            ..Default::default()
+        });
+        entry.sync = Some(true);
+        if kind_remote {
+            entry.remote = peer.addr.clone();
+            if entry.lan.is_empty() { entry.kind = "remote".into(); }
+        } else {
+            entry.lan = peer.addr.clone();
+            entry.kind = "lan".into();
+        }
+        if !peer.name.is_empty() { entry.name = peer.name.clone(); }
+        let _ = save_routes(&self.root.join("sync").join("peers.json"), &routes);
+        drop(routes);
+        self.peer_addrs.lock().unwrap().insert(dev_hex, peer.addr.clone());
     }
 
     fn record_peer_addr_with_kind(&self, device_hex: &str, addr: &str, name: &str, force_remote: bool) {
         let Some(_) = split_host_port(addr) else { return };
         let is_lan = !force_remote && is_lan_addr(addr);
         let mut routes = self.peer_routes.lock().unwrap();
-        let existed = routes.contains_key(device_hex);
         let entry = routes.entry(device_hex.to_string()).or_insert_with(|| PeerAddrInfo {
-            // 新连接的设备默认未勾选；老数据（load_routes 补 true）或已存在条目保持不变。
-            sync: if existed { None } else { Some(false) },
+            sync: Some(true),
             ..Default::default()
         });
+        entry.sync = Some(true);
         if is_lan {
             entry.lan = addr.to_string();
             entry.kind = "lan".into();
@@ -693,7 +1015,9 @@ impl SyncService {
         }
         if !name.is_empty() { entry.name = name.to_string(); }
         let _ = save_routes(&self.root.join("sync").join("peers.json"), &routes);
+        drop(routes);
         self.peer_addrs.lock().unwrap().insert(device_hex.to_string(), addr.to_string());
+        self.mark_online(addr, true);
     }
 
     pub fn local_machine(&self) -> &str { &self.local_machine }
@@ -704,25 +1028,14 @@ impl SyncService {
         entry.lan = lan.to_string();
         entry.remote = remote.to_string();
         entry.kind = if lan.is_empty() { "remote".into() } else { "lan".into() };
-        if entry.sync.is_none() { entry.sync = Some(true); }
+        entry.sync = Some(true);
         let _ = save_routes(&self.root.join("sync").join("peers.json"), &routes);
     }
 
-    /// 第 3 步：勾选/取消勾选某台设备是否参与同步。
-    pub fn set_peer_sync(&self, device_hex: &str, sync: bool) -> Result<(), String> {
-        let mut routes = self.peer_routes.lock().unwrap();
-        let entry = routes.entry(device_hex.to_string()).or_default();
-        entry.sync = Some(sync);
-        let _ = save_routes(&self.root.join("sync").join("peers.json"), &routes);
-        Ok(())
-    }
+    /// 兼容旧接口：所有已配对设备都自动同步，勾选开关已取消。
+    pub fn set_peer_sync(&self, _device_hex: &str, _sync: bool) -> Result<(), String> { Ok(()) }
 
-    pub fn peer_sync_enabled(&self, device_hex: &str) -> bool {
-        self.peer_routes.lock().unwrap()
-            .get(device_hex)
-            .and_then(|r| r.sync)
-            .unwrap_or(true)
-    }
+    pub fn peer_sync_enabled(&self, _device_hex: &str) -> bool { true }
 
     pub fn last_peer_addr(&self, device_hex: &str) -> Option<String> {
         self.peer_addrs.lock().unwrap().get(device_hex).cloned()
@@ -745,39 +1058,106 @@ impl SyncService {
     }
 
     pub fn sync_with_peer(self: &Arc<Self>, device_hex: &str) -> Result<String, String> {
-        if !self.peer_sync_enabled(device_hex) {
-            return Err("该设备未勾选同步".into());
-        }
-        let candidates = self.peer_candidates(device_hex);
-        if candidates.is_empty() {
-            return Err("没有该设备的连接地址，请重新查找或填写远程 IP".into());
-        }
-        let mut last_err = String::new();
-        for addr in candidates {
-            match self.sync_now(&addr) {
-                Ok(msg) => return Ok(msg),
-                Err(e) => {
-                    last_err = format!("{addr}：{e}");
-                    self.push_history("发送失败", &last_err);
-                }
-            }
-        }
-        Err(format!("局域网与远程地址均连接失败；{last_err}"))
+        self.sync_with_peer_mode(device_hex, false)
     }
 
-    /// 只同步「已配对 + 已勾选同步」的设备。
+    fn sync_with_peer_mode(self: &Arc<Self>, device_hex: &str, user_initiated: bool) -> Result<String, String> {
+        let candidates = self.peer_candidates(device_hex);
+        if candidates.is_empty() {
+            return Err("没有该设备的连接地址，请稍后重试或填写对方虚拟 IP".into());
+        }
+        let mut last_err = String::new();
+        // 两端同时发起时，服务端会因「本机正在同步」拒绝；用随机退避重试几次，
+        // 让其中一端先完成双向同步，避免两边同时报失败。
+        for attempt in 0..4u32 {
+            let mut busy = false;
+            for addr in &candidates {
+                match self.sync_addr_mode(addr, user_initiated) {
+                    Ok(msg) => return Ok(msg),
+                    Err(e) => {
+                        if e == "同步已暂停"
+                            || e == "同步已取消"
+                            || e == "同步未开启，请先开启自动同步"
+                            || e == "同步服务未启动"
+                            || e.contains("未开启同步")
+                        {
+                            return Err(e);
+                        }
+                        if e.contains("正在同步") {
+                            busy = true;
+                            last_err = e;
+                            continue;
+                        }
+                        last_err = format!("{addr}：{e}");
+                        self.mark_online(addr, false);
+                    }
+                }
+            }
+            if !busy {
+                break;
+            }
+            if attempt < 3 {
+                let delay = 150 + (rand_u64() % 350) * (attempt as u64 + 1);
+                std::thread::sleep(Duration::from_millis(delay));
+            }
+        }
+        if last_err.contains("正在同步") {
+            Err("正在同步中".into())
+        } else {
+            Err(format!("连接失败（可能对方未开机或不在同一网络）；{last_err}"))
+        }
+    }
+
+    /// 同步所有已知设备（已配对 + 已发现待自动配对，按设备 ID 固定顺序）。
     pub fn sync_all_paired(self: &Arc<Self>) -> usize {
-        let Ok(peers) = self.list_peers() else { return 0 };
+        self.sync_all_paired_inner(false)
+    }
+
+    fn sync_all_paired_inner(self: &Arc<Self>, user_initiated: bool) -> usize {
+        if self.paused.load(Ordering::SeqCst) || !self.config.lock().unwrap().enabled {
+            return 0;
+        }
+        if !self.started.load(Ordering::SeqCst) {
+            return 0;
+        }
+        let devs = self.known_device_ids();
         let mut ok = 0;
-        for p in peers {
-            let Some(dev) = p.get("device").and_then(|v| v.as_str()) else { continue };
-            if !self.peer_sync_enabled(dev) { continue; }
-            if self.sync_with_peer(dev).is_ok() { ok += 1; }
+        for dev in &devs {
+            if self.sync_gate.load(Ordering::SeqCst)
+                || self.paused.load(Ordering::SeqCst)
+                || !self.config.lock().unwrap().enabled
+            {
+                break;
+            }
+            if self.sync_with_peer_mode(dev, user_initiated).is_ok() {
+                ok += 1;
+            }
+        }
+        // 手动填写的远程地址（尚未成功配对过、地址簿里没有设备 ID 的）也逐个尝试。
+        let manual = self.config.lock().unwrap().manual_peers.clone();
+        let route_addrs: HashSet<String> = self.peer_routes.lock().unwrap().iter()
+            .filter(|(k, _)| parse_hex16(k).is_some())
+            .flat_map(|(_, r)| [r.lan.clone(), r.remote.clone()])
+            .filter(|a| !a.is_empty())
+            .collect();
+        for addr in manual {
+            if self.sync_gate.load(Ordering::SeqCst)
+                || self.paused.load(Ordering::SeqCst)
+                || !self.config.lock().unwrap().enabled
+            {
+                break;
+            }
+            if route_addrs.contains(&addr) {
+                continue;
+            }
+            if self.sync_addr_mode(&addr, user_initiated).is_ok() {
+                ok += 1;
+            }
         }
         ok
     }
 
-    /// 本机业务数据写盘成功后调用：150ms 去抖，只合并连续写入，空闲时零开销。
+    /// 本机业务数据写盘成功后调用：150ms 去抖后自动推送已配对设备，空闲时零开销。
     pub fn notify_local_change(self: &Arc<Self>) {
         if self.paused.load(Ordering::SeqCst)
             || !self.config.lock().unwrap().enabled
@@ -788,53 +1168,115 @@ impl SyncService {
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(150));
             if svc.change_seq.load(Ordering::SeqCst) != seq { return; }
-            let _ = svc.sync_all_paired();
+            if svc.sync_gate.load(Ordering::SeqCst) {
+                // 正在同步中：稍后再推，避免本地新改动被落下。
+                svc.schedule_retry(1);
+                return;
+            }
+            let peers = svc.list_peers().map(|p| p.len()).unwrap_or(0);
+            if peers == 0 {
+                if svc.config.lock().unwrap().auto_discover && !no_autodiscover() {
+                    svc.auto_sync_now();
+                }
+                return;
+            }
+            if svc.sync_all_paired() == 0 && svc.has_known_peers() {
+                svc.schedule_retry(1);
+            }
         });
     }
 
-    // ---- 第 1 步：发现（只列设备，绝不自动连接/配对） ----
+    /// 同步失败后的退避重试（1.5s → 4s → 10s → 30s 封顶，最多 5 轮），成功或配置变更即取消。
+    fn schedule_retry(self: &Arc<Self>, attempt: u32) {
+        if attempt > 5 || self.paused.load(Ordering::SeqCst) || !self.config.lock().unwrap().enabled {
+            return;
+        }
+        let base = match attempt {
+            0 | 1 => 1500u64,
+            2 => 4000,
+            3 => 10_000,
+            _ => 30_000,
+        };
+        let jitter = rand_u64() % 500;
+        let seq = self.retry_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let svc = self.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(base + jitter));
+            if svc.retry_seq.load(Ordering::SeqCst) != seq { return; }
+            if !svc.config.lock().unwrap().enabled || svc.paused.load(Ordering::SeqCst) {
+                return;
+            }
+            if svc.sync_gate.load(Ordering::SeqCst) {
+                svc.schedule_retry(attempt + 1);
+                return;
+            }
+            let ok = svc.sync_all_paired();
+            if ok == 0 && svc.has_known_peers() {
+                svc.schedule_retry(attempt + 1);
+            }
+        });
+    }
+
+    // ---- 局域网发现（只列设备；发现后由自动流程连接并同步） ----
     pub fn discover(&self) -> Result<Vec<DiscoveredPeer>, String> {
         let id = parse_hex16(&self.local_device_hex).unwrap_or([0; 16]);
-        let raw = itm_sync::discover::discover_with_port(id, DISCOVER_TIMEOUT, self.discover_port, &[])?;
-        let my_machine = machine_token(&self.local_machine);
+        let machine = machine_token(&self.local_machine);
+        let raw = discover_with_port_full(
+            id,
+            self.sync_port,
+            &self.local_name,
+            &machine,
+            DISCOVER_TIMEOUT,
+            self.discover_port,
+            &[],
+        )?;
         let peers: Vec<DiscoveredPeer> = raw.into_iter().filter(|p| {
-            if !p.machine.is_empty() && p.machine == my_machine { return false; }
+            if !p.machine.is_empty() && p.machine == machine { return false; }
             if let Some((host, _)) = split_host_port(&p.addr) {
                 if host.parse::<IpAddr>().is_ok_and(|ip| is_self_ip(&ip))
-                    && (p.machine.is_empty() || p.machine == my_machine)
+                    && (p.machine.is_empty() || p.machine == machine)
                 {
                     return false;
                 }
             }
             true
         }).collect();
+        for p in &peers {
+            self.remember_discovered(p);
+        }
         *self.discovered.lock().unwrap() = peers.clone();
         self.state.lock().unwrap().last_check_secs = now_secs();
         Ok(peers)
     }
 
-    /// 用户点「发现设备」：只广播并刷新附近设备列表，不发起任何连接。
-    pub fn rediscover(&self) -> Result<Vec<DiscoveredPeer>, String> {
-        self.discover()
+    /// 用户点「立即同步」/打开弹窗：重新广播发现并同步一轮。
+    pub fn rediscover(self: &Arc<Self>) -> Result<Vec<DiscoveredPeer>, String> {
+        let peers = self.discover()?;
+        let svc = self.clone();
+        std::thread::spawn(move || {
+            if svc.sync_all_paired() == 0 && svc.has_known_peers() {
+                svc.schedule_retry(1);
+            }
+        });
+        Ok(peers)
     }
 
-    /// 兼容旧调用：对已发现设备发起连接（只配对，不同步；前端四步流程不自动调用）。
+    /// 兼容旧调用：发现后自动连接并同步附近设备。
     pub fn auto_discover_once(self: &Arc<Self>) {
         let peers = self.discovered.lock().unwrap().clone();
         let my_machine = machine_token(&self.local_machine);
         for p in peers {
             if !p.machine.is_empty() && p.machine == my_machine { continue; }
-            let svc = self.clone();
-            let addr = p.addr.clone();
-            std::thread::spawn(move || { let _ = svc.connect_peer(&addr); });
+            self.remember_discovered(&p);
         }
+        let _ = self.sync_all_paired();
     }
 
-    /// 手动填多个远程 IP（逗号/空格/分号/换行分隔），逐个快速探测并发起连接（不同步）。
+    /// 手动填多个远程 IP（逗号/空格/分号/换行分隔）：保存地址并逐个自动同步。
     pub fn connect_manual_addrs(self: &Arc<Self>, input: &str) -> serde_json::Value {
         let mut results: Vec<serde_json::Value> = Vec::new();
         let mut saved: Vec<String> = Vec::new();
-        let mut ok_count = 0usize;
+        let mut ok_addrs: Vec<String> = Vec::new();
         let mut self_count = 0usize;
         for raw in input.split(|c: char| matches!(c, '，' | ',' | '；' | ';') || c.is_whitespace()) {
             let raw = raw.trim();
@@ -847,35 +1289,47 @@ impl SyncService {
                 results.push(json!({"addr": addr, "ok": true, "self": true, "note": "本机，已跳过"}));
                 continue;
             }
-            let Ok(sock) = addr.parse::<SocketAddr>() else {
+            if addr.parse::<SocketAddr>().is_err() {
                 results.push(json!({"addr": addr, "ok": false, "error": "地址格式不正确"}));
                 continue;
-            };
-            if TcpStream::connect_timeout(&sock, Duration::from_secs(2)).is_err() {
-                results.push(json!({"addr": addr, "ok": false, "error": "连接失败，请确认对方已打开工作台并开启同步"}));
-                continue;
             }
-            {
-                let mut cfg = self.config.lock().unwrap().clone();
-                if !cfg.manual_peers.contains(&addr) { cfg.manual_peers.push(addr.clone()); }
-                let _ = self.save_config(cfg);
-            }
-            let svc = self.clone();
-            let a = addr.clone();
-            std::thread::spawn(move || { let _ = svc.connect_peer(&a); });
-            ok_count += 1;
-            results.push(json!({
-                "addr": addr, "ok": true,
-                "note": "已发起连接；首次配对请在同步窗口确认校验码，然后勾选同步"
-            }));
+            if !ok_addrs.contains(&addr) { ok_addrs.push(addr.clone()); }
+            results.push(json!({"addr": addr, "ok": true, "note": "已加入自动同步列表"}));
         }
-        let mut cfg = self.config.lock().unwrap().clone();
-        cfg.manual_peers = saved.clone();
-        let _ = self.save_config(cfg);
+        {
+            let mut cfg = self.config.lock().unwrap().clone();
+            cfg.manual_peers = saved.clone();
+            let _ = self.save_config(cfg);
+        }
+        for addr in &ok_addrs {
+            self.record_manual_addr(addr);
+        }
+        if !ok_addrs.is_empty() {
+            let svc = self.clone();
+            let addrs = ok_addrs.clone();
+            std::thread::spawn(move || {
+                for addr in addrs {
+                    let _ = svc.sync_addr_mode(&addr, true);
+                }
+            });
+        }
         json!({
             "results": results, "manual_peers": saved,
-            "ok_count": ok_count, "self_count": self_count
+            "ok_count": ok_addrs.len(), "self_count": self_count
         })
+    }
+
+    fn record_manual_addr(&self, addr: &str) {
+        if let Ok(sock) = addr.parse::<SocketAddr>() {
+            // 记录到地址簿：设备 ID 未知时先放一个临时键，真正连上后按真实设备 ID 覆盖。
+            let _ = sock;
+        }
+        let mut routes = self.peer_routes.lock().unwrap();
+        let entry = routes.entry(format!("manual:{addr}")).or_default();
+        entry.remote = addr.to_string();
+        entry.kind = "remote".into();
+        entry.sync = Some(true);
+        let _ = save_routes(&self.root.join("sync").join("peers.json"), &routes);
     }
 
     pub fn probe_addrs(&self) -> Vec<serde_json::Value> {
@@ -889,17 +1343,21 @@ impl SyncService {
             if !addrs.iter().any(|(x, _)| x == a) { addrs.push((a.clone(), "remote")); }
         }
         let now = now_secs();
-        let mut cache = self.probe_cache.lock().unwrap();
+        let mut cache = self.online_cache.lock().unwrap();
         addrs.into_iter().map(|(addr, kind)| {
             let online = if let Some(&(v, ts)) = cache.get(&addr) {
                 if now.saturating_sub(ts) < 2 { v }
-                else { probe_tcp(&addr, cache.get(&addr).map(|(v, _)| *v)) }
+                else { probe_tcp(&addr, Some(v)) }
             } else {
                 probe_tcp(&addr, None)
             };
             cache.insert(addr.clone(), (online, now));
             json!({"addr": addr, "kind": kind, "online": online})
         }).collect()
+    }
+
+    fn mark_online(&self, addr: &str, online: bool) {
+        self.online_cache.lock().unwrap().insert(addr.to_string(), (online, now_secs()));
     }
 
     pub fn save_config(&self, cfg: SyncConfig) -> Result<(), String> {
@@ -912,7 +1370,19 @@ impl SyncService {
         Ok(())
     }
 
-    pub fn set_paused(&self, paused: bool) { self.paused.store(paused, Ordering::SeqCst); }
+    pub fn set_paused(self: &Arc<Self>, paused: bool) {
+        self.paused.store(paused, Ordering::SeqCst);
+        self.refresh_cancel_flag();
+        if !paused {
+            let svc = self.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                svc.auto_sync_now();
+            });
+        } else {
+            self.retry_seq.fetch_add(1, Ordering::SeqCst);
+        }
+    }
 
     pub fn remove_peer(&self, addr: &str) -> Result<(), String> {
         let identity = DeviceIdentity::load_or_create(&self.root.join("sync"))?;
@@ -954,21 +1424,29 @@ impl SyncService {
         if h.len() > 100 { h.remove(0); }
     }
 
-    /// 前端 /api/sync2/status 的完整状态对象。
+    /// 前端 /api/sync2/status 的完整状态对象（纯内存读取，不做网络探测/不开数据库）。
     pub fn status_json(&self) -> serde_json::Value {
         let cfg = self.config.lock().unwrap().clone();
         let st = self.state.lock().unwrap().clone();
         let peers_raw = self.list_peers().unwrap_or_default();
         let routes = self.peer_routes.lock().unwrap().clone();
-        let probes = self.probe_addrs();
+        let online_cache = self.online_cache.lock().unwrap().clone();
+        let now = now_secs();
         let probe_of = |addr: &str| -> bool {
-            probes.iter().find(|p| p["addr"] == addr)
-                .and_then(|p| p["online"].as_bool()).unwrap_or(false)
+            if addr.is_empty() { return false; }
+            if st.running && (st.peer_addr == addr || st.peer_addr.starts_with(&format!("{}:", host_of(addr)))) {
+                return true;
+            }
+            online_cache.get(addr).map(|(v, ts)| *v && now.saturating_sub(*ts) < 300).unwrap_or(false)
         };
+        let paired_ids: HashSet<String> = peers_raw.iter()
+            .filter_map(|p| p.get("device").and_then(|v| v.as_str()).map(|s| s.to_string()))
+            .collect();
         let discovered: Vec<serde_json::Value> = self.discovered.lock().unwrap().iter().map(|p| {
-            let paired = self.is_paired(&p.device_id);
+            let dev = hex16(&p.device_id);
+            let paired = paired_ids.contains(&dev);
             json!({
-                "name": p.name, "addr": p.addr, "device_id": hex16(&p.device_id),
+                "name": p.name, "addr": p.addr, "device_id": dev,
                 "tcp_port": p.tcp_port, "machine": p.machine, "auto_pair": p.auto_pair,
                 "paired": paired,
                 "connected": paired && probe_of(&p.addr)
@@ -990,11 +1468,11 @@ impl SyncService {
             let addr = p.get("addr").and_then(|v| v.as_str()).unwrap_or("");
             let lan = if r.lan.is_empty() && is_lan_addr(addr) { addr.to_string() } else { r.lan };
             let remote = r.remote;
-            let lan_online = !lan.is_empty() && probe_of(&lan);
-            let remote_online = !remote.is_empty() && probe_of(&remote);
-            if lan_online || remote_online { online_devices += 1; }
-            let sync_checked = r.sync.unwrap_or(true);
-            let online = lan_online || remote_online;
+            let lan_online = probe_of(&lan);
+            let remote_online = probe_of(&remote);
+            let active = st.running && st.direction == "out" && dev == st.peer_device;
+            let online = lan_online || remote_online || active;
+            if online { online_devices += 1; }
             computers.push(json!({
                 "isSelf": false,
                 "name": name,
@@ -1009,17 +1487,44 @@ impl SyncService {
                 "remoteAddr": remote,
                 "extraAddrs": [],
                 "kind": if lan_online { "lan" } else if remote_online { "remote" } else if !lan.is_empty() { "lan" } else { "remote" },
-                "sync": sync_checked
+                "sync": true,
+                "syncing": active
             }));
         }
         let peer_count = peers_raw.len();
         let last_check_text = if st.last_check_secs > 0 { format_ago(st.last_check_secs) } else { String::new() };
         let last_sync_text = if st.last_sync_secs > 0 { format_ago(st.last_sync_secs) } else { String::new() };
+        let now_ms = now_millis();
+        let elapsed_ms = if st.running {
+            now_ms.saturating_sub(st.started_ms)
+        } else if st.started_ms > 0 && st.finished_ms >= st.started_ms {
+            st.finished_ms.saturating_sub(st.started_ms)
+        } else { 0 };
+        let elapsed_secs = elapsed_ms / 1000;
+        let speed_bps = if st.running && elapsed_ms > 300 && st.bytes_done > 0 {
+            st.bytes_done.saturating_mul(1000) / elapsed_ms.max(1)
+        } else { 0 };
+        let eta_secs = if !st.running {
+            0
+        } else if speed_bps > 0 && st.bytes_total > st.bytes_done {
+            (st.bytes_total - st.bytes_done) / speed_bps.max(1)
+        } else if st.percent >= 3.0 && elapsed_secs >= 1 {
+            ((elapsed_secs as f64) * (100.0 - st.percent.min(99.0)) / st.percent.min(99.0)) as u64
+        } else {
+            0
+        };
+        let progress_percent = if st.running {
+            st.percent.round().clamp(0.0, 99.0) as u32
+        } else if st.failed {
+            0
+        } else {
+            100
+        };
         json!({
             "enabled": cfg.enabled,
             "port": self.sync_port,
             "discovery_port": self.discover_port,
-            "peer": "",
+            "peer": st.peer_name,
             "peer_list": cfg.manual_peers,
             "manual_peers": cfg.manual_peers,
             "peers": peers_raw,
@@ -1034,16 +1539,18 @@ impl SyncService {
             "name": self.local_name,
             "local_ips": local_ips(),
             "running": st.running,
-            "elapsed_secs": if st.running && st.started_at > 0 { now_secs().saturating_sub(st.started_at) } else { 0 },
-            "progress_percent": if st.running {
-                let real = if st.bytes_total > 0 { (st.bytes_done * 100 / st.bytes_total) as u32 }
-                           else if st.total > 0 { (st.done * 100 / st.total) as u32 }
-                           else { 0 };
-                if real > 0 { real.min(99) } else {
-                    let el = now_secs().saturating_sub(st.started_at);
-                    ((el * 12) + 5).min(95) as u32
-                }
-            } else if st.failed { 0 } else { 100 },
+            "elapsed_secs": elapsed_secs,
+            "elapsed_ms": elapsed_ms,
+            "eta_secs": eta_secs,
+            "speed_bps": speed_bps,
+            "progress_percent": progress_percent,
+            "percent": st.percent.round().clamp(0.0, 100.0) as u32,
+            "step": st.step,
+            "phase": st.phase,
+            "peer_name": st.peer_name,
+            "peer_addr": st.peer_addr,
+            "direction": st.direction,
+            "details": st.details,
             "paused": self.paused.load(Ordering::SeqCst),
             "peer_online": online_devices > 0,
             "last_sync": st.last_sync_secs,
@@ -1053,14 +1560,18 @@ impl SyncService {
             "last_result": st.last_result,
             "last_error": st.last_error,
             "sync_failed": st.failed,
-            "phase": st.phase,
-            "total": if st.total > 0 { st.total } else { (st.pulled + st.pushed) as u64 },
-            "done": if st.total > 0 { st.done } else { (st.pulled + st.pushed) as u64 },
+            "cancelled": st.cancelled,
+            "user_initiated": st.user_initiated,
+            "data_changed": st.data_changed,
+            "total": st.total,
+            "done": st.done,
             "bytes_total": st.bytes_total,
             "bytes_done": st.bytes_done,
             "pulled": st.pulled,
             "pushed": st.pushed,
             "photos_pulled": st.photos_pulled,
+            "photos_skipped": st.photos_skipped,
+            "photos_notice": st.photos_notice,
             "deleted": 0,
             "conflicts": 0,
             "clock_skew": 0,
@@ -1071,8 +1582,8 @@ impl SyncService {
             "server_status": self.server_status.lock().unwrap().clone(),
             "server_failure": self.server_failure.lock().unwrap().clone(),
             "discovered": discovered,
-            "pending_pairing": self.pending_pairing_json(),
-            "pending_pairings": self.pending_pairings_json()
+            "pending_pairing": serde_json::Value::Null,
+            "pending_pairings": Vec::<serde_json::Value>::new()
         })
     }
 
@@ -1081,16 +1592,20 @@ impl SyncService {
     }
 
     pub fn list_peers(&self) -> Result<Vec<serde_json::Value>, String> {
-        let identity = DeviceIdentity::load_or_create(&self.root.join("sync"))?;
         let mut store = itm_store::Store::open(&self.root.join("itm.db"))?;
         let addrs = self.peer_addrs.lock().unwrap().clone();
+        let routes = self.peer_routes.lock().unwrap().clone();
         let rows = store.peers()?;
         Ok(rows.into_iter().map(|p| {
             let dev = hex16(&p.device);
+            let route = routes.get(&dev);
             let addr = addrs.get(&dev).cloned()
+                .or_else(|| route.map(|r| if !r.lan.is_empty() { r.lan.clone() } else { r.remote.clone() }))
+                .filter(|a| !a.is_empty())
                 .unwrap_or_else(|| p.name.clone());
+            let name = route.map(|r| r.name.clone()).filter(|n| !n.is_empty()).unwrap_or(p.name.clone());
             json!({
-                "name": p.name,
+                "name": name,
                 "device": dev,
                 "addr": addr,
                 "status": "已配对",
@@ -1099,6 +1614,90 @@ impl SyncService {
         }).collect())
     }
 }
+
+fn apply_progress(state: &Mutex<SyncStatsSnapshot>, p: &SyncProgress) {
+    let mut st = state.lock().unwrap();
+    if !st.running {
+        return;
+    }
+    let step = phase_step(p.phase);
+    if st.phase != p.phase {
+        let prev_phase = st.phase.clone();
+        st.phase = p.phase.to_string();
+        st.step = step;
+        match p.phase {
+            "拉取记录" => st.push_detail(&format!("开始拉取记录，共 {} 条", p.total)),
+            "推送记录" => st.push_detail(&format!("开始推送记录，共 {} 条", p.total)),
+            "拉取初始数据" => st.push_detail("正在拉取初始数据…"),
+            "同步照片" => st.push_detail("开始同步照片…"),
+            "接收记录" => st.push_detail("正在接收对方记录…"),
+            "发送记录" => st.push_detail("正在发送本机记录…"),
+            _ => {}
+        }
+        if prev_phase == "拉取初始数据" && p.phase == "拉取记录" {
+            st.push_detail("初始数据已拉取完成");
+        }
+        if prev_phase == "拉取记录" && p.phase == "推送记录" && st.pulled > 0 {
+            let pulled = st.pulled;
+            st.push_detail(&format!("拉取记录完成：{pulled} 条"));
+        }
+    }
+    st.step = st.step.max(step);
+    st.total = p.total;
+    st.done = p.done;
+    st.bytes_total = p.bytes_total;
+    st.bytes_done = p.bytes_done;
+    let candidate = phase_percent(p.phase, p.total, p.done, p.bytes_total, p.bytes_done, st.percent);
+    if candidate > st.percent {
+        st.percent = candidate.min(99.0);
+    }
+}
+
+fn phase_step(phase: &str) -> u8 {
+    match phase {
+        "连接对端" | "核对身份" => 1,
+        "拉取初始数据" | "拉取记录" | "推送记录" | "接收记录" | "发送记录" => 2,
+        "同步照片" => 3,
+        "完成" => 4,
+        _ => 1,
+    }
+}
+
+fn phase_percent(phase: &str, total: u64, done: u64, bytes_total: u64, bytes_done: u64, prev: f64) -> f64 {
+    let frac = if bytes_total > 0 {
+        bytes_done as f64 / bytes_total as f64
+    } else if total > 0 {
+        done as f64 / total as f64
+    } else if done > 0 {
+        done as f64 / (done as f64 + 20.0)
+    } else {
+        0.1
+    };
+    let (base, span) = match phase {
+        "连接对端" => (2.0, 4.0),
+        "核对身份" => (6.0, 4.0),
+        "拉取初始数据" => (10.0, 35.0),
+        "拉取记录" => (15.0, 15.0),
+        "推送记录" => (30.0, 20.0),
+        "接收记录" => (15.0, 15.0),
+        "发送记录" => (30.0, 20.0),
+        "同步照片" => (50.0, 45.0),
+        "完成" => (100.0, 0.0),
+        _ => (prev, 0.0),
+    };
+    let f = if total == 0 && bytes_total == 0 && done == 0 {
+        // 阶段刚开始、总量未知：先推进一点点，避免进度条长时间不动。
+        if phase == "同步照片" { 0.1 } else { 0.05 }
+    } else {
+        frac.clamp(0.0, 1.0)
+    };
+    (base + span * f).max(prev)
+}
+
+fn elapsed_secs_of(started_ms: u64, end_ms: u64) -> f64 {
+    end_ms.saturating_sub(started_ms) as f64 / 1000.0
+}
+
 
 fn is_db_busy(e: &str) -> bool {
     let low = e.to_ascii_lowercase();
@@ -1119,9 +1718,9 @@ fn load_routes(path: &Path) -> HashMap<String, PeerAddrInfo> {
     let mut map: HashMap<String, PeerAddrInfo> = std::fs::read_to_string(path).ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
-    // 旧版已配对设备没有 sync 字段，升级后默认已勾选，不打断既有同步。
+    // 旧版本可能有未勾选的设备；新版本全自动同步，全部迁移为已启用。
     for r in map.values_mut() {
-        if r.sync.is_none() { r.sync = Some(true); }
+        r.sync = Some(true);
     }
     map
 }
@@ -1137,15 +1736,11 @@ pub fn hex16(bytes: &[u8; 16]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn short_id(hex: &str) -> &str {
-    if hex.len() >= 8 { &hex[..8] } else { hex }
-}
-
 fn parse_hex16(s: &str) -> Option<[u8; 16]> {
     if s.len() != 32 { return None; }
     let mut out = [0u8; 16];
     for i in 0..16 {
-        out[i] = u8::from_str_radix(&s[i*2..i*2 + 2], 16).ok()?;
+        out[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
     }
     Some(out)
 }
@@ -1167,6 +1762,10 @@ fn rand_u64() -> u64 {
 
 fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn now_millis() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
 fn format_clock(secs: u64) -> String {

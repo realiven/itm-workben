@@ -111,6 +111,8 @@ impl AppState {
             // 进度查询 /api/update/status 同样在锁外，能实时刷新。
             return Some(Response::json(200, &self.update_apply()));
         }
+        // 同步进行中不拦截业务操作：用户要求界面不被锁定、可继续编辑。
+        // 本地写入照常落库，notify_local_change 会在本轮同步结束后自动再推一轮。
         // 串行化整个请求：active_project 是进程级全局状态，并发请求必须顺序处理，
         // 否则请求 A 切到项目 A 后、handler 执行前被请求 B 切到项目 B，数据会写错项目。
         let _req_guard = self.request_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -786,11 +788,11 @@ impl AppState {
     fn sync_run(&self, req: &Request) -> Value {
         let s = match self.sync() { Ok(s) => s, Err(e) => return e };
         let addr = req.b("addr").to_string();
-        // 同步可能阻塞等待配对确认，放到后台线程执行，接口立即返回。
+        // 同步可能持续数秒到数十秒，放到后台线程执行，接口立即返回，进度由 status 轮询。
         let svc = s.clone();
         std::thread::spawn(move || {
             if addr.is_empty() {
-                let _ = svc.sync_all_paired();
+                svc.user_sync_now();
             } else {
                 let _ = svc.sync_now(&addr);
             }
@@ -2680,3 +2682,4 @@ fn settle(handle: &crate::tasks::TaskHandle, result: &Value) {
 fn fail_task(handle: &crate::tasks::TaskHandle, msg: impl Into<String>) {
     handle.fail(msg);
 }
+

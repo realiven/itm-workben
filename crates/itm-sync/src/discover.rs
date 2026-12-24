@@ -10,6 +10,8 @@ use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 pub const DISCOVERY_PORT: u16 = 7838;
+/// 同步服务默认监听端口（旧版探测包不带端口时用它回连）。
+pub const DEFAULT_SYNC_PORT: u16 = 7837;
 const MAGIC: &str = "ITMDISC1";
 /// `recv_from` 连续出错到这个次数就重建套接字（原套接字可能已经坏了）。
 const REBUILD_AFTER_FAILURES: u32 = 5;
@@ -40,6 +42,14 @@ fn parse_device_id(text: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
+/// 扩展探测包：带本机同步端口、电脑名和机器标识，收到探测的一方可直接回连同步。
+/// 旧版只认前三段，额外字段会被忽略，兼容旧客户端。
+pub fn probe_packet_with(device_id: &[u8; 16], tcp_port: u16, name: &str, machine: &str) -> Vec<u8> {
+    let name = clean_token(name);
+    let machine = if machine.is_empty() { "-".to_string() } else { clean_token(machine) };
+    format!("{MAGIC} PROBE {} {tcp_port} {name} {machine}", hex(device_id)).into_bytes()
+}
+
 pub fn probe_packet(device_id: &[u8; 16]) -> Vec<u8> {
     format!("{MAGIC} PROBE {}", hex(device_id)).into_bytes()
 }
@@ -51,6 +61,36 @@ pub fn parse_probe(packet: &[u8]) -> Option<[u8; 16]> {
         return None;
     }
     parse_device_id(parts.next()?)
+}
+
+/// 解析探测包里的扩展信息（端口/电脑名/机器标识）；旧格式缺失的字段给空值。
+pub fn parse_probe_with(packet: &[u8]) -> Option<ProbePeer> {
+    let text = std::str::from_utf8(packet).ok()?.trim();
+    let mut parts = text.split_whitespace();
+    if parts.next()? != MAGIC || parts.next()? != "PROBE" {
+        return None;
+    }
+    let device_id = parse_device_id(parts.next()?)?;
+    let tcp_port = parts.next().and_then(|p| p.parse::<u16>().ok()).filter(|p| *p != 0).unwrap_or(0);
+    let name = match parts.next() {
+        Some("-") | None => String::new(),
+        Some(n) => n.to_string(),
+    };
+    let machine = match parts.next() {
+        Some("-") | None => String::new(),
+        Some(m) => m.to_string(),
+    };
+    Some(ProbePeer { device_id, addr: String::new(), name, machine, tcp_port })
+}
+
+/// 收到的局域网探测（带来源地址），供同步服务事件驱动地回连。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbePeer {
+    pub device_id: [u8; 16],
+    pub addr: String,
+    pub name: String,
+    pub machine: String,
+    pub tcp_port: u16,
 }
 
 fn clean_token(text: &str) -> String {
@@ -72,10 +112,14 @@ pub fn machine_token(raw: &str) -> String {
     if ascii_short && !raw.is_empty() {
         return raw.to_string();
     }
-    use std::hash::{BuildHasher, Hash, Hasher};
-    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-    raw.hash(&mut h);
-    format!("h:{:016x}", h.finish())
+    // 必须跨进程/跨线程稳定：用 SHA-256 前 8 字节，不能依赖每次随机的 DefaultHasher。
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(raw.as_bytes());
+    let mut out = String::from("h:");
+    for b in &digest[..8] {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
 }
 
 pub fn response_packet(device_id: &[u8; 16], tcp_port: u16, name: &str) -> Vec<u8> {
@@ -287,6 +331,40 @@ pub fn respond_once_with(
     Ok(Some(src))
 }
 
+/// 常驻服务用：答复探测的同时把探测方的可回连地址解析出来，
+/// 用来做事件驱动的自动回连（对方主动找过来，我们也能立刻同步过去）。
+pub fn respond_step_peer(
+    socket: &UdpSocket,
+    self_id: [u8; 16],
+    tcp_port: u16,
+    name: &str,
+    machine: &str,
+    auto_pair: bool,
+) -> Result<Option<ProbePeer>, String> {
+    let mut buf = [0u8; 512];
+    let (n, src) = match socket.recv_from(&mut buf) {
+        Ok(v) => v,
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+            || e.kind() == std::io::ErrorKind::TimedOut =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(format!("接收发现请求失败：{e}")),
+    };
+    let Some(mut peer) = parse_probe_with(&buf[..n]) else {
+        return Ok(None);
+    };
+    if peer.device_id == self_id {
+        return Ok(None);
+    }
+    socket
+        .send_to(&response_packet_with(&self_id, tcp_port, name, machine, auto_pair), src)
+        .map_err(|e| format!("发送发现响应失败：{e}"))?;
+    let port = if peer.tcp_port != 0 { peer.tcp_port } else { DEFAULT_SYNC_PORT };
+    peer.addr = format!("{}:{port}", src.ip());
+    Ok(Some(peer))
+}
+
 /// 本机一块网卡的 IPv4 信息（含定向广播地址）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalNet {
@@ -484,18 +562,44 @@ pub fn discover_with_port(
     discover_with_targets(self_id, timeout, &probe_targets_on_port(port, extra))
 }
 
+/// 带本机监听端口/名称的广播发现：对端收到后可直接回连，实现双向自动同步。
+pub fn discover_with_port_full(
+    self_id: [u8; 16],
+    self_port: u16,
+    self_name: &str,
+    self_machine: &str,
+    timeout: Duration,
+    port: u16,
+    extra: &[SocketAddr],
+) -> Result<Vec<DiscoveredPeer>, String> {
+    discover_with_targets_and_probe(
+        self_id,
+        timeout,
+        &probe_targets_on_port(port, extra),
+        &probe_packet_with(&self_id, self_port, self_name, self_machine),
+    )
+}
+
 /// 只探测给定地址：测试用，避免本机/局域网其他正在运行的工作台响应广播干扰断言。
 pub fn discover_with_targets(
     self_id: [u8; 16],
     timeout: Duration,
     targets: &[SocketAddr],
 ) -> Result<Vec<DiscoveredPeer>, String> {
+    discover_with_targets_and_probe(self_id, timeout, targets, &probe_packet(&self_id))
+}
+
+fn discover_with_targets_and_probe(
+    self_id: [u8; 16],
+    timeout: Duration,
+    targets: &[SocketAddr],
+    probe: &[u8],
+) -> Result<Vec<DiscoveredPeer>, String> {
     let mut socket = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("创建发现套接字失败：{e}"))?;
     let _ = socket.set_broadcast(true);
     let _ = socket.set_nonblocking(true);
-    let probe = probe_packet(&self_id);
     for target in targets {
-        let _ = socket.send_to(&probe, target);
+        let _ = socket.send_to(probe, target);
     }
     let deadline = Instant::now() + timeout;
     let mut next_probe = Instant::now() + Duration::from_millis(250);
@@ -505,7 +609,7 @@ pub fn discover_with_targets(
     while Instant::now() < deadline {
         if Instant::now() >= next_probe {
             for target in targets {
-                let _ = socket.send_to(&probe, target);
+                let _ = socket.send_to(probe, target);
             }
             next_probe = Instant::now() + Duration::from_millis(300);
         }
@@ -546,7 +650,7 @@ pub fn discover_with_targets(
                         let _ = fresh.set_nonblocking(true);
                         socket = fresh;
                         for target in targets {
-                            let _ = socket.send_to(&probe, target);
+                            let _ = socket.send_to(probe, target);
                         }
                     }
                 }

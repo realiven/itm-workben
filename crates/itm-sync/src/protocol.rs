@@ -6,7 +6,8 @@
 // v5：项目/楼栋/承租单位的 Op 实体改为稳定 UUID，旧 Op 通过实体别名归并。
 // v6：新增 photo_tombstone（照片删除墓碑）。
 // v7：新增 library（词库整表：高频短语库 / 备注常用语库）。
-pub const PROTOCOL_VERSION: u16 = 7;
+// v8：新增 hello_info（对端监听端口与电脑名，用于双向自动同步寻址）。
+pub const PROTOCOL_VERSION: u16 = 8;
 pub const BANNER: &[u8; 5] = b"ITM1\n";
 pub const MAX_BATCH_OPS: usize = 500;
 pub const MAX_BATCH_BYTES: usize = 1 << 20;
@@ -104,6 +105,11 @@ pub enum Message {
     },
     /// 照片同步阶段结束标记（两端各发一次）。
     PhotoPhaseDone,
+    /// 对端监听端口与电脑名：客户端先发，服务端回自己的，双方据此建立可回连地址。
+    HelloInfo {
+        listen_port: u16,
+        name: String,
+    },
 }
 
 impl Message {
@@ -130,6 +136,7 @@ impl Message {
             Self::DeviceKeys { .. } => 19,
             Self::PhotoManifest { .. } => 20,
             Self::PhotoPhaseDone => 21,
+            Self::HelloInfo { .. } => 22,
         }
     }
 
@@ -227,6 +234,11 @@ impl Message {
                 }
             }
             Self::PhotoPhaseDone => {}
+            Self::HelloInfo { listen_port, name } => {
+                out.extend_from_slice(&listen_port.to_le_bytes());
+                out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                out.extend_from_slice(name.as_bytes());
+            }
         }
         out
     }
@@ -345,6 +357,10 @@ impl Message {
                 Self::PhotoManifest { entries }
             }
             21 => Self::PhotoPhaseDone,
+            22 => Self::HelloInfo {
+                listen_port: cur.u16()?,
+                name: cur.string()?,
+            },
             _ => return Err(format!("未知消息类型 {kind}")),
         };
         if !cur.is_empty() {
@@ -489,6 +505,10 @@ mod tests {
                 }],
             },
             Message::PhotoPhaseDone,
+            Message::HelloInfo {
+                listen_port: 7837,
+                name: "电脑".into(),
+            },
         ];
         for msg in msgs {
             let bytes = msg.encode();
