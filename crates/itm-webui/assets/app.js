@@ -1066,19 +1066,97 @@ document.addEventListener('paste', async (e) => {
   }
 });
 
-// 可堆叠、可手动关闭的全局提示。每条独立计时，不再用新消息覆盖旧消息；
-// #toast 是 aria-live 容器，读屏能播报。#toast._timer 保留给旧代码清理用。
-function toast(msg, isErr, opts) {
-  const o = opts || {};
+// 可堆叠、可手动关闭的全局提示。相同文案合并去重；鼠标悬停时暂停倒计时（防止字没看完就消失）；
+// 普通提示默认 3.2s，错误提示默认 8s。#toast 是 aria-live 容器，读屏能播报。
+function layoutOverlays() {
   const t = $('#toast');
   if (!t) return;
   const bar = $('#updateBar');
-  const above = bar && !bar.classList.contains('hidden');
+  const visible = bar && !bar.classList.contains('hidden') && !bar.classList.contains('in-modal-flow');
+  t.style.bottom = visible ? Math.round((bar.offsetHeight || 56) + 30) + 'px' : '';
+}
+
+function layoutSidebarOffset() {
+  const sb = document.querySelector('.sidebar');
+  let left = 252;
+  if (sb) {
+    const r = sb.getBoundingClientRect();
+    // 左侧竖排栏：进度卡紧贴侧栏右缘；窄屏顶部横排栏：进度卡贴窗口左下角。
+    left = (r.width > 0 && r.width < window.innerWidth * 0.5) ? Math.round(r.right + 16) : 12;
+  }
+  document.documentElement.style.setProperty('--sync-hud-left', left + 'px');
+}
+
+function initOverlayLayout() {
+  layoutOverlays();
+  layoutSidebarOffset();
+  const bar = $('#updateBar');
+  if (bar && typeof MutationObserver !== 'undefined') {
+    const obs = new MutationObserver(() => layoutOverlays());
+    obs.observe(bar, { attributes: true, childList: true, subtree: true, characterData: true });
+  }
+  const sb = document.querySelector('.sidebar');
+  if (sb && typeof ResizeObserver !== 'undefined') {
+    new ResizeObserver(() => layoutSidebarOffset()).observe(sb);
+  }
+  window.addEventListener('resize', () => { layoutOverlays(); layoutSidebarOffset(); });
+}
+
+function removeToastItem(el, instant) {
+  if (!el || !el.parentNode) return;
+  clearTimeout(el._timer);
+  el._timer = null;
+  const t = el.parentNode;
+  const done = () => {
+    el.remove();
+    if (t && !t.querySelector('.toast-item')) t.classList.add('hidden');
+  };
+  if (instant) { done(); return; }
+  el.classList.add('is-out');
+  setTimeout(done, 240);
+}
+
+function toast(msg, isErr, opts) {
+  if (isErr && typeof isErr === 'object') { opts = isErr; isErr = false; }
+  const o = opts || {};
+  const err = !!isErr;
+  const textStr = String(msg == null ? '' : msg);
+  const t = $('#toast');
+  if (!t) return null;
+  const holdMs = Number(o.duration) > 0 ? Number(o.duration) : (o.progress ? 0 : (o.actionLabel ? 10000 : (err ? 8000 : 3200)));
+
+  // 去重：已有相同文案同类型提示时，不再叠第二条，只把它挪到最上面并重置计时。
+  for (const item of Array.from(t.children)) {
+    if (item._msg === textStr && !!item._isErr === err) {
+      clearTimeout(item._timer);
+      item._remain = holdMs;
+      item._startedAt = Date.now();
+      item._timer = setTimeout(() => removeToastItem(item), holdMs);
+      t.appendChild(item);
+      item.classList.remove('is-repeat');
+      void item.offsetWidth;
+      item.classList.add('is-repeat');
+      t.classList.remove('hidden');
+      layoutOverlays();
+      return item;
+    }
+  }
+
   const el = document.createElement('div');
-  el.className = 'toast-item' + (isErr ? ' err' : '');
-  t.classList.toggle('above-update', !!above);
+  el.className = 'toast-item' + (err ? ' err' : '') + (o.progress ? ' progress-toast sticky-item' : '');
+  el._msg = textStr;
+  el._isErr = err;
+  el._remain = holdMs;
+  if (err) {
+    const ico = document.createElement('span');
+    ico.className = 'toast-err-ico';
+    ico.textContent = '!';
+    el.appendChild(ico);
+  }
   const text = document.createElement('span');
-  text.textContent = msg;
+  text.className = 'toast-msg';
+  text.textContent = textStr;
+  el.appendChild(text);
   // 可执行动作（如上传后的「撤销」）：点一下执行并收起这条提示。
   if (o.actionLabel && typeof o.action === 'function') {
     const act = document.createElement('button');
@@ -1086,32 +1164,41 @@ function toast(msg, isErr, opts) {
     act.className = 'toast-action';
     act.textContent = o.actionLabel;
     act.onclick = async () => {
-      el.remove();
+      removeToastItem(el, true);
       try { await o.action(); } catch (_) { /* 动作内部自行提示错误 */ }
     };
-    el.appendChild(text);
     el.appendChild(act);
-  } else {
-    el.appendChild(text);
   }
   const close = document.createElement('button');
   close.type = 'button';
   close.className = 'toast-close';
   close.textContent = '×';
   close.setAttribute('aria-label', '关闭提示');
-  close.onclick = () => el.remove();
+  close.onclick = () => removeToastItem(el, true);
   el.appendChild(close);
+
+  // 悬停暂停计时：读长错误原因时不再读到一半消失。
+  el.addEventListener('mouseenter', () => {
+    if (!el._timer) return;
+    clearTimeout(el._timer);
+    el._timer = null;
+    el._remain = Math.max(600, el._remain - (Date.now() - (el._startedAt || Date.now())));
+  });
+  el.addEventListener('mouseleave', () => {
+    if (el._timer || !el.isConnected) return;
+    el._startedAt = Date.now();
+    el._timer = setTimeout(() => removeToastItem(el), el._remain || holdMs);
+  });
+
   t.appendChild(el);
   t.classList.remove('hidden');
-  // 同时最多 4 条，避免刷屏挡住界面。
-  while (t.children.length > 4) t.firstElementChild.remove();
-  // 带动作的提示留久一点，给用户反应时间。
-  const holdMs = Number(o.duration) > 0 ? Number(o.duration) : (o.actionLabel ? 9000 : 3200);
-  el._timer = setTimeout(() => {
-    el.classList.add('is-out');
-    setTimeout(() => el.remove(), 260);
-  }, holdMs);
-  t._timer = el._timer;
+  // 同时最多 4 条普通提示（不含常驻进度项），避免刷屏挡住界面。
+  const items = Array.from(t.querySelectorAll('.toast-item:not(.sticky-item)'));
+  while (items.length > 4 && items[0]) { removeToastItem(items.shift(), true); }
+  el._startedAt = Date.now();
+  if (holdMs > 0) el._timer = setTimeout(() => removeToastItem(el), holdMs);
+  layoutOverlays();
+  return el;
 }
 
 /**
@@ -2519,8 +2606,6 @@ async function renderEditor(main, proj, buildings) {
       if (r.ok) {
         toast(`已删除 ${r.data.deleted} 张照片`);
         refreshPhotos();
-      } else {
-        toast(r.error || '删除失败', true);
       }
     };
   }
@@ -5719,7 +5804,6 @@ function openLedgerBulkClose() {
     if (!r.ok) {
       btn.disabled = false;
       btn.textContent = '确定销号';
-      toast(r.error || '批量销号失败', true);
       return;
     }
     closeModal();
@@ -5757,7 +5841,6 @@ function openLedgerDelete(ids) {
     if (!r.ok) {
       btn.disabled = false;
       btn.textContent = '确定删除';
-      toast(r.error || '删除失败', true);
       return;
     }
     closeModal();
@@ -6339,7 +6422,8 @@ async function renderBaseinfo(main) {
         if (!name) return toast('请输入项目名称', true);
         const r = await api('/api/project/create', { name });
         if (r.ok) {
-          S.project = r.data;
+          // /api/project/create 返回新项目 UUID，而 S.project 统一存「项目名称」；赋 UUID 会被 reloadProjects 回退到旧项目。
+          S.project = name;
           S.tenantMonth = '';
           S.tenantDate = '';
           T = null;
@@ -6494,7 +6578,7 @@ async function renderBaseinfo(main) {
   };
   const saveTenantBase = async (next, okMsg) => {
     if (tenantBaseSaving) {
-      toast('正在保存，请稍候…', true);
+      toast('正在保存，请稍候…');
       return false;
     }
     tenantBaseSaving = true;
@@ -6556,6 +6640,7 @@ async function renderBaseinfo(main) {
   $('#tUnitList').onclick = (e) => {
     const mv = e.target.closest('[data-moveunit]');
     if (mv) {
+      if (tenantBaseSaving) return;
       const i = +mv.dataset.moveunit;
       const dir = +mv.dataset.dir;
       const j = i + dir;
@@ -6644,7 +6729,8 @@ async function renderBaseinfo(main) {
       if (!name) return toast('请输入项目名称', true);
       const r = await api('/api/project/create', { name });
       if (r.ok) {
-        S.project = r.data;
+        // /api/project/create 返回新项目 UUID，而 S.project 统一存「项目名称」；赋 UUID 会被 reloadProjects 回退到旧项目。
+        S.project = name;
         S.tenantMonth = '';
         S.tenantDate = '';
         T = null;
@@ -6826,12 +6912,10 @@ async function doRestore(input, btn) {
       toast('备份已恢复');
       render();
     } else {
-      op.done();
-      toast(j.error || '恢复失败', true);
+      op.failManual('恢复备份未完成', j.error || '恢复失败');
     }
   } catch (e) {
-    op.done();
-    toast('恢复失败：' + e.message, true);
+    op.failManual('恢复备份未完成', '恢复失败：' + ((e && e.message) || e));
   } finally {
     btn.disabled = false;
     btn.textContent = original;
@@ -6982,9 +7066,7 @@ async function renderDataPage(main) {
     if (!startR || !startR.ok) {
       stopWatch();
       const msg = (startR && startR.error) || '启动清理失败';
-      op.set('清理失败', 100, '✗ ' + msg);
-      setTimeout(() => op.done(), 1400);
-      toast(msg, true);
+      op.failManual('照片缓存清理未完成', msg);
       btn.disabled = false;
       return;
     }
@@ -7008,14 +7090,11 @@ async function renderDataPage(main) {
       const res = finalSnap.result || {};
       const freed = Number(res.freedBytes || 0);
       const removed = Number(res.removedFiles || 0);
-      op.set('清理完成', 100, `✓ 清理 ${removed} 个缓存文件，释放 ${s2FmtBytes(freed)}`);
-      setTimeout(() => op.done(), 900);
+      op.done();
       toast(removed > 0 ? `已清理 ${removed} 个未引用缓存文件，释放 ${s2FmtBytes(freed)}` : '没有需要清理的缓存，照片存储已经很干净');
     } else {
       const msg = finalSnap.error || (finalSnap.cancelled ? '清理已取消' : '清理未完成');
-      op.set('已结束', 100, msg);
-      setTimeout(() => op.done(), 1200);
-      toast(msg, true);
+      op.failManual('照片缓存清理未完成', msg);
     }
     btn.disabled = false;
   };
@@ -7045,6 +7124,8 @@ function syncFmtDurationMs(ms) {
 }
 
 function syncEtaText(d) {
+  // 未建立连接或还在连接/身份核对阶段不估剩余时间（连接耗时取决于网络，按 4% 外推纯属误导）。
+  if (d && (d.connected === false || (Number(d.step) || 1) < 2)) return '估算中…';
   const eta = Number(d && d.eta_secs) || 0;
   if (eta > 0) return syncFmtDuration(eta);
   if (Number(d && d.bytes_total) > 0 && Number(d && d.bytes_done) >= Number(d && d.bytes_total)) return '即将完成';
@@ -7096,35 +7177,74 @@ function hideProgress() {
 // 标题可随进度更新（如「已上传 5/16」），否则大标题会一直停在开始时写的 0/N。
 // 普通进度保留最近 50 条并自动滚到底部；带 ✓ / ✗ 的行分别标色；finishManual 展示完整结果并由用户点「知道了」关闭。
 function beginOperation(title) {
-  const state = { title, phase: '准备中', percent: 0, details: [], manualDone: false };
+  const state = { title, phase: '准备中', percent: 0, details: [], manualDone: false, failed: false, retryFn: null };
   const detailHtml = (d) => {
     const cls = d.startsWith('✓') ? ' progress-ok' : (d.startsWith('✗') ? ' progress-bad' : '');
     return `<div class="${cls.trim()}">${esc(d)}</div>`;
   };
+  let box = $('#wbProgressMask');
+  if (!box) {
+    box = document.createElement('div');
+    box.id = 'wbProgressMask';
+    box.className = 'progress-mask';
+    document.body.appendChild(box);
+  }
+  // 骨架只建一次：后续 set() 只改文字与进度条宽度，不再每 200ms 重建 innerHTML（旧写法会让进度条 transition 失效、文字无法选中复制）。
+  box.innerHTML = `
+    <div class="progress-card">
+      <div class="progress-title"></div>
+      <div class="progress-phase"></div>
+      <div class="progress-track"><i></i></div>
+      <div class="progress-pct"></div>
+      <div class="progress-detail"></div>
+      <div class="toolbar progress-ok-bar" style="margin-top:14px" hidden></div>
+    </div>`;
+  box.classList.remove('hidden');
+  const card = box.querySelector('.progress-card');
+  const titleEl = box.querySelector('.progress-title');
+  const phaseEl = box.querySelector('.progress-phase');
+  const barEl = box.querySelector('.progress-track i');
+  const pctEl = box.querySelector('.progress-pct');
+  const detailEl = box.querySelector('.progress-detail');
+  const barWrap = box.querySelector('.progress-ok-bar');
+  let lastDetailSig = '';
+
   const render = () => {
     const pct = Math.max(0, Math.min(100, Math.round(state.percent)));
-    const list = (state.manualDone ? state.details : state.details.slice(-50)).map(detailHtml).join('');
-    let box = $('#wbProgressMask');
-    if (!box) {
-      box = document.createElement('div');
-      box.id = 'wbProgressMask';
-      box.className = 'progress-mask';
-      document.body.appendChild(box);
+    titleEl.textContent = state.title;
+    phaseEl.textContent = state.phase;
+    barEl.style.width = pct + '%';
+    pctEl.textContent = pct + '%';
+    card.classList.toggle('is-error', !!state.failed);
+    const list = state.manualDone ? state.details : state.details.slice(-50);
+    const sig = list.join('\n');
+    if (sig !== lastDetailSig) {
+      lastDetailSig = sig;
+      detailEl.innerHTML = list.map(detailHtml).join('');
+      detailEl.scrollTop = detailEl.scrollHeight;
     }
-    box.innerHTML = `
-      <div class="progress-card">
-        <div class="progress-title">${esc(state.title)}</div>
-        <div class="progress-phase">${esc(state.phase)}</div>
-        <div class="progress-track"><i style="width:${pct}%"></i></div>
-        <div class="progress-pct">${pct}%</div>
-        <div class="progress-detail">${list}</div>
-        ${state.manualDone ? '<div class="toolbar progress-ok-bar" style="margin-top:14px"><div class="spacer"></div><button type="button" class="btn primary" id="wbProgressOk">知道了</button></div>' : ''}
-      </div>`;
-    box.classList.remove('hidden');
-    const det = box.querySelector('.progress-detail');
-    if (det) det.scrollTop = det.scrollHeight;
-    const okBtn = box.querySelector('#wbProgressOk');
-    if (okBtn) okBtn.onclick = () => { state.manualDone = false; hideProgress(); };
+    if (state.manualDone) {
+      barWrap.hidden = false;
+      const wantRetry = typeof state.retryFn === 'function';
+      const sigBtn = (wantRetry ? 'retry' : 'plain') + (state.failed ? '-fail' : '-ok');
+      if (barWrap.dataset.built !== sigBtn) {
+        barWrap.dataset.built = sigBtn;
+        barWrap.innerHTML = `${wantRetry ? '<button type="button" class="btn" id="wbProgressRetry">重试</button>' : ''}<div class="spacer"></div><button type="button" class="btn primary" id="wbProgressOk">${state.failed ? '关闭' : '知道了'}</button>`;
+        barWrap.querySelector('#wbProgressOk').onclick = () => { state.manualDone = false; hideProgress(); };
+        if (wantRetry) {
+          barWrap.querySelector('#wbProgressRetry').onclick = () => {
+            const fn = state.retryFn;
+            state.manualDone = false;
+            hideProgress();
+            if (fn) { try { fn(); } catch (_) { /* 重试内部自行提示 */ } }
+          };
+        }
+      }
+    } else if (!barWrap.hidden) {
+      barWrap.hidden = true;
+      barWrap.dataset.built = '';
+      barWrap.innerHTML = '';
+    }
   };
   render();
   return {
@@ -7142,7 +7262,22 @@ function beginOperation(title) {
       state.details = Array.isArray(list) ? list.map((x) => String(x)) : [];
       render();
     },
+    failManual(newTitle, reason, opts) {
+      const o = opts || {};
+      if (newTitle) state.title = newTitle;
+      state.phase = reason || '操作未完成';
+      state.percent = 100;
+      state.failed = true;
+      state.manualDone = true;
+      if (reason) state.details.push('✗ ' + reason);
+      state.retryFn = typeof o.onRetry === 'function' ? o.onRetry : null;
+      render();
+      const okBtn = $('#wbProgressOk');
+      if (okBtn) okBtn.focus();
+    },
     finishManual(newTitle, newPhase) {
+      state.failed = false;
+      state.retryFn = null;
       if (newTitle) state.title = newTitle;
       if (newPhase) state.phase = newPhase;
       state.percent = 100;
@@ -7151,7 +7286,7 @@ function beginOperation(title) {
       const okBtn = $('#wbProgressOk');
       if (okBtn) okBtn.focus();
     },
-    done() { state.manualDone = false; hideProgress(); },
+    done() { state.manualDone = false; state.failed = false; state.retryFn = null; hideProgress(); },
   };
 }
 
@@ -7246,8 +7381,7 @@ async function runTask(title, path, bodyOrFn, opts) {
     setTimeout(() => op.done(), o.holdMs || 500);
   } else {
     const msg = (r && r.error) || '操作失败';
-    op.set('失败', 100, '✗ ' + msg);
-    setTimeout(() => op.done(), 900);
+    op.failManual(`${title} · 未完成`, msg, o.retry ? { onRetry: o.retry } : {});
   }
   return r;
 }
@@ -7396,18 +7530,33 @@ document.addEventListener('keydown', (e) => {
     return;
   }
   if (e.key !== 'Tab') return;
-  // 弹窗内焦点陷阱：Tab 只在弹窗里循环，不会跑到背景页面。
+  // 焦点陷阱按「最上层浮层优先」：确认框 → 进度遮罩 → 普通弹窗。
+  // 旧版只看 #modalMask，导致弹窗里再开确认框时按 Tab 会跑到下面的弹窗或背景页面。
+  const confirms = document.querySelectorAll('.confirm-mask');
+  if (confirms.length) { trapTabFocus(confirms[confirms.length - 1], e); return; }
+  const progMask = $('#wbProgressMask');
+  if (progMask && !progMask.classList.contains('hidden')) {
+    if (progMask.querySelector('button:not([disabled])')) trapTabFocus(progMask, e);
+    else e.preventDefault();
+    return;
+  }
   const mask = $('#modalMask');
   if (!mask || mask.classList.contains('hidden')) return;
-  const box = $('#modalBox');
-  const items = Array.from(box.querySelectorAll('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'))
+  trapTabFocus($('#modalBox'), e);
+});
+
+function trapTabFocus(container, e) {
+  if (!container) return;
+  const items = Array.from(container.querySelectorAll('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'))
     .filter((el) => !el.disabled && el.offsetParent !== null);
-  if (!items.length) return;
+  if (!items.length) { e.preventDefault(); return; }
   const first = items[0];
   const last = items[items.length - 1];
-  if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
-  else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
-});
+  const active = document.activeElement;
+  const outside = !container.contains(active);
+  if (e.shiftKey && (active === first || outside)) { e.preventDefault(); last.focus(); }
+  else if (!e.shiftKey && (active === last || outside)) { e.preventDefault(); first.focus(); }
+}
 
 // ==================== 统一导出弹窗 ====================
 // 所有导出都走这里：选择范围 → 真实进度 → 结果（打开位置 / 下载副本）。
@@ -7818,17 +7967,9 @@ async function loadExportRecent() {
   });
 }
 
-// 顶部居中的醒目操作提示：已保存 / 已修改 / 已删除…
+// 操作结果提示统一走右下角 toast（旧版 flash 在顶部居中、toast 在右下角，两套位置让用户找不到提示）。
 function flash(msg, type) {
-  document.querySelectorAll('.action-flash').forEach((el) => el.remove());
-  const el = document.createElement('div');
-  el.className = 'action-flash' + (type === 'err' ? ' is-err' : '');
-  el.innerHTML = `<span class="af-ico">${type === 'err' ? '!' : '✓'}</span><span>${esc(msg)}</span>`;
-  document.body.appendChild(el);
-  setTimeout(() => {
-    el.classList.add('is-out');
-    setTimeout(() => el.remove(), 260);
-  }, 2400);
+  return toast(msg, type === 'err');
 }
 
 // 居中的确认框。WebView2 会把原生 confirm() 画在窗口顶部横条上，所以统一用
@@ -8023,7 +8164,6 @@ async function showTrash() {
       if (!res.ok) {
         btn.disabled = false;
         btn.textContent = '永久删除';
-        toast(res.error || '删除失败', true);
         return;
       }
       toast('已永久删除照片文件');
@@ -8185,7 +8325,7 @@ function showHelp() {
       <li><b>看台账、销号</b>：隐患台账 → 填销号日期和整改人 → 可导出 Excel。</li>
       <li><b>导出报告</b>：在实测/承租页点导出，完成后可打开位置、下载副本。实测这边没录齐会先提醒缺哪几栋，可选「去补录」或「照样导出」。</li>
       <li><b>备份和换电脑</b>：备份与恢复 → 生成备份 zip；新电脑打开后 → 恢复备份。这一页还能看到数据目录在哪并一键打开；下面「② 恢复与维护」里的「🧹 数据体检」可列出历次测试留下的项目（只列不删，点了才进回收站）。</li>
-      <li><b>多台电脑同步</b>：点左下角同步状态 → 同一 WiFi 全自动；异地填一次虚拟 IP。</li>
+      <li><b>多台电脑同步</b>：左下角自动同步默认开启，同一 WiFi 下自动发现并同步（不用手动点）；左下角状态条和左下方进度卡可查看进度/点「重试」，电脑连不上时本机照常使用、联网后自动补同步；异地网络可在同步详情里填一次虚拟 IP。</li>
     </ol>
     <p class="muted">详细手册见程序目录里的 USER-GUIDE.md；出问题可看「备份与恢复 → 运行日志」。</p>
     <div class="alert info" style="margin-top:10px">运行产生的下载、临时文件、窗口缓存都在程序目录里，不会写到系统下载/AppData/临时目录。需要桌面图标时，点下面按钮创建/更新。</div>
@@ -8289,6 +8429,7 @@ async function boot() {
   checkUpdate();
   initVersionBox();
   initSyncBar();
+  initOverlayLayout();
   initZoom();
   // 定时自动检测新版本：只提醒，绝不自动升级。
   // 升级必须用户点「立即更新」确认，避免正在录入数据时被擅自重启、没来得及保存。
@@ -8324,6 +8465,53 @@ async function waitVersionCheck(maxMs) {
   return null;
 }
 
+let _dismissedUpdateVersion = '';
+
+// 非模态检查更新进度提示：放在右下角通知栈里，实时更新阶段/进度，不锁全屏鼠标、不清空已有提示。
+function beginCheckUpdateToast() {
+  const el = toast('正在检查更新…', false, { progress: true });
+  if (!el) return null;
+  const wrap = document.createElement('div');
+  wrap.className = 'toast-progress-wrap';
+  wrap.innerHTML = '<div class="toast-progress-bar"><i style="width:8%"></i></div><div class="toast-progress-sub">准备检查</div>';
+  el.appendChild(wrap);
+  const apiObj = {
+    set(title, pct, sub) {
+      if (!el.isConnected) return;
+      const t = el.querySelector('.toast-msg');
+      if (t && title) t.textContent = title;
+      const i = el.querySelector('.toast-progress-bar i');
+      if (i && typeof pct === 'number') i.style.width = Math.max(0, Math.min(100, pct)) + '%';
+      const s = el.querySelector('.toast-progress-sub');
+      if (s && sub !== undefined) s.textContent = sub;
+    },
+    close() {
+      if (el.isConnected) removeToastItem(el, true);
+    },
+    finish(title, ok) {
+      if (!el.isConnected) return;
+      clearTimeout(el._timer);
+      el._timer = null;
+      el.classList.remove('sticky-item', 'progress-toast');
+      if (!ok && !el.classList.contains('err')) {
+        el.classList.add('err');
+        const ico = document.createElement('span');
+        ico.className = 'toast-err-ico';
+        ico.textContent = '!';
+        el.insertBefore(ico, el.firstChild);
+      }
+      const t = el.querySelector('.toast-msg');
+      if (t) t.textContent = title;
+      const w = el.querySelector('.toast-progress-wrap');
+      if (w) w.remove();
+      el._startedAt = Date.now();
+      el._timer = setTimeout(() => removeToastItem(el), ok ? 3600 : 8000);
+      layoutOverlays();
+    },
+  };
+  return apiObj;
+}
+
 async function checkUpdate(manual) {
   const bar = $('#updateBar');
   if (updateChecking) {
@@ -8331,14 +8519,8 @@ async function checkUpdate(manual) {
     return;
   }
   updateChecking = true;
-  let op = null;
-  if (manual) {
-    const t = $('#toast');
-    if (t) { clearTimeout(t._timer); t.classList.add('hidden'); }
-    op = beginOperation('正在检查更新');
-    const curTxt = ((document.getElementById('verNum') || {}).textContent || '').trim();
-    op.set('准备检查', 8, curTxt && curTxt !== '…' ? `当前版本 ${curTxt}` : '正在读取本地版本');
-  }
+  // 手动检查用右下角进度提示展示实时阶段；不再用 beginOperation 全屏锁死界面，也不隐藏已有 toast。
+  const prog = manual ? beginCheckUpdateToast() : null;
   // 手动检查自动多试几次：办公楼网络/代理常有瞬时抖动，
   // 以前失败一次就提示“请稍后再试”，于是用户要反复点很多次。
   const attempts = manual ? 3 : 2;
@@ -8346,9 +8528,9 @@ async function checkUpdate(manual) {
   try {
     for (let i = 1; i <= attempts; i++) {
       if (i === 1) {
-        if (op) op.set('正在查询线上版本', 22, '正在请求 GitHub 发布信息');
+        if (prog) prog.set('正在检查更新…', 22, '正在查询线上最新版本');
       } else {
-        if (op) op.set(`正在重试（${i}/${attempts}）`, 22 + i * 8, `第 ${i} 次请求 GitHub（共 ${attempts} 次）`);
+        if (prog) prog.set(`正在重试检查更新（${i}/${attempts}）…`, 22 + i * 8, `第 ${i} 次请求更新服务（共 ${attempts} 次）`);
         await new Promise((r) => setTimeout(r, i === 2 ? 1200 : 2500));
       }
       let v = null;
@@ -8357,79 +8539,92 @@ async function checkUpdate(manual) {
         r = await fetch('/api/version?check=1', { headers: { 'X-Session': sessionToken() }, cache: 'no-store' });
       } catch (e) {
         lastReason = 'neterr';
-        if (op) op.set('连接失败', 30, '✗ 无法连接更新服务，准备重试');
+        if (prog) prog.set('正在检查更新…', 30, '连接失败，准备自动重试');
         continue;
       }
       if (!r.ok) {
         lastReason = 'neterr';
-        if (op) op.set('连接失败', 30, '✗ 更新服务返回异常，准备重试');
+        if (prog) prog.set('正在检查更新…', 30, '更新服务返回异常，准备自动重试');
         continue;
       }
       try { v = await r.json(); } catch (e) {
         lastReason = 'neterr';
-        if (op) op.set('解析失败', 30, '✗ 返回内容无法解析，准备重试');
+        if (prog) prog.set('正在检查更新…', 30, '返回内容解析失败，准备自动重试');
         continue;
       }
       if (!v || !v.data) {
         lastReason = 'neterr';
-        if (op) op.set('解析失败', 30, '✗ 返回内容为空，准备重试');
+        if (prog) prog.set('正在检查更新…', 30, '返回内容为空，准备自动重试');
         continue;
       }
       if (v.data.checking) {
         // 联网检查在后台线程进行，接口已立即返回；轮询等结果，期间页面其它请求不受影响。
-        if (op) op.set('正在查询线上版本', 22, '正在请求 GitHub 发布信息');
+        if (prog) prog.set('正在检查更新…', 35, '已提交查询，等待线上版本返回…');
         v = await waitVersionCheck(manual ? 60000 : 30000);
         if (!v) {
           lastReason = 'unreachable';
-          if (op) op.set('未取到线上版本', 35, '✗ 线上版本查询超时，准备重试');
+          if (prog) prog.set('正在检查更新…', 35, '线上版本查询超时，准备自动重试');
           continue;
         }
       }
       const cur = v.data.current, latest = v.data.latest;
+      if (prog) prog.set('已获取线上版本', 96, `当前 v${cur}，线上 v${latest || '未知'}`);
       if (v.data.update_configured === false) {
-        if (op) { op.set('本地版本', 100, `当前是本地构建版 v${cur}，不用管更新，不影响使用`); op.done(); }
-        if (manual) toast('当前是本地构建版 v' + cur + '，不用管更新，不影响使用');
+        if (bar) { bar.classList.add('hidden'); layoutOverlays(); }
+        if (prog) prog.finish(`当前是本地构建版 v${cur}，不用管更新，不影响使用`, true);
+        else if (manual) toast('当前是本地构建版 v' + cur + '，不用管更新，不影响使用');
         return;
       }
       if (v.data.update_reachable === false) {
         lastReason = 'unreachable';
-        if (op) op.set('未取到线上版本', 35, '✗ 线上版本查询失败，准备重试');
+        if (prog) prog.set('正在检查更新…', 35, '暂时连不上更新服务，准备自动重试');
         continue;
       }
-      if (op) op.set('已获取线上版本', 96, `当前 v${cur}，线上 v${latest}`);
       if (latest && latest !== cur) {
-        if (op) { op.set('发现新版本', 100, `🎉 发现新版本 v${latest}（当前 v${cur}）`); op.done(); }
-        // 更新提示只保留更新条这一处（版本信息 + 立即更新按钮），
-        // 不再额外弹 toast——两者都在页面底部居中，会重合互相遮挡。
         if (bar) {
           bar.classList.remove('hidden');
-          bar.innerHTML = `🎉 发现新版本 v${esc(latest)}（当前 v${esc(cur)}）
-            <button class="btn sm primary" style="margin-left:10px" id="goUpdate">立即更新</button>`;
+          bar.innerHTML = `<div class="update-bar-row">
+            <span class="update-bar-text">🎉 发现新版本 v${esc(latest)}（当前 v${esc(cur)}）</span>
+            <span class="spacer"></span>
+            <button class="btn sm primary" type="button" id="goUpdate">立即更新</button>
+            <button class="toast-close" type="button" id="dismissUpdateBar" title="稍后提醒" aria-label="关闭更新提示">×</button>
+          </div>`;
           const btn = $('#goUpdate');
           if (btn) btn.onclick = doUpdate;
+          const dismiss = $('#dismissUpdateBar');
+          if (dismiss) dismiss.onclick = () => {
+            bar.classList.add('hidden');
+            _dismissedUpdateVersion = latest;
+            layoutOverlays();
+          };
+          layoutOverlays();
         }
-      } else if (manual) {
-        if (op) { op.set('已是最新版本', 100, `✓ 当前已是最新版本 v${cur}`); op.done(); }
-        toast('已是最新版本 v' + cur);
+        if (prog) prog.finish(`发现新版本 v${latest}（当前 v${cur}），可点右下角提示更新`, true);
+        // 同一版本被用户手动关掉更新条后，后台 2 小时轮询不再反复弹同一提醒。
+        if (!manual && bar && _dismissedUpdateVersion === latest) {
+          bar.classList.add('hidden');
+          layoutOverlays();
+        } else if (manual) {
+          _dismissedUpdateVersion = '';
+        }
+      } else {
+        if (bar) { bar.classList.add('hidden'); layoutOverlays(); }
+        if (prog) prog.finish('已是最新版本 v' + cur, true);
+        else if (manual) toast('已是最新版本 v' + cur);
       }
       return;
     }
-    // 所有尝试都失败
-    if (op) {
-      op.set('检查失败', 100, lastReason === 'unreachable'
-        ? `✗ 未能连接更新服务（已自动重试 ${attempts - 1} 次），请稍后再试`
-        : '✗ 无法连接更新服务，请稍后再试');
-      op.done();
-    }
-    if (manual) {
-      toast(lastReason === 'unreachable'
-        ? `检查更新失败：未能连接更新服务（已自动重试 ${attempts - 1} 次），请稍后再试`
-        : '检查更新失败：无法连接更新服务', true);
-    }
+    // 所有尝试都失败：只把这一条进度提示变为失败结果，不再重复弹第二条错误 toast。
+    const failMsg = lastReason === 'unreachable'
+      ? `检查更新失败：未能连接更新服务（已自动重试 ${attempts - 1} 次），请稍后再试`
+      : '检查更新失败：无法连接更新服务，请稍后再试';
+    if (prog) prog.finish(failMsg, false);
+    else if (manual) toast(failMsg, true);
     // 自动/后台检查失败保持静默（不弹常驻横幅），断网或未开代理不影响本机使用。
   } catch (e) {
-    if (op) { op.set('检查失败', 100, '✗ ' + (e.message || '未知错误')); op.done(); }
-    if (manual) toast('检查更新失败：无法连接服务', true);
+    const msg = '检查更新失败：无法连接服务（' + ((e && e.message) || '网络异常') + '）';
+    if (prog) prog.finish(msg, false);
+    else if (manual) toast(msg, true);
   } finally {
     updateChecking = false;
   }
@@ -8440,17 +8635,21 @@ async function checkUpdate(manual) {
 // 避免旧进程退出瞬间被 watchServer 误判成“工作台已关闭”而弹提示。
 let serverGone = false;
 
-// 更新失败时在顶部更新条给出“重试”，不用用户再回去点一次“检查更新”。
-// 下载环节本身已在后端自动重试；这里兜底的是代理整体断开、GitHub 临时不可用这类情况。
+// 更新失败时在右下角更新条给出原因与「重试」，直到用户关闭或更新成功，不用用户再回去找入口。
 function showUpdateError(msg) {
   const bar = $('#updateBar');
   if (!bar) { toast(msg, true); return; }
   bar.classList.remove('hidden');
-  bar.innerHTML = '⚠️ ' + esc(msg)
-    + '<button class="btn sm primary" style="margin-left:10px" id="retryUpdate">重试</button>'
-    + '<button class="btn sm" style="margin-left:6px" onclick="document.getElementById(\'updateBar\').classList.add(\'hidden\')">知道了</button>';
+  bar.innerHTML = `<div class="update-bar-msg">⚠️ ${esc(msg)}</div>
+    <div class="update-bar-btns"><span class="spacer"></span>
+      <button class="btn sm primary" type="button" id="retryUpdate">重试更新</button>
+      <button class="btn sm" type="button" id="closeUpdateErr">知道了</button>
+    </div>`;
   const b = $('#retryUpdate');
   if (b) b.onclick = doUpdate;
+  const c = $('#closeUpdateErr');
+  if (c) c.onclick = () => { bar.classList.add('hidden'); layoutOverlays(); };
+  layoutOverlays();
 }
 
 /// 轮询后端更新状态，把阶段、百分比、明细实时反映到进度卡上。
@@ -8733,11 +8932,14 @@ async function applySyncEnabled(enabled) {
     }
     toast(enabled ? '自动同步已开启，正在恢复同步…' : '自动同步已关闭，已立即暂停同步');
     if (!enabled) {
-      // 关闭后立即收起底部同步进度（不再等下一轮状态）。
+      // 关闭后立即收起同步进度（不再等下一轮状态）。
       const hud = $('#syncHud');
       if (hud) hud.classList.add('hidden');
       _syncHudActive = false;
       _syncHudWasRunning = false;
+      _syncHudMode = 'idle';
+      _syncHudDismissed = false;
+      _syncManualPendingSince = 0;
       if (_syncHudHideTimer) { clearTimeout(_syncHudHideTimer); _syncHudHideTimer = null; }
       stopSyncFastPoll();
     }
@@ -8770,18 +8972,34 @@ function renderSyncBar(d) {
   }
   let label;
   let cls = 'sync-dot';
+  let barTitle = '点击查看同步详情';
   if (d.paused) {
     label = '同步已暂停（更新程序）';
     cls += ' wait';
+  } else if (d.running && !d.connected) {
+    // 还在 TCP 连接/握手阶段（尚未真正连上）：如实写「正在连接」，不冒充「同步中 4%」。
+    label = `正在连接 ${d.peer_name || '对方电脑'}…`;
+    cls += ' syncing';
+    barTitle = `正在连接 ${d.peer_name || '对方电脑'}，尚未开始传输数据`;
   } else if (d.running) {
     label = `同步中 ${d.percent || 0}% · ${d.phase || '同步中'}`;
     cls += ' syncing';
   } else if (!d.enabled) {
     label = '自动同步已关闭';
     cls += ' off';
+  } else if (d.sync_failed && d.error_kind === 'security') {
+    label = '同步被拒绝 · 点击查看';
+    cls += ' error';
+    barTitle = d.last_error || '安全校验未通过，点击查看原因';
+  } else if (d.sync_failed && d.error_kind === 'connect') {
+    // 对端没开机/不在同一网络/未开启同步是常见网络状态，不用刺眼红灯吓唬用户。
+    label = '等待对方上线 · 点击查看';
+    cls += ' wait';
+    barTitle = d.last_error || '暂时连不上对方电脑，会自动重试';
   } else if (d.sync_failed) {
     label = '同步失败 · 点击查看';
     cls += ' error';
+    barTitle = d.last_error || '上次同步未完成，点击查看详情';
   } else if ((d.online_count || 0) > 0) {
     label = `同步 · 已连接 ${d.online_count} 台`;
     cls += ' ok';
@@ -8794,6 +9012,8 @@ function renderSyncBar(d) {
   }
   if (dot.className !== cls) dot.className = cls;
   if (text.textContent !== label) text.textContent = label;
+  const barEl = $('#syncBar');
+  if (barEl && barEl.title !== barTitle) barEl.title = barTitle;
   // 待处理字段冲突提示：只在 d.conflicts > 0 时出现，点击打开同步详情里的冲突收件箱。
   let conflictLink = $('#syncConflictLink');
   if (!conflictLink) {
@@ -8836,14 +9056,62 @@ function handleSyncState(d) {
   }
   const running = !!d.running && !!d.enabled && !d.paused;
   if (running) {
-    if (_syncHudHideTimer) { clearTimeout(_syncHudHideTimer); _syncHudHideTimer = null; }
-    showSyncHud(d);
-    startSyncFastPoll();
+    _syncManualPendingSince = 0; // 后端已真正进入同步会话，结束「查找设备」等待窗口。
+    const connected = !!d.connected;
+    const user = !!d.user_initiated;
     _syncHudWasRunning = true;
+    if (user) {
+      // 用户手动触发：立即显示进度反馈；连接阶段如实显示「正在连接」，连上后才显示百分比。
+      if (_syncHudHideTimer) { clearTimeout(_syncHudHideTimer); _syncHudHideTimer = null; }
+      _syncHudDismissed = false;
+      showSyncHud(d);
+      startSyncFastPoll();
+    } else if (connected) {
+      // 后台自动同步：必须先真正连上才允许出现卡片；且持续超过 0.9 秒（说明真在传数据）才浮出，
+      // 几百毫秒就结束的空同步只在左下角状态条显示，绝不闪一下又消失。
+      const hud = $('#syncHud');
+      const visibleRunning = hud && !hud.classList.contains('hidden') && _syncHudMode === 'running';
+      if (visibleRunning) {
+        if (_syncHudHideTimer) { clearTimeout(_syncHudHideTimer); _syncHudHideTimer = null; }
+        showSyncHud(d);
+        startSyncFastPoll();
+      } else if (!_syncHudDismissed && (Number(d.elapsed_ms) || 0) >= 900) {
+        showSyncHud(d);
+        startSyncFastPoll();
+      } else {
+        // 已连上但还没达到出卡阈值：不弹卡，保持常规 1 秒轮询。
+        stopSyncFastPoll();
+      }
+    } else {
+      // 后台自动同步且还没连上（TCP 连接中/握手中）：绝不弹大卡，也不开 250ms 快轮询。
+      // 左下角常驻状态条会如实显示「正在连接 xxx…」。
+      stopSyncFastPoll();
+    }
   } else {
     stopSyncFastPoll();
-    if (_syncHudWasRunning && _syncHudActive) {
+    // 用户点了「立即同步」后，后端要先做约 1.8 秒的局域网广播发现才开始连接：
+    // 这段时间 running=false 是「正在查找设备」，不是「已结束」，不能拿上一次旧结果关卡片。
+    if (_syncManualPendingSince && (Date.now() - _syncManualPendingSince) < 5000) {
+      if (_syncHudMode === 'running') startSyncFastPoll();
+      return;
+    }
+    if (_syncManualPendingSince && !_syncHudWasRunning) {
+      // 查找窗口结束仍未进入任何连接会话：说明附近没有发现可同步的电脑，明确告知用户。
+      _syncManualPendingSince = 0;
+      finishSyncHud({
+        sync_failed: true, no_peer_found: true, error_kind: 'connect', user_initiated: true,
+        last_error: '请确认另一台电脑已打开工作台、开启自动同步并连接同一网络',
+        elapsed_ms: 0, details: [], peer_addr: '',
+      });
+      return;
+    }
+    _syncManualPendingSince = 0;
+    _syncHudDismissed = false;
+    if (_syncHudWasRunning) {
       _syncHudWasRunning = false;
+      finishSyncHud(d);
+    } else if (_syncHudMode === 'running') {
+      // 手动点击后立即失败（没采到 running=true 那一帧）也要把结果交代清楚。
       finishSyncHud(d);
     }
   }
@@ -8854,6 +9122,10 @@ function handleSyncState(d) {
   }
 }
 
+let _syncHudMode = 'idle'; // 'idle' | 'running' | 'done' | 'error'
+let _syncHudDismissed = false;
+let _syncManualPendingSince = 0;
+
 function ensureSyncHud() {
   let hud = $('#syncHud');
   if (!hud) {
@@ -8861,10 +9133,11 @@ function ensureSyncHud() {
     hud.id = 'syncHud';
     hud.className = 'sync-hud hidden';
     hud.innerHTML = `
+      <button type="button" class="sync-hud-close" id="shClose" title="收起提示（不中断同步）" aria-label="收起同步提示">×</button>
       <div class="sync-hud-head">
         <span class="sync-hud-spinner" id="shSpinner"></span>
         <div class="sync-hud-title-wrap">
-          <div class="sync-hud-title" id="shTitle">正在同步数据，可正常录入或最小化</div>
+          <div class="sync-hud-title" id="shTitle">正在同步数据</div>
           <div class="sync-hud-sub" id="shSub">正在连接附近电脑…</div>
         </div>
         <div class="sync-hud-pct" id="shPct">0%</div>
@@ -8874,13 +9147,37 @@ function ensureSyncHud() {
       <div class="sync-hud-meta">
         <span class="sync-hud-phase" id="shPhase">连接对端</span>
         <span>已用 <b id="shElapsed">00:00</b></span>
-        <span>剩余 <b id="shEta">估算中…</b></span>
+        <span id="shEtaWrap">剩余 <b id="shEta">估算中…</b></span>
         <span id="shSpeedWrap" hidden>速度 <b id="shSpeed">—</b></span>
       </div>
-      <div class="sync-hud-details" id="shDetails"></div>`;
+      <div class="sync-hud-details" id="shDetails"></div>
+      <div class="sync-hud-actions" id="shActions" hidden>
+        <button type="button" class="btn sm" id="shDetailBtn">同步详情</button>
+        <span class="spacer"></span>
+        <button type="button" class="btn sm primary" id="shRetryBtn">重试</button>
+      </div>`;
     document.body.appendChild(hud);
+    $('#shClose').onclick = (e) => { e.stopPropagation(); hideSyncHudByUser(); };
+    $('#shRetryBtn').onclick = async (e) => {
+      e.stopPropagation();
+      const addr = hud.dataset.retryAddr || '';
+      retrySyncFromHud(addr);
+    };
+    $('#shDetailBtn').onclick = (e) => { e.stopPropagation(); showSyncDetail(); };
   }
   return hud;
+}
+
+function hideSyncHudByUser() {
+  if (_syncHudHideTimer) { clearTimeout(_syncHudHideTimer); _syncHudHideTimer = null; }
+  const hud = $('#syncHud');
+  if (hud) hud.classList.add('hidden');
+  if (_syncHudMode === 'running') {
+    // 同步仍在后台跑：只收起这张卡，本轮不再自动弹出；左下角状态条继续显示实时进度。
+    _syncHudDismissed = true;
+  }
+  _syncHudMode = 'idle';
+  _syncHudActive = false;
 }
 
 function syncSetText(sel, text) {
@@ -8890,106 +9187,210 @@ function syncSetText(sel, text) {
 
 function showSyncHud(d) {
   const hud = ensureSyncHud();
+  _syncHudMode = 'running';
   _syncHudActive = true;
+  const connecting = !d.connected;
   hud.classList.remove('hidden', 'is-done', 'is-error');
+  hud.classList.toggle('is-connecting', connecting);
   const pct = Math.max(0, Math.min(100, Number(d.percent) || 0));
-  syncSetText('#shTitle', '正在同步数据，可正常录入或最小化');
-  syncSetText('#shSub', d.direction === 'in'
-    ? `${syncPeerLabel(d)} 正在向本机同步`
-    : `正在与 ${syncPeerLabel(d)} 同步`);
-  syncSetText('#shPct', pct + '%');
+  const label = syncPeerLabel(d);
+  const actions = $('#shActions');
+  if (actions) actions.hidden = true;
+
+  if (connecting) {
+    syncSetText('#shTitle', d.direction === 'in' ? '对方正在连接本机…' : (d._finding ? '正在查找附近电脑…' : '正在连接电脑…'));
+    syncSetText('#shSub', d._finding ? '正在通过局域网寻找其他电脑' : `正在与 ${label} 建立加密连接`);
+    syncSetText('#shPct', '连接中');
+    syncSetText('#shPhase', '正在连接（尚未传输数据）');
+  } else {
+    syncSetText('#shTitle', '正在同步数据');
+    syncSetText('#shSub', d.direction === 'in'
+      ? `${label} 正在向本机同步 · 可正常录入`
+      : `正在与 ${label} 同步 · 可正常录入`);
+    syncSetText('#shPct', pct + '%');
+    syncSetText('#shPhase', syncPhaseText(d));
+  }
+  syncSetText('#shElapsed', syncFmtDurationMs(d.elapsed_ms));
+  const etaWrap = $('#shEtaWrap');
+  if (etaWrap) etaWrap.hidden = connecting;
+  syncSetText('#shEta', syncEtaText(d));
+
   const steps = $('#shSteps');
   if (steps) {
+    steps.style.display = '';
     const html = syncStepHtml(d.step);
     if (steps.dataset.sig !== html) { steps.dataset.sig = html; steps.innerHTML = html; }
   }
   const bar = $('#shBar');
-  if (bar) bar.style.width = pct + '%';
-  syncSetText('#shPhase', syncPhaseText(d));
-  syncSetText('#shElapsed', syncFmtDurationMs(d.elapsed_ms));
-  syncSetText('#shEta', syncEtaText(d));
+  if (bar) bar.style.width = (connecting ? 30 : pct) + '%';
   const speed = Number(d.speed_bps) || 0;
   const speedWrap = $('#shSpeedWrap');
   if (speedWrap) {
-    speedWrap.hidden = speed <= 0;
-    if (speed > 0) syncSetText('#shSpeed', s2FmtBytes(speed) + '/s');
+    speedWrap.hidden = connecting || speed <= 0;
+    if (!connecting && speed > 0) syncSetText('#shSpeed', s2FmtBytes(speed) + '/s');
   }
   const detailBox = $('#shDetails');
   if (detailBox) renderSyncHudDetails(detailBox, d);
   const spinner = $('#shSpinner');
   if (spinner) spinner.style.display = '';
+  const closeBtn = $('#shClose');
+  if (closeBtn) closeBtn.title = '收起提示（不中断同步）';
 }
 
 function renderSyncHudDetails(detailBox, d) {
   const lines = Array.isArray(d && d.details) ? d.details : [];
-  const html = lines.slice(-6).map((x) => `<div>${esc(x)}</div>`).join('') || '<div class="muted">准备中…</div>';
+  const html = lines.slice(-3).map((x) => `<div>${esc(x)}</div>`).join('') || '<div class="muted">准备中…</div>';
   if (detailBox.dataset.sig !== html) {
     detailBox.dataset.sig = html;
     detailBox.innerHTML = html;
   }
 }
 
-function finishSyncHud(d) {
+function syncFailCopy(d) {
+  const kind = d.error_kind || '';
+  const err = String(d.last_error || '');
+  if (d.no_peer_found) {
+    return { title: '暂未发现其他电脑', sub: err || '请确认另一台电脑已打开工作台并连接同一网络', phase: '未找到可同步电脑' };
+  }
+  if (kind === 'security') {
+    return { title: '已拒绝同步（安全保护）', sub: err || '对方身份密钥发生变化，为保护数据未同步', phase: '安全校验未通过' };
+  }
+  if (kind === 'connect') {
+    const peerOff = err.includes('未开启');
+    const busy = err.includes('正在同步');
+    return {
+      title: '未能连上对方电脑',
+      sub: (peerOff || busy)
+        ? err
+        : '对方可能未开机、不在同一网络或防火墙拦截，本机数据不受影响',
+      phase: peerOff ? '对方未开启同步' : (busy ? '对方忙' : '连接未成功'),
+    };
+  }
+  return { title: '同步未完成', sub: err || '同步中途出错，可点击重试', phase: '未能完成同步' };
+}
+
+async function retrySyncFromHud(addr) {
+  // 只有带端口的 host:port 才能定向重连；入站会话记录的可能是纯 IP，统一走全量自动同步。
+  const target = (addr && addr.includes(':')) ? addr : '';
   const hud = $('#syncHud');
-  if (!hud) { _syncHudActive = false; return; }
-  // 用户主动关闭/暂停导致的中止：不显示「同步完成/失败」，直接收起。
-  if (d.cancelled || !d.enabled || d.paused) {
+  if (hud) hud.dataset.retryAddr = '';
+  _syncHudDismissed = false;
+  _syncManualPendingSince = target ? 0 : Date.now();
+  showSyncHud({
+    running: true, connected: false, direction: 'out', user_initiated: true,
+    peer_name: target ? '' : '附近电脑', peer_addr: target || '', step: 1, elapsed_ms: 0,
+    details: [target ? `正在重试连接：${target}` : '正在重新查找并同步…'],
+  });
+  startSyncFastPoll();
+  const r = await api('/api/sync2/run', target ? { addr: target } : {});
+  if (!r.ok) {
+    _syncManualPendingSince = 0;
+    finishSyncHud({ sync_failed: true, error_kind: 'connect', last_error: r.error || '启动同步失败', user_initiated: true });
+    return;
+  }
+  syncTickNow(true);
+}
+
+function finishSyncHud(d) {
+  const hud = ensureSyncHud();
+  _syncHudWasRunning = false;
+  if (_syncHudHideTimer) { clearTimeout(_syncHudHideTimer); _syncHudHideTimer = null; }
+  // 用户主动关闭同步开关/暂停：安静收起。
+  if (d.cancelled || (!d.enabled && !d.sync_failed) || d.paused) {
     hud.classList.add('hidden');
+    _syncHudMode = 'idle';
     _syncHudActive = false;
     return;
   }
   const failed = !!d.sync_failed;
   const user = !!d.user_initiated;
   const changed = !!d.data_changed;
-  // 后台自动同步：没收到新数据（例如只是把本机改动推给对方）或连接失败时安静收起，
-  // 不弹「同步完成/失败」打扰用户；状态栏仍会如实显示「同步失败 · 点击查看」。
-  if (!user && (failed || !changed)) {
-    hud.classList.add('hidden');
-    _syncHudActive = false;
+  const hudVisible = !hud.classList.contains('hidden');
+
+  // 后台自动同步结束：只有「卡片本来就展示着（连上且传了 >0.9s）且真的带来了新数据」才亮一下完成结果；
+  // 其余（连接失败、空同步、把本机数据推给对方）一律安静收起，不弹卡也不弹重复 toast。
+  if (!user) {
+    if (!hudVisible || _syncHudMode !== 'running' || failed || !changed) {
+      hud.classList.add('hidden');
+      _syncHudMode = 'idle';
+      _syncHudActive = false;
+      if (changed) refreshAfterSync();
+      return;
+    }
+  } else if (!hudVisible && _syncHudMode === 'idle') {
+    // 用户自己点 × 收起了卡片：不重新弹出来。
+    if (changed) refreshAfterSync();
+    if ($('#syncDetailBody')) loadSyncHistory();
     return;
   }
-  hud.classList.remove('hidden');
+
+  hud.classList.remove('hidden', 'is-connecting');
   hud.classList.toggle('is-error', failed);
   hud.classList.toggle('is-done', !failed);
-  syncSetText('#shTitle', failed ? '同步失败' : '同步完成');
-  syncSetText('#shSub', failed
-    ? (d.last_error || '同步没有完成，请点击左下角查看详情')
-    : (d.last_result || '数据已更新，页面正在自动刷新'));
-  syncSetText('#shPct', failed ? '失败' : '100%');
   const bar = $('#shBar');
-  if (bar) bar.style.width = '100%';
-  const steps = $('#shSteps');
-  if (steps) {
-    const html = syncStepHtml(failed ? Math.max(1, Number(d.step) || 1) : 4);
-    steps.dataset.sig = html;
-    steps.innerHTML = html;
-  }
-  syncSetText('#shPhase', failed ? '未能完成同步' : '所有数据已对齐');
-  syncSetText('#shEta', failed ? '—' : '00:00');
-  const detailBox = $('#shDetails');
-  if (detailBox) renderSyncHudDetails(detailBox, d);
+  if (bar) bar.style.width = failed ? Math.max(12, Number(d.percent) || 8) + '%' : '100%';
   const spinner = $('#shSpinner');
   if (spinner) spinner.style.display = 'none';
+  const speedWrap = $('#shSpeedWrap');
+  if (speedWrap) speedWrap.hidden = true;
+  const etaWrap = $('#shEtaWrap');
+  if (etaWrap) etaWrap.hidden = true;
+  syncSetText('#shElapsed', syncFmtDurationMs(d.elapsed_ms));
 
-  if (!failed) {
-    if (changed || user) {
-      const summary = String(d.last_result || '').replace(/^同步完成[:：]\s*/, '');
-      toast(summary ? `同步完成：${summary}` : '同步完成');
+  const actions = $('#shActions');
+  const retryBtn = $('#shRetryBtn');
+  if (actions) actions.hidden = false;
+  if (retryBtn) {
+    retryBtn.hidden = !failed;
+    retryBtn.textContent = '重试';
+  }
+  if (hud) hud.dataset.retryAddr = failed ? String(d.peer_addr || '') : '';
+
+  if (failed) {
+    _syncHudMode = 'error';
+    const copy = syncFailCopy(d);
+    syncSetText('#shTitle', copy.title);
+    syncSetText('#shSub', copy.sub);
+    syncSetText('#shPct', d.no_peer_found ? '未找到' : (d.error_kind === 'connect' ? '未连接' : '未完成'));
+    const steps = $('#shSteps');
+    if (steps) { steps.dataset.sig = ''; steps.innerHTML = ''; steps.style.display = 'none'; }
+    syncSetText('#shPhase', copy.phase);
+    const detailBox = $('#shDetails');
+    if (detailBox) {
+      const rawLines = (Array.isArray(d.details) ? d.details : []).filter((x) => !String(x).includes('同步失败：'));
+      if (d.last_error) rawLines.push(String(d.last_error));
+      detailBox.innerHTML = rawLines.slice(-3).map((x) => `<div>${esc(x)}</div>`).join('');
     }
-    if (changed && typeof d.data_version !== 'number') refreshAfterSync();
+    const closeBtn = $('#shClose');
+    if (closeBtn) closeBtn.title = '关闭提示';
+    // 手动触发的失败停在失败卡片上，不再 2.4 秒自动消失，也不再重复弹右下角错误 toast。
   } else {
-    toast(`同步失败：${d.last_error || '请稍后重试'}`, true);
+    _syncHudMode = 'done';
+    syncSetText('#shTitle', '同步完成');
+    syncSetText('#shSub', d.last_result || '数据已是最新');
+    syncSetText('#shPct', '100%');
+    const steps = $('#shSteps');
+    if (steps) {
+      steps.style.display = '';
+      const html = syncStepHtml(4);
+      steps.dataset.sig = html;
+      steps.innerHTML = html;
+    }
+    syncSetText('#shPhase', '所有数据已对齐');
+    const detailBox = $('#shDetails');
+    if (detailBox) renderSyncHudDetails(detailBox, d);
+    const closeBtn = $('#shClose');
+    if (closeBtn) closeBtn.title = '关闭提示';
+    _syncHudHideTimer = setTimeout(() => {
+      _syncHudHideTimer = null;
+      if (_syncHudMode !== 'done') return;
+      const el = $('#syncHud');
+      if (el) el.classList.add('hidden');
+      _syncHudMode = 'idle';
+      _syncHudActive = false;
+    }, 2600);
   }
   if ($('#syncDetailBody')) loadSyncHistory();
-  const hold = failed ? 2400 : 1400;
-  if (_syncHudHideTimer) clearTimeout(_syncHudHideTimer);
-  _syncHudHideTimer = setTimeout(() => {
-    const el = $('#syncHud');
-    if (el) el.classList.add('hidden');
-    _syncHudActive = false;
-    _syncHudHideTimer = null;
-    if ($('#syncDetailBody')) syncTickNow(true);
-  }, hold);
 }
 
 async function refreshAfterSync() {
@@ -9376,9 +9777,13 @@ function renderSyncDialog(d) {
   const statusBox = $('#sdStatus');
   if (statusBox) {
     let html;
-    if (d.running) {
+    if (d.running && !d.connected) {
+      html = `<div class="sync-mini-head"><b>正在连接 ${esc(d.peer_name || '对方电脑')}…</b><span>尚未开始传输数据</span></div>
+        <div class="sync-progress-track is-indet" style="margin-top:8px"><i style="width:30%"></i></div>
+        <div class="sync-mini-meta"><span>建立加密连接中</span><span>已用 ${syncFmtDurationMs(d.elapsed_ms)}</span></div>`;
+    } else if (d.running) {
       const pct = Math.max(0, Math.min(100, Number(d.percent) || 0));
-      html = `<div class="sync-mini-head"><b>正在同步数据，可正常录入或最小化</b><span>${esc(syncPhaseText(d))}</span></div>
+      html = `<div class="sync-mini-head"><b>正在同步数据</b><span>${esc(syncPhaseText(d))}</span></div>
         <div class="sync-progress-track" style="margin-top:8px"><i style="width:${pct}%"></i></div>
         <div class="sync-mini-meta"><span>${pct}%</span><span>已用 ${syncFmtDurationMs(d.elapsed_ms)}</span><span>剩余 ${syncEtaText(d)}</span></div>`;
     } else if (d.paused) {
@@ -9411,9 +9816,23 @@ function renderSyncDialog(d) {
 }
 
 async function triggerSyncNow() {
+  // 用户手动点「立即同步」：立刻弹出连接态进度卡（左下角，不挡操作列），后续阶段由轮询实时接管。
+  _syncHudDismissed = false;
+  _syncManualPendingSince = Date.now();
+  _syncHudWasRunning = true;
+  showSyncHud({
+    running: true, connected: false, direction: 'out', user_initiated: true, _finding: true,
+    peer_name: '附近电脑', peer_addr: '', step: 1, elapsed_ms: 0,
+    details: ['正在广播查找附近电脑…'],
+  });
+  startSyncFastPoll();
   const r = await api('/api/sync2/run', {});
-  if (!r.ok) { toast(r.error || '启动同步失败', true); return; }
-  toast('正在查找附近电脑并同步…');
+  if (!r.ok) {
+    _syncManualPendingSince = 0;
+    _syncHudWasRunning = false;
+    finishSyncHud({ sync_failed: true, error_kind: 'connect', last_error: r.error || '启动同步失败', user_initiated: true, elapsed_ms: 0, details: [] });
+    return;
+  }
   syncTickNow(true);
 }
 

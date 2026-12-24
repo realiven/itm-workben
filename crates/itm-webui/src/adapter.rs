@@ -1195,8 +1195,13 @@ impl AppState {
         let mut names: Vec<String> = data.get("承租单位").and_then(|v| v.as_array())
             .map(|a| a.iter().filter_map(|v| v.as_str()).map(|s| truncate_text(s.trim(), 80)).filter(|s| !s.is_empty()).collect())
             .unwrap_or_default();
-        // 去重 + 上限（对齐旧版 300 家 / 80 字）
-        names.sort(); names.dedup();
+        // 去重 + 上限（对齐旧版 300 家 / 80 字）。
+        // 必须保序去重：绝不能 names.sort()！上移/下移和新增追加的顺序都由前端排好传入，
+        // 若按字典序重排会直接导致「提示已上移/已下移，但位置没变」。
+        {
+            let mut seen = std::collections::HashSet::new();
+            names.retain(|n| seen.insert(n.clone()));
+        }
         if names.len() > 300 { return err("承租单位最多 300 家"); }
         let mut ds = self.ds.lock().unwrap();
         // 逐一确保单位存在

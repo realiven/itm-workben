@@ -804,9 +804,9 @@ hr.sep { border: none; border-top: 1px solid var(--border); margin: 16px 0; }
 
 /* ---------------- toast：可堆叠、可关闭 ---------------- */
 .toast {
-  position: fixed; left: 50%; bottom: 34px; transform: translateX(-50%);
-  z-index: 99999; display: flex; flex-direction: column; align-items: center;
-  gap: 8px; pointer-events: none; max-width: 80vw;
+  position: fixed; right: 20px; bottom: 22px;
+  z-index: 99999; display: flex; flex-direction: column; align-items: flex-end;
+  gap: 8px; pointer-events: none; max-width: min(400px, calc(100vw - 40px));
 }
 .toast-item {
   display: flex; align-items: center; gap: 10px;
@@ -828,8 +828,7 @@ hr.sep { border: none; border-top: 1px solid var(--border); margin: 16px 0; }
 }
 .toast-action:hover { background: var(--on-floating-bg-hover); }
 @keyframes toast-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
-/* 更新条也在底部显示时，toast 上移一层，避免两条提示重合互相遮挡 */
-.toast.above-update { bottom: 118px; }
+/* toast 与更新条的间距由 JS layoutOverlays() 按更新条实际高度精确计算（写内联 bottom） */
 .hidden { display: none !important; }
 
 /* ---------------- 未保存内容常驻标记 ---------------- */
@@ -899,12 +898,12 @@ hr.sep { border: none; border-top: 1px solid var(--border); margin: 16px 0; }
 }
 .trash-row .trash-main .muted { font-size: 11.5px; }
 
-/* ---------------- 更新条 ---------------- */
+/* ---------------- 更新条（右下角，低于弹窗遮罩不压弹窗按钮） ---------------- */
 .update-bar {
-  position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%);
-  background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
-  padding: 12px 18px; z-index: 9998; box-shadow: var(--shadow);
-  width: min(560px, 92vw);
+  position: fixed; left: auto; right: 20px; bottom: 20px; transform: none;
+  background: var(--surface); border: 1px solid var(--border-strong); border-radius: 12px;
+  padding: 11px 14px; z-index: 9000; box-shadow: var(--modal-shadow);
+  width: min(400px, calc(100vw - 40px));
 }
 
 /* ---------------- 滚动条 ---------------- */
@@ -1306,11 +1305,12 @@ table.tbl.rule-table { table-layout: fixed; width: 100%; }
 .boot-mask.hidden { display: none; }
 
 /* ---------------- 更新提示 / 服务关闭 ---------------- */
-.update-bar { display: flex; align-items: center; gap: 10px; }
+.update-bar { display: flex; flex-direction: column; align-items: stretch; gap: 8px; }
+.update-bar.hidden { display: none; }
 .update-progress { display: inline-block; width: 180px; height: 8px; background: var(--surface-2); border-radius: 999px; overflow: hidden; vertical-align: middle; }
 .update-progress i { display: block; height: 100%; background: var(--primary); transition: width .25s ease; }
 .update-lock {
-  position: fixed; inset: 0; z-index: 950; background: var(--mask);
+  position: fixed; inset: 0; z-index: 100002; background: var(--mask);
   display: flex; align-items: center; justify-content: center;
 }
 .update-lock-inner {
@@ -1319,7 +1319,7 @@ table.tbl.rule-table { table-layout: fixed; width: 100%; }
 }
 .update-lock-inner .update-progress { display: block; width: 220px; margin: 14px auto 0; }
 .server-gone {
-  position: fixed; inset: 0; z-index: 960; background: var(--mask-strong);
+  position: fixed; inset: 0; z-index: 100002; background: var(--mask-strong);
   display: flex; align-items: center; justify-content: center;
 }
 .server-gone-inner { background: var(--card); padding: 26px 30px; border-radius: 12px; text-align: center; font-size: 14px; }
@@ -2295,7 +2295,7 @@ table.ledger-tbl thead th { background: var(--surface); border-bottom: 1px solid
 
 /* ---------- 缩放提示 ---------- */
 .zoom-badge {
-  position: fixed; right: 22px; bottom: 22px; z-index: 100000;
+  position: fixed; right: 22px; top: 18px; bottom: auto; z-index: 9500;
   background: var(--toast-bg);
   color: var(--toast-text);
   padding: 10px 16px;
@@ -2613,24 +2613,30 @@ mark.wt-hit { background: var(--warn-border-strong); color: inherit; padding: 0 
 .col-resizer:hover { background: var(--primary-ring); }
 
 
-/* ===== 底部居中悬浮同步进度：只展示、不拦截鼠标操作 ===== */
+/* ===== 左下角同步进度卡（紧贴侧栏右缘，避开右侧操作列；可点击、可收起、鼠标不穿透） ===== */
 .sync-hud {
-  position: fixed; left: 50%; bottom: 14px; transform: translateX(-50%);
-  width: min(640px, calc(100vw - 28px));
-  z-index: 9000;
-  pointer-events: none;
+  position: fixed; left: var(--sync-hud-left, 252px); bottom: 16px; transform: none;
+  width: min(390px, calc(100vw - var(--sync-hud-left, 252px) - 24px));
+  z-index: 9000; /* 低于弹窗遮罩(9999)，弹窗打开时自然退到遮罩后，不遮挡弹窗 */
+  pointer-events: auto;
   user-select: none;
   background: var(--card);
   border: 1px solid var(--border-strong);
   border-radius: 12px;
   box-shadow: var(--modal-shadow);
-  padding: 9px 14px 8px;
+  padding: 11px 14px 10px;
   color: var(--text);
 }
 .sync-hud.hidden { display: none; }
 .sync-hud.is-done { border-color: var(--ok-border); }
 .sync-hud.is-error { border-color: var(--danger-border); }
-.sync-hud-head { display: flex; align-items: center; gap: 10px; }
+.sync-hud-close {
+  position: absolute; top: 8px; right: 9px; z-index: 2;
+  border: 0; background: transparent; color: var(--muted);
+  font-size: 18px; line-height: 1; cursor: pointer; padding: 4px 6px; border-radius: 6px;
+}
+.sync-hud-close:hover { background: var(--surface-2); color: var(--text); }
+.sync-hud-head { display: flex; align-items: center; gap: 10px; padding-right: 22px; }
 .sync-hud-spinner {
   width: 18px; height: 18px; border-radius: 50%; flex: none;
   border: 2px solid var(--primary-border); border-top-color: var(--primary);
@@ -2645,11 +2651,16 @@ mark.wt-hit { background: var(--warn-border-strong); color: inherit; padding: 0 
   margin-top: 2px; font-size: 12px; color: var(--text-2);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+/* 失败/完成结果说明必须看全（例如「本机数据不受影响」不能被省略号截掉） */
+.sync-hud.is-error .sync-hud-sub, .sync-hud.is-done .sync-hud-sub {
+  white-space: normal; overflow: visible; text-overflow: clip; line-height: 1.5;
+}
 .sync-hud-pct {
   font-size: 20px; font-weight: 800; color: var(--primary);
   font-variant-numeric: tabular-nums; flex: none;
 }
 .sync-hud.is-done .sync-hud-pct { color: var(--ok-text); }
+.sync-hud.is-connecting .sync-hud-pct, .sync-hud.is-error .sync-hud-pct { font-size: 13px; font-weight: 700; white-space: nowrap; }
 .sync-hud.is-error .sync-hud-pct { color: var(--danger-strong); }
 .sync-steps { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
 .sync-step {
@@ -2668,7 +2679,30 @@ mark.wt-hit { background: var(--warn-border-strong); color: inherit; padding: 0 
 .sync-step.active i { background: var(--primary); color: var(--on-primary); border-color: var(--primary); }
 .sync-step.done { color: var(--ok-text); border-color: var(--ok-border); background: var(--ok-soft); }
 .sync-step.done i { background: var(--ok-bright); color: var(--on-primary); border-color: var(--ok-bright); }
+/* 同步进度条轨道与色条（旧版漏写轨道底色与 i 的背景，导致进度条一直不可见） */
+.sync-progress-track {
+  position: relative; overflow: hidden; background: var(--surface-2);
+  border-radius: 999px; height: 7px;
+}
+.sync-progress-track i {
+  display: block; height: 100%; border-radius: 999px;
+  background: linear-gradient(90deg, var(--primary), var(--primary-bright));
+  transition: width .2s ease;
+}
 .sync-hud .sync-progress-track { margin-top: 8px; height: 8px; }
+.sync-hud.is-error .sync-progress-track i { background: var(--danger-solid); }
+.sync-progress-track.is-indet i, .sync-hud.is-connecting .sync-progress-track i {
+  animation: syncIndet 1.15s ease-in-out infinite; transition: none;
+}
+@keyframes syncIndet {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(360%); }
+}
+.sync-hud-actions {
+  display: flex; align-items: center; gap: 8px;
+  margin-top: 9px; padding-top: 8px; border-top: 1px solid var(--border);
+}
+.sync-hud-actions[hidden] { display: none !important; }
 .sync-hud-meta {
   display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
   margin-top: 7px; font-size: 12px; color: var(--text-2);
@@ -2789,6 +2823,10 @@ mark.wt-hit { background: var(--warn-border-strong); color: inherit; padding: 0 
 .progress-mask { padding: 16px; }
 .progress-card { max-height: calc(100vh - 32px); }
 .progress-card .toolbar { flex: none; }
+.progress-detail { user-select: text; }
+.progress-card.is-error .progress-title { color: var(--danger-strong); }
+.progress-card.is-error .progress-track i { background: var(--danger-solid); }
+.progress-card.is-error .progress-phase { color: var(--danger-strong); }
 
 /* ================================================================
    现代企业级精修层（2026-12-24）：减法去噪 + 统一组件质感 + 无障碍对齐
@@ -2860,10 +2898,36 @@ table.ledger-tbl td.ledger-ops .btn.sm { padding: 0 9px; height: 28px; }
   stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round;
 }
 
-/* 提示 Toast：移到右下角整齐堆叠，不再弹在屏幕正中央挡住正在编辑的内容 */
-.toast { left: auto; right: 20px; bottom: 22px; transform: none; align-items: flex-end; max-width: min(420px, calc(100vw - 40px)); max-height: 46vh; overflow: hidden; }
-.toast.above-update { bottom: 118px; }
-.toast-item { border-radius: 10px; border: 1px solid var(--toast-border); padding: 10px 14px; line-height: 1.5; }
+/* 提示 Toast：右下角整齐堆叠，悬停暂停自动关闭，相同文案自动合并 */
+.toast { left: auto; right: 20px; bottom: 22px; transform: none; align-items: flex-end; max-width: min(400px, calc(100vw - 40px)); max-height: 52vh; overflow: visible; }
+.toast-item {
+  border-radius: 10px; border: 1px solid var(--toast-border); border-left: 4px solid var(--primary);
+  padding: 10px 12px 10px 13px; line-height: 1.55; max-width: 100%; min-width: 210px;
+  background: var(--toast-bg); color: var(--toast-text); width: fit-content;
+}
+.toast-item.err { background: var(--toast-bg); color: var(--toast-text); border-left-color: var(--danger-solid); }
+.toast-msg { flex: 1 1 auto; min-width: 0; word-break: break-word; }
+.toast-err-ico {
+  flex: none; width: 18px; height: 18px; border-radius: 50%;
+  background: var(--danger-solid); color: var(--on-primary);
+  font-size: 12px; font-weight: 800; display: inline-flex; align-items: center; justify-content: center;
+}
+.toast-item.is-repeat { animation: toastRepeat .34s ease; }
+@keyframes toastRepeat { 0% { transform: scale(1); } 40% { transform: scale(1.03); } 100% { transform: scale(1); } }
+.toast-item.progress-toast {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 8px;
+  align-items: start; width: min(360px, calc(100vw - 40px));
+}
+.toast-progress-wrap { grid-column: 1 / -1; display: flex; flex-direction: column; gap: 5px; margin-top: 4px; }
+.toast-progress-bar { height: 5px; background: var(--surface-2); border-radius: 999px; overflow: hidden; }
+.toast-progress-bar i { display: block; height: 100%; background: var(--primary); transition: width .2s ease; }
+.toast-progress-sub { font-size: 12px; color: inherit; opacity: .8; }
+
+/* 更新提示条：右下角通知角，不与左下同步卡、居中弹窗重叠；toast 自动避让到它上方 */
+.update-bar-row { display: flex; align-items: center; gap: 8px; width: 100%; }
+.update-bar-text { font-size: 13px; line-height: 1.45; }
+.update-bar-msg { line-height: 1.55; font-size: 13px; word-break: break-word; }
+.update-bar-btns { display: flex; align-items: center; gap: 8px; width: 100%; }
 
 /* 备份恢复：隐藏原生丑文件框，替换为精致拖拽/点选上传区（原生 input 透明铺满接管点击与拖放，零逻辑改动） */
 .restore-drop {

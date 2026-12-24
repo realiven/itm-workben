@@ -103,7 +103,11 @@ pub struct SyncStatsSnapshot {
     /// 当前阶段（连接对端 / 核对身份 / 拉取初始数据 / 拉取记录 / 推送记录 / 同步照片 / 完成）。
     pub phase: String,
     pub running: bool,
+    /// 本次会话是否已完成加密连接握手（false 表示还在 TCP 连接/握手中，尚未真正连上）。
+    pub connected: bool,
     pub failed: bool,
+    /// 失败类别："" 普通同步错误 / "connect" 未连上或对端忙、未开启 / "security" 密钥或身份安全拒绝。
+    pub error_kind: String,
     /// 用户关闭自动同步/暂停时中止当前会话（不是失败）。
     pub cancelled: bool,
     pub started_at: u64,
@@ -134,7 +138,9 @@ impl SyncStatsSnapshot {
     fn reset_session(&mut self, direction: &str, peer_name: &str, peer_addr: &str, user_initiated: bool) {
         let now_ms = now_millis();
         self.running = true;
+        self.connected = false;
         self.failed = false;
+        self.error_kind.clear();
         self.cancelled = false;
         self.phase = "连接对端".into();
         self.step = 1;
@@ -181,6 +187,7 @@ impl Drop for SessionGuard<'_> {
             {
                 let mut st = self.svc.state.lock().unwrap();
                 st.running = false;
+                st.connected = false;
                 st.finished_ms = now_millis();
                 if st.phase.is_empty() {
                     st.phase = "完成".into();
@@ -207,6 +214,9 @@ pub struct SyncService {
     peer_routes: Mutex<HashMap<String, PeerAddrInfo>>,
     /// 在线状态缓存（探测或成功同步后更新），status_json 只读缓存，绝不在状态接口里做网络探测。
     online_cache: Mutex<HashMap<String, (bool, u64)>>,
+    /// 连不上的设备自动重试冷却表：device_hex -> (连续失败次数, 冷却截止 unix 秒)。
+    /// 防止对方广播/本地保存反复触发对同一不可达地址的高频握手；手动同步与用户开启开关不受限。
+    peer_cooldown: Mutex<HashMap<String, (u32, u64)>>,
     change_seq: AtomicU64,
     retry_seq: AtomicU64,
     local_machine: String,
@@ -271,6 +281,7 @@ impl SyncService {
             peer_addrs: Mutex::new(HashMap::new()),
             peer_routes: Mutex::new(peer_routes),
             online_cache: Mutex::new(HashMap::new()),
+            peer_cooldown: Mutex::new(HashMap::new()),
             change_seq: AtomicU64::new(0),
             retry_seq: AtomicU64::new(0),
             local_machine: name.clone(),
@@ -537,10 +548,11 @@ impl SyncService {
                     std::thread::spawn(move || {
                         std::thread::sleep(Duration::from_millis(60));
                         if svc.config.lock().unwrap().enabled && !svc.paused.load(Ordering::SeqCst) {
+                            // 被动回连失败不在此叠加 schedule_retry：失败冷却表已接管后续重试间隔，
+                            // 对端持续在线广播时冷却到期会自然再连，避免广播风暴变成握手风暴。
                             if let Err(e) = svc.sync_with_peer(&dev) {
-                                if e != "正在同步中" {
+                                if e != "正在同步中" && e != "cooldown" {
                                     svc.push_history("发送失败", &e);
-                                    svc.schedule_retry(1);
                                 }
                             }
                         }
@@ -641,6 +653,8 @@ impl SyncService {
         {
             let mut st = self.state.lock().unwrap();
             st.reset_session("in", &peer_name, &peer_addr_display, false);
+            // 入站连接在 accept 阶段已完成 Noise 加密握手，进入会话即代表已连上。
+            st.connected = true;
             st.peer_device = device_hex.clone();
             st.phase = "核对身份".into();
             st.step = 1;
@@ -693,6 +707,8 @@ impl SyncService {
                 let peer_name = if stats.peer_name.is_empty() { peer_name.clone() } else { stats.peer_name.clone() };
                 let forced_remote = self.config.lock().unwrap().manual_peers.iter().any(|p| p == &peer_addr);
                 self.record_peer_addr_with_kind(&device_hex, &peer_addr, &peer_name, forced_remote);
+                self.mark_online(&peer_addr, true);
+                self.clear_peer_cooldown(&device_hex);
                 store.save_peer(
                     &conn.peer.device_id,
                     &conn.peer.ed25519_public,
@@ -718,6 +734,7 @@ impl SyncService {
                     st.last_result = msg.clone();
                     st.last_error.clear();
                     st.failed = false;
+                    st.error_kind.clear();
                     st.last_sync_secs = now_secs();
                     if stats.pulled > 0 || stats.photos_pulled > 0 {
                         st.data_changed = true;
@@ -752,6 +769,7 @@ impl SyncService {
                         st.push_detail("同步已暂停");
                     } else {
                         st.failed = true;
+                        st.error_kind = sync_error_kind(&e).to_string();
                         let friendly = friendly_sync_error(&e);
                         st.last_error = friendly.clone();
                         st.push_detail(&format!("同步失败：{friendly}"));
@@ -818,6 +836,7 @@ impl SyncService {
                     st.last_result = msg.clone();
                     st.last_error.clear();
                     st.failed = false;
+                    st.error_kind.clear();
                     st.last_sync_secs = now_secs();
                     if st.pulled > 0 || st.photos_pulled > 0 {
                         st.data_changed = true;
@@ -837,12 +856,27 @@ impl SyncService {
                 let busy = e.contains("正在同步");
                 let peer_off = e.contains("未开启同步") || e.contains("同步已暂停");
                 let cancelled = e == "同步已取消" || self.cancel_flag.load(Ordering::SeqCst);
+                self.mark_online(addr, false);
                 {
                     let mut st = self.state.lock().unwrap();
-                    if busy || peer_off {
+                    if cancelled {
                         st.cancelled = true;
                         st.failed = false;
+                        st.error_kind.clear();
                         st.last_error.clear();
+                        st.phase = "已暂停".into();
+                        st.last_result = "自动同步已暂停".into();
+                        st.push_detail("同步已暂停");
+                    } else if busy || peer_off {
+                        // 对端忙/未开启同步不是「用户取消」：如实记为连接未成功，手动触发时界面才能说明原因。
+                        st.cancelled = false;
+                        st.failed = true;
+                        st.error_kind = "connect".into();
+                        st.last_error = if peer_off {
+                            "对方未开启自动同步".into()
+                        } else {
+                            "对方正在同步数据，稍后会自动重试".into()
+                        };
                         st.phase = "等待对端".into();
                         st.last_result = if peer_off {
                             "对方未开启同步，稍后自动重试".into()
@@ -851,15 +885,9 @@ impl SyncService {
                         };
                         let line = st.last_result.clone();
                         st.push_detail(&line);
-                    } else if cancelled {
-                        st.cancelled = true;
-                        st.failed = false;
-                        st.last_error.clear();
-                        st.phase = "已暂停".into();
-                        st.last_result = "自动同步已暂停".into();
-                        st.push_detail("同步已暂停");
                     } else {
                         st.failed = true;
+                        st.error_kind = sync_error_kind(&e).to_string();
                         let friendly = friendly_sync_error(&e);
                         st.last_error = friendly.clone();
                         st.push_detail(&format!("同步失败：{friendly}"));
@@ -883,12 +911,14 @@ impl SyncService {
             st.percent = 4.0;
         }
         let mut conn = Connection::connect(addr, &identity.keys, None)?;
+        self.mark_online(addr, true);
         let device_hex = hex16(&conn.peer.device_id);
         if device_hex == self.local_device_hex {
             return Err("这是本机地址，已跳过".into());
         }
         {
             let mut st = self.state.lock().unwrap();
+            st.connected = true;
             st.peer_device = device_hex.clone();
             if st.peer_name.is_empty() {
                 let n = self.discovered_name(&conn.peer.device_id);
@@ -1103,7 +1133,6 @@ impl SyncService {
         let _ = save_routes(&self.root.join("sync").join("peers.json"), &routes);
         drop(routes);
         self.peer_addrs.lock().unwrap().insert(device_hex.to_string(), addr.to_string());
-        self.mark_online(addr, true);
     }
 
     pub fn local_machine(&self) -> &str { &self.local_machine }
@@ -1148,19 +1177,27 @@ impl SyncService {
     }
 
     fn sync_with_peer_mode(self: &Arc<Self>, device_hex: &str, user_initiated: bool) -> Result<String, String> {
+        if !user_initiated && self.peer_in_cooldown(device_hex) {
+            return Err("cooldown".into());
+        }
         let candidates = self.peer_candidates(device_hex);
         if candidates.is_empty() {
             return Err("没有该设备的连接地址，请稍后重试或填写对方虚拟 IP".into());
         }
         let mut last_err = String::new();
+        let mut real_attempt = false;
         // 两端同时发起时，服务端会因「本机正在同步」拒绝；用随机退避重试几次，
         // 让其中一端先完成双向同步，避免两边同时报失败。
         for attempt in 0..4u32 {
             let mut busy = false;
             for addr in &candidates {
                 match self.sync_addr_mode(addr, user_initiated) {
-                    Ok(msg) => return Ok(msg),
+                    Ok(msg) => {
+                        self.clear_peer_cooldown(device_hex);
+                        return Ok(msg);
+                    }
                     Err(e) => {
+                        real_attempt = true;
                         if e == "同步已暂停"
                             || e == "同步已取消"
                             || e == "同步未开启，请先开启自动同步"
@@ -1187,11 +1224,40 @@ impl SyncService {
                 std::thread::sleep(Duration::from_millis(delay));
             }
         }
+        if !user_initiated && real_attempt
+            && last_err != "同步已取消"
+            && !last_err.contains("同步已暂停")
+            && !last_err.contains("同步未开启，请先开启自动同步")
+        {
+            self.note_peer_fail(device_hex);
+        }
         if last_err.contains("正在同步") {
             Err("正在同步中".into())
         } else {
             Err(format!("连接失败（可能对方未开机或不在同一网络）；{last_err}"))
         }
+    }
+
+    /// 自动连接冷却判断：连续失败按 15s → 30s → 60s → 120s 拉长冷却，避免同一不可达设备被反复握手。
+    fn peer_in_cooldown(&self, device_hex: &str) -> bool {
+        let map = self.peer_cooldown.lock().unwrap();
+        map.get(device_hex).map(|(_, until)| *until > now_secs()).unwrap_or(false)
+    }
+
+    fn note_peer_fail(&self, device_hex: &str) {
+        let mut map = self.peer_cooldown.lock().unwrap();
+        let count = map.get(device_hex).map(|(c, _)| *c).unwrap_or(0).saturating_add(1);
+        let secs = match count {
+            0 | 1 => 15,
+            2 => 30,
+            3 => 60,
+            _ => 120,
+        };
+        map.insert(device_hex.to_string(), (count, now_secs() + secs));
+    }
+
+    fn clear_peer_cooldown(&self, device_hex: &str) {
+        self.peer_cooldown.lock().unwrap().remove(device_hex);
     }
 
     /// 同步所有已知设备（已配对 + 已发现待自动配对，按设备 ID 固定顺序）。
@@ -1568,7 +1634,8 @@ impl SyncService {
         let now = now_secs();
         let probe_of = |addr: &str| -> bool {
             if addr.is_empty() { return false; }
-            if st.running && (st.peer_addr == addr || st.peer_addr.starts_with(&format!("{}:", host_of(addr)))) {
+            // 只有已经握手连上的会话才算在线；正在连接中（可能永远连不上）绝不能冒充「已连接」。
+            if st.running && st.connected && (st.peer_addr == addr || st.peer_addr.starts_with(&format!("{}:", host_of(addr)))) {
                 return true;
             }
             online_cache.get(addr).map(|(v, ts)| *v && now.saturating_sub(*ts) < 300).unwrap_or(false)
@@ -1638,11 +1705,12 @@ impl SyncService {
         let speed_bps = if st.running && elapsed_ms > 300 && st.bytes_done > 0 {
             st.bytes_done.saturating_mul(1000) / elapsed_ms.max(1)
         } else { 0 };
-        let eta_secs = if !st.running {
+        let eta_secs = if !st.running || !st.connected || st.step < 2 {
+            // 还没连上或仍在核对身份阶段不估算剩余时间，杜绝拿 4% 线性外推出「剩余 48 秒」。
             0
         } else if speed_bps > 0 && st.bytes_total > st.bytes_done {
             (st.bytes_total - st.bytes_done) / speed_bps.max(1)
-        } else if st.percent >= 3.0 && elapsed_secs >= 1 {
+        } else if st.percent >= 10.0 && elapsed_secs >= 1 {
             ((elapsed_secs as f64) * (100.0 - st.percent.min(99.0)) / st.percent.min(99.0)) as u64
         } else {
             0
@@ -1673,6 +1741,8 @@ impl SyncService {
             "name": self.local_name,
             "local_ips": local_ips(),
             "running": st.running,
+            "connected": st.running && st.connected,
+            "error_kind": st.error_kind,
             "elapsed_secs": elapsed_secs,
             "elapsed_ms": elapsed_ms,
             "eta_secs": eta_secs,
@@ -1944,6 +2014,22 @@ fn format_clock(secs: u64) -> String {
 }
 
 /// 把底层网络/系统错误（含 `os error NNNN`）翻译成中文人话，保留必要上下文。
+/// 失败类别：安全拒绝（换密钥/身份不符）单独标记，不与普通网络未连上混为一谈。
+fn sync_error_kind(raw: &str) -> &'static str {
+    if raw.contains("密钥") || raw.contains("身份") || raw.contains("冒充") || raw.contains("信任") {
+        return "security";
+    }
+    if raw.contains("连接") || raw.contains("超时") || raw.contains("网络") || raw.contains("未开启同步")
+        || raw.contains("正在同步") || raw.contains("TimedOut") || raw.contains("timed out")
+        || raw.contains("ConnectionRefused") || raw.contains("ConnectionReset") || raw.contains("os error 100")
+        || raw.contains("banner") || raw.contains("握手") || raw.contains("handshake")
+        || raw.contains("failed to fill whole buffer") || raw.contains("UnexpectedEof") || raw.contains("unexpected eof")
+    {
+        return "connect";
+    }
+    ""
+}
+
 fn friendly_sync_error(raw: &str) -> String {
     let s = raw.trim();
     if s.contains("取消") || s.contains("已暂停") || s.contains("已停止") {
@@ -1957,6 +2043,9 @@ fn friendly_sync_error(raw: &str) -> String {
     }
     if s.contains("10054") || s.contains("ConnectionReset") {
         return "连接被对方关闭".to_string();
+    }
+    if s.contains("banner") || s.contains("握手") || s.contains("handshake") || s.contains("failed to fill whole buffer") {
+        return "对方未正常完成同步握手（可能端口被其它程序占用或对方未开启同步）".to_string();
     }
     if s.contains("10051") || s.contains("10065") {
         return "无法连接到对方电脑（网络不通）".to_string();
