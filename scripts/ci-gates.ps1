@@ -5,6 +5,8 @@ param(
   [string]$Root = "target\release"
 )
 
+# 无论成功失败，结束时自动回收编译缓存旧哈希与测试残留（失败也不留堆积垃圾）
+try {
 $ErrorActionPreference = "Stop"
 $MinGwBin = "D:\tools\mingw\mingw64\bin"
 $RustBin = "$env:USERPROFILE\.rustup\toolchains\stable-x86_64-pc-windows-gnu\lib\rustlib\x86_64-pc-windows-gnu\bin"
@@ -108,3 +110,6 @@ if ($Perf) {
 }
 
 Write-Host "`n全部门槛通过" -ForegroundColor Green
+} finally {
+  try { & python (Join-Path $PSScriptRoot 'dev_gc.py') } catch { }
+}

@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.19"
+version = "1.0.20"
 edition = "2024"
 license = "MIT"
 authors = ["realiven"]
@@ -31,6 +31,11 @@ tao = "0.26"
 rust_xlsxwriter = "0.90.2"
 zip = { version = "2.6.1", default-features = false, features = ["deflate"] }
 ureq = "2.12.1"
+
+# 开发/测试产物剥离 DWARF 调试段但保留符号表：测试 exe 实测缩小约 70%（227MB→67MB），
+# panic backtrace 函数名仍完整保留；test profile 默认继承 dev。减小产物后大幅降低版本 bump 带来的缓存膨胀。
+[profile.dev]
+strip = "debuginfo"
 
 [profile.release]
 opt-level = 3

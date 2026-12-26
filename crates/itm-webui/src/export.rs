@@ -754,7 +754,13 @@ fn load_tenant_template(data_dir: &Path, project: &str) -> legacy_report::Tenant
     if let Some(s) = get("检查人员") { opts.staff = s; }
     if let Some(i) = get("报告说明") { opts.intro = i; }
     if let Some(d) = get("默认整改建议") { opts.default_advice = d; }
-    if let Some(c) = get("结尾说明") { opts.closing = c; }
+    if let Some(c) = get("结尾说明") {
+        // 2026-12-26 用户明确要求报告不再附带默认「自动生成」字样；存量模板 JSON 若残留旧默认文案也一并忽略，
+        // 用户手动填写的其它自定义结尾说明仍正常保留。
+        if c.trim() != "本报告由联齐消防工作台自动生成。" {
+            opts.closing = c;
+        }
+    }
     if let Some(b) = v.get("附现场照片").and_then(|x| x.as_bool()) { opts.include_photos = b; }
     opts
 }
@@ -1038,5 +1044,28 @@ mod export_rules_tests {
         assert_eq!(normalize_status("正常"), "正常");
         assert_eq!(normalize_status(""), "未检查");
         assert_eq!(normalize_status("随便什么"), "未检查");
+    }
+
+    #[test]
+    fn tenant_template_closing_ignores_legacy_default_phrase() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-tmp")
+            .join(format!("tenant-template-closing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. 无模板文件：默认结尾为空。
+        assert!(load_tenant_template(&dir, "测试项目").closing.is_empty());
+
+        // 2. 存量模板 JSON 残留旧默认「自动生成」字样：忽略不输出。
+        let json_p = dir.join("tenant_report_template.json");
+        std::fs::write(&json_p, r#"{"结尾说明":"本报告由联齐消防工作台自动生成。"}"#).unwrap();
+        assert!(load_tenant_template(&dir, "测试项目").closing.is_empty(), "残留的旧默认自动生成文案不应输出");
+
+        // 3. 用户手动填写的其它自定义结尾说明：仍然保留输出。
+        std::fs::write(&json_p, r#"{"结尾说明":"以上问题请限期整改并反馈。"}"#).unwrap();
+        assert_eq!(load_tenant_template(&dir, "测试项目").closing, "以上问题请限期整改并反馈。");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

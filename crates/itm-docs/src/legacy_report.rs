@@ -93,7 +93,6 @@ pub struct ReportMeta {
 }
 
 pub const TENANT_REPORT_DEFAULT_TITLE: &str = "承租单位消防安全月检查汇总报告";
-pub const TENANT_REPORT_DEFAULT_CLOSING: &str = "本报告由联齐消防工作台自动生成。";
 
 /// 旧版承租报告模板（`data/tenant_report_template.json` 或
 /// `data/tenant_report_templates/<项目名>.json`）解析后的配置。
@@ -110,7 +109,7 @@ pub struct TenantReportOptions {
     pub intro: String,
     /// 异常户没有可用整改建议且未发现问题时使用的默认建议。
     pub default_advice: String,
-    /// 空字符串表示不输出结尾说明。
+    /// 结尾说明：默认空（不输出「本报告由…自动生成」字样）；空字符串不输出该段，非空自定义文案仍正常输出。
     pub closing: String,
     pub include_photos: bool,
 }
@@ -123,7 +122,7 @@ impl Default for TenantReportOptions {
             staff: String::new(),
             intro: String::new(),
             default_advice: String::new(),
-            closing: TENANT_REPORT_DEFAULT_CLOSING.to_string(),
+            closing: String::new(),
             include_photos: true,
         }
     }
@@ -1364,8 +1363,10 @@ fn tenant_detail_section(
     cancelled: &dyn Fn() -> bool,
 ) {
     const PER_ROW: usize = 4;
-    let cell_w = TABLE_W / PER_ROW as u32;
-    let widths = [cell_w; PER_ROW];
+    /// 照片表底层用 12 细列网格（1/2/3/4 的公倍数），保证末行 3 张也能精确三等分整行。
+    const GRID_COLS: usize = 12;
+    let grid_w = TABLE_W / GRID_COLS as u32;
+    let widths = [grid_w; GRID_COLS];
     let mut emitted = false;
     let mut had_photo_files = false;
     let total_tenants = tenants.len();
@@ -1487,7 +1488,7 @@ fn tenant_detail_section(
             esc(&display_name),
             esc(&suffix),
             tw = TABLE_W,
-            n = PER_ROW
+            n = GRID_COLS
         ));
         row_end(doc);
         // 第二行放发现问题/整改建议，不设为表头，跨页时不重复。
@@ -1495,11 +1496,11 @@ fn tenant_detail_section(
         doc.body.push_str(&format!(
             r#"<w:tc><w:tcPr><w:tcW w:w="{tw}" w:type="dxa"/><w:gridSpan w:val="{n}"/><w:vAlign w:val="top"/></w:tcPr>{meta_para}</w:tc>"#,
             tw = TABLE_W,
-            n = PER_ROW
+            n = GRID_COLS
         ));
         row_end(doc);
         // 照片：保持原比例、不裁剪，在统一占位框内居中；每行最多 4 张，
-        // 最后一行按旧版均分整行宽度。
+        // 最后一行按张数均分整行宽度（3 张时严格三等分，避免前两张挤一起、第三张跨两列偏右）。
         let total_chunks = thumbs.len().div_ceil(PER_ROW);
         for (chunk_idx, chunk) in thumbs.chunks(PER_ROW).enumerate() {
             let is_last = chunk_idx + 1 == total_chunks;
@@ -1507,7 +1508,7 @@ fn tenant_detail_section(
             row_start(doc, 3180, false);
             for (i, (_, thumb)) in chunk.iter().enumerate() {
                 let span = spans[i];
-                let cw = cell_w * span as u32;
+                let cw = grid_w * span as u32;
                 let rid = media.len() + 1;
                 let media_name = format!("timage{rid}.jpeg");
                 media.push((media_name.clone(), thumb.path.clone()));
@@ -1536,19 +1537,17 @@ fn tenant_detail_section(
     }
 }
 
-/// 最后一行照片的列跨度：尽量均分整行，避免出现空单元格。
+/// 照片格的细网格跨度：底层网格固定 12 细列（可被 1/2/3/4 整除），每行最多 per_row 张。
+/// 满行 4 张各跨 3 细列；末行 3 张各跨 4 细列（严格三等分）、2 张各跨 6、1 张跨 12，宽度全部精确相等。
 fn photo_spans(count: usize, per_row: usize, is_last: bool) -> Vec<usize> {
+    const GRID_COLS: usize = 12;
     if count == 0 {
         return Vec::new();
     }
     if !is_last {
-        return vec![1; count];
+        return vec![GRID_COLS / per_row; count];
     }
-    let base = per_row / count;
-    let rem = per_row % count;
-    (0..count)
-        .map(|i| base + usize::from(i >= count - rem))
-        .collect()
+    vec![GRID_COLS / count.min(per_row); count]
 }
 
 // ==================== 表格单元格 ====================
@@ -2062,7 +2061,7 @@ mod tests {
         assert!(xml.contains("灭火器过期"));
         assert!(xml.contains("共 1 家承租单位"));
         assert!(xml.contains("承租单位消防安全月检查汇总报告"));
-        assert!(xml.contains("本报告由联齐消防工作台自动生成。"));
+        assert!(!xml.contains("本报告由联齐消防工作台自动生成"), "默认报告不应再附加自动生成字样");
         let mut footer = String::new();
         zip::ZipArchive::new(std::fs::File::open(&a).unwrap())
             .unwrap()
@@ -2530,5 +2529,111 @@ mod tests {
             assert!(p.exists(), "源文件更新后网页端缓存仍应保留：{}", p.display());
         }
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn tenant_photo_last_row_evenly_distributed_and_no_default_closing() {
+        // 纯函数层：底层 12 细列网格下所有张数都精确等分、无除不尽余数。
+        assert_eq!(photo_spans(4, 4, false), vec![3, 3, 3, 3]);
+        assert_eq!(photo_spans(3, 4, true), vec![4, 4, 4]);
+        assert_eq!(photo_spans(4, 4, true), vec![3, 3, 3, 3]);
+        assert_eq!(photo_spans(2, 4, true), vec![6, 6]);
+        assert_eq!(photo_spans(1, 4, true), vec![12]);
+        assert!(photo_spans(0, 4, true).is_empty());
+
+        // 端到端层：真实生成含 3 张（新食堂）、7 张（4+3 末行）、2 张、1 张照片的 Word 报告并解析表格 XML。
+        let d = dir();
+        let mut tenants = Vec::new();
+        for (name, count) in [("新食堂", 3usize), ("多层末行户", 7usize), ("两图户", 2usize), ("单图户", 1usize)] {
+            let pdir = d.join(format!("even-photo-{}-{}-{}", name, std::process::id(), count));
+            let _ = std::fs::remove_dir_all(&pdir);
+            std::fs::create_dir_all(&pdir).unwrap();
+            for i in 0..count {
+                image::RgbImage::from_pixel(300, 400, image::Rgb([(i * 50 + 40) as u8, 90, 150]))
+                    .save(pdir.join(format!("p{i}.jpg")))
+                    .unwrap();
+            }
+            tenants.push(ReportTenant {
+                name: name.into(),
+                date: "2026-12-23".into(),
+                status: "异常".into(),
+                problems: vec!["2F 大厅桌椅遮挡消火栓箱门".into(), "疏散指示灯具不亮".into()],
+                advice: "清理消火栓箱门及箱内违规存放物品，确保箱门可正常开启、器材可取用。".into(),
+                photo_dir: pdir.clone(),
+                removed: false,
+            });
+        }
+        let out = d.join(format!("tenant-even-photo-{}.docx", std::process::id()));
+        write_tenant_report(&out, &meta(), &tenants).unwrap();
+        let mut xml = String::new();
+        use std::io::Read;
+        zip::ZipArchive::new(std::fs::File::open(&out).unwrap())
+            .unwrap()
+            .by_name("word/document.xml")
+            .unwrap()
+            .read_to_string(&mut xml)
+            .unwrap();
+
+        assert!(!xml.contains("本报告由联齐消防工作台自动生成"), "报告不得再出现默认自动生成字样");
+
+        // 收集所有含照片 drawing 的表格行，逐行解析每格 tcW 与 gridSpan。
+        let mut photo_rows: Vec<Vec<(u32, u32)>> = Vec::new();
+        for tr in xml.split("<w:tr>").skip(1) {
+            let tr_end = tr.find("</w:tr>").unwrap_or(tr.len());
+            let tr_slice = &tr[..tr_end];
+            if !tr_slice.contains("<w:drawing>") {
+                continue;
+            }
+            let mut cells = Vec::new();
+            for tc in tr_slice.split("<w:tc>").skip(1) {
+                let span = tc.split("<w:gridSpan w:val=\"").nth(1)
+                    .and_then(|s| s.split('"').next())
+                    .and_then(|s| s.parse::<u32>().ok()).unwrap_or(1);
+                let w = tc.split("<w:tcW w:w=\"").nth(1)
+                    .and_then(|s| s.split('"').next())
+                    .and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+                cells.push((w, span));
+            }
+            photo_rows.push(cells);
+        }
+
+        // 期望的照片行依次是：3 张行、7 张户的满 4 张行、7 张户的末 3 张行、2 张行、1 张行。
+        assert_eq!(photo_rows.len(), 5, "应有 5 个照片行，实得 {photo_rows:?}");
+        let expect_rows: Vec<Vec<(u32, u32)>> = vec![
+            vec![(3212, 4), (3212, 4), (3212, 4)],       // 新食堂 3 张：三等分，无空格
+            vec![(2409, 3), (2409, 3), (2409, 3), (2409, 3)], // 7 张户首行 4 张：保持原 1/4 宽
+            vec![(3212, 4), (3212, 4), (3212, 4)],       // 7 张户末行 3 张：三等分
+            vec![(4818, 6), (4818, 6)],                  // 2 张：二等分
+            vec![(9636, 12)],                            // 1 张：整行
+        ];
+        assert_eq!(photo_rows, expect_rows);
+        for row in &photo_rows {
+            assert_eq!(row.iter().map(|c| c.0).sum::<u32>(), TABLE_W, "每个照片行总宽必须精确等于 TABLE_W");
+        }
+        // 照片所在明细卡的 tblGrid 应为 12 细列且总和等于 TABLE_W（取含嵌入图片 rIdPic 的那张表）。
+        let photo_tbl = xml.split("<w:tbl>").skip(1).find(|t| t.contains("rIdPic")).expect("应存在照片明细表");
+        let grid_block = photo_tbl.split("<w:tblGrid>").nth(1).unwrap().split("</w:tblGrid>").next().unwrap();
+        let cols: Vec<u32> = grid_block.split("<w:gridCol w:w=\"").skip(1)
+            .filter_map(|s| s.split('"').next().and_then(|v| v.parse::<u32>().ok())).collect();
+        assert_eq!(cols.len(), 12);
+        assert_eq!(cols.iter().sum::<u32>(), TABLE_W);
+
+        // 导出确定性：同数据再导出一次必须逐字节一致。
+        let out2 = d.join(format!("tenant-even-photo-b-{}.docx", std::process::id()));
+        write_tenant_report(&out2, &meta(), &tenants).unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), std::fs::read(&out2).unwrap(), "同数据两次导出必须逐字节一致");
+
+        // 审片钩子：显式设置环境变量时额外保留一份样张供后台渲染，正常测试不留固定路径文件。
+        if let Ok(keep_dir) = std::env::var("ITM_KEEP_SAMPLE_DOCX") {
+            let kd = PathBuf::from(keep_dir);
+            std::fs::create_dir_all(&kd).unwrap();
+            std::fs::copy(&out, kd.join("tenant-3photo-layout.docx")).unwrap();
+        }
+
+        for t in &tenants {
+            let _ = std::fs::remove_dir_all(&t.photo_dir);
+        }
+        let _ = std::fs::remove_file(&out);
+        let _ = std::fs::remove_file(&out2);
     }
 }

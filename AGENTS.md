@@ -1,6 +1,6 @@
 # 联齐消防工作台 · 开发规则（v1.0.0 起）
 
-> 唯一版本：**1.0.19**。旧 1.x 代码已归档，不在本仓库演化。
+> 唯一版本：**1.0.20**。旧 1.x 代码已归档，不在本仓库演化。
 > 规则冲突时：先看本文件红线，再看 `docs/design/ITM-从零设计.md`。
 
 ## 项目身份
@@ -46,10 +46,17 @@ scripts/            构建、发布、校验
 ## 构建与测试
 
 ```bash
+# 日常测试统一入口（已自动配好 MinGW PATH；无论成败，跑完自动回收超预算旧哈希目录与超期 test-tmp 残留）
+python scripts/dev_test.py
+# 透传参数示例：python scripts/dev_test.py -p itm-webui --test write_test
+# 手动执行一次磁盘回收（--dry-run 只看会清多少；CI 与发版脚本结束也会自动调用）
+python scripts/dev_gc.py
+# 导入器（如手动跑 cargo 命令，先 export MinGW PATH）
 export PATH="/d/tools/mingw/mingw64/bin:$HOME/.rustup/toolchains/stable-x86_64-pc-windows-gnu/lib/rustlib/x86_64-pc-windows-gnu/bin:$PATH"
-cargo test --offline --workspace
 cargo run -p itm-import --offline -- --data "<备份目录>\data" --out "<程序目录>\data\import"
 ```
+
+**为什么必须走 `dev_test.py` / 定期跑 `dev_gc.py`（2026-12-25 实验核实）**：Cargo 1.100 默认把每个编译单元放在 `target/<profile>/build/<包>/<metadata>/`，`<metadata>` 哈希包含包版本号与编译 profile——每次 bump 根 `Cargo.toml` 版本号再跑全量测试，7 个 crate 的所有测试目标都会另建一整套全新目录（约 30 套测试 exe），Cargo stable 从不自动删除旧哈希目录（`-Z gc` 仍为 nightly 专属）。同一配置重复跑测试本身是 Fresh 收敛的，堆积来自「多版本号/多编译配置历史留档 + 测试临时目录按 PID 命名跑完不自删」。因此：[profile.dev] 已配 `strip = "debuginfo"`（测试 exe 缩约 70%），日常测试请走 `dev_test.py` 而非裸 `cargo test`，让自动回收事件驱动执行（无需后台轮询）。测试基线目录 `.runtime/webui-write-test`、`.runtime/webui-test-data`、`baseline` 等由 `dev_gc.py` 永久保护，严禁当垃圾删除。
 
 发布门槛：`powershell -ExecutionPolicy Bypass -File scripts\ci-gates.ps1 [-Perf]`（全量测试 + 内存预算 + 导出一致性 + 可选 624 MB 吞吐）。长跑监测脚本 `scripts\soak.ps1` 保留备用，不作为发布门槛。
 

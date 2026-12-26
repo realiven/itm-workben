@@ -8,6 +8,8 @@ param(
   [string]$OutRoot = "build\release"
 )
 
+# 无论成功失败，结束时自动回收编译缓存旧哈希与测试残留（失败也不留堆积垃圾）
+try {
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
@@ -92,3 +94,6 @@ Write-Host "更新包：  $pkgDir"
 Write-Host "Release 必须上传的文件（缺一个在线更新就会失败）：" -ForegroundColor Yellow
 Get-ChildItem -Path $pkgDir -File | Sort-Object Name | ForEach-Object { Write-Host ("  " + $_.FullName) }
 Write-Host "  $zipPath"
+} finally {
+  try { & python (Join-Path $PSScriptRoot 'dev_gc.py') } catch { }
+}
