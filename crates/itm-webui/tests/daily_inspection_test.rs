@@ -467,10 +467,12 @@ fn daily_manual_edit_overrides_import_baseline_without_duplicate_row() {
 
 #[test]
 fn daily_photo_rotate_delete_and_clear_never_touch_source_unintentionally() {
+    // 2026-12-26 用户新拍板口径（覆盖 v1.0.21 旧跨源联动删/转口径）：
+    // 每日巡检页只能操作「未关联实测/月检、只属于本页上传」的照片；关联了实测/月检的照片去来源页操作。
     let ctx = Ctx::new("photoops", "照片旋转删除测试项目");
     let date = "2026-12-26";
 
-    // 本页传图 X、Y；实测目录也人为放一份图 X 的拷贝（模拟两端各传一份同内容图），实测目录另放独有图 M。
+    // 本页传图 X、Y；实测目录另放独有图 M；把本页 X 复制一份到实测目录形成跨源合并卡 X。
     assert_eq!(ctx.upload_daily(date, "X.png", &png_b64(50))["ok"], true);
     assert_eq!(ctx.upload_daily(date, "Y.png", &png_b64(60))["ok"], true);
     assert_eq!(ctx.upload_fire_photo("2026-12", "1#测试楼", "M.png", &png_b64(70))["ok"], true);
@@ -479,68 +481,155 @@ fn daily_photo_rotate_delete_and_clear_never_touch_source_unintentionally() {
     let local_dir = ctx.local_daily_dir(date);
     let local_x = std::fs::read_dir(&local_dir).unwrap().flatten()
         .map(|e| e.path()).find(|p| p.file_name().unwrap().to_string_lossy().starts_with("X")).unwrap();
+    let local_y = std::fs::read_dir(&local_dir).unwrap().flatten()
+        .map(|e| e.path()).find(|p| p.file_name().unwrap().to_string_lossy().starts_with("Y")).unwrap();
     let fire_dirs = ctx.owner_dirs("2026-12");
     assert_eq!(fire_dirs.len(), 1);
     let fire_dir = fire_dirs[0].clone();
-    std::fs::copy(&local_x, fire_dir.join("X-copy-from-sync.jpg")).unwrap();
+    let fire_x = fire_dir.join("X-copy-from-sync.jpg");
+    std::fs::copy(&local_x, &fire_x).unwrap();
+
+    let find_hash_for = |ctx: &Ctx, prefix: &str| -> String {
+        let all = ctx.daily_photos(date, "all");
+        all["data"]["items"].as_array().unwrap().iter()
+            .find(|it| it["name"].as_str().unwrap_or("").starts_with(prefix))
+            .unwrap_or_else(|| panic!("找不到 {prefix} 照片卡"))["hash"].as_str().unwrap().to_string()
+    };
 
     let all = ctx.daily_photos(date, "all");
-    assert_eq!(all["data"]["items"].as_array().unwrap().len(), 3, "本页 X/Y + 实测 M 共 3 张不同内容（X 跨源合并）: {all}");
+    assert_eq!(all["data"]["items"].as_array().unwrap().len(), 3, "合并卡 X/Y/M 共 3 张: {all}");
     let item_x = all["data"]["items"].as_array().unwrap().iter()
         .find(|it| it["sources"].as_array().unwrap().len() == 2).expect("图 X 有两个来源").clone();
     let hash_x = item_x["hash"].as_str().unwrap().to_string();
+    let fire_x_bytes_before = std::fs::read(&fire_x).unwrap();
+    let local_x_bytes_before = std::fs::read(&local_x).unwrap();
 
-    // 旋转图 X：两个来源目录中的文件都旋转，宽高从 50x70 变为 70x50，且哈希同步变为同一新值（仍合并为一张卡）。
-    let rot = ctx.post("/api/daily/photo/rotate", json!({
+    // 1) 跨源关联的 X 按 hash 旋转/删除必须被拒绝，本页和实测两处原文件均一字节不动。
+    let rot_x = ctx.post("/api/daily/photo/rotate", json!({
         "project": ctx.project, "date": date, "hash": hash_x, "direction": "left"
     }));
-    assert_eq!(rot["ok"], true, "{rot}");
-    assert_eq!(rot["data"]["rotated"], json!(2), "两处来源文件都应旋转: {rot}");
-    let after_rot = ctx.daily_photos(date, "all");
-    assert_eq!(after_rot["data"]["items"].as_array().unwrap().len(), 3, "旋转后两处哈希一致仍应合并: {after_rot}");
-    // 找到旋转后的 X（尺寸 70x50 的那张）
-    let mut found_rotated = false;
-    let mut rotated_hash_x = String::new();
-    for it in after_rot["data"]["items"].as_array().unwrap() {
-        let rel = it["rel"].as_str().unwrap();
-        let p = ctx.data_dir().join("photos").join(rel);
-        let bytes = std::fs::read(&p).unwrap();
-        let img = image::load_from_memory(&bytes).unwrap();
-        if img.width() == 70 && img.height() == 50 {
-            found_rotated = true;
-            assert_eq!(it["sources"].as_array().unwrap().len(), 2, "旋转后两来源仍指向同一哈希");
-            rotated_hash_x = it["hash"].as_str().unwrap().to_string();
-        }
-    }
-    assert!(found_rotated, "旋转后像素尺寸应为 70x50");
-    assert_ne!(rotated_hash_x, hash_x, "像素旋转后内容哈希应当改变");
-
-    // 按旋转后的新哈希删除图 X：本页与实测目录里的 X 都删掉，而实测独有的 M 保留。
-    let del_x = ctx.post("/api/daily/photo/delete", json!({
-        "project": ctx.project, "date": date, "hash": rotated_hash_x
+    assert_eq!(rot_x["ok"], false, "关联实测的照片拒绝在本页旋转: {rot_x}");
+    let del_x_linked = ctx.post("/api/daily/photo/delete", json!({
+        "project": ctx.project, "date": date, "hash": hash_x
     }));
-    assert_eq!(del_x["ok"], true, "{del_x}");
-    assert_eq!(del_x["data"]["deleted"], json!(2), "两处来源的 X 都删除: {del_x}");
-    assert_eq!(ctx.daily_photos(date, "all")["data"]["items"].as_array().unwrap().len(), 2, "剩下 Y 和实测 M");
-    assert!(std::fs::read_dir(&fire_dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with('M')),
-        "实测独有的照片 M 不能被连带删掉");
+    assert_eq!(del_x_linked["ok"], false, "关联实测的照片拒绝在本页删除: {del_x_linked}");
+    assert_eq!(std::fs::read(&fire_x).unwrap(), fire_x_bytes_before, "实测目录中的 X 未被改动");
+    assert_eq!(std::fs::read(&local_x).unwrap(), local_x_bytes_before, "本页目录中已关联实测的 X 未被改动");
 
-    // 撤销上传（按 filename 精确删本页）：本页传 Z，调 filename 删除只动本页文件。
+    // 2) 纯实测来源的照片 M：同样拒绝在本页旋转/删除。
+    let hash_m = find_hash_for(&ctx, "M");
+    let rot_m = ctx.post("/api/daily/photo/rotate", json!({
+        "project": ctx.project, "date": date, "hash": hash_m, "direction": "right"
+    }));
+    assert_eq!(rot_m["ok"], false, "实测独有照片 M 拒绝在本页旋转: {rot_m}");
+    let del_m = ctx.post("/api/daily/photo/delete", json!({
+        "project": ctx.project, "date": date, "hash": hash_m
+    }));
+    assert_eq!(del_m["ok"], false, "实测独有照片 M 拒绝在本页删除: {del_m}");
+
+    // 3) 纯本页未关联的照片 Y：允许在本页旋转（只转本页 Y 一个文件），允许删除（只删本页 Y）。
+    let hash_y = find_hash_for(&ctx, "Y");
+    let rot_y = ctx.post("/api/daily/photo/rotate", json!({
+        "project": ctx.project, "date": date, "hash": hash_y, "direction": "left"
+    }));
+    assert_eq!(rot_y["ok"], true, "纯本页照片 Y 应可旋转: {rot_y}");
+    assert_eq!(rot_y["data"]["rotated"], json!(1), "只旋转本页目录中的 1 个文件: {rot_y}");
+    let rotated_y_bytes = std::fs::read(&local_y).unwrap();
+    let img_y = image::load_from_memory(&rotated_y_bytes).unwrap();
+    assert!(img_y.width() == 70 && img_y.height() == 50, "本页 Y 像素已旋转为 70x50");
+    assert_eq!(std::fs::read(&fire_x).unwrap(), fire_x_bytes_before, "旋转本页 Y 不影响实测文件");
+
+    let hash_y_rot = find_hash_for(&ctx, "Y");
+    assert_ne!(hash_y_rot, hash_y);
+    let del_y = ctx.post("/api/daily/photo/delete", json!({
+        "project": ctx.project, "date": date, "hash": hash_y_rot
+    }));
+    assert_eq!(del_y["ok"], true, "纯本页旋转后的 Y 可删除: {del_y}");
+    assert_eq!(del_y["data"]["deleted"], json!(1));
+    assert!(!local_y.exists(), "本页 Y 文件已删除");
+
+    // 4) 撤销上传（按 filename 精确删本页）：本页传 Z，调 filename 删除只动本页文件。
     assert_eq!(ctx.upload_daily(date, "Z.png", &png_b64(80))["data"]["saved"], json!(1));
     let del_undo = ctx.post("/api/daily/photo/delete", json!({
         "project": ctx.project, "date": date, "filename": "Z.jpg"
     }));
     assert_eq!(del_undo["ok"], true, "按文件名撤销删除应成功: {del_undo}");
 
-    // 清空本页上传：只清本页剩下的 Y，实测目录里的 M 必须一张不少地留着。
-    assert_eq!(ctx.daily_photos(date, "local")["data"]["localFiles"], json!(1));
+    // 5) 清空本页上传：只清本页目录里剩下的 X，实测目录里的 M 和 X 拷贝都必须原封不动保留且照常显示！
+    assert_eq!(ctx.daily_photos(date, "all")["data"]["localFiles"], json!(1));
     let clear = ctx.post("/api/daily/photo/clear", json!({
         "project": ctx.project, "date": date, "task": "daily-clear-test"
     }));
     assert_eq!(clear["ok"], true, "{clear}");
-    assert_eq!(clear["data"]["deleted"], json!(1), "本页只剩 Y 一张可清: {clear}");
-    assert_eq!(ctx.daily_photos(date, "local")["data"]["localFiles"], json!(0));
-    assert_eq!(ctx.daily_photos(date, "fire")["data"]["counts"]["fire"], json!(1), "实测来源的照片绝不被清空本页影响");
+    assert_eq!(clear["data"]["deleted"], json!(1), "本页目录只剩 1 张可清: {clear}");
+    assert_eq!(ctx.daily_photos(date, "all")["data"]["localFiles"], json!(0));
+    assert_eq!(std::fs::read(&fire_x).unwrap(), fire_x_bytes_before, "实测目录中的 X 绝不被清空本页删除");
+    let after_clear = ctx.daily_photos(date, "all");
+    assert_eq!(after_clear["data"]["items"].as_array().unwrap().len(), 2, "清空后实测的 M 和 X 仍作为实测来源显示: {after_clear}");
+    assert!(after_clear["data"]["items"].as_array().unwrap().iter().all(|it| {
+        it["sources"].as_array().unwrap().iter().all(|s| s["kind"] == json!("fire"))
+    }), "清空后所有显示卡片均只来自实测记录，不带本页来源");
+}
+
+#[test]
+fn daily_hazard_batch_add_locks_date_dedup_and_returns_only_today() {
+    let ctx = Ctx::new("batchhaz", "每日批量隐患测试项目");
+    let day = "2026-12-16";
+    let other_day = "2026-12-15";
+
+    // 其他日期通过单条接口录 1 条手工隐患（模拟在隐患台账页录入）。
+    assert_eq!(ctx.add_manual_hazard(other_day, "1#测试楼", "昨天录的其他日隐患")["ok"], true);
+    // 当天通过台账单条接口手录 1 条（证明非本页登记但属手工且当天的也会在本日列表显示）。
+    assert_eq!(ctx.add_manual_hazard(day, "2#测试楼", "台账页手录的当天隐患")["ok"], true);
+
+    // 批量登记：3 条中 2 条有效 1 条同批重复；items 里故意塞假 found_date 也不生效，强制用顶层 date。
+    let r1 = ctx.post("/api/ledger/manual/batch-add", json!({
+        "project": ctx.project, "date": day,
+        "items": [
+            { "building": "1#测试楼", "desc": "消火栓箱被杂物遮挡", "remark": "已告知", "found_date": "2026-01-01" },
+            { "building": "3#测试楼", "desc": "疏散通道堆放纸箱", "remark": "" },
+            { "building": "1#测试楼", "desc": "消火栓箱被杂物遮挡", "remark": "重复项" }
+        ]
+    }));
+    assert_eq!(r1["ok"], true, "{r1}");
+    assert_eq!(r1["data"]["saved"], json!(2));
+    assert_eq!(r1["data"]["skipped"], json!(1));
+    let rows1 = r1["data"]["hazards"].as_array().unwrap();
+    assert_eq!(rows1.len(), 3, "返回当天共 3 条（含台账页手录那条）: {rows1:?}");
+    assert!(rows1.iter().all(|r| r["发现日期"] == json!(day) && r["来源"] == json!("手工")));
+
+    // 第二次提交：1 条与已有完全相同（跨批次服务端去重跳过），1 条全新写入。
+    let r2 = ctx.post("/api/ledger/manual/batch-add", json!({
+        "project": ctx.project, "date": day,
+        "items": [
+            { "building": "1#测试楼", "desc": "消火栓箱被杂物遮挡", "remark": "换备注也不重复入库" },
+            { "building": "4#测试楼", "desc": "灭火器压力不足", "remark": "" }
+        ]
+    }));
+    assert_eq!(r2["ok"], true, "{r2}");
+    assert_eq!(r2["data"]["saved"], json!(1));
+    assert_eq!(r2["data"]["skipped"], json!(1));
+
+    // 非法日期拒绝且不入库。
+    let bad = ctx.post("/api/ledger/manual/batch-add", json!({
+        "project": ctx.project, "date": "2026-02-30",
+        "items": [{ "building": "1#测试楼", "desc": "不应入库" }]
+    }));
+    assert_eq!(bad["ok"], false, "非法日期整批拒绝");
+
+    // 聚合接口一次给全：当天 hazards 只含本日手工隐患（不含昨天那条），days 每日 hazards 计数正确。
+    let all = ctx.daily_photos(day, "all");
+    assert_eq!(all["ok"], true, "{all}");
+    let hz = all["data"]["hazards"].as_array().unwrap();
+    assert_eq!(hz.len(), 4, "当天共 1 条台账手录 + 3 条批量新增 = 4 条: {hz:?}");
+    assert!(hz.iter().all(|r| r["发现日期"] == json!(day) && r["来源"] == json!("手工")));
+    assert!(!hz.iter().any(|r| r["问题描述"] == json!("昨天录的其他日隐患")));
+    let days = all["data"]["days"].as_array().unwrap();
+    let d16 = days.iter().find(|d| d["date"] == json!(day)).unwrap();
+    let d15 = days.iter().find(|d| d["date"] == json!(other_day)).unwrap();
+    assert_eq!(d16["hazards"], json!(4));
+    assert_eq!(d15["hazards"], json!(1));
+    assert_eq!(all["data"]["元数据"]["楼栋"].as_array().unwrap().is_empty(), false, "附带的元数据可供楼栋下拉候选使用");
 }
 
 fn read_zip_entries(zip_path: &Path) -> Vec<(String, Vec<u8>)> {

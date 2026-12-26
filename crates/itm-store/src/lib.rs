@@ -501,6 +501,51 @@ fn resolve_entity_target(
 }
 
 fn heads_on(conn: &Connection) -> Result<Vec<LogHead>, String> {
+    // 快路径：SQL 覆盖索引分组取每个设备的 COUNT 与 MAX(seq)（不逐行拉 op_hash 回 Rust），
+    // 若无空洞（COUNT == MAX(seq)）只需对每台设备做一次主键点查拿最新一行。
+    // 旧实现每次写一条 op 都把全表 2 万+ 行 op_log 的 hex/哈希逐个拉进 Rust 分配解码（单次 ~100ms），
+    // 改为聚合后正常只有几台设备几行结果（<1ms）；一旦发现某设备序号有空洞（COUNT != MAX），回退原精确逐行算法。
+    {
+        let mut agg_stmt = conn
+            .prepare("SELECT device_id, COUNT(*), MAX(seq) FROM op_log GROUP BY device_id")
+            .map_err(db_err)?;
+        let agg_rows = agg_stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(db_err)?;
+        let mut aggs: Vec<(String, i64, i64)> = Vec::new();
+        for r in agg_rows {
+            aggs.push(r.map_err(db_err)?);
+        }
+        if aggs.iter().all(|(_, cnt, max_seq)| *cnt > 0 && cnt == max_seq) {
+            let mut out = Vec::with_capacity(aggs.len());
+            for (dev_hex, _, max_seq) in aggs {
+                let device = DeviceId::from_hex(&dev_hex).map_err(|e| e.to_string())?;
+                let (seq, op_hash): (i64, Vec<u8>) = conn
+                    .query_row(
+                        "SELECT seq, op_hash FROM op_log WHERE device_id = ?1 AND seq = ?2",
+                        params![dev_hex, max_seq],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .map_err(db_err)?;
+                let hash: Hash32 = op_hash.try_into().map_err(|_| "哈希长度错误".to_string())?;
+                out.push(LogHead {
+                    device,
+                    seq: seq.max(0) as u64,
+                    hash,
+                });
+            }
+            // 与原实现输出顺序保持一致（按 device_id 字符串排序），避免任何顺序敏感差异。
+            out.sort_by_key(|h| h.device.to_hex());
+            return Ok(out);
+        }
+    }
+
     let mut stmt = conn
         .prepare("SELECT device_id, seq, op_hash FROM op_log ORDER BY device_id, seq")
         .map_err(db_err)?;
@@ -3407,6 +3452,19 @@ impl Store {
         Ok(out)
     }
 
+    /// 精确判断某 (path, hash) 墓碑是否存在（path='' 即查全局旧墓碑）：走主键 (hash, path) 索引点查，
+    /// 替代上传/撤销路径上「全表拉回所有墓碑再线性查找」的 O(N) 开销。
+    pub fn has_photo_tombstone(&self, path: &str, hash: &str) -> Result<bool, String> {
+        let path = Self::normalize_photo_path(path);
+        let hash = Self::normalize_photo_hash(hash)?;
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(1) FROM photo_tombstone WHERE hash = ?1 AND path = ?2",
+            params![hash, path],
+            |r| r.get(0),
+        ).map_err(db_err)?;
+        Ok(n > 0)
+    }
+
     /// 带项目稳定 ID 的手工台账列表。
     pub fn all_manual_ledger_records(&self) -> Result<Vec<ManualLedgerRecord>, String> {
         let mut stmt = self
@@ -3878,6 +3936,70 @@ impl Store {
         write_op_in_tx(&tx, signer.as_deref(), clock, *device, EntityKind::LedgerOverride, &edit_key, efields)?;
         tx.commit().map_err(|e| format!("提交手工台账失败：{}", db_err(e)))?;
         Ok(())
+    }
+
+    /// 批量新增手工台账（单事务全量提交或整批回滚）：N 条隐患只提交一次事务、写一次 op_log 批次，
+    /// 避免逐条 HTTP + 逐条事务 fsync 导致的秒级录入卡顿。返回实际写入条数。
+    pub fn add_manual_ledger_batch_atomic(
+        &mut self,
+        items: &[(ManualLedger, LedgerEdit)],
+        project_id: &str,
+    ) -> Result<usize, String> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let Self { conn, signer, clock, device, .. } = self;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        // 事务内共享同一份链头 heads，每条写完原地推进本机链头，不重复扫描 op_log。
+        let mut heads = heads_on(&tx)?;
+        for (entry, edit) in items {
+            let mut fields = fields_of(&[
+                ("id", entry.id.as_str()),
+                ("project", entry.project.as_str()),
+                ("building", entry.building.as_str()),
+                ("month", entry.month.as_str()),
+                ("system", entry.system.as_str()),
+                ("desc", entry.desc.as_str()),
+                ("found_date", entry.found_date.as_str()),
+                ("project_id", project_id),
+            ]);
+            fields.insert("deleted".into(), Value::Bool(false));
+            let entity = Id128::derive(EntityKind::LedgerManual.tag(), &[entry.id.as_str()]);
+            write_op_in_tx_with_heads(
+                &tx,
+                signer.as_deref(),
+                clock,
+                *device,
+                now_ms(),
+                EntityKind::LedgerManual,
+                entity,
+                fields,
+                Some(&mut heads),
+            )?;
+
+            let edit_key = format!("manual:{}", entry.id);
+            let efields = fields_of(&[
+                ("source_key", edit_key.as_str()),
+                ("remark", edit.remark.as_str()),
+                ("repairer", edit.repairer.as_str()),
+                ("close_date", edit.close_date.as_str()),
+            ]);
+            write_op_in_tx_with_heads(
+                &tx,
+                signer.as_deref(),
+                clock,
+                *device,
+                now_ms(),
+                EntityKind::LedgerOverride,
+                Id128::derive(EntityKind::LedgerOverride.tag(), &[edit_key.as_str()]),
+                efields,
+                Some(&mut heads),
+            )?;
+        }
+        tx.commit().map_err(|e| format!("批量提交手工台账失败：{}", db_err(e)))?;
+        Ok(items.len())
     }
 
     /// 更新手工台账事实字段与三字段：沿用原 id，全量写入 LedgerManual 字段（保证无签名增量投影

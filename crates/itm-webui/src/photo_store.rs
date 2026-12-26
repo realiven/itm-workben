@@ -22,12 +22,56 @@ pub struct PhotoIndex {
     pub files: BTreeMap<String, String>,
 }
 
+/// `.photo-index.json` 读取缓存：键为索引文件完整路径，值为 (mtime_ns, len, 解析结果)。
+/// 同一目录每次读照片/去重/旋转/删除都会读索引，缓存后不再每读一张照片就重解析一次整个 JSON。
+/// 以索引文件自身的 mtime+len 校验，外部（同步/导入/测试）改动索引立即自动失效。
+const PHOTO_INDEX_CACHE_LIMIT: usize = 256;
+static PHOTO_INDEX_CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, (u128, u64, std::sync::Arc<PhotoIndex>)>>> =
+    std::sync::OnceLock::new();
+
+fn index_sig(path: &Path) -> Option<(u128, u64)> {
+    let m = std::fs::metadata(path).ok()?;
+    let len = m.len();
+    let ns = m.modified().ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((ns, len))
+}
+
 impl PhotoIndex {
-    pub fn load(dir: &Path) -> Self {
-        std::fs::read_to_string(dir.join(INDEX_NAME))
+    /// 共享 Arc 版本：命中缓存只递增引用计数，不克隆整个目录的 BTreeMap 索引（大目录月速览读取提速显著）。
+    pub fn load_arc(dir: &Path) -> std::sync::Arc<PhotoIndex> {
+        let path = dir.join(INDEX_NAME);
+        let sig = index_sig(&path);
+        let cache = PHOTO_INDEX_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        if let Some((ns, len)) = sig {
+            if let Ok(g) = cache.lock() {
+                if let Some((cns, clen, idx)) = g.get(&path) {
+                    if *cns == ns && *clen == len {
+                        return idx.clone();
+                    }
+                }
+            }
+        }
+        let loaded: PhotoIndex = std::fs::read_to_string(&path)
             .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+            .and_then(|s| serde_json::from_str::<PhotoIndex>(&s).ok())
+            .unwrap_or_default();
+        let arc = std::sync::Arc::new(loaded);
+        if let Some((ns, len)) = sig {
+            if let Ok(mut g) = cache.lock() {
+                if g.len() >= PHOTO_INDEX_CACHE_LIMIT {
+                    g.clear();
+                }
+                g.insert(path, (ns, len, arc.clone()));
+            }
+        }
+        arc
+    }
+
+    pub fn load(dir: &Path) -> Self {
+        Self::load_arc(dir).as_ref().clone()
     }
 
     pub fn save(&self, dir: &Path) -> Result<(), String> {
@@ -36,7 +80,13 @@ impl PhotoIndex {
         let tmp = dir.join(format!("{INDEX_NAME}.tmp"));
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+        std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+        if let Some(cache) = PHOTO_INDEX_CACHE.get() {
+            if let Ok(mut g) = cache.lock() {
+                g.remove(&path);
+            }
+        }
+        Ok(())
     }
 }
 

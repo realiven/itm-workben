@@ -1346,12 +1346,16 @@ async function fetchWithTimeout(url, opts, timeoutMs) {
 // 探测当前会话是否仍有效（/api/auth/status 免登录，但带令牌时会告知状态）。
 // 没有令牌、或服务端不认这个令牌，都视为需要重新登录。
 let loginPrompted = false;
+let _earlyProjectsResp = null; // 会话探测时已拉到的项目列表直接复用，不再重复请求一次
 async function ensureSession() {
   const tok = sessionToken();
   if (!tok) return false;
   try {
     const r = await fetchWithTimeout('/api/projects', { headers: { 'X-Session': tok } }, 4000);
     if (r.status === 401) { setSession(''); return false; }
+    if (r.ok) {
+      try { _earlyProjectsResp = await r.json(); } catch (_) { _earlyProjectsResp = null; }
+    }
     return r.ok;
   } catch (e) {
     // 连不上服务说明还没就绪，交给 boot 重试；不能当成“已登录”继续加载，
@@ -1370,6 +1374,8 @@ async function api(path, body, authAttempt, timeoutMs) {
   try {
     const r = await fetchWithTimeout(path, opts, timeoutMs || 180000);
     const text = await r.text();
+    const hdrRev = Number(r.headers.get('X-Data-Rev') || 0);
+    if (hdrRev > _lastDataRev) _lastDataRev = hdrRev;
     let j;
     try { j = JSON.parse(text); } catch (e) {
       return { ok: false, error: r.ok ? '返回异常' : `请求失败（HTTP ${r.status}）` };
@@ -1389,6 +1395,13 @@ async function api(path, body, authAttempt, timeoutMs) {
     }
     if (!r.ok && j && typeof j.error === 'string' && j.error) {
       return Object.assign({}, j, { ok: false });
+    }
+    // 任何业务写请求成功后，前端内存中的台账快照即标记为可能过期，下次进台账自动拉新（平时回访零等待）。
+    if (body !== undefined && j && j.ok && typeof path === 'string' && path.startsWith('/api/')
+      && !path.startsWith('/api/sync2/') && !path.startsWith('/api/update/')
+      && !path.startsWith('/api/clipboard/') && !path.startsWith('/api/progress')
+      && !path.startsWith('/api/auth/')) {
+      _ledgerFresh = false;
     }
     return j;
   } catch (e) {
@@ -1532,7 +1545,8 @@ async function go(page) {
   if (S.page === 'fire' && S.editing && S.editorDirty
     && !(await askConfirm('楼栋实测还没保存，离开会丢弃已添加的异常项，确定继续？', { okText: '离开', danger: true }))) return;
   if (page !== 'tenant') T = null;
-  if (page !== 'daily') { D = null; _ledgerMetaOverride = null; }
+  // 保留每日巡检内存 D 供切回时立即呈现（切回后后台立即拉最新覆盖）；切项目时 renderDaily 自会按 project 重置。
+  if (page !== 'daily') { _ledgerMetaOverride = null; }
   // 普通导航不保留「从台账跳过来」的返回上下文。
   S.returnTo = null;
   S.pendingFireEdit = null;
@@ -1545,6 +1559,17 @@ async function go(page) {
 
 // 每个页面/子视图记住滚动位置：编辑保存或返回时回到原来的地方，不跳回页顶。
 const VIEW_SCROLL = new Map();
+// 视图 DOM 缓存池：切离浏览页时把原 DOM 节点（连同事件监听、输入值、勾选状态）摘下暂存（非克隆），
+// 切回时先查一次 /api/data/rev 版本号，与离开时完全一致才原样挂回（0 重绘、0 重绑事件）；
+// 若数据发生过任何写入/同步变更 rev 必变，自动丢弃缓存走正常拉新。容量硬上限 5 个视图（先进先出淘汰）。
+const _viewDomPool = new Map();
+const DOM_CACHE_PAGES = new Set(['home', 'ledger', 'baseinfo', 'rules']);
+let _lastRenderedPage = '';
+let _lastDataRev = 0;
+function _domCacheKey(page) {
+  if (!DOM_CACHE_PAGES.has(page)) return null;
+  return `${page}|${S.project || ''}`;
+}
 function currentViewKey() {
   if (S.page === 'fire') {
     return S.editing ? `fire:edit:${S.editing.building || ''}` : `fire:list:${S.month || ''}`;
@@ -1559,6 +1584,7 @@ async function render() {
   // 同步完成时如果正在编辑，先记下待刷新；保存/取消后再次进入 render 时自动补刷新。
   if (_pendingSyncRefresh && !hasUnsavedWork() && !dailyTypingInProgress()) {
     _pendingSyncRefresh = false;
+    _ledgerFresh = false;
     try { await reloadProjects(); } catch (e) { /* 忽略 */ }
   }
   clearPhotoPasteFallback();
@@ -1566,10 +1592,26 @@ async function render() {
   // 旧版本保存过「导出中心」页面状态：该入口已撤销，照片导出移到备份与恢复。
   if (S.page === 'export') S.page = 'data';
   const main = $('#main');
+  const prevPage = _lastRenderedPage;
   const prevKey = main.dataset.viewKey || '';
   if (prevKey) VIEW_SCROLL.set(prevKey, main.scrollTop);
   const key = currentViewKey();
   const sameView = !!prevKey && prevKey === key;
+  // 跨页离开时：把可缓存浏览页的真实 DOM 节点摘下存进有上限的缓存池（若该页无未保存草稿）。
+  if (prevPage && prevPage !== S.page && !sameView && DOM_CACHE_PAGES.has(prevPage) && main && !main.querySelector(':scope > .loading')) {
+    const prevBldDirty = prevPage === 'baseinfo' && _baseinfoSavedSnapshot !== null
+      && document.getElementById('pName') && baseinfoSnapshotValue() !== _baseinfoSavedSnapshot;
+    if (!prevBldDirty) {
+      const pk = _domCacheKey(prevPage);
+      const frag = document.createDocumentFragment();
+      while (main.firstChild) frag.appendChild(main.firstChild);
+      _viewDomPool.delete(pk);
+      _viewDomPool.set(pk, { frag, scrollTop: VIEW_SCROLL.get(prevKey) || 0, rev: _lastDataRev });
+      while (_viewDomPool.size > 5) {
+        _viewDomPool.delete(_viewDomPool.keys().next().value);
+      }
+    }
+  }
   main.dataset.viewKey = key;
   document.querySelectorAll('.nav-item').forEach((el) => {
     el.classList.toggle('active', el.dataset.page === S.page);
@@ -1580,6 +1622,26 @@ async function render() {
   if (sameView) main.classList.add('is-refreshing');
   else main.innerHTML = '<div class="loading">加载中……</div>';
   try {
+    // 尝试从 DOM 缓存池恢复目标页：先向后端查一次 rev（不占任何锁，亚毫秒级），版本一致则原节点直接归位。
+    if (!sameView && DOM_CACHE_PAGES.has(S.page) && !S.pendingFireEdit && !S.pendingTenant && !S.returnTo) {
+      const ck = _domCacheKey(S.page);
+      const entry = ck ? _viewDomPool.get(ck) : null;
+      if (entry) {
+        const rv = await api('/api/data/rev?project=' + encodeURIComponent(S.project || ''));
+        // 等待校验期间用户又切了页：直接交棒给最新 renderSeq，绝不覆盖新页面
+        if (renderSeq !== _renderSeq) return;
+        if (rv.ok && rv.data && rv.data.rev === entry.rev) {
+          _viewDomPool.delete(ck);
+          main.innerHTML = '';
+          main.appendChild(entry.frag);
+          main.scrollTop = entry.scrollTop;
+          _lastRenderedPage = S.page;
+          return;
+        }
+        // 数据版本已变：丢弃过期 DOM 缓存，走下方正常拉新渲染
+        _viewDomPool.delete(ck);
+      }
+    }
     if (S.page === 'home') await renderHome(main);
     else if (S.page === 'fire') await renderFire(main);
     else if (S.page === 'tenant') await renderTenant(main);
@@ -1589,8 +1651,10 @@ async function render() {
     else if (S.page === 'data') await renderDataPage(main);
     else await renderBaseinfo(main);
     main.scrollTop = VIEW_SCROLL.get(key) || 0;
+    _lastRenderedPage = S.page;
   } catch (e) {
     main.innerHTML = `<div class="alert err">页面出错：${esc(e.message)}</div>`;
+    _lastRenderedPage = S.page;
   } finally {
     if (renderSeq === _renderSeq) {
       main.classList.remove('is-refreshing');
@@ -1617,29 +1681,31 @@ async function renderHome(main) {
     return;
   }
   if (!S.project || !S.projects.includes(S.project)) S.project = S.projects[0];
-  const projResp = await api(`/api/project?name=${encodeURIComponent(S.project)}`);
+  // 三个只读请求互不依赖，并行发出（替代原来一个接一个串行等待）。
+  const [projResp, monthsResp, ovResp] = await Promise.all([
+    api(`/api/project?name=${encodeURIComponent(S.project)}`),
+    api(`/api/months?project=${encodeURIComponent(S.project)}`),
+    api(`/api/records/overview?project=${encodeURIComponent(S.project)}`),
+  ]);
   if (!projResp.ok) {
     showLoadError(main, '🏠 首页 · 数据看板', '读取项目失败', projResp);
+    return;
+  }
+  if (!monthsResp.ok) {
+    showLoadError(main, '🏠 首页 · 数据看板', '读取月份失败', monthsResp);
+    return;
+  }
+  if (!ovResp.ok) {
+    showLoadError(main, '🏠 首页 · 数据看板', '读取各月汇总失败', ovResp);
     return;
   }
   const proj = projResp.data || {};
   const buildings = proj['楼栋'] || [];
   const projectName = proj['项目名称'] || S.project;
-  const monthsResp = await api(`/api/months?project=${encodeURIComponent(S.project)}`);
-  if (!monthsResp.ok) {
-    showLoadError(main, '🏠 首页 · 数据看板', '读取月份失败', monthsResp);
-    return;
-  }
   const months = monthsResp.data || [];
 
   let stats = [];
   // 一次拿到所有月份的汇总（异常数/照片数/按系统分布）。
-  // 以前是逐月串行请求 /api/records，月份多的项目首页要连等十几秒。
-  const ovResp = await api(`/api/records/overview?project=${encodeURIComponent(S.project)}`);
-  if (!ovResp.ok) {
-    showLoadError(main, '🏠 首页 · 数据看板', '读取各月汇总失败', ovResp);
-    return;
-  }
   const overview = ovResp.data || {};
   for (const m of months) {
     const recs = overview[m] || {};
@@ -1820,7 +1886,11 @@ async function renderFire(main) {
     return;
   }
   if (!S.project || !S.projects.includes(S.project)) S.project = S.projects[0];
-  const monthsResp = await api(`/api/months?project=${encodeURIComponent(S.project)}`);
+  // 月份列表与项目详情并行拉取；拿到月份确定 S.month 后再拉当月记录。
+  const [monthsResp, projResp] = await Promise.all([
+    api(`/api/months?project=${encodeURIComponent(S.project)}`),
+    api(`/api/project?name=${encodeURIComponent(S.project)}`),
+  ]);
   if (!monthsResp.ok) {
     showLoadError(main, '🧯 消防维保实测记录', '读取月份失败', monthsResp);
     return;
@@ -1833,7 +1903,6 @@ async function renderFire(main) {
   if (!opts.includes(S.month) || (!S.monthPicked && latestWithData && !months.includes(S.month))) {
     S.month = latestWithData || opts[0];
   }
-  const projResp = await api(`/api/project?name=${encodeURIComponent(S.project)}`);
   if (!projResp.ok) {
     showLoadError(main, '🧯 消防维保实测记录', '读取项目失败', projResp);
     return;
@@ -4292,9 +4361,10 @@ function wtSortRows(rows, st) {
   if (!key) return rows;
   const dir = st.sort.dir === 'asc' ? 1 : -1;
   const dateKey = !!(wtFieldCfg(st, key) || {}).date;
-  return rows.slice().sort((a, b) => {
-    const av = String(a[key] || '').trim();
-    const bv = String(b[key] || '').trim();
+  // 预计算排序键：每条记录只 String().trim() 一次，避免大列表排序的几十万次临时字符串分配。
+  const keyed = rows.map((r) => ({ k: String(r[key] || '').trim(), r }));
+  const sorted = keyed.sort((x, y) => {
+    const av = x.k, bv = y.k;
     if (!av && !bv) return 0;
     if (!av) return 1;
     if (!bv) return -1;
@@ -4303,6 +4373,7 @@ function wtSortRows(rows, st) {
     else c = nameCmp(av, bv);
     return c * dir;
   });
+  return sorted.map((x) => x.r);
 }
 
 function wtUniqueValues(rows, key) {
@@ -4880,6 +4951,8 @@ const LEDGER_SOURCE_CLASS = {
   '手工': 'src-manual',
 };
 let L = null;
+// 台账内存数据是否仍是最新（任何业务写请求或同步变更都会把此标志置 false，回访时若 true 立即呈现再后台校验）。
+let _ledgerFresh = false;
 // 每日巡检页借用台账弹窗时提供的人员库/元数据宿主（避免未去过台账页时 L 为 null 丢人员库写入）。
 let _ledgerMetaOverride = null;
 // 每日巡检页面本地状态（照片和隐患都不进 localStorage 缓存，每次以服务端落库数据为准）。
@@ -4929,9 +5002,20 @@ function ledgerMatchText(raw, f) {
 }
 
 function ledgerState(project, data) {
+  const rawRows = Array.isArray(data && data['记录']) ? data['记录'] : [];
+  // 一次性预计算搜索文本与 slim 省略字段别名（只在加载/刷新时算一次，之后筛选/勾选零重复拼装）。
+  const rows = rawRows.map((r) => {
+    if (r['来源'] && r['来源'] !== '手工') {
+      if (r['来源键'] == null) r['来源键'] = r['id'];
+      if (r['来源记录'] == null) r['来源记录'] = r['来源ID'] || '';
+      if (r['来源月份'] == null) r['来源月份'] = r['月份'] || '';
+    }
+    r._wtText = LEDGER_FIELDS.map((f) => String(r[f] || '')).join(' ');
+    return r;
+  });
   const st = {
     project,
-    rows: Array.isArray(data && data['记录']) ? data['记录'] : [],
+    rows,
     meta: (data && data['元数据']) || {},
     stats: (data && data['统计']) || {},
     filters: {},
@@ -4977,8 +5061,12 @@ function ledgerFilterChipLabel(f) {
 
 function ledgerFilteredRows() {
   if (!L) return [];
-  // 台账行参与全局搜索的字段 = 全部列字段。
-  return wtFilterRows(L.rows.map((r) => ({ ...r, _wtText: LEDGER_FIELDS.map((f) => String(r[f] || '')).join(' ') })), ledgerWtState());
+  // 记忆化缓存：filters/sort/search 未变时直接复用上次结果，不再为 1.4 万行每次重新拼装和排序。
+  const sig = JSON.stringify([L.filters, L.sort, L.search]);
+  if (L._filterCache && L._filterCache.sig === sig) return L._filterCache.all;
+  const all = wtFilterRows(L.rows, ledgerWtState());
+  L._filterCache = { sig, all };
+  return all;
 }
 
 /// 台账分页：筛选/排序/搜索变化时回到第一页，其余时候只渲染前 limit 行，
@@ -5387,7 +5475,7 @@ function ledgerHtml() {
   return `<div class="page-head ledger-head">
     <div>
       <h1 class="page-title">📒 隐患台账</h1>
-      <div class="page-desc">实测与承租检查的隐患自动汇总到这里；来源条目只读，只能登记销号信息，要改内容请到来源记录。</div>
+      <div class="page-desc">来源条目只读，可登记销号/整改人/备注；要改内容请到来源记录。</div>
     </div>
     <div class="page-actions">
       <button type="button" class="btn primary" id="ledgerAdd">＋ 新增隐患</button>
@@ -5578,35 +5666,48 @@ async function renderLedger(main) {
     main.innerHTML = `<h1 class="page-title">📒 隐患台账</h1><div class="alert info">请先在左上角选择项目。</div>`;
     return;
   }
+  // 内存中已有本项目的最新台账：立即原样画出（保留筛选/排序/勾选/滚动位置，不闪「加载中」），后台静默拉新校验。
+  if (L && L.project === S.project && _ledgerFresh) {
+    paintLedger();
+    reloadLedger(true, true);
+    return;
+  }
   main.innerHTML = '<div class="loading">加载中……</div>';
-  const r = await api('/api/ledger?project=' + encodeURIComponent(S.project));
+  const r = await api('/api/ledger?slim=1&project=' + encodeURIComponent(S.project));
+  if (S.page !== 'ledger') return;
   if (!r.ok) {
     main.innerHTML = `<h1 class="page-title">📒 隐患台账</h1><div class="alert err">读取台账失败：${esc(r.error || '未知错误')}</div>`;
     return;
   }
+  _ledgerFresh = true;
   L = ledgerState(S.project, r.data);
   paintLedger();
 }
 
-async function reloadLedger(keepView) {
+async function reloadLedger(keepView, silent) {
   if (!L) return false;
   const old = keepView ? {
     filters: L.filters,
     sort: L.sort,
     search: L.search,
     selected: L.selected,
+    limit: L.limit,
   } : null;
-  const r = await api('/api/ledger?project=' + encodeURIComponent(S.project));
+  const r = await api('/api/ledger?slim=1&project=' + encodeURIComponent(S.project));
   if (!r.ok) {
-    toast(r.error || '刷新台账失败', true);
+    if (!silent) toast(r.error || '刷新台账失败', true);
     return false;
   }
+  _ledgerFresh = true;
+  // 竞态保护：若响应返回时用户已经切去别的页面，只更新内存缓存 L，绝不覆盖当前页面 DOM！
+  if (S.page !== 'ledger') return true;
   L = ledgerState(S.project, r.data);
   if (old) {
     L.filters = old.filters;
     L.sort = old.sort;
     L.search = old.search;
     L.selected = old.selected;
+    L.limit = old.limit || 100;
   }
   paintLedger();
   return true;
@@ -6099,10 +6200,12 @@ function openLedgerDelete(ids, opts) {
 }
 
 // ==================== 每日消防巡检（按天照片汇总 + 日常隐患登记） ====================
-// 口径：
-// - 照片：本页上传落在服务端 <项目ID>/<YYYY-MM>/daily-YYYY-MM-DD/ 目录；当天实测（含补测日期为当天）和当天月检照片自动汇入，
-//   按内容哈希合并去重显示，源文件只存一份不复制。清空只清本页上传，绝不动实测/月检照片。
-// - 隐患：就是隐患台账里非「楼栋实测」、非「承租单位」来源的手工条目，新增/编辑/销号/删除全走 /api/ledger/* 同一套接口。
+// 定稿口径（2026-12-26 用户拍板）：
+// 1. 顶部日期/月份/导出操作栏吸顶固定（不随滑轮滚动），去掉 6 张统计大卡，本月日期速览等宽网格每行每列对齐。
+// 2. 照片操作边界：只有「未关联实测/月检、仅属于本页上传」的照片可在本页旋转/删除；关联实测/月检的照片
+//    在本页只读展示（去对应来源页面操作）；「清空本页上传」只清本页直传目录，绝不动实测/月检照片。
+// 3. 隐患边界：只能登记顶部所选日期的手工隐患（发现日期只读锁定），下方只显示本日手工隐患；
+//    与「隐患台账」同源同步，全部历史台账与导出去「隐患台账」。
 
 function dailyShiftDate(dateStr, deltaDays) {
   const parts = String(dateStr || todayStr()).split('-').map(Number);
@@ -6118,6 +6221,12 @@ function dailyRelUrl(prefix, rel, extraQuery) {
 
 function dailyThumbUrl(rel) {
   return photoThumbSrc(dailyRelUrl('/thumb/', rel, 'w=480'));
+}
+
+// 仅对这些照片文件路径刷新浏览器缓存版本（旋转覆盖同名文件时），其余照片 URL 保持不变，命中浏览器缓存零重下。
+const _dailyPhotoBumpedRel = new Map();
+function dailyBumpRelVersion(rel) {
+  if (rel) _dailyPhotoBumpedRel.set(String(rel), Date.now());
 }
 
 function initialDailyDate() {
@@ -6139,51 +6248,66 @@ async function loadDailyData() {
   if (!D) return false;
   const wantDate = D.date;
   const wantMonth = D.month;
-  const wantSource = D.source;
-  const q = `project=${encodeURIComponent(S.project)}&date=${encodeURIComponent(wantDate)}&month=${encodeURIComponent(wantMonth)}&source=${encodeURIComponent(wantSource)}`;
-  const [ph, lg] = await Promise.all([
-    api('/api/daily/photos?' + q),
-    api('/api/ledger?project=' + encodeURIComponent(S.project)),
-  ]);
+  // 固定拉当天「全部来源合并」的照片明细 + 本日手工隐患 + 本月每日计数与隐患数（一次轻量请求替代原照片+6.8MB全量台账两个请求）。
+  const q = `project=${encodeURIComponent(S.project)}&date=${encodeURIComponent(wantDate)}&month=${encodeURIComponent(wantMonth)}&source=all`;
+  const ph = await api('/api/daily/photos?' + q);
   if (!D || S.page !== 'daily') return false;
-  // 快速连续切换日期/筛选时，丢弃过期响应，绝不把旧日期的照片画到新日期页面上。
-  if (D.date !== wantDate || D.month !== wantMonth || D.source !== wantSource) return false;
+  // 快速连续切换日期时丢弃过期响应，绝不把旧日期的照片画到新日期上。
+  if (D.date !== wantDate || D.month !== wantMonth) return false;
   if (!ph.ok) { toast(ph.error || '读取每日巡检照片失败', true); return false; }
-  if (!lg.ok) { toast(lg.error || '读取日常隐患失败', true); return false; }
   D.items = Array.isArray(ph.data.items) ? ph.data.items : [];
   D.counts = ph.data.counts || { all: 0, local: 0, fire: 0, tenant: 0 };
   D.localFiles = Number(ph.data.localFiles) || 0;
   D.days = Array.isArray(ph.data.days) ? ph.data.days : [];
-  const allLedger = (lg.data && lg.data['记录']) || [];
-  D.hazards = allLedger.filter(ledgerIsManualRow);
-  D.meta = (lg.data && lg.data['元数据']) || {};
+  D.hazards = Array.isArray(ph.data.hazards) ? ph.data.hazards : [];
+  D.hazardCounts = ph.data.hazardCounts || {};
+  D.meta = ph.data['元数据'] || D.meta || {};
   _ledgerMetaOverride = D.meta;
+  D.loaded = true;
   const alive = new Set(D.hazards.map((h) => h.id));
   for (const id of Array.from(D.selected)) if (!alive.has(id)) D.selected.delete(id);
   return true;
 }
 
+function dailyIsPureLocal(item) {
+  if (!item) return false;
+  const list = Array.isArray(item.sources) ? item.sources : [];
+  // 必须至少有一个来源且全部为本页上传（未关联实测/月检）
+  return list.length > 0 && list.every((s) => s.kind === 'local');
+}
+
+function dailyExternalSummary(item) {
+  const ext = ((item && item.sources) || []).filter((s) => s.kind !== 'local');
+  if (!ext.length) return { short: '', tip: '' };
+  const kinds = [...new Set(ext.map((s) => (s.kind === 'fire' ? '实测记录' : '承租月检')))].join('、');
+  const places = [...new Set(ext.map((s) => `${s.label}${s.target ? '（' + s.target + '）' : ''}`))].join('、');
+  return {
+    short: `来自${kinds}`,
+    tip: `这张照片来自${places}。它不属于本页直传，请到对应的「${kinds}」页面旋转或删除；本页只展示汇总。`,
+  };
+}
+
 function dailyFilteredPhotos() {
   if (!D) return [];
+  const src = D.source || 'all';
   const kw = (D.photoSearch || '').trim();
-  if (!kw) return D.items;
   return D.items.filter((it) => {
-    const hay = [it.name || ''].concat((it.sources || []).map((s) => `${s.label} ${s.target || ''} ${s.name || ''}`)).join(' ');
+    const list = it.sources || [];
+    if (src !== 'all' && !list.some((s) => s.kind === src)) return false;
+    if (!kw) return true;
+    const hay = [it.name || ''].concat(list.map((s) => `${s.label} ${s.target || ''} ${s.name || ''}`)).join(' ');
     return textSearchMatch(hay, kw);
   });
 }
 
+// 只显示本日（顶部所选日期）的日常手工隐患。
 function dailyHazardsFiltered() {
   if (!D) return [];
-  const curMonth = D.date.slice(0, 7);
   const kw = (D.hazardSearch || '').trim();
   return D.hazards.filter((h) => {
-    const fd = String(h['发现日期'] || '');
-    if (D.hazardFilter === 'date' && fd !== D.date) return false;
-    if (D.hazardFilter === 'month' && fd.slice(0, 7) !== curMonth) return false;
-    if (D.hazardFilter === 'open' && h['销号日期']) return false;
+    if (String(h['发现日期'] || '') !== D.date) return false;
     if (kw) {
-      const hay = [h['楼宇名称'] || '', h['问题描述'] || '', h['维修人员'] || '', h['备注'] || '', fd].join(' ');
+      const hay = [h['楼宇名称'] || '', h['问题描述'] || '', h['维修人员'] || '', h['备注'] || '', h['发现日期'] || ''].join(' ');
       if (!textSearchMatch(hay, kw)) return false;
     }
     return true;
@@ -6204,36 +6328,74 @@ function dailySourceBadgesHtml(sources) {
   return `<div class="daily-src-badges" title="${esc(fullTitle)}">${show.map((t) => `<span class="daily-src-badge">${esc(t)}</span>`).join('')}${more}</div>`;
 }
 
+let _dhPhotoObserver = null;
 function dailyRefreshPhotosDom() {
   const wrap = document.getElementById('dhPhotoGrid');
   if (!wrap || !D) return;
-  const shown = dailyFilteredPhotos();
+  if (_dhPhotoObserver) { _dhPhotoObserver.disconnect(); _dhPhotoObserver = null; }
+  const allShown = dailyFilteredPhotos();
+  // 首屏先渲染前 48 张（约一屏半），向下滚动接近底部自动追加下一批；
+  // 全部照片计数、搜索、筛选与大图左右翻页仍作用于全量列表，功能不打折。
+  const batchSize = 30;
+  const renderLimit = Math.min(allShown.length, Math.max(Number(D.photoRenderLimit) || batchSize, batchSize));
+  const shown = allShown.slice(0, renderLimit);
   if (!shown.length) {
-    const emptyText = D.counts.all === 0
-      ? '这一天还没有照片：点上方「粘贴照片」或「选择照片」上传；当天做了实测或月检并保存了日期，照片也会自动出现在这里。'
-      : '当前来源或搜索条件下没有照片，可切换来源胶囊查看。';
+    const emptyText = !D.loaded
+      ? '正在加载照片…'
+      : D.counts.all === 0
+        ? '这一天还没有照片：点上方「粘贴照片」或「选择照片」上传；当天做了实测或月检并保存了日期，照片也会自动出现在这里。'
+        : '当前来源或搜索条件下没有照片，可切换来源胶囊查看。';
     wrap.innerHTML = `<div class="daily-empty">${esc(emptyText)}</div>`;
   } else {
     wrap.innerHTML = `<div class="daily-photo-grid">${shown.map((it, idx) => {
       const src0 = (it.sources && it.sources[0]) || { rel: it.rel };
       const name = String(it.name || '');
-      return `<div class="daily-photo-card">
+      const pureLocal = dailyIsPureLocal(it);
+      let actionsHtml;
+      if (pureLocal) {
+        actionsHtml = `<span class="photo-cap-actions">
+            <button type="button" data-dh-rot="left" data-dh-hash="${esc(it.hash)}" title="向左旋转90°（仅本页照片）" aria-label="向左旋转90°">${uiIco('rotLeft')}</button>
+            <button type="button" data-dh-rot="right" data-dh-hash="${esc(it.hash)}" title="向右旋转90°（仅本页照片）" aria-label="向右旋转90°">${uiIco('rotRight')}</button>
+            <button type="button" data-dh-del="${esc(it.hash)}" title="删除这张本页照片（不影响实测/月检）" aria-label="删除这张照片">${uiIco('trash')}</button>
+          </span>`;
+      } else {
+        const ext = dailyExternalSummary(it);
+        actionsHtml = `<span class="daily-src-lock" title="${esc(ext.tip)}">只读</span>`;
+      }
+      const thumbUrl = dailyThumbUrl(src0.rel) + (_dailyPhotoBumpedRel.has(src0.rel) ? `&rv=${_dailyPhotoBumpedRel.get(src0.rel)}` : '');
+      return `<div class="daily-photo-card" data-dh-card-hash="${esc(it.hash)}">
         <div class="daily-thumb-wrap" data-dh-view="${idx}" title="点击查看大图">
-          <img class="daily-thumb" src="${esc(dailyThumbUrl(src0.rel))}" loading="lazy" alt="${esc(name)}">
+          <img class="daily-thumb" src="${esc(thumbUrl)}" loading="lazy" alt="${esc(name)}">
           ${dailySourceBadgesHtml(it.sources)}
         </div>
         <div class="daily-photo-foot">
           <span class="photo-cap-name" title="${esc(name)}">${esc(name.length > 20 ? name.slice(0, 20) + '…' : name)}</span>
-          <span class="photo-cap-actions">
-            <button type="button" data-dh-rot="left" data-dh-hash="${esc(it.hash)}" title="向左旋转90°" aria-label="向左旋转90°">${uiIco('rotLeft')}</button>
-            <button type="button" data-dh-rot="right" data-dh-hash="${esc(it.hash)}" title="向右旋转90°" aria-label="向右旋转90°">${uiIco('rotRight')}</button>
-            <button type="button" data-dh-del="${esc(it.hash)}" title="删除这张照片" aria-label="删除这张照片">${uiIco('trash')}</button>
-          </span>
+          ${actionsHtml}
         </div>
       </div>`;
     }).join('')}</div>`;
+    if (allShown.length > renderLimit) {
+      const sentinel = document.createElement('div');
+      sentinel.className = 'muted daily-more-sentinel';
+      sentinel.style.cssText = 'text-align:center;padding:10px 0 4px;font-size:12px;';
+      sentinel.textContent = `向下滚动自动加载更多（已显示 ${renderLimit} / ${allShown.length} 张）`;
+      wrap.appendChild(sentinel);
+      if (typeof IntersectionObserver !== 'undefined') {
+        _dhPhotoObserver = new IntersectionObserver((entries) => {
+          if (entries.some((e) => e.isIntersecting) && D && S.page === 'daily') {
+            D.photoRenderLimit = renderLimit + batchSize;
+            dailyRefreshPhotosDom();
+          }
+        }, { root: document.getElementById('main'), rootMargin: '320px 0px' });
+        _dhPhotoObserver.observe(sentinel);
+      } else {
+        sentinel.style.cursor = 'pointer';
+        sentinel.textContent = `点击加载剩余 ${allShown.length - renderLimit} 张`;
+        sentinel.onclick = () => { D.photoRenderLimit = allShown.length; dailyRefreshPhotosDom(); };
+      }
+    }
   }
-  // 来源筛选胶囊选中态与数量、清空按钮可用态
+  // 来源筛选胶囊选中态与计数（纯前端切换筛选，不重新请求后端）
   document.querySelectorAll('[data-dh-src]').forEach((btn) => {
     const k = btn.dataset.dhSrc;
     btn.classList.toggle('is-on', k === D.source);
@@ -6241,74 +6403,57 @@ function dailyRefreshPhotosDom() {
     btn.textContent = `${label} (${Number(D.counts[k]) || 0})`;
   });
   const clearBtn = document.getElementById('dhClearBtn');
-  if (clearBtn) clearBtn.disabled = D.localFiles === 0;
+  if (clearBtn) {
+    clearBtn.disabled = D.localFiles === 0;
+    clearBtn.title = '只清空本页上传目录中的照片；实测记录与承租月检里的照片一张都不会删';
+  }
 }
 
 function dailyRefreshDaysDom() {
   const el = document.getElementById('dhDaysStrip');
   if (!el || !D) return;
-  // 本月有照片的日期 + 所选日期 + 今天，合并去重倒序。
+  // 后端 days 已包含本月有照片或有手工隐患的全部日期（倒序），外加所选日期与今天兜底。
   const map = new Map(D.days.map((d) => [d.date, d]));
   const curMonth = D.date.slice(0, 7);
-  for (const h of D.hazards) {
-    const fd = String(h['发现日期'] || '');
-    if (fd.slice(0, 7) === curMonth && /^\d{4}-\d{2}-\d{2}$/.test(fd) && !map.has(fd)) {
-      map.set(fd, { date: fd, count: 0, local: 0 });
-    }
-  }
-  if (!map.has(D.date) && D.date.slice(0, 7) === curMonth) map.set(D.date, { date: D.date, count: 0, local: 0 });
+  if (!map.has(D.date) && D.date.slice(0, 7) === curMonth) map.set(D.date, { date: D.date, count: 0, local: 0, hazards: 0 });
   const today = todayStr();
-  if (!map.has(today) && today.slice(0, 7) === curMonth) map.set(today, { date: today, count: 0, local: 0 });
-  const dates = Array.from(map.keys()).sort().reverse();
+  if (!map.has(today) && today.slice(0, 7) === curMonth) map.set(today, { date: today, count: 0, local: 0, hazards: 0 });
+  const dates = Array.from(map.keys()).filter((d) => d.slice(0, 7) === curMonth).sort().reverse();
   el.innerHTML = dates.length
     ? dates.map((d) => {
-      const info = map.get(d) || { count: 0 };
-      const hCount = D.hazards.filter((h) => String(h['发现日期'] || '') === d).length;
-      const parts = [`${Number(d.slice(8, 10))}日`, `${info.count}张`];
-      if (hCount) parts.push(`${hCount}隐患`);
-      return `<button type="button" class="daily-day-chip ${d === D.date ? 'is-on' : ''}" data-dh-day="${esc(d)}" title="查看 ${esc(d)} 的照片与隐患">${parts.map((t) => `<span>${esc(t)}</span>`).join('<i>·</i>')}</button>`;
+      const info = map.get(d) || { count: 0, hazards: 0 };
+      const dayNum = Number(d.slice(8, 10));
+      const hCount = Number(info.hazards) || 0;
+      const title = `${d}：去重照片 ${Number(info.count) || 0} 张（本页上传目录 ${Number(info.local) || 0} 个文件），当日日常隐患 ${hCount} 条`;
+      return `<button type="button" class="daily-day-chip ${d === D.date ? 'is-on' : ''}" data-dh-day="${esc(d)}" title="${esc(title)}"><span class="dc-d">${dayNum}日</span><span class="dc-p">${Number(info.count) || 0}张</span><span class="dc-h ${hCount ? '' : 'is-none'}">${hCount}隐患</span></button>`;
     }).join('')
-    : '<span class="muted">本月还没有照片或日常隐患记录</span>';
+    : '<span class="muted">本月还没有日期记录，可在上方直接选择日期。</span>';
 }
 
 function dailyRefreshStatsDom() {
-  const el = document.getElementById('dhStatsBar');
-  if (!el || !D) return;
-  const todayHazards = D.hazards.filter((h) => String(h['发现日期'] || '') === D.date).length;
-  const openCount = D.hazards.filter((h) => !h['销号日期']).length;
-  el.innerHTML = statsBarHtml([
-    { k: `${D.date.slice(5)} 汇总照片`, v: D.counts.all || 0 },
-    { k: '本页来源', v: D.counts.local || 0 },
-    { k: '实测来源', v: D.counts.fire || 0, cls: '' },
-    { k: '月检来源', v: D.counts.tenant || 0 },
-    { k: '日常隐患未销号', v: openCount, cls: 'is-warn' },
-    { k: '所选日期新增隐患', v: todayHazards, cls: 'is-ok' },
-  ]);
+  if (!D) return;
+  const summary = document.getElementById('dhInlineStat');
+  if (summary) {
+    summary.textContent = `照片 ${Number(D.counts.all) || 0} 张 · 本日隐患 ${Number((D.hazardCounts && D.hazardCounts.day)) || 0} 条`;
+  }
   const monthSel = document.getElementById('dhMonthSel');
   if (monthSel) {
-    const hzMonths = D.hazards.map((h) => String(h['发现日期'] || '').slice(0, 7)).filter((m) => /^\d{4}-\d{2}$/.test(m));
-    const opts = monthOptions([...D.days.map((d) => d.date.slice(0, 7)), ...hzMonths, D.month]);
-    monthSel.innerHTML = opts.map((m) => `<option value="${esc(m)}" ${m === D.month ? 'selected' : ''}>${esc(m)}</option>`).join('');
+    const opts = monthOptions([...D.days.map((d) => d.date.slice(0, 7)), D.month]);
+    const sig = opts.join(',');
+    if (monthSel.dataset.optsSig !== sig) {
+      monthSel.dataset.optsSig = sig;
+      monthSel.innerHTML = opts.map((m) => `<option value="${esc(m)}" ${m === D.month ? 'selected' : ''}>${esc(m)}</option>`).join('');
+    } else if (monthSel.value !== D.month) {
+      monthSel.value = D.month;
+    }
   }
 }
 
 function dailyRefreshHazardDom() {
   const wrap = document.getElementById('dhHazardTableWrap');
   if (!wrap || !D) return;
-  const all = D.hazards;
-  const curMonth = D.date.slice(0, 7);
-  const counts = {
-    all: all.length,
-    date: all.filter((h) => String(h['发现日期'] || '') === D.date).length,
-    month: all.filter((h) => String(h['发现日期'] || '').slice(0, 7) === curMonth).length,
-    open: all.filter((h) => !h['销号日期']).length,
-  };
-  document.querySelectorAll('[data-dh-hfilter]').forEach((btn) => {
-    const k = btn.dataset.dhHfilter;
-    btn.classList.toggle('is-on', k === D.hazardFilter);
-    const label = k === 'all' ? '全部' : k === 'date' ? '所选日期' : k === 'month' ? '本月' : '未销号';
-    btn.textContent = `${label} (${counts[k] || 0})`;
-  });
+  const dayLabel = document.getElementById('dhHazardDayLabel');
+  if (dayLabel) dayLabel.textContent = D.date;
   const rows = dailyHazardsFiltered();
   const visibleIds = new Set(rows.map((r) => r.id));
   const allChecked = rows.length > 0 && rows.every((r) => D.selected.has(r.id));
@@ -6336,7 +6481,7 @@ function dailyRefreshHazardDom() {
         </td>
       </tr>`;
     }).join('')
-    : `<tr><td colspan="8" class="ledger-empty">${all.length ? '没有符合当前筛选条件的日常隐患。' : '还没有日常隐患记录，可在上方录入第一条；在隐患台账手动新增的隐患也会出现在这里。'}</td></tr>`;
+    : `<tr><td colspan="8" class="ledger-empty">${D.hazards.length ? '没有符合当前搜索词的本日隐患。' : `所选日期（${esc(D.date)}）还没有日常手工隐患，可在上方录入第一条；在「隐患台账」手动新增且发现日期为当天的隐患也会同步显示在这里。`}</td></tr>`;
 
   wrap.innerHTML = `<div class="table-wrap ledger-table-wrap">
     <table class="tbl ledger-tbl">
@@ -6345,7 +6490,7 @@ function dailyRefreshHazardDom() {
         <col><col style="width:138px"><col style="width:92px"><col style="width:130px"><col style="width:122px">
       </colgroup>
       <thead><tr>
-        <th class="ledger-check-cell"><input type="checkbox" id="dhCheckAll" title="全选当前筛选结果" ${allChecked ? 'checked' : ''}></th>
+        <th class="ledger-check-cell"><input type="checkbox" id="dhCheckAll" title="全选本日显示结果" ${allChecked ? 'checked' : ''}></th>
         <th>发现日期</th><th>楼宇/单位</th><th>问题描述</th><th>销号状态</th><th>整改人</th><th>备注</th><th class="ledger-ops">操作</th>
       </tr></thead>
       <tbody>${tbody}</tbody>
@@ -6353,13 +6498,12 @@ function dailyRefreshHazardDom() {
   </div>`;
   const allBox = document.getElementById('dhCheckAll');
   if (allBox) allBox.indeterminate = !allChecked && someChecked;
-  const selVisible = Array.from(D.selected).filter((id) => visibleIds.has(id)).length;
   const bc = document.getElementById('dhBulkClose');
   const bd = document.getElementById('dhBulkDel');
   if (bc) bc.disabled = D.selected.size === 0;
   if (bd) bd.disabled = D.selected.size === 0;
   const cntEl = document.getElementById('dhHazardCountText');
-  if (cntEl) cntEl.textContent = `显示 ${rows.length} / ${all.length} 条${selVisible || D.selected.size ? `（已勾选 ${D.selected.size} 条）` : ''}`;
+  if (cntEl) cntEl.textContent = `本日 ${rows.length} 条${D.selected.size ? `（已勾选 ${D.selected.size} 条）` : ''}`;
 }
 
 function dailyRefreshDynamic() {
@@ -6373,57 +6517,67 @@ function dailyRefreshDynamic() {
 function dailyFormDraftItems() {
   const p = document.getElementById('dhProblem');
   const b = document.getElementById('dhBuilding');
-  const d = document.getElementById('dhDateFound');
-  if (!p || !b || !d) return [];
+  if (!p || !b) return [];
   return ledgerSplitForInput(p.value, b.value.trim(), '');
 }
 
-function dailyRenderFormHints() {
+// 相似/重复提示走后端内存轻量接口（防抖 200ms + 序号防乱序），不拉全量历史台账到前端。
+let _dhHintTimer = null;
+let _dhHintSeq = 0;
+function dailyRenderFormHints(immediate) {
   const box = document.getElementById('dhFormHints');
   if (!box || !D) return;
   const p = document.getElementById('dhProblem');
   const b = document.getElementById('dhBuilding');
-  const d = document.getElementById('dhDateFound');
   const raw = p ? p.value.trim() : '';
   const building = b ? b.value.trim() : '';
-  const date = d ? d.value.trim() : D.date;
+  const date = D.date;
   if (!raw) {
-    box.innerHTML = '<div class="muted daily-hint-tip">录入即存入隐患台账（来源为「手工」）；同一楼宇下完全相同的问题会自动跳过不重复入库。</div>';
+    _dhHintSeq += 1;
+    if (_dhHintTimer) { clearTimeout(_dhHintTimer); _dhHintTimer = null; }
+    box.innerHTML = '<div class="muted daily-hint-tip">录入即写入当天（' + esc(date) + '）隐患台账（来源「手工」）；同一楼宇/单位下完全相同的历史手工隐患会自动跳过不重复入库。</div>';
     return;
   }
   const items = dailyFormDraftItems();
   let html = ledgerSplitPreviewHtml(items, false, { building, date });
-  // 「筛选已有的」：精确重复项预警 + 相似已有手工隐患供核对
-  const exactDup = [];
-  const seenText = new Set();
-  for (const it of items) {
-    const key = `${building}\u0000${it}`;
-    if (seenText.has(key)) { if (!exactDup.includes(it)) exactDup.push(it); continue; }
-    seenText.add(key);
-    if (D.hazards.some((h) => String(h['楼宇名称'] || '') === building && String(h['问题描述'] || '') === it)) {
-      if (!exactDup.includes(it)) exactDup.push(it);
+  if (typeof D._hintExact !== 'undefined' || Array.isArray(D._hintSimilar)) {
+    const exactDup = D._hintExact || [];
+    const sim = D._hintSimilar || [];
+    if (exactDup.length) {
+      box.innerHTML = html + `<div class="alert warn daily-similar-box">注意：有 ${exactDup.length} 条与已有手工隐患完全相同（保存时将自动跳过）：${exactDup.slice(0, 4).map((t) => `「${esc(t)}」`).join('、')}${exactDup.length > 4 ? ' 等' : ''}</div>`;
+      return;
     }
-  }
-  if (exactDup.length) {
-    box.innerHTML = html + `<div class="alert warn daily-similar-box">注意：有 ${exactDup.length} 条与已有手工隐患完全相同（保存时将自动跳过）：${exactDup.slice(0, 4).map((t) => `「${esc(t)}」`).join('、')}${exactDup.length > 4 ? ' 等' : ''}</div>`;
-    return;
-  }
-  // 相似提示：取每个片段前若干关键词做包含匹配，帮助用户录入前先看到台账里已有的相关条目。
-  const terms = raw.split(/[\s,，、;；。:：|/\\()（）\-]+/).map((s) => s.trim()).filter((s) => s.length >= 2).slice(0, 4);
-  const sim = [];
-  if (terms.length) {
-    for (const h of D.hazards) {
-      if (sim.length >= 3) break;
-      const desc = String(h['问题描述'] || '');
-      const matched = terms.some((t) => textSearchMatch(desc, t)) || ([...desc].length >= 2 && raw.includes(desc));
-      if (matched && !sim.includes(h)) sim.push(h);
+    if (sim.length) {
+      const rowsTxt = sim.map((h) => `${esc(h.building || '')}：${esc(h.desc || '')}（${esc(h.found_date || '')}${h.close_date ? ' · 已销号' : ' · 未销号'}）`);
+      box.innerHTML = html + `<div class="daily-similar-box"><div class="muted">已有相似手工隐患供核对（避免重复录入）：</div>${rowsTxt.map((t) => `<div class="daily-similar-line">· ${t}</div>`).join('')}</div>`;
+      return;
     }
-  }
-  if (sim.length) {
-    const rowsTxt = sim.map((h) => `${esc(h['楼宇名称'] || '')}：${esc(h['问题描述'] || '')}（${esc(h['发现日期'] || '')}${h['销号日期'] ? ' · 已销号' : ' · 未销号'}）`);
-    html += `<div class="daily-similar-box"><div class="muted">已有相似手工隐患供核对（避免重复录入）：</div>${rowsTxt.map((t) => `<div class="daily-similar-line">· ${t}</div>`).join('')}</div>`;
   }
   box.innerHTML = html;
+
+  const runQuery = async () => {
+    _dhHintTimer = null;
+    const seq = ++_dhHintSeq;
+    const curBuilding = (document.getElementById('dhBuilding') || {}).value || '';
+    const curRaw = (document.getElementById('dhProblem') || {}).value || '';
+    if (!curRaw.trim()) return;
+    const r = await api('/api/ledger/manual/similar', {
+      project: S.project, building: curBuilding.trim(), problem: curRaw, date: D ? D.date : date,
+    });
+    if (seq !== _dhHintSeq || !D || S.page !== 'daily') return;
+    if (r.ok && r.data) {
+      D._hintExact = Array.isArray(r.data.exactTexts) ? r.data.exactTexts : [];
+      D._hintSimilar = Array.isArray(r.data.similar) ? r.data.similar : [];
+      dailyRenderFormHints(true);
+    }
+  };
+  if (immediate === true) {
+    if (_dhHintTimer) { clearTimeout(_dhHintTimer); _dhHintTimer = null; }
+    runQuery();
+  } else {
+    if (_dhHintTimer) clearTimeout(_dhHintTimer);
+    _dhHintTimer = setTimeout(runQuery, 200);
+  }
 }
 
 async function reloadDailyKeep() {
@@ -6437,11 +6591,15 @@ function setDailyDateAndReload(nextDate) {
   setDailyDate(nextDate);
   D.date = nextDate;
   D.month = nextDate.slice(0, 7);
-  // 顶部选中日期切换时，快速录入表单的默认发现日期跟随选中日期（用户可再自行改）。
+  D.photoRenderLimit = 30;
+  D.selected.clear();
+  D._hintExact = undefined;
+  D._hintSimilar = undefined;
   const df = document.getElementById('dhDateFound');
-  if (df) df.value = nextDate;
+  if (df) df.value = nextDate; // 只读框同步显示新选日期
   const dInput = document.getElementById('dhDate');
   if (dInput) dInput.value = nextDate;
+  dailyRefreshStatsDom();
   return reloadDailyKeep();
 }
 
@@ -6471,7 +6629,6 @@ async function pasteDailyPhotos() {
 
 async function afterDailyPhotosChanged(r) {
   if (!D || !r) return;
-  _photoCacheVersion = Date.now();
   await reloadDailyKeep();
   if (r.saved > 0 && !r.duplicates && !(r.failed || []).length && !r.cancelled) {
     const addedNames = (r.names || []).slice();
@@ -6480,6 +6637,7 @@ async function afterDailyPhotosChanged(r) {
       actionLabel: '撤销',
       action: async () => {
         let undone = 0;
+        // 只按文件名撤销本页刚上传的文件，绝不触碰实测/月检目录。
         for (const name of addedNames) {
           const res = await api('/api/daily/photo/delete', { project: S.project, date: D ? D.date : S.dailyDate, filename: name });
           if (res.ok) undone += 1;
@@ -6491,16 +6649,19 @@ async function afterDailyPhotosChanged(r) {
   }
 }
 
-function dailyPhotoTargetsSummary(item) {
-  const targets = (item && item.sources || []).map((s) => s.kind === 'local' ? '本页上传' : `${s.label}（${s.target}）`);
-  return [...new Set(targets)];
-}
-
 async function rotateDailyPhotoByHash(hash, direction, isFromViewer) {
   if (!D) return;
+  const item = D.items.find((x) => x.hash === hash);
+  if (item && !dailyIsPureLocal(item)) {
+    const ext = dailyExternalSummary(item);
+    toast(`${ext.short}照片请到对应来源页面旋转，本页不会改动它`, true, { duration: 4200 });
+    return;
+  }
+  // 记录该哈希在本页对应的文件 rel，旋转后只刷新这一张图的浏览器缓存 URL。
+  const rels = item ? (item.sources || []).filter((s) => s.kind === 'local').map((s) => s.rel) : [];
   const res = await api('/api/daily/photo/rotate', { project: S.project, date: D.date, hash, direction });
   if (!res.ok) { toast(res.error || '旋转失败', true); return; }
-  _photoCacheVersion = Date.now();
+  rels.forEach(dailyBumpRelVersion);
   await reloadDailyKeep();
   const failed = (res.data && res.data.failed) || [];
   if (failed.length) toast(`部分位置旋转失败：${failed.join('；')}`, true);
@@ -6511,35 +6672,33 @@ async function deleteDailyPhotoByHash(hash) {
   if (!D) return;
   const item = D.items.find((x) => x.hash === hash);
   if (!item) { toast('该照片已不在当前列表，请刷新查看'); return; }
-  const targets = dailyPhotoTargetsSummary(item);
-  const hasSourceRecord = (item.sources || []).some((s) => s.kind !== 'local');
-  const msg = hasSourceRecord
-    ? `这张照片同时来自：${targets.join('、')}。删除后会从这些位置一并移除（同步电脑也会删除），确定删除吗？`
-    : `确定删除这张本页上传的照片吗？删除后本机与同步电脑都会移除。`;
-  if (!(await askConfirm(msg, { okText: '确定删除', danger: true }))) return;
+  if (!dailyIsPureLocal(item)) {
+    const ext = dailyExternalSummary(item);
+    toast(`${ext.short}照片请到对应来源页面删除，本页不会删除它`, true, { duration: 4200 });
+    return;
+  }
+  if (!(await askConfirm('确定删除这张本页上传的照片吗？（不会删除实测记录或承租月检里的任何照片）', { okText: '确定删除', danger: true }))) return;
   const res = await api('/api/daily/photo/delete', { project: S.project, date: D.date, hash });
   if (!res.ok) { toast(res.error || '删除失败', true); await reloadDailyKeep(); return; }
-  _photoCacheVersion = Date.now();
   await reloadDailyKeep();
   const failed = (res.data && res.data.failed) || [];
   if (failed.length) toast(`部分删除失败：${failed.join('；')}`, true);
-  else toast('已删除照片');
+  else toast('已删除本页照片');
 }
 
 async function clearDailyLocalPhotos() {
   if (!D || D.localFiles === 0) return;
   const date = D.date;
-  if (!(await askConfirm(`确定清空 ${date} 在本页上传的 ${D.localFiles} 张照片吗？\n只会清理「本页上传」的照片，不会影响今天的实测记录和承租月检里的照片。`, { okText: '确定清空', danger: true }))) return;
+  if (!(await askConfirm(`确定清空 ${date} 在本页上传目录中的 ${D.localFiles} 个照片文件吗？\n\n• 不会删除实测记录、承租月检里的任何照片；\n• 与实测/月检相同内容的照片仍会从对应来源正常显示。`, { okText: '确定清空', danger: true }))) return;
   const r = await runTask(`清空 ${date} 本页上传照片`, '/api/daily/photo/clear', (task) => ({ project: S.project, date, task }));
   if (!r.ok) { toast(r.error || '清空失败', true); return; }
-  _photoCacheVersion = Date.now();
   await reloadDailyKeep();
   const failed = (r.data && r.data.failed) || [];
   if (failed.length) toast(`已删除部分照片，${failed.length} 张删除失败已保留：${failed[0]}`, true, { duration: 8000 });
-  else toast(`已清空本页上传的 ${Number(r.data && r.data.deleted || 0)} 张照片`);
+  else toast(`已清空本页上传的 ${Number(r.data && r.data.deleted || 0)} 个照片文件，实测/月检照片未受影响`);
 }
 
-// 大图预览：基于当前网格过滤后的可见列表，支持左右翻页、旋转（旋转后哈希变化，原地刷新当前索引）。
+// 大图预览：基于当前网格过滤后的可见列表，支持左右翻页；纯本页照片才显示旋转按钮。
 let _dailyViewer = null;
 function openDailyPhotoViewer(startIdx) {
   const list = dailyFilteredPhotos();
@@ -6566,7 +6725,7 @@ function openDailyPhotoViewer(startIdx) {
   $('#dvPrev').onclick = () => dailyStepViewer(-1);
   $('#dvNext').onclick = () => dailyStepViewer(1);
   $('#dvClose').onclick = closeModal;
-    $('#dvRotL').innerHTML = uiIco('rotLeft') + ' 左转';
+  $('#dvRotL').innerHTML = uiIco('rotLeft') + ' 左转';
   $('#dvRotR').innerHTML = uiIco('rotRight') + ' 右转';
   $('#dvRotL').onclick = () => {
     const cur = currentViewerItem();
@@ -6606,14 +6765,19 @@ function dailyUpdateViewerDom() {
   const img = document.getElementById('dvDailyImg');
   if (!cur || !img) { closeModal(); return; }
   const src0 = (cur.sources && cur.sources[0]) || { rel: cur.rel };
-  img.src = photoThumbSrc(dailyRelUrl('/photo/', src0.rel));
+  img.src = photoThumbSrc(dailyRelUrl('/photo/', src0.rel)) + (_dailyPhotoBumpedRel.has(src0.rel) ? `&rv=${_dailyPhotoBumpedRel.get(src0.rel)}` : '');
   const t = document.getElementById('dvDailyTitle');
   if (t) t.textContent = `查看照片（${_dailyViewer.idx + 1} / ${_dailyViewer.list.length}）`;
   const m = document.getElementById('dvDailyMeta');
   if (m) {
     const desc = (cur.sources || []).map((s) => `${s.label}${s.target ? '·' + s.target : ''}（${s.name}）`).join('；');
-    m.textContent = desc;
+    m.textContent = dailyIsPureLocal(cur) ? `${desc} · 本页上传照片，可在此旋转` : `${desc} · 来自外部记录的照片，请到对应来源页面修改/旋转`;
   }
+  const pureLocal = dailyIsPureLocal(cur);
+  const rotL = document.getElementById('dvRotL');
+  const rotR = document.getElementById('dvRotR');
+  if (rotL) rotL.style.display = pureLocal ? '' : 'none';
+  if (rotR) rotR.style.display = pureLocal ? '' : 'none';
   const prev = document.getElementById('dvPrev');
   const next = document.getElementById('dvNext');
   if (prev) prev.disabled = _dailyViewer.list.length <= 1;
@@ -6622,75 +6786,55 @@ function dailyUpdateViewerDom() {
 
 async function submitDailyHazards() {
   if (!D) return;
-  const dateEl = document.getElementById('dhDateFound');
+  const found = D.date; // 强制锁定为顶部所选日期，绝不使用其他日期
   const bldEl = document.getElementById('dhBuilding');
   const probEl = document.getElementById('dhProblem');
   const noteEl = document.getElementById('dhNote');
-  const found = (dateEl && dateEl.value || '').trim();
   const building = (bldEl && bldEl.value || '').trim();
   const problemRaw = (probEl && probEl.value || '').trim();
   const note = (noteEl && noteEl.value || '').trim();
   const okBuilding = !!(D._dhBuildingCombo && D._dhBuildingCombo.isValid());
   const pass = validateRequired([
-    { el: dateEl, label: '发现日期' },
     { el: bldEl, label: '楼宇/单位名称', test: () => okBuilding },
     { el: probEl, label: '问题描述' },
   ]);
   if (!pass) return;
   if (!okBuilding) { toast('楼宇/单位名称必须从下拉候选里点选（楼栋或承租单位）', true); return; }
-  let items = ledgerSplitForInput(problemRaw, building, '');
-  if (!items.length) items = [problemRaw];
-  if (items.length > 1 && !(await askConfirm(`这段内容将拆分为 ${items.length} 条隐患，确定保存吗？`))) return;
-
-  // 同批文本去重 + 与已有手工隐患（同楼宇+同描述）比对跳过。
-  const batchSeen = new Set();
-  const toAdd = [];
-  const skipped = [];
-  for (const text of items) {
-    const key = `${building}\u0000${text}`;
-    if (batchSeen.has(key)) { skipped.push(text); continue; }
-    batchSeen.add(key);
-    const exists = D.hazards.some((h) => String(h['楼宇名称'] || '') === building && String(h['问题描述'] || '') === text);
-    if (exists) { skipped.push(text); continue; }
-    toAdd.push(text);
-  }
+  const items = ledgerSplitForInput(problemRaw, building, '');
+  const listToSend = items.length ? items : [problemRaw];
+  if (listToSend.length > 1 && !(await askConfirm(`这段内容将拆分为 ${listToSend.length} 条隐患（均登记在 ${found}），确定保存吗？`))) return;
 
   const btn = document.getElementById('dhAddBtn');
   if (btn) { btn.disabled = true; btn.textContent = '保存中…'; }
-  let saved = 0;
-  let firstErr = '';
-  for (const text of toAdd) {
-    const r = await api('/api/ledger/save', {
-      project: S.project,
-      record: {
-        '发现日期': found,
-        '楼宇名称': building,
-        '问题描述': text,
-        '月份': found.slice(0, 7),
-        '备注': note,
-        '销号日期': '',
-        '维修人员': '',
-      },
-    });
-    if (!r.ok) { firstErr = r.error || '保存失败'; break; }
-    saved++;
-  }
+  // 一次批量请求：服务端单事务写入 + 按「同楼宇+同问题」跨历史去重跳过 + 强制使用当天日期。
+  const r = await api('/api/ledger/manual/batch-add', {
+    project: S.project,
+    date: found,
+    items: listToSend.map((text) => ({ building, desc: text, remark: note })),
+  });
   if (btn) { btn.disabled = false; btn.innerHTML = `${uiIco('plus')}添加隐患`; }
-  if (note) await ensureNoteInLibrary(note);
-  if (!firstErr) {
-    if (probEl) probEl.value = '';
-    if (noteEl) noteEl.value = '';
+  if (!r.ok) {
+    toast(r.error || '保存失败（整批未写入，请核对后重试）', true, { duration: 7000 });
+    return;
   }
+  const saved = Number(r.data && r.data.saved) || 0;
+  const skipped = Number(r.data && r.data.skipped) || 0;
+  if (note) await ensureNoteInLibrary(note);
+  if (probEl) probEl.value = '';
+  if (noteEl) noteEl.value = '';
+  D.draftProblem = '';
+  D.draftNote = '';
+  D._hintExact = undefined;
+  D._hintSimilar = undefined;
   await reloadDailyKeep();
+
   const parts = [];
   if (saved) parts.push(`新增 ${saved} 条`);
-  if (skipped.length) parts.push(`已存在跳过 ${skipped.length} 条`);
-  if (firstErr) {
-    toast(`${parts.join('，') ? parts.join('，') + '；' : ''}${firstErr}（已录入的已保留，请核对后重试）`, true, { duration: 8000 });
-  } else if (parts.length) {
-    toast(`已同步到隐患台账：${parts.join('，')}`, false, { duration: skipped.length ? 4200 : 3200 });
+  if (skipped) parts.push(`已存在跳过 ${skipped} 条`);
+  if (saved > 0) {
+    toast(`已同步到隐患台账（${found}）：${parts.join('，') || '无变化'}`, false, { duration: skipped ? 4200 : 3000 });
   } else {
-    toast('没有需要新增的隐患', true);
+    toast(skipped ? `有 ${skipped} 条与已有手工隐患完全相同，已自动跳过未重复入库` : '没有需要新增的隐患', true, { duration: 4200 });
   }
 }
 
@@ -6734,58 +6878,59 @@ function openDailyExportDialog() {
 
 async function renderDaily(main) {
   if (!S.project) {
-    main.innerHTML = `<h1 class="page-title">📅 每日消防巡检</h1><div class="alert info">请先在左上角选择项目。</div>`;
+    main.innerHTML = `<h1 class="page-title">${uiIco('calendar')} 每日消防巡检</h1><div class="alert info">请先在左上角选择项目。</div>`;
     D = null;
     return;
   }
   if (D && D.project !== S.project) D = null;
-  const date = D ? D.date : initialDailyDate();
-  S.dailyDate = date;
   const prevState = D;
+  const date = prevState ? prevState.date : initialDailyDate();
+  S.dailyDate = date;
   D = {
     project: S.project,
     date,
     month: date.slice(0, 7),
     source: prevState ? prevState.source : 'all',
     photoSearch: prevState ? prevState.photoSearch : '',
-    hazardFilter: prevState ? prevState.hazardFilter : 'all',
     hazardSearch: prevState ? prevState.hazardSearch : '',
-    items: [],
-    counts: { all: 0, local: 0, fire: 0, tenant: 0 },
-    localFiles: 0,
-    days: [],
-    hazards: [],
-    meta: {},
-    selected: new Set(prevState ? [...prevState.selected] : []),
+    items: prevState && prevState.loaded ? prevState.items : [],
+    counts: prevState && prevState.loaded ? prevState.counts : { all: 0, local: 0, fire: 0, tenant: 0 },
+    localFiles: prevState && prevState.loaded ? prevState.localFiles : 0,
+    days: prevState && prevState.loaded ? prevState.days : [],
+    hazards: prevState && prevState.loaded ? prevState.hazards : [],
+    hazardCounts: prevState ? prevState.hazardCounts : {},
+    meta: prevState ? prevState.meta || {} : {},
+    loaded: !!(prevState && prevState.loaded),
+    selected: new Set(prevState && prevState.date === date ? [...prevState.selected] : []),
+    draftBuilding: prevState ? prevState.draftBuilding || '' : '',
+    draftProblem: prevState ? prevState.draftProblem || '' : '',
+    draftNote: prevState ? prevState.draftNote || '' : '',
+    _dhBuildingCombo: null,
   };
+  _ledgerMetaOverride = D.meta;
 
   main.innerHTML = `
-    <div class="page-head">
-      <div>
-        <h1 class="page-title">📅 每日消防巡检</h1>
-        <div class="page-desc">按天归拢本页上传、当天实测和当天月检的照片（同一张只存一份）；这里登记的隐患与隐患台账实时同步。</div>
+    <div class="page-head sticky-head daily-sticky-bar">
+      <div class="daily-bar-left">
+        <h1 class="page-title">${uiIco('calendar')} 每日消防巡检</h1>
+        <span class="daily-bar-summary" id="dhInlineStat">照片 0 张 · 本日隐患 0 条</span>
       </div>
       <div class="page-actions">
-        <div class="field-inline">
-          <span class="muted">月份</span>
-          <select class="inp" id="dhMonthSel" style="width:120px"></select>
-        </div>
+        <label class="field-inline"><span class="muted">月份</span><select class="inp" id="dhMonthSel" style="width:114px"></select></label>
         <button type="button" class="btn" id="dhPrevDay" title="前一天" aria-label="前一天">‹</button>
-        <input type="date" class="inp" id="dhDate" value="${esc(date)}" style="width:146px">
+        <input type="date" class="inp" id="dhDate" value="${esc(date)}" style="width:138px" title="切换查看与登记的日期（本页隐患只登记并显示此日期）">
         <button type="button" class="btn" id="dhNextDay" title="后一天" aria-label="后一天">›</button>
         <button type="button" class="btn" id="dhTodayBtn">今天</button>
         <button type="button" class="btn primary" id="dhExportBtn">${uiIco('download')}导出照片包</button>
       </div>
     </div>
 
-    <div id="dhStatsBar"></div>
-
     <div class="card daily-strip-card">
-      <div class="daily-strip-head"><span class="muted">本月日期速览（点日期直接切换）</span><span class="muted">数字为去重后的照片数与日常隐患数</span></div>
+      <div class="daily-strip-head"><span class="muted">本月日期速览（点日期直接切换）</span><span class="muted">每列：日期 · 当天去重照片数 · 当天日常隐患数</span></div>
       <div class="daily-days-strip" id="dhDaysStrip"><span class="muted">加载中…</span></div>
     </div>
 
-    <div class="card" style="margin-bottom:14px">
+    <div class="card" style="margin-bottom:12px">
       <div class="card-title">${uiIco('camera')} 每日巡检照片</div>
       <div class="daily-toolbar-row">
         <div class="daily-chip-group">
@@ -6802,49 +6947,47 @@ async function renderDaily(main) {
         </div>
         <input type="file" id="dhPhotoFiles" accept=".jpg,.jpeg,.png,.bmp,image/jpeg,image/png,image/bmp" multiple hidden>
       </div>
-      <div class="muted daily-photo-hint">支持一键粘贴（也可按 Ctrl+V）与点选上传，自动摆正并转竖版不裁剪；跟今天已上传、今天实测或月检里相同内容的照片会自动跳过。点缩略图可看大图。</div>
-      <div id="dhPhotoGrid"><div class="loading">正在加载照片…</div></div>
+      <div class="muted daily-photo-hint">粘贴（或 Ctrl+V）/点选上传到本页，自动摆正转竖版；与所选日期已有或实测/月检同内容的照片自动去重。<b>只有纯本页上传的照片可在本页旋转/删除</b>；来自实测/月检的照片请去对应页面操作。清空只清本页目录。</div>
+      <div id="dhPhotoGrid">${D.loaded ? '' : '<div class="loading">正在加载照片…</div>'}</div>
     </div>
 
     <div class="card">
       <div class="card-title">${uiIco('edit')} 日常隐患登记</div>
       <div class="daily-hazard-subhead">
-        <span class="muted">这里显示所有非月检查、非实测记录的手工隐患，与「隐患台账」同步；本页只登记与维护，隐患导出在台账页。</span>
+        <span class="muted">只登记下方所选日期的日常隐患，实时写入「隐患台账」（来源「手工」）；下方列表也只显示本日手工隐患，历史全部台账与导出去隐患台账。</span>
         <button type="button" class="btn sm" id="dhGoLedgerBtn">去隐患台账查看/导出 ›</button>
       </div>
       <div class="daily-quick-form">
         <div class="daily-form-top">
-          <label class="field">${reqLabel('发现日期')}<input type="date" class="inp" id="dhDateFound" value="${esc(date)}"></label>
+          <label class="field"><span>发现日期</span><input type="text" class="inp" id="dhDateFound" value="${esc(date)}" readonly aria-readonly="true" tabindex="-1"><span class="daily-date-lock-tip">固定为顶部所选日期，不可另改</span></label>
           <label class="field">${reqLabel('楼宇/单位名称')}<input class="inp" id="dhBuilding" placeholder="点选或输入楼栋/承租单位（可用拼音）" autocomplete="off"></label>
           <label class="field">${optLabel('备注')}<input class="inp" id="dhNote" placeholder="可点选常用语，也可直接输入"></label>
         </div>
         <label class="field" for="dhProblem" style="margin-top:10px">${reqLabel('问题描述')}</label>
-        <textarea id="dhProblem" class="inp" style="height:82px" placeholder="输入隐患（可粘贴多行自动拆分）；下方实时提示已有相似或重复的手工隐患"></textarea>
+        <textarea id="dhProblem" class="inp" style="height:76px" placeholder="输入当天发现的隐患（可粘贴多行自动拆分）；下方实时提示已有相似或重复的手工隐患"></textarea>
         <div id="dhFormHints"></div>
         <div class="daily-form-actions">
           <button type="button" class="btn primary" id="dhAddBtn">${uiIco('plus')}添加隐患</button>
-          <span class="muted">添加即写入隐患台账，无需二次保存</span>
+          <span class="muted">添加即写入隐患台账（日期固定为上方所选日期），无需二次保存</span>
         </div>
       </div>
-      <div class="daily-toolbar-row" style="margin-top:14px">
-        <div class="daily-chip-group">
-          <button type="button" class="daily-chip is-on" data-dh-hfilter="all">全部 (0)</button>
-          <button type="button" class="daily-chip" data-dh-hfilter="date">所选日期 (0)</button>
-          <button type="button" class="daily-chip" data-dh-hfilter="month">本月 (0)</button>
-          <button type="button" class="daily-chip" data-dh-hfilter="open">未销号 (0)</button>
-        </div>
-        <input type="search" class="inp daily-search-inp" id="dhHazardSearch" placeholder="搜索楼宇/问题/整改人" value="${esc(D.hazardSearch || '')}">
-        <div class="daily-actions-group">
-          <span class="muted" id="dhHazardCountText"></span>
-          <button type="button" class="btn sm" id="dhBulkClose" disabled>批量销号</button>
-          <button type="button" class="btn sm danger" id="dhBulkDel" disabled>批量删除</button>
-        </div>
+      <div class="daily-toolbar-row" style="margin-top:12px">
+        <div><span class="daily-hazard-list-title">本日隐患（<span id="dhHazardDayLabel">${esc(date)}</span>）</span> <span class="muted" style="font-size:11.5px">只显示所选日期的手工隐患</span></div>
+        <span class="spacer"></span>
+        <input type="search" class="inp daily-search-inp" id="dhHazardSearch" placeholder="搜索本日隐患" value="${esc(D.hazardSearch || '')}">
+        <span class="muted" id="dhHazardCountText"></span>
+        <button type="button" class="btn sm" id="dhBulkClose" disabled>批量销号</button>
+        <button type="button" class="btn sm danger" id="dhBulkDel" disabled>批量删除</button>
       </div>
-      <div id="dhHazardTableWrap"><div class="loading">正在加载隐患…</div></div>
+      <div id="dhHazardTableWrap">${D.loaded ? '' : '<div class="loading">正在加载隐患…</div>'}</div>
     </div>
   `;
 
-  // 静态事件只绑定一次（后续刷新只重绘动态容器，输入框焦点与未提交文字不动）。
+  if (D.draftBuilding) $('#dhBuilding').value = D.draftBuilding;
+  if (D.draftProblem) $('#dhProblem').value = D.draftProblem;
+  if (D.draftNote) $('#dhNote').value = D.draftNote;
+
+  // 静态事件只绑定一次（后续局部刷新只重绘动态容器，输入框焦点与未提交文字不动）。
   $('#dhMonthSel').onchange = (e) => {
     const m = e.target.value;
     if (!/^\d{4}-\d{2}$/.test(m)) return;
@@ -6870,18 +7013,18 @@ async function renderDaily(main) {
   $('#dhClearBtn').onclick = clearDailyLocalPhotos;
   $('#dhGoLedgerBtn').onclick = () => go('ledger');
 
+  // 来源胶囊筛选：纯前端即时过滤（数据已是全来源合并），零网络请求。
   document.querySelectorAll('[data-dh-src]').forEach((btn) => {
-    btn.onclick = async () => {
+    btn.onclick = () => {
       const k = btn.dataset.dhSrc;
       if (k === D.source) return;
       D.source = k;
+      D.photoRenderLimit = 30;
       dailyRefreshPhotosDom();
-      await reloadDailyKeep();
     };
   });
-  $('#dhPhotoSearch').oninput = (e) => { D.photoSearch = e.target.value; dailyRefreshPhotosDom(); };
+  $('#dhPhotoSearch').oninput = (e) => { D.photoSearch = e.target.value; D.photoRenderLimit = 30; dailyRefreshPhotosDom(); };
 
-  // 照片卡片事件委托：看图、旋转、删除、日期速览。
   $('#dhPhotoGrid').onclick = (e) => {
     const rotBtn = e.target.closest('[data-dh-rot]');
     if (rotBtn) {
@@ -6903,11 +7046,10 @@ async function renderDaily(main) {
     if (chip) setDailyDateAndReload(chip.dataset.dhDay);
   };
 
-  // 快速录入表单：楼宇下拉、备注常用语、拆分预览与相似提示。
   D._dhBuildingCombo = attachCombo($('#dhBuilding'), {
     source: () => ledgerBuildingNames(D.meta),
     strict: true,
-    onChange: () => dailyRenderFormHints(),
+    onChange: () => { if (D) D.draftBuilding = $('#dhBuilding').value; dailyRenderFormHints(); },
   });
   ensureNoteLibrary().then(() => {
     if (document.getElementById('dhNote') && S.page === 'daily') {
@@ -6919,18 +7061,14 @@ async function renderDaily(main) {
       });
     }
   });
-  $('#dhBuilding').addEventListener('input', dailyRenderFormHints);
-  $('#dhDateFound').addEventListener('input', dailyRenderFormHints);
-  $('#dhProblem').addEventListener('input', dailyRenderFormHints);
+  $('#dhBuilding').addEventListener('input', () => { if (D) D.draftBuilding = $('#dhBuilding').value; dailyRenderFormHints(); });
+  $('#dhProblem').addEventListener('input', () => { if (D) D.draftProblem = $('#dhProblem').value; dailyRenderFormHints(); });
+  $('#dhNote').addEventListener('input', () => { if (D) D.draftNote = $('#dhNote').value; });
   $('#dhAddBtn').onclick = submitDailyHazards;
   $('#dhProblem').addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); submitDailyHazards(); }
   });
 
-  // 隐患筛选与列表事件委托。
-  document.querySelectorAll('[data-dh-hfilter]').forEach((btn) => {
-    btn.onclick = () => { D.hazardFilter = btn.dataset.dhHfilter; dailyRefreshHazardDom(); };
-  });
   $('#dhHazardSearch').oninput = (e) => { D.hazardSearch = e.target.value; dailyRefreshHazardDom(); };
   $('#dhBulkClose').onclick = () => {
     if (!D.selected.size) return;
@@ -6969,9 +7107,15 @@ async function renderDaily(main) {
 
   setPhotoPasteFallback({ kind: 'daily' }, pasteDailyPhotos, () => S.page === 'daily' && !!document.getElementById('dhProblem'));
 
-  const okLoaded = await loadDailyData();
-  if (S.page !== 'daily' || !document.getElementById('dhPhotoGrid')) return;
-  if (okLoaded) dailyRefreshDynamic();
+  // 已有内存缓存时先立即画出来（回访不白屏），再后台拉取最新数据局部覆盖；首次进入直接拉取（毫秒级）。
+  if (D.loaded) {
+    dailyRefreshDynamic();
+    await reloadDailyKeep();
+  } else {
+    const okLoaded = await loadDailyData();
+    if (S.page !== 'daily' || !document.getElementById('dhPhotoGrid')) return;
+    if (okLoaded) dailyRefreshDynamic();
+  }
 }
 
 /// 可导出月份 = 实测记录月份 + 承租记录月份 + 实际有照片的月份。
@@ -7176,11 +7320,13 @@ function bindLedgerBulkEvents() {
 
 // ==================== 隐患规则库 ====================
 async function renderRules(main) {
-  // 每次进入页面都从服务端取一次，保证多窗口/多账号改完能立即看到。
-  const libResp = await api('/api/tenant/library');
+  // 每次进入页面都从服务端取一次（两个请求并行发出），保证改完立即看到。
+  const [libResp, noteResp] = await Promise.all([
+    api('/api/tenant/library'),
+    api('/api/note/library'),
+  ]);
   if (libResp.ok) applyTenantLibrary(libResp.data);
   // 备注快捷常用语库（全局共用）
-  const noteResp = await api('/api/note/library');
   const noteLib = (noteResp.ok && Array.isArray(noteResp.data)) ? noteResp.data : [];
   NOTE_LIBRARY = noteLib;
   const noteCount = noteLib.length;
@@ -7269,7 +7415,7 @@ async function renderRules(main) {
   main.innerHTML = `<div class="page-head">
       <div>
         <h1 class="page-title">📚 规则库管理</h1>
-        <div class="page-desc">高频短语、匹配规则、备注常用语都在这里维护；改动保存后，工作台自动预填与 Word 导出会立即同步生效。</div>
+        <div class="page-desc">维护高频短语、匹配规则与备注常用语，保存后立即用于预填与 Word 导出。</div>
       </div>
       <div class="page-actions">
         <button type="button" class="btn" id="ruleReset">恢复内置词库</button>
@@ -7562,7 +7708,9 @@ async function renderBaseinfo(main) {
     return;
   }
   if (!S.project || !S.projects.includes(S.project)) S.project = S.projects[0];
-  const projResp = await api(`/api/project?name=${encodeURIComponent(S.project)}`);
+  const projPromise = api(`/api/project?name=${encodeURIComponent(S.project)}`);
+  const tbasePromise = api(`/api/tenant/base?project=${encodeURIComponent(S.project)}`);
+  const projResp = await projPromise;
   if (!projResp.ok) {
     showLoadError(main, '🗂️ 基础信息管理', '读取项目失败', projResp);
     return;
@@ -7577,7 +7725,7 @@ async function renderBaseinfo(main) {
       : parseStaffText(proj['维保人员'])
   );
 
-  const tbaseResp = await api(`/api/tenant/base?project=${encodeURIComponent(S.project)}`);
+  const tbaseResp = await tbasePromise;
   if (!tbaseResp.ok) {
     showLoadError(main, '🗂️ 基础信息管理', '读取承租单位基础数据失败', tbaseResp);
     return;
@@ -8053,8 +8201,12 @@ async function renderDataPage(main) {
   const selected = months.includes(S.month) ? S.month : months[0] || '';
   const monthOpts = months.map((m) => `<option value="${esc(m)}" ${m === selected ? 'selected' : ''}>${esc(m)}</option>`).join('');
   main.innerHTML = `
-    <h1 class="page-title">💾 备份与恢复</h1>
-    <div class="page-desc">数据只保存在本机。这一页做几件事：看清数据在哪、备份与导出、恢复与日常维护（日志、回收站）。自动同步放在左下角「同步」弹窗里。</div>
+    <div class="page-head sticky-head">
+      <div>
+        <h1 class="page-title">💾 备份与恢复</h1>
+        <div class="page-desc">数据只保存在本机；备份导出、恢复与日常维护都在这里，自动同步在左下角「同步」里。</div>
+      </div>
+    </div>
 
     <div class="card" style="margin:0 0 14px">
       <div class="card-title">📁 数据保存在哪里</div>
@@ -9361,7 +9513,9 @@ async function showTrash() {
 
 // ==================== 启动 ====================
 async function reloadProjects() {
-  const r = await api('/api/projects');
+  let r = _earlyProjectsResp;
+  _earlyProjectsResp = null;
+  if (!r || !Array.isArray(r.data)) r = await api('/api/projects');
   S.projects = r.data || [];
   const sel = $('#projectSelect');
   sel.innerHTML = S.projects.map(p => `<option value="${esc(p)}" ${p === S.project ? 'selected' : ''}>${esc(p)}</option>`).join('');
@@ -9569,7 +9723,6 @@ async function boot() {
   // 会话有效（页面刷新或“记住密码”自动登录）时必须主动切到工作台。
   // 否则 index.html 默认显示的登录页会一直盖在已加载的数据上。
   showApp();
-  await reloadProjects();
   $('#projectSelect').onchange = async (e) => {
     const val = e.target.value;
     if (S.page === 'tenant' && T && T.dirty && !(await confirmTenantLeave('切换项目会丢失未保存的检查数据，确定继续？'))) {
@@ -9596,20 +9749,46 @@ async function boot() {
     updateSidebarQr();
     render();
   };
-  // 标准库 & 短语
-  const std = await api('/api/standard');
-  if (std.ok) {
-    S.standard = std.data || {};
-  } else {
-    S.standard = {};
-    // 未登录已由 api() 统一跳登录页，这里不再重复弹错
-    if (!std.silent) toast('标准系统库读取失败：' + (std.error || '未知错误'), true);
-  }
-  const lib = await api('/api/tenant/library');
-  if (lib.ok) applyTenantLibrary(lib.data);
+  // 项目列表（复用会话探测结果）、标准库、短语库、备注库全部并行拉取（替代原来 5 次串行往返），完成后立即渲染首屏。
+  await Promise.all([
+    reloadProjects(),
+    (async () => {
+      const std = await api('/api/standard');
+      if (std.ok) {
+        S.standard = std.data || {};
+      } else {
+        S.standard = {};
+        if (!std.silent) toast('标准系统库读取失败：' + (std.error || '未知错误'), true);
+      }
+    })(),
+    (async () => {
+      const lib = await api('/api/tenant/library');
+      if (lib.ok) applyTenantLibrary(lib.data);
+    })(),
+    (async () => {
+      if (!NOTE_LIBRARY) {
+        const nr = await api('/api/note/library');
+        if (nr.ok && Array.isArray(nr.data)) NOTE_LIBRARY = nr.data;
+      }
+    })(),
+  ]);
   await render();
   // 首屏已经画好，这时候才揭开启动遮罩：之前登录页会先闪一下。
   hideBootMask();
+  // 浏览器真正空闲时后台预取一次台账到内存（一次性，不轮询），用户首次点「隐患台账」即可 0 等待直接呈现。
+  const prewarmLedger = async () => {
+    try {
+      if (!S.project || L || S.page === 'ledger') return;
+      const projAtStart = S.project;
+      const r = await api('/api/ledger?slim=1&project=' + encodeURIComponent(projAtStart));
+      if (r.ok && !L && S.project === projAtStart) {
+        L = ledgerState(projAtStart, r.data);
+        _ledgerFresh = true;
+      }
+    } catch (_) { /* 预取失败静默忽略，正常点进台账页会再拉 */ }
+  };
+  if (typeof window.requestIdleCallback === 'function') window.requestIdleCallback(() => { prewarmLedger(); }, { timeout: 3000 });
+  else setTimeout(() => { prewarmLedger(); }, 1200);
   // 后台查更新（不阻塞）
   checkUpdate();
   initVersionBox();

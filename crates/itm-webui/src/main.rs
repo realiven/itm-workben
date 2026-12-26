@@ -361,10 +361,7 @@ fn main() -> wry::Result<()> {
             .with_web_context(&mut web_context)
             .with_asynchronous_custom_protocol("itm".into(), move |request, responder| {
                 let st = state_for_bridge.clone();
-                std::thread::spawn(move || {
-                    let resp = handle_request(request, &st);
-                    responder.respond(resp);
-                });
+                dispatch_protocol_request(request, st, responder);
             })
             .with_url("itm://localhost/index.html")
             .build()
@@ -525,18 +522,78 @@ fn main() -> wry::Result<()> {
     });
 }
 
+/// 自定义协议固定工作线程池：普通请求（页面、静态资源、缩略图、常规 API）复用固定 12 个线程，
+/// 不再每张缩略图请求都 `thread::spawn` 新建一个 OS 线程（一页几百张图时线程创建与调度开销极大）。
+/// 耗时导出/备份/恢复等长任务走独立线程，绝不占满线程池导致进度查询排队。
+fn dispatch_protocol_request(
+    request: wry::http::Request<Vec<u8>>,
+    state: Arc<AppState>,
+    responder: wry::RequestAsyncResponder,
+) {
+    type Job = Box<dyn FnOnce() + Send + 'static>;
+    static POOL_TX: std::sync::OnceLock<std::sync::mpsc::Sender<Job>> = std::sync::OnceLock::new();
+    let tx = POOL_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        let rx = Arc::new(std::sync::Mutex::new(rx));
+        for i in 0..12 {
+            let rx = rx.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("itm-proto-{i}"))
+                .spawn(move || loop {
+                    let job = {
+                        let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.recv()
+                    };
+                    match job {
+                        Ok(j) => j(),
+                        Err(_) => break,
+                    }
+                });
+        }
+        tx
+    });
+
+    let uri_path = request.uri().path();
+    let is_long_task = uri_path.starts_with("/api/export/")
+        || uri_path == "/api/backup/save-to"
+        || uri_path == "/api/restore"
+        || uri_path == "/api/blobs/gc"
+        || uri_path == "/api/pick-folder"
+        || uri_path == "/api/update/apply";
+    let task = move || {
+        let resp = handle_request(request, &state);
+        responder.respond(resp);
+    };
+    if is_long_task {
+        std::thread::spawn(task);
+    } else if let Err(e) = tx.send(Box::new(task)) {
+        // 线程池异常不可用时兜底直接独立线程执行，绝不丢请求。
+        let job = e.0;
+        std::thread::spawn(job);
+    }
+}
+
+/// 是否开启每请求访问日志：默认关闭（日常运行每张图片都不写磁盘日志），
+/// 仅在设置 ITM_TRACE_OUT 的自动化取证模式下输出（与离屏测试脚本约定完全兼容）。
+fn request_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("ITM_TRACE_OUT").is_some())
+}
+
 /// 自定义协议回调：把 wry 的请求转成 bridge::Request，处理后再转回 HttpResponse。
 fn handle_request(
     request: wry::http::Request<Vec<u8>>,
     state: &AppState,
 ) -> wry::http::Response<std::borrow::Cow<'static, [u8]>> {
     let method = request.method().as_str().to_string();
-    let uri = request.uri().to_string();
-    let (path, query) = parse_uri(&uri);
-    // 统一走 itm_webui::trace（内部互斥锁 + 单次整行写盘），避免多线程并发 writeln! 撕裂日志行。
-    trace(&format!("REQ {method} {uri} -> path={path}"));
+    let uri = request.uri();
+    let uri_str = uri.to_string();
+    let (path, query) = parse_uri(&uri_str);
+    if request_trace_enabled() {
+        trace(&format!("REQ {} {uri_str} -> path={path}", method));
+    }
 
-    // 直接取得 body 所有权，避免大图/备份上传再额外复制一份字节缓冲。
+    // 直接取得 body 所有权；JSON 接口只保留解析后的 Value，二进制 restore 只保留 raw_body，互不复制。
     let raw_body = request.into_body();
     let is_binary_upload = path == "/api/restore";
     let body: Value = if raw_body.is_empty() || is_binary_upload {
@@ -557,8 +614,9 @@ fn handle_request(
             }
         }
     };
+    let raw_for_handler = if is_binary_upload { raw_body } else { Vec::new() };
 
-    let resp = route(&method, &path, &query, &body, &raw_body, state);
+    let resp = route(&method, &path, query, body, raw_for_handler, state);
 
     // 更新确认时机：前端已成功加载首页项目数据（说明新版本的界面与 API 真正工作）后再确认，
     // 此前看门狗与回滚备份一直保留守护（修复过早 confirm_update 删回滚保护的风险）。
@@ -576,24 +634,29 @@ fn handle_request(
         }
     }
 
-    // 图片不强制缓存 24 小时（同名覆盖/手动旋转后必须立即看到新像素；本地缩略图磁盘缓存已保证快速响应）。
+    // 图片 URL 均携带前端照片版本参数 `v`（旋转/上传/删除后前端递增该版本改变 URL），
+    // 且后端缩略图缓存键含源文件长度+mtime 签名，故允许浏览器在版本不变时直接复用缓存（切页重绘零重下）。
     let cache = if resp.content_type.starts_with("image/") {
-        "private, no-cache"
+        "private, max-age=3600"
     } else {
         "no-cache"
     };
+    let len = resp.body.len();
     let mut builder = wry::http::Response::builder().status(resp.status);
-    builder = builder.header("Content-Type", resp.content_type);
-    builder = builder.header("Cache-Control", cache);
+    builder = builder
+        .header("Content-Type", resp.content_type)
+        .header("Content-Length", len.to_string())
+        .header("X-Data-Rev", itm_view::rev().to_string())
+        .header("Cache-Control", cache);
     builder.body(std::borrow::Cow::Owned(resp.body)).unwrap()
 }
 
 fn route(
     method: &str,
     path: &str,
-    query: &HashMap<String, String>,
-    body: &Value,
-    raw_body: &[u8],
+    query: HashMap<String, String>,
+    body: Value,
+    raw_body: Vec<u8>,
     state: &AppState,
 ) -> Response {
     // 静态资源
@@ -615,9 +678,9 @@ fn route(
         let req = Request {
             method: method.to_string(),
             path: path.to_string(),
-            query: query.clone(),
-            body: body.clone(),
-            raw_body: raw_body.to_vec(),
+            query,
+            body,
+            raw_body,
         };
         if let Some(resp) = state.dispatch(&req) {
             return resp;
@@ -655,13 +718,23 @@ fn serve_photo(path: &str, query: &HashMap<String, String>, state: &AppState) ->
     if !direct.starts_with(&root) || direct == root {
         return Response::bytes(403, "text/plain; charset=utf-8", b"forbidden".to_vec());
     }
-    let mapped = resolve_photo_path(state, &parts, tenant);
-    let full = match &mapped {
-        Some(m) if m != &direct && (m.exists() || !direct.exists()) => m.clone(),
-        _ => direct.clone(),
+    // 直接路径（已带稳定 UUID 目录）存在时直接使用，绝不为此去锁 Dataset 做名称映射；
+    // 只有旧式「项目名/楼栋名」URL 直拼路径不存在时才回退查映射。
+    let full = if direct.exists() {
+        direct.clone()
+    } else {
+        match resolve_photo_path(state, &parts, tenant) {
+            Some(m) if m != direct && m.exists() => m,
+            _ => direct.clone(),
+        }
     };
 
     let read_photo_at = |p: &std::path::Path| -> Option<Vec<u8>> {
+        // 直接读目录下的实体照片文件（快路径，避免每读一张图都解析整目录 JSON 索引再去 blob 翻找）；
+        // 仅当实体文件缺失（极端仅 blob 存在场景）时回退对象库。
+        if let Ok(b) = std::fs::read(p) {
+            return Some(b);
+        }
         let blobs_root = state.data_dir.join("blobs");
         if let Ok(blobs) = itm_sync::blob::BlobStore::new(&blobs_root) {
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -669,7 +742,7 @@ fn serve_photo(path: &str, query: &HashMap<String, String>, state: &AppState) ->
                 return Some(bytes);
             }
         }
-        std::fs::read(p).ok()
+        None
     };
 
     if want_thumb {
@@ -678,15 +751,22 @@ fn serve_photo(path: &str, query: &HashMap<String, String>, state: &AppState) ->
             .and_then(|v| v.parse::<u32>().ok())
             .filter(|w| (64..=2400).contains(w))
             .unwrap_or(900);
-        // 1. 先查精确缓存（带源文件长度+mtime 签名），命中只读几 KB 小图，完全不读原图（修复先读原图再丢的浪费）。
+        // 1. 内存有界缩略图缓存（键含源文件长度+mtime 签名，上限 8 MB）：命中直接内存拷贝返回，零磁盘 I/O、零 Dataset 锁。
+        let sig = photo_sig_string(&full);
+        let mem_key = format!("{}|w{}|{}", full.to_string_lossy(), want_w, sig);
+        if let Some(bytes) = thumb_mem_cache_get(&mem_key) {
+            return Response::bytes(200, "image/jpeg", bytes);
+        }
+        // 2. 磁盘缩略图缓存（同样带源文件签名），命中后回填内存缓存。
         if let Some((cache_path, _)) = thumb_cache_path(&full, want_w) {
             if let Ok(b) = std::fs::read(&cache_path) {
                 if !b.is_empty() {
+                    thumb_mem_cache_put(&mem_key, &b);
                     return Response::bytes(200, "image/jpeg", b);
                 }
             }
         }
-        // 2. 缓存未命中：读一次原图字节，统一走 itm-docs 展示规则（带已处理标记像素原样不旋转，历史未处理图 EXIF 摆正+横图向左转）。
+        // 3. 两级缓存均未命中：读一次原图生成竖版缩略图（带已处理标记像素原样不旋转，历史未处理图 EXIF 摆正+横图向左转）。
         let Some(raw) = read_photo_at(&full).or_else(|| read_photo_at(&direct)) else {
             return Response::bytes(404, "text/plain; charset=utf-8", b"photo not found".to_vec());
         };
@@ -695,8 +775,13 @@ fn serve_photo(path: &str, query: &HashMap<String, String>, state: &AppState) ->
             Ok((thumb_bytes, _, _)) => {
                 if let Some((cache_path, _)) = thumb_cache_path(&full, want_w) {
                     write_thumb_cache_atomic(&cache_path, &thumb_bytes);
-                    prune_thumb_cache_dir(cache_path.parent().unwrap_or(&full), 1200, 1000);
+                    // 磁盘淘汰节流：每写 32 个新缩略图检查一次目录上限，避免每张新图都对上千个缓存文件做 stat。
+                    static WRITE_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    if WRITE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 32 == 0 {
+                        prune_thumb_cache_dir(cache_path.parent().unwrap_or(&full), 1200, 1000);
+                    }
                 }
+                thumb_mem_cache_put(&mem_key, &thumb_bytes);
                 return Response::bytes(200, "image/jpeg", thumb_bytes);
             }
             Err(e) => {
@@ -721,6 +806,72 @@ fn serve_photo(path: &str, query: &HashMap<String, String>, state: &AppState) ->
             Response::bytes(200, ct, bytes)
         }
         None => Response::bytes(404, "text/plain; charset=utf-8", b"not found".to_vec()),
+    }
+}
+
+fn photo_sig_string(full: &std::path::Path) -> String {
+    std::fs::metadata(full)
+        .ok()
+        .map(|m| {
+            let secs = m.modified().ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            format!("{}-{}", m.len(), secs)
+        })
+        .unwrap_or_else(|| "0-0".to_string())
+}
+
+/// 缩略图内存缓存：按字节预算硬上限 8 MB、超限淘汰最久未访问条目（LRU 近似），
+/// 单张超过 512 KB 的异常大图不入内存缓存，严格保护开窗内存预算。
+struct ThumbMemCache {
+    map: HashMap<String, (u64, Vec<u8>)>,
+    bytes: usize,
+    tick: u64,
+}
+
+const THUMB_MEM_LIMIT_BYTES: usize = 8 * 1024 * 1024;
+
+static THUMB_MEM_CACHE: std::sync::OnceLock<std::sync::Mutex<ThumbMemCache>> = std::sync::OnceLock::new();
+
+fn thumb_mem_cache_get(key: &str) -> Option<Vec<u8>> {
+    let m = THUMB_MEM_CACHE.get()?;
+    let mut g = m.lock().ok()?;
+    g.tick += 1;
+    let tick = g.tick;
+    let entry = g.map.get_mut(key)?;
+    entry.0 = tick;
+    Some(entry.1.clone())
+}
+
+fn thumb_mem_cache_put(key: &str, bytes: &[u8]) {
+    if bytes.is_empty() || bytes.len() > 512 * 1024 {
+        return;
+    }
+    let m = THUMB_MEM_CACHE.get_or_init(|| std::sync::Mutex::new(ThumbMemCache { map: HashMap::new(), bytes: 0, tick: 0 }));
+    let Ok(mut g) = m.lock() else { return };
+    g.tick += 1;
+    let tick = g.tick;
+    if let Some((_, old)) = g.map.insert(key.to_string(), (tick, bytes.to_vec())) {
+        g.bytes = g.bytes.saturating_sub(old.len());
+    }
+    g.bytes += bytes.len();
+    if g.bytes > THUMB_MEM_LIMIT_BYTES {
+        let mut aged: Vec<(u64, String, usize)> = g.map.iter().map(|(k, (t, v))| (*t, k.clone(), v.len())).collect();
+        aged.sort_by_key(|(t, _, _)| *t);
+        let mut remove_bytes = 0usize;
+        let mut to_remove: Vec<String> = Vec::new();
+        for (t, k, len) in aged {
+            if t == g.tick { continue; } // 刚插入的保留
+            if g.bytes.saturating_sub(remove_bytes) <= THUMB_MEM_LIMIT_BYTES * 3 / 4 { break; }
+            remove_bytes += len;
+            to_remove.push(k);
+        }
+        for k in to_remove {
+            if let Some((_, v)) = g.map.remove(&k) {
+                g.bytes = g.bytes.saturating_sub(v.len());
+            }
+        }
     }
 }
 

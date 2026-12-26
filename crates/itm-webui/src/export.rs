@@ -122,7 +122,7 @@ impl ExportState {
         let mut leftovers: Vec<&InspectionRow> = ds.inspections.iter()
             .filter(|r| r.month == month && !roster.contains(&r.building))
             .collect();
-        leftovers.sort_by(|a, b| itm_view::sort::natural(&a.building).cmp(&itm_view::sort::natural(&b.building)));
+        leftovers.sort_by(|a, b| itm_view::sort::natural_cmp(&a.building, &b.building));
         for r in leftovers { legacy.push(report_building(ds, r)); }
         let mut buildings = in_roster;
         buildings.append(&mut legacy);
@@ -970,8 +970,7 @@ fn collect_images(dir: &Path, prefix: &str, out: &mut Vec<(String, PathBuf)>, sk
             itm_view::gallery::is_supported_image_ext(ext)
         })
         .collect();
-    files.sort_by(|a, b| itm_view::sort::natural(&a.file_name().unwrap_or_default().to_string_lossy())
-        .cmp(&itm_view::sort::natural(&b.file_name().unwrap_or_default().to_string_lossy())));
+    files.sort_by(|a, b| itm_view::sort::natural_cmp(&a.file_name().unwrap_or_default().to_string_lossy(), &b.file_name().unwrap_or_default().to_string_lossy()));
     for p in files {
         // 只读前 16 字节校验图片魔数（不整读大图占内存），损坏文件跳过并计数；
         // 真正解码失败的照片还会在打包阶段二次兜底跳过（BUG-013）。

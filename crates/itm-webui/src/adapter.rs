@@ -32,6 +32,19 @@ pub struct AppState {
     pub blobs_gc_running: Arc<AtomicBool>,
     /// 每日巡检照片磁盘哈希缓存（按文件大小+mtime 命中，容量有硬上限，避免切日期重算全部原图哈希）。
     daily_hash_cache: Mutex<crate::daily::HashCache>,
+    /// 当前复用中的 Store 是否已完成首次 ensure_initial_ops 补漏（热重载不再每次全扫 op_log）。
+    init_ops_done: AtomicBool,
+    /// 照片目录内容变更计数：照片上传/删除/旋转/清空后递增，使每日速览等缓存精确失效。
+    photo_epoch: std::sync::atomic::AtomicU64,
+    /// 本月日期速览缓存：(project_key, month, data_rev, photo_epoch, sync_version, days_json)。
+    daily_days_cache: Mutex<Option<(String, String, u64, u64, u64, Vec<Value>)>>,
+    /// 全量台账 JSON 响应字节缓存：(data_rev, project_key, sync_version, bytes)，rev 变化自动失效。
+    ledger_bytes_cache: Mutex<Option<(u64, String, bool, u64, Arc<Vec<u8>>)>>,
+    /// 首页各月汇总 JSON 响应字节缓存：(data_rev, project_key, sync_version, bytes)。
+    overview_bytes_cache: Mutex<Option<(u64, String, u64, Arc<Vec<u8>>)>>,
+    /// 单月实测记录 / 承租记录响应字节缓存：(data_rev, project_key, month, sync_version, bytes)。
+    records_bytes_cache: Mutex<Option<(u64, String, String, u64, Arc<Vec<u8>>)>>,
+    tenant_records_bytes_cache: Mutex<Option<(u64, String, String, u64, Arc<Vec<u8>>)>>,
 }
 
 impl AppState {
@@ -51,9 +64,28 @@ impl AppState {
         // 这里保证 data/import 一定存在（空目录即可），全流程统一用 data/ 作数据根。
         let import_dir = Self::ensure_import_dir(&data_dir);
         let ds = Dataset::load(import_dir);
+        let init_done = ds.init_ops_done();
         // 数据根就是 data_dir 本身（itm.db / sync / photos / blobs 都在其下）。
         let sync = crate::sync_service::SyncService::new(data_dir.clone()).ok();
-        Self { ds: Mutex::new(ds), data_dir, exports: crate::export::ExportState::new(), sync, update: std::sync::Arc::new(update), last_sync_version: std::sync::atomic::AtomicU64::new(0), request_lock: Mutex::new(()), tasks: crate::tasks::TaskRegistry::new(), blobs_gc_running: Arc::new(AtomicBool::new(false)), daily_hash_cache: Mutex::new(crate::daily::HashCache::new()) }
+        Self {
+            ds: Mutex::new(ds),
+            data_dir,
+            exports: crate::export::ExportState::new(),
+            sync,
+            update: std::sync::Arc::new(update),
+            last_sync_version: std::sync::atomic::AtomicU64::new(0),
+            request_lock: Mutex::new(()),
+            tasks: crate::tasks::TaskRegistry::new(),
+            blobs_gc_running: Arc::new(AtomicBool::new(false)),
+            daily_hash_cache: Mutex::new(crate::daily::HashCache::new()),
+            init_ops_done: AtomicBool::new(init_done),
+            photo_epoch: std::sync::atomic::AtomicU64::new(0),
+            daily_days_cache: Mutex::new(None),
+            ledger_bytes_cache: Mutex::new(None),
+            overview_bytes_cache: Mutex::new(None),
+            records_bytes_cache: Mutex::new(None),
+            tenant_records_bytes_cache: Mutex::new(None),
+        }
     }
 
     /// 保证 data/import 存在并返回它，避免回退到 data_dir 导致数据根错位。
@@ -65,8 +97,19 @@ impl AppState {
         import_dir
     }
 
+    fn current_sync_version(&self) -> u64 {
+        self.sync.as_ref().map(|s| s.data_version()).unwrap_or(0)
+    }
+
+    /// 热重载：复用当前 SQLite 连接（保留签名时钟与密钥，不重复 quick_check/migrate/密钥读盘），
+    /// 在锁外重建投影后原子替换内存视图，缩短持锁时间。
     fn reload(&self) {
-        let fresh = Dataset::load(Self::ensure_import_dir(&self.data_dir));
+        let (prev_store, prev_init) = {
+            let mut ds = self.ds.lock().unwrap();
+            (ds.store.take(), ds.init_ops_done())
+        };
+        let fresh = Dataset::load_reusing(Self::ensure_import_dir(&self.data_dir), prev_store, prev_init);
+        self.init_ops_done.store(fresh.init_ops_done(), Ordering::SeqCst);
         if let Ok(mut ds) = self.ds.lock() {
             *ds = fresh;
         }
@@ -74,6 +117,10 @@ impl AppState {
 
     /// 主分派：返回 None 表示未知 API（交给调用方回 404）。
     pub fn dispatch(&self, req: &Request) -> Option<Response> {
+        // 超轻量数据版本查询：只读原子版本号，不占请求锁与 Dataset 锁，供前端切页 DOM 缓存校验数据是否变化。
+        if req.method == "GET" && req.path == "/api/data/rev" {
+            return Some(Response::json(200, &ok_data(json!({ "rev": itm_view::rev() }))));
+        }
         // 进度查询要在拿到请求锁之前处理：耗时操作本身占着锁跑，
         // 如果进度查询也排队等锁，界面就会在整段操作期间完全不动（这正是旧版看不到进度的根因）。
         if req.method == "GET" {
@@ -156,6 +203,31 @@ impl AppState {
         } else { "" };
         if !wanted.is_empty() {
             self.ensure_project(wanted);
+        }
+        // 大列表读接口：按 (数据版本 rev, 项目, 同步版本) 缓存序列化后的响应字节。
+        // 命中时直接拷贝字节返回，省去每次构造 1.4 万个 JSON 对象（约 28 万次键名分配）再序列化的数百 ms 开销。
+        if req.method == "GET" {
+            if path == "/api/ledger" {
+                let bytes = self.ledger_cached_bytes(req.q("slim") == "1");
+                return Some(Response::bytes(200, "application/json; charset=utf-8", bytes));
+            }
+            if path == "/api/records/overview" {
+                let bytes = self.overview_cached_bytes();
+                return Some(Response::bytes(200, "application/json; charset=utf-8", bytes));
+            }
+            if path == "/api/records" {
+                let bytes = self.records_cached_bytes(req.q("month"), false);
+                return Some(Response::bytes(200, "application/json; charset=utf-8", bytes));
+            }
+            if path == "/api/tenant/records" {
+                let bytes = self.records_cached_bytes(req.q("month"), true);
+                return Some(Response::bytes(200, "application/json; charset=utf-8", bytes));
+            }
+            if path == "/api/standard" {
+                static STD_BYTES: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+                let bytes = STD_BYTES.get_or_init(|| serde_json::to_vec(&self.standard()).unwrap_or_default());
+                return Some(Response::bytes(200, "application/json; charset=utf-8", bytes.clone()));
+            }
         }
         let result = match path {
             // ---- 会话 / 版本（启动链）----
@@ -242,6 +314,8 @@ impl AppState {
             "/api/ledger/save" => self.ledger_save(req),
             "/api/ledger/delete" => self.ledger_delete(req),
             "/api/ledger/batch" => self.ledger_batch(req),
+            "/api/ledger/manual/batch-add" => self.ledger_manual_batch_add(req),
+            "/api/ledger/manual/similar" => self.ledger_manual_similar(req),
 
             // ---- 写操作：词库 ----
             "/api/tenant/library/save" => self.tenant_library_save(req),
@@ -309,7 +383,30 @@ impl AppState {
         ) {
             // 只有写入成功才重建内存视图：失败（校验不通过等）没有改动数据，省掉一次全量加载。
             if result.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
-                self.reload();
+                // 纯照片文件写操作（上传/删除/旋转/清空）只改磁盘文件与照片墓碑表，不改变
+                // 巡检/走访/台账行的内存结构，无需全量重读整个 Dataset；递增照片 epoch 与数据版本号
+                // 精确失效目录列表缓存、每日速览缓存与前端图片 URL 即可，同时照常事件驱动通知同步对端。
+                let photo_only = matches!(path,
+                    "/api/photo/upload" | "/api/photo/delete" | "/api/photo/rotate" | "/api/photo/clear"
+                    | "/api/tenant/photo/upload" | "/api/tenant/photo/delete"
+                    | "/api/daily/photo/upload" | "/api/daily/photo/delete" | "/api/daily/photo/rotate" | "/api/daily/photo/clear"
+                );
+                if photo_only {
+                    self.photo_epoch.fetch_add(1, Ordering::SeqCst);
+                    itm_view::bump_photo_stats_epoch();
+                    itm_view::bump_rev();
+                } else if matches!(path,
+                    // 以下写接口在 handler 内部已同步维护好内存 Dataset 对应字段（台账三字段/手工行原地更新
+                    // 或精确增量刷新、项目词库忽略名单已写内存、冲突处理内部已重载），无需全量重读整库投影。
+                    "/api/ledger/save" | "/api/ledger/delete" | "/api/ledger/batch" | "/api/ledger/manual/batch-add"
+                    | "/api/conflict/resolve" | "/api/project/staff/add" | "/api/ignore/set"
+                    | "/api/tenant/base/save" | "/api/tenant/rename"
+                    | "/api/tenant/library/save" | "/api/note/library/save"
+                ) {
+                    itm_view::bump_rev();
+                } else {
+                    self.reload();
+                }
                 // 业务数据落盘后事件驱动通知对端（150ms 去抖，空闲零开销；局域网优先）。
                 if let Some(sync) = &self.sync {
                     sync.notify_local_change();
@@ -534,6 +631,8 @@ impl AppState {
 
     fn records_overview(&self, _project: &str) -> Value {
         let ds = self.ds.lock().unwrap();
+        // 先并行预热未命中目录缓存的照片目录：避免在全局请求锁内串行 read_dir 上千个目录造成首屏数秒等待。
+        prewarm_photo_dir_cache(ds.inspections.iter().map(|r| ds.inspection_photo_dir(r)).collect());
         let mut out = Map::new();
         for r in ds.inspections.iter() {
             let month = &r.month;
@@ -543,7 +642,7 @@ impl AppState {
                 s.findings.iter().filter(|f| !f.system.trim().is_empty() || !f.desc.trim().is_empty()).count()
             };
             let abn: usize = r.systems.iter().map(count_valid).sum();
-            let photos = list_photo_files(&ds.inspection_photo_dir(r)).len();
+            let photos = photo_files_arc(&ds.inspection_photo_dir(r)).len();
             let mut systems = Map::new();
             for s in &r.systems {
                 let n = count_valid(s);
@@ -557,6 +656,76 @@ impl AppState {
             month_map[bname] = json!({ "abn": abn, "photos": photos, "systems": systems });
         }
         ok_data(Value::Object(out))
+    }
+
+    fn ledger_cached_bytes(&self, slim: bool) -> Vec<u8> {
+        let ds = self.ds.lock().unwrap();
+        let rev = itm_view::rev();
+        let pk = ds.project_key.clone();
+        drop(ds);
+        let sv = self.current_sync_version();
+        if let Ok(g) = self.ledger_bytes_cache.lock() {
+            if let Some((crev, cpk, cslim, csv, bytes)) = g.as_ref() {
+                if *crev == rev && cpk == &pk && *cslim == slim && *csv == sv {
+                    return bytes.as_ref().clone();
+                }
+            }
+        }
+        let bytes = Arc::new({
+            let ds = self.ds.lock().unwrap();
+            ledger_fast_bytes(&ds, slim)
+        });
+        if let Ok(mut g) = self.ledger_bytes_cache.lock() {
+            *g = Some((rev, pk, slim, sv, bytes.clone()));
+        }
+        bytes.as_ref().clone()
+    }
+
+    fn records_cached_bytes(&self, month: &str, tenant: bool) -> Vec<u8> {
+        let rev = itm_view::rev();
+        let (pk, month_str) = {
+            let ds = self.ds.lock().unwrap();
+            (ds.project_key.clone(), month.to_string())
+        };
+        let sv = self.current_sync_version();
+        let cache = if tenant { &self.tenant_records_bytes_cache } else { &self.records_bytes_cache };
+        if let Ok(g) = cache.lock() {
+            if let Some((crev, cpk, cm, csv, bytes)) = g.as_ref() {
+                if *crev == rev && cpk == &pk && cm == &month_str && *csv == sv {
+                    return bytes.as_ref().clone();
+                }
+            }
+        }
+        let bytes = Arc::new({
+            let ds = self.ds.lock().unwrap();
+            if tenant { tenant_records_fast_bytes(&ds, &month_str) } else { records_fast_bytes(&ds, &month_str) }
+        });
+        if let Ok(mut g) = cache.lock() {
+            *g = Some((rev, pk, month_str, sv, bytes.clone()));
+        }
+        bytes.as_ref().clone()
+    }
+
+    fn overview_cached_bytes(&self) -> Vec<u8> {
+        let rev = itm_view::rev();
+        let (pk, project_name) = {
+            let ds = self.ds.lock().unwrap();
+            (ds.project_key.clone(), ds.project_name.clone())
+        };
+        let sv = self.current_sync_version();
+        if let Ok(g) = self.overview_bytes_cache.lock() {
+            if let Some((crev, cpk, csv, bytes)) = g.as_ref() {
+                if *crev == rev && cpk == &pk && *csv == sv {
+                    return bytes.as_ref().clone();
+                }
+            }
+        }
+        let val = self.records_overview(&project_name);
+        let bytes = Arc::new(serde_json::to_vec(&val).unwrap_or_default());
+        if let Ok(mut g) = self.overview_bytes_cache.lock() {
+            *g = Some((rev, pk, sv, bytes.clone()));
+        }
+        bytes.as_ref().clone()
     }
 
     fn records(&self, _project: &str, month: &str) -> Value {
@@ -605,14 +774,26 @@ impl AppState {
 
     fn photo_months(&self, _project: &str) -> Value {
         let ds = self.ds.lock().unwrap();
-        let mut months: Vec<String> = ds
-            .inspections
-            .iter()
-            .filter(|r| !list_photo_files(&ds.inspection_photo_dir(r)).is_empty())
-            .map(|r| r.month.clone())
-            .collect();
-        months.sort();
-        months.dedup();
+        // 只为「尚未确认有照片的月份」定位一个代表目录扫描即可：一个月份只要找到 1 张实测照片就有该月，
+        // 旧实现逐条记录扫目录并收集排序全部文件名（1931 条记录时耗时 2.4 秒），现降到每月最多查一次。
+        let mut found: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut checked_empty_dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+        for r in &ds.inspections {
+            if found.contains(&r.month) {
+                continue;
+            }
+            let dir = ds.inspection_photo_dir(r);
+            if checked_empty_dirs.contains(&dir) {
+                continue;
+            }
+            if photo_files_arc(&dir).is_empty() {
+                checked_empty_dirs.insert(dir);
+            } else {
+                found.insert(r.month.clone());
+            }
+        }
+        // 兼容「照片已上传但对应巡检记录已删」的月份？原实现也只统计 ds.inspections 中有记录的月份，口径完全一致。
+        let months: Vec<String> = found.into_iter().collect();
         ok_data(json!(months))
     }
 
@@ -679,37 +860,7 @@ impl AppState {
     // ===== 台账 =====
     fn ledger(&self, _project: &str) -> Value {
         let ds = self.ds.lock().unwrap();
-        let records: Vec<Value> = ds
-            .ledger
-            .iter()
-            .map(|r| {
-                {
-                    // 手工条目没有来源实体：来源="手工"，且不写来源键/来源ID（否则前端
-                    // 会误判为来源条目，锁死事实字段并显示无效的"去来源修改"按钮）。
-                    let is_manual = r.source_kind == itm_view::LedgerSource::Manual;
-                    let mut row = json!({
-                        "id": r.source_key,
-                        "发现日期": r.found_date,
-                        "楼宇名称": r.building,
-                        "问题描述": r.desc,
-                        "销号日期": r.close_date,
-                        "维修人员": r.repairer,
-                        "备注": r.remark,
-                        "来源": if is_manual { "手工" } else { r.source_kind.label() },
-                        "源已删除": r.source_deleted,
-                        "月份": r.month
-                    });
-                    if !is_manual {
-                        row["来源ID"] = json!(r.source_ref);
-                        row["来源键"] = json!(r.source_key);
-                        row["来源月份"] = json!(r.month);
-                        row["来源系统"] = json!(r.system);
-                        row["来源记录"] = json!(r.source_ref);
-                    }
-                    row
-                }
-            })
-            .collect();
+        let records: Vec<Value> = ds.ledger.iter().map(ledger_row_json).collect();
         let staff = ds.staff.clone();
         ok_data(json!({
             "记录": records,
@@ -725,6 +876,143 @@ impl AppState {
                 "源记录已删除": ds.ledger.iter().filter(|r| r.source_deleted).count()
             }
         }))
+    }
+
+    /// 批量新增手工隐患（每日巡检「添加隐患」入口）：
+    /// - 发现日期强制使用传入的当天日期 `date`（服务端校验合法 YYYY-MM-DD），不接受客户端另改；
+    /// - 服务端按「同楼宇/单位名称 + 完全相同问题描述」（与前端原判重口径一致，不分日期）去重跳过；
+    /// - 单事务一次性写入全部新条目并写操作日志，失败整批回滚（红线 1：不部分写入）；
+    /// - 最后只做一次内存视图重载，替代原来逐条 HTTP + 逐条全量重载导致的秒级延迟。
+    fn ledger_manual_batch_add(&self, req: &Request) -> Value {
+        let project = req.b("project");
+        if project.is_empty() || !self.ensure_project(project) { return err("项目不存在"); }
+        let date = req.b("date").trim().to_string();
+        if !valid_date(&date) { return err("发现日期格式不正确（应为 YYYY-MM-DD）"); }
+        let empty_arr = Vec::new();
+        let arr = req.body.get("items").and_then(|v| v.as_array()).unwrap_or(&empty_arr);
+        if arr.is_empty() { return err("没有可保存的隐患内容"); }
+        if arr.len() > 500 { return err("单次最多保存 500 条隐患，请分批提交"); }
+
+        let mut ds = self.ds.lock().unwrap();
+        let mut seen: std::collections::HashSet<(String, String)> = ds.ledger.iter()
+            .filter(|r| r.source_kind == itm_view::LedgerSource::Manual)
+            .map(|r| (r.building.trim().to_string(), r.desc.trim().to_string()))
+            .collect();
+        let month = date[..7].to_string();
+        let project_key = ds.project_key.clone();
+        let mut prepared: Vec<(itm_store::ManualLedger, itm_store::LedgerEdit)> = Vec::new();
+        let mut skipped_texts: Vec<String> = Vec::new();
+        let mut batch_bad = 0usize;
+        for it in arr {
+            let building = truncate_text(it.get("building").and_then(|v| v.as_str()).unwrap_or(""), 120).trim().to_string();
+            let desc = truncate_text(it.get("desc").and_then(|v| v.as_str()).unwrap_or(""), 1000).trim().to_string();
+            let remark = truncate_text(it.get("remark").and_then(|v| v.as_str()).unwrap_or(""), 1000);
+            if building.is_empty() || desc.is_empty() { batch_bad += 1; continue; }
+            let key = (building.clone(), desc.clone());
+            if !seen.insert(key) {
+                skipped_texts.push(desc);
+                continue;
+            }
+            let id = itm_store::new_entity_id();
+            prepared.push((
+                itm_store::ManualLedger {
+                    id,
+                    project: project_key.clone(),
+                    building,
+                    month: month.clone(),
+                    system: String::new(),
+                    desc,
+                    found_date: date.clone(),
+                },
+                itm_store::LedgerEdit { remark, repairer: String::new(), close_date: String::new() },
+            ));
+        }
+
+        let mut saved = 0usize;
+        if !prepared.is_empty() {
+            let res = match ds.store.as_mut() {
+                Some(store) => store.add_manual_ledger_batch_atomic(&prepared, &project_key),
+                None => Err("数据库未打开".to_string()),
+            };
+            match res {
+                Ok(n) => saved = n,
+                Err(e) => return err(format!("批量保存隐患失败，整批未写入：{e}")),
+            }
+            if let Err(e) = ds.refresh_manual_rows() {
+                return err(format!("刷新台账视图失败（数据已落库）：{e}"));
+            }
+        }
+        let hazards: Vec<Value> = ds.ledger.iter()
+            .filter(|r| r.source_kind == itm_view::LedgerSource::Manual && r.found_date == date)
+            .map(ledger_row_json)
+            .collect();
+        let meta_final = self.ledger_meta_json_locked(&ds);
+        drop(ds);
+        ok_data(json!({
+            "saved": saved,
+            "skipped": skipped_texts.len(),
+            "skippedTexts": skipped_texts,
+            "invalid": batch_bad,
+            "hazards": hazards,
+            "元数据": meta_final,
+        }))
+    }
+
+    fn ledger_meta_json_locked(&self, ds: &Dataset) -> Value {
+        json!({
+            "楼栋": ds.buildings.iter().map(|b| b.name.clone()).collect::<Vec<_>>(),
+            "承租单位": ds.tenant_names,
+            "人员库": ds.staff
+        })
+    }
+
+    /// 轻量相似/重复手工隐患查询：供每日巡检录入提示使用，避免前端拉取并常驻全量数 MB 台账 JSON。
+    fn ledger_manual_similar(&self, req: &Request) -> Value {
+        let project = req.b("project");
+        if project.is_empty() || !self.ensure_project(project) { return err("项目不存在"); }
+        let building = req.b("building").trim().to_string();
+        let problem = req.b("problem").trim().to_string();
+        let date = req.b("date").trim().to_string();
+        let ds = self.ds.lock().unwrap();
+        // 拆分多行做精确重复比对（与前端 ledgerSplitForInput 简化规则一致：按换行/分号拆）
+        let raw_lines: Vec<String> = problem
+            .split(|c: char| c == '\n' || c == '\r' || c == '；' || c == ';')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mut exact_texts: Vec<String> = Vec::new();
+        if !building.is_empty() {
+            for line in &raw_lines {
+                let dup = ds.ledger.iter().any(|r| {
+                    r.source_kind == itm_view::LedgerSource::Manual && r.building == building && r.desc.trim() == line
+                });
+                if dup && !exact_texts.contains(line) { exact_texts.push(line.clone()); }
+            }
+        }
+        let terms: Vec<String> = problem
+            .split(|c: char| !c.is_alphanumeric())
+            .map(|s| s.trim().to_string())
+            .filter(|s| s.chars().count() >= 2)
+            .take(4)
+            .collect();
+        let mut similar: Vec<Value> = Vec::new();
+        if !terms.is_empty() || !building.is_empty() {
+            for r in ds.ledger.iter().filter(|r| r.source_kind == itm_view::LedgerSource::Manual) {
+                if similar.len() >= 3 { break; }
+                if exact_texts.iter().any(|t| r.desc.trim() == t && r.building == building) { continue; }
+                let desc = &r.desc;
+                let hit = terms.iter().any(|t| desc.contains(t.as_str())) || (desc.chars().count() >= 2 && problem.contains(desc.as_str()));
+                if hit || (raw_lines.is_empty() && !building.is_empty() && r.building == building && desc.contains(&building)) {
+                    similar.push(json!({
+                        "building": r.building, "desc": r.desc, "found_date": r.found_date, "close_date": r.close_date
+                    }));
+                }
+            }
+        }
+        let day_count = if valid_date(&date) {
+            ds.ledger.iter().filter(|r| r.source_kind == itm_view::LedgerSource::Manual && r.found_date == date).count()
+        } else { 0 };
+        ok_data(json!({ "exactTexts": exact_texts, "similar": similar, "dayCount": day_count }))
     }
 
     // ===== 数据目录 / 同步状态 =====
@@ -1068,7 +1356,11 @@ impl AppState {
             Some(k) => {
                 if itm_view::active_project().as_deref() != Some(k.as_str()) {
                     itm_view::set_active_project(Some(k));
-                    *ds = reload_ds(&self.data_dir);
+                    let prev_store = ds.store.take();
+                    let prev_init = ds.init_ops_done();
+                    let fresh = Dataset::load_reusing(Self::ensure_import_dir(&self.data_dir), prev_store, prev_init);
+                    self.init_ops_done.store(fresh.init_ops_done(), Ordering::SeqCst);
+                    *ds = fresh;
                 }
                 true
             }
@@ -1925,10 +2217,68 @@ impl AppState {
             "fire": bundle.count_kind("fire"),
             "tenant": bundle.count_kind("tenant"),
         });
-        let days: Vec<Value> = crate::daily::month_day_summaries(&ds, &month, &blobs, &mut cache)
-            .into_iter()
-            .map(|(d, count, local)| json!({ "date": d, "count": count, "local": local }))
-            .collect();
+
+        // 当日手工隐患 + 本月每日手工隐患计数：在 ds.ledger 上做一次 O(N) 遍历同时得到，
+        // 不再让前端为了「本日几条隐患」拉取并过滤整个 6.8MB 的全量台账。
+        let mut manual_month_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        let mut day_hazards: Vec<Value> = Vec::new();
+        let mut month_manual_total = 0usize;
+        let mut open_manual_total = 0usize;
+        for r in &ds.ledger {
+            if r.source_kind != itm_view::LedgerSource::Manual { continue; }
+            if r.close_date.is_empty() { open_manual_total += 1; }
+            if r.found_date.starts_with(&month) {
+                *manual_month_counts.entry(r.found_date.as_str()).or_insert(0) += 1;
+                month_manual_total += 1;
+            }
+            if r.found_date == date {
+                day_hazards.push(ledger_row_json(r));
+            }
+        }
+        let day_hazard_count = day_hazards.len();
+        let day_open_count = day_hazards.iter().filter(|h| h.get("销号日期").and_then(|v| v.as_str()).unwrap_or("").is_empty()).count();
+
+        // 本月日期速览按 (项目, 月份, 数据版本, 照片变更代数, 同步版本) 做精确缓存：
+        // 同一月份内切换日期时直接复用速览数组（0 重扫目录），只重算当天照片明细。
+        let rev = itm_view::rev();
+        let pk = ds.project_key.clone();
+        let pe = self.photo_epoch.load(Ordering::SeqCst);
+        let sv = self.current_sync_version();
+        let days: Vec<Value> = {
+            let cached = self.daily_days_cache.lock().ok().and_then(|g| {
+                g.as_ref().and_then(|(cpk, cm, crev, cpe, csv, d)| {
+                    if cpk == &pk && cm == &month && *crev == rev && *cpe == pe && *csv == sv {
+                        Some(d.clone())
+                    } else { None }
+                })
+            });
+            match cached {
+                Some(d) => d,
+                None => {
+                    // 速览日期集合 = 本月有照片的日期 ∪ 本月有手工隐患的日期（只录了隐患没照片的日子也要能点进去！）
+                    let mut by_date: std::collections::BTreeMap<String, (usize, usize)> =
+                        std::collections::BTreeMap::new();
+                    for (d, count, local) in crate::daily::month_day_summaries(&ds, &month, &blobs, &mut cache) {
+                        by_date.insert(d, (count, local));
+                    }
+                    for (fd, _) in &manual_month_counts {
+                        by_date.entry(fd.to_string()).or_insert((0, 0));
+                    }
+                    let mut computed: Vec<Value> = by_date.into_iter().map(|(d, (count, local))| {
+                        let hc = manual_month_counts.get(d.as_str()).copied().unwrap_or(0);
+                        json!({ "date": d, "count": count, "local": local, "hazards": hc })
+                    }).collect();
+                    computed.sort_by(|a, b| {
+                        b["date"].as_str().unwrap_or("").cmp(a["date"].as_str().unwrap_or(""))
+                    });
+                    if let Ok(mut g) = self.daily_days_cache.lock() {
+                        *g = Some((pk, month.clone(), rev, pe, sv, computed.clone()));
+                    }
+                    computed
+                }
+            }
+        };
+        let meta = self.ledger_meta_json_locked(&ds);
         ok_data(json!({
             "date": date,
             "month": month,
@@ -1936,6 +2286,14 @@ impl AppState {
             "counts": counts,
             "localFiles": bundle.local_file_count,
             "days": days,
+            "hazards": day_hazards,
+            "hazardCounts": {
+                "day": day_hazard_count,
+                "dayOpen": day_open_count,
+                "month": month_manual_total,
+                "openManual": open_manual_total
+            },
+            "元数据": meta
         }))
     }
 
@@ -2066,15 +2424,31 @@ impl AppState {
         }))
     }
 
-    /// 收集某一天汇总中指定内容哈希对应的所有物理文件位置（目录绝对路径 + 文件名）。
-    fn daily_locations_for_hash(&self, date: &str, hash: &str) -> Vec<(PathBuf, String)> {
+    /// 检查某内容哈希是否关联了当天的实测记录或承租月检（出现在任一非本页来源目录中）。
+    fn daily_hash_has_external_source(&self, date: &str, hash: &str) -> bool {
+        let Ok(blobs) = itm_sync::blob::BlobStore::new(&self.data_dir.join("blobs")) else {
+            return false;
+        };
+        let ds = self.ds.lock().unwrap();
+        let mut cache = self.daily_hash_cache.lock().unwrap();
+        for origin in crate::daily::collect_day_origins(&ds, date) {
+            if origin.kind == "local" { continue; }
+            if crate::daily::list_origin_files(&origin, &blobs, &mut cache).iter().any(|(_, h)| h == hash) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 收集指定内容哈希在「本页直传目录（daily-YYYY-MM-DD）」内的物理文件位置（绝不包含实测/月检目录）。
+    fn daily_local_locations_for_hash(&self, date: &str, hash: &str) -> Vec<(PathBuf, String)> {
         let Ok(blobs) = itm_sync::blob::BlobStore::new(&self.data_dir.join("blobs")) else {
             return Vec::new();
         };
         let ds = self.ds.lock().unwrap();
         let mut cache = self.daily_hash_cache.lock().unwrap();
         let mut out: Vec<(PathBuf, String)> = Vec::new();
-        for origin in crate::daily::collect_day_origins(&ds, date) {
+        for origin in crate::daily::collect_day_origins(&ds, date).into_iter().filter(|o| o.kind == "local") {
             for (name, h) in crate::daily::list_origin_files(&origin, &blobs, &mut cache) {
                 if h == hash {
                     out.push((origin.dir.clone(), name));
@@ -2084,8 +2458,10 @@ impl AppState {
         out
     }
 
-    /// 删除当天汇总中的一张照片：对该哈希在当天所有来源目录（含本页、实测、月检）中的对应文件
-    /// 逐个先写删除墓碑再删文件，保证合并视图里删干净、不同步复活。
+    /// 删除每日巡检中的一张照片（严格边界）：
+    /// - 按 filename 删除（如「撤销刚上传」）：只删本页直传目录中该文件；
+    /// - 按 hash 删除：只允许「未关联实测/月检、仅属于本页」的照片，只删本页目录对应文件；
+    ///   一旦该 hash 关联了实测或月检，直接拒绝并提示去来源页面操作（前端也不展示删除按钮）。
     fn daily_photo_delete(&self, req: &Request) -> Value {
         let project = req.b("project");
         if project.is_empty() || !self.ensure_project(project) { return err("项目不存在"); }
@@ -2110,7 +2486,10 @@ impl AppState {
             if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return err("照片哈希参数不正确");
             }
-            self.daily_locations_for_hash(date, &hash)
+            if self.daily_hash_has_external_source(date, &hash) {
+                return err("这张照片来自实测记录或承租月检（或已与其关联），请到对应来源页面删除；本页未改动任何照片");
+            }
+            self.daily_local_locations_for_hash(date, &hash)
         };
         if targets.is_empty() {
             return err("未找到该照片，可能已被删除，请刷新后重试");
@@ -2135,8 +2514,8 @@ impl AppState {
         ok_data(json!({ "deleted": deleted, "failed": failed }))
     }
 
-    /// 旋转当天汇总中的一张照片：对该哈希在所有来源目录中的对应文件统一旋转写回，
-    /// 使各来源文件旋转后仍保持同一像素与同一哈希，合并视图不拆散。
+    /// 旋转每日巡检中的一张照片（严格边界）：只允许旋转「未关联实测/月检、仅属于本页」的照片，
+    /// 只写回本页直传目录文件；关联了实测/月检的照片一律拒绝，避免改变实测报告/月检报告里的原图方向。
     fn daily_photo_rotate(&self, req: &Request) -> Value {
         let project = req.b("project");
         if project.is_empty() || !self.ensure_project(project) { return err("项目不存在"); }
@@ -2148,7 +2527,10 @@ impl AppState {
         }
         let direction = req.b("direction");
         if direction != "left" && direction != "right" { return err("旋转方向不正确（应为 left 或 right）"); }
-        let targets = self.daily_locations_for_hash(date, &hash);
+        if self.daily_hash_has_external_source(date, &hash) {
+            return err("这张照片来自实测记录或承租月检（或已与其关联），请到对应来源页面旋转；本页未改动任何照片");
+        }
+        let targets = self.daily_local_locations_for_hash(date, &hash);
         if targets.is_empty() {
             return err("未找到该照片，可能已被删除，请刷新后重试");
         }
@@ -2193,15 +2575,15 @@ impl AppState {
         {
             let mut ds = self.ds.lock().unwrap();
             for (i, f) in files.iter().enumerate() {
-                handle.step(
-                    format!("正在删除照片（{}/{}）：{f}", i + 1, total),
-                    Some(((i + 1) * 90 / total) as u8),
-                    Some(format!("已删除 {deleted} 张")),
-                );
                 match tombstone_and_delete(&mut ds, &dir, f) {
                     Ok(()) => deleted += 1,
                     Err(e) => failed.push(format!("{f}：{e}")),
                 }
+                handle.step(
+                    format!("正在清理本页照片（{}/{}）：{f}", i + 1, total),
+                    Some(((i + 1) * 90 / total) as u8),
+                    Some(format!("已删除 {deleted} 张")),
+                );
             }
         }
         {
@@ -2298,10 +2680,10 @@ impl AppState {
                 store.add_manual_ledger_atomic(&entry, &project_id, &edit)
             } else { Err("数据库未打开".into()) };
             match result {
-                Ok(()) => {
-                    ds.rebuild_ledger();
-                    ok_data(json!({ "id": id }))
-                }
+                Ok(()) => match ds.refresh_manual_rows() {
+                    Ok(()) => ok_data(json!({ "id": id })),
+                    Err(e) => err(e),
+                },
                 Err(e) => err(e),
             }
         } else {
@@ -2355,9 +2737,11 @@ impl AppState {
         let mut ds = self.ds.lock().unwrap();
         // 红线 1/如实反馈：先整批预检。来源行（楼栋实测/承租单位）只读不允许在台账删除；
         // 任何非手工或不存在的 id 一律整批拒绝、一行不删，绝不「删一半却报成功」。
-        let non_manual = ids.iter().filter(|id| {
-            !ds.ledger.iter().any(|r| r.source_key == id.as_str() && r.source_kind == itm_view::LedgerSource::Manual)
-        }).count();
+        let manual_keys: std::collections::HashSet<&str> = ds.ledger.iter()
+            .filter(|r| r.source_kind == itm_view::LedgerSource::Manual)
+            .map(|r| r.source_key.as_str())
+            .collect();
+        let non_manual = ids.iter().filter(|id| !manual_keys.contains(id.as_str())).count();
         if non_manual > 0 {
             let msg = format!("所选包含 {non_manual} 条非手工来源条目（来自楼栋实测/承租检查的隐患请到对应记录页修改），台账未删除任何条目");
             handle.fail(msg.clone());
@@ -2380,8 +2764,9 @@ impl AppState {
             }
         }
         if failed.is_empty() && n == ids.len() {
-            handle.step("正在重建台账", Some(95), Some(format!("✓ 已删除 {n} 条")));
-            ds.rebuild_ledger();
+            handle.step("正在刷新台账", Some(95), Some(format!("✓ 已删除 {n} 条")));
+            // delete_manual_ledger 已逐条从内存移除；再按库内手工表精确对齐一次，保持销号统计一致。
+            let _ = ds.refresh_manual_rows();
             handle.succeed(Some(json!({ "删除": n })), format!("✓ 已删除 {n} 条隐患"));
             ok_data(json!({ "删除": n }))
         } else {
@@ -2401,8 +2786,9 @@ impl AppState {
         if !close.is_empty() && !valid_date(close) { return err("销号日期格式不正确（应为 YYYY-MM-DD）"); }
         if ids.is_empty() { return err("请先勾选要销号的隐患"); }
         if !close.is_empty() {
+            let id_set: std::collections::HashSet<&str> = ids.iter().map(|s| s.as_str()).collect();
             let early = self.ds.lock().unwrap().ledger.iter()
-                .filter(|r| ids.iter().any(|id| id == &r.source_key) && !r.found_date.is_empty() && close < r.found_date.as_str())
+                .filter(|r| id_set.contains(r.source_key.as_str()) && !r.found_date.is_empty() && close < r.found_date.as_str())
                 .count();
             if early > 0 {
                 return err(format!("有 {early} 条隐患的发现日期晚于销号日期（{close}），未执行批量销号"));
@@ -2849,12 +3235,265 @@ impl AppState {
 }
 
 /// 重新加载 Dataset（用于切换项目后刷新视图）。
-fn reload_ds(data_dir: &std::path::Path) -> Dataset {
-    let import_dir = data_dir.join("import");
-    if !import_dir.is_dir() {
-        let _ = std::fs::create_dir_all(&import_dir);
+/// 直接借用 Dataset 切片流式序列化台账（跳过构建 1.4 万个 serde_json::Value 中间树的约 28 万次键名分配）。
+#[derive(serde::Serialize)]
+struct LedgerRowSer<'a> {
+    id: &'a str,
+    #[serde(rename = "发现日期")]
+    found_date: &'a str,
+    #[serde(rename = "楼宇名称")]
+    building: &'a str,
+    #[serde(rename = "问题描述")]
+    desc: &'a str,
+    #[serde(rename = "销号日期")]
+    close_date: &'a str,
+    #[serde(rename = "维修人员")]
+    repairer: &'a str,
+    #[serde(rename = "备注")]
+    remark: &'a str,
+    #[serde(rename = "来源")]
+    source_label: &'a str,
+    #[serde(rename = "源已删除")]
+    source_deleted: bool,
+    #[serde(rename = "月份")]
+    month: &'a str,
+    #[serde(rename = "来源ID", skip_serializing_if = "Option::is_none")]
+    source_id: Option<&'a str>,
+    #[serde(rename = "来源键", skip_serializing_if = "Option::is_none")]
+    source_key: Option<&'a str>,
+    #[serde(rename = "来源月份", skip_serializing_if = "Option::is_none")]
+    source_month: Option<&'a str>,
+    #[serde(rename = "来源系统", skip_serializing_if = "Option::is_none")]
+    source_system: Option<&'a str>,
+    #[serde(rename = "来源记录", skip_serializing_if = "Option::is_none")]
+    source_rec: Option<&'a str>,
+}
+
+#[derive(serde::Serialize)]
+struct LedgerMetaSer<'a> {
+    #[serde(rename = "楼栋")]
+    buildings: Vec<&'a str>,
+    #[serde(rename = "承租单位")]
+    tenants: &'a [String],
+    #[serde(rename = "人员库")]
+    staff: &'a [String],
+}
+
+#[derive(serde::Serialize)]
+struct LedgerStatsSer {
+    #[serde(rename = "总数")]
+    total: usize,
+    #[serde(rename = "已销号")]
+    closed: usize,
+    #[serde(rename = "未销号")]
+    open: usize,
+    #[serde(rename = "源记录已删除")]
+    source_deleted: usize,
+}
+
+#[derive(serde::Serialize)]
+struct LedgerDataSer<'a> {
+    #[serde(rename = "记录")]
+    records: Vec<LedgerRowSer<'a>>,
+    #[serde(rename = "元数据")]
+    meta: LedgerMetaSer<'a>,
+    #[serde(rename = "统计")]
+    stats: LedgerStatsSer,
+}
+
+#[derive(serde::Serialize)]
+struct OkEnvelope<T: serde::Serialize> {
+    ok: bool,
+    data: T,
+}
+
+fn ledger_fast_bytes(ds: &Dataset, slim: bool) -> Vec<u8> {
+    let mut closed = 0usize;
+    let mut source_deleted = 0usize;
+    let records: Vec<LedgerRowSer<'_>> = ds.ledger.iter().map(|r| {
+        if !r.close_date.is_empty() { closed += 1; }
+        if r.source_deleted { source_deleted += 1; }
+        let is_manual = r.source_kind == itm_view::LedgerSource::Manual;
+        LedgerRowSer {
+            id: &r.source_key,
+            found_date: &r.found_date,
+            building: &r.building,
+            desc: &r.desc,
+            close_date: &r.close_date,
+            repairer: &r.repairer,
+            remark: &r.remark,
+            source_label: if is_manual { "手工" } else { r.source_kind.label() },
+            source_deleted: r.source_deleted,
+            month: &r.month,
+            source_id: if is_manual { None } else { Some(r.source_ref.as_str()) },
+            // slim 模式省略与 id/月份 重复的键（前端解析后自动补齐），非 slim 保持原样。
+            source_key: if is_manual || slim { None } else { Some(r.source_key.as_str()) },
+            source_month: if is_manual || slim { None } else { Some(r.month.as_str()) },
+            source_system: if is_manual { None } else { Some(r.system.as_str()) },
+            source_rec: if is_manual || slim { None } else { Some(r.source_ref.as_str()) },
+        }
+    }).collect();
+    let total = records.len();
+    let envelope = OkEnvelope {
+        ok: true,
+        data: LedgerDataSer {
+            records,
+            meta: LedgerMetaSer {
+                buildings: ds.buildings.iter().map(|b| b.name.as_str()).collect(),
+                tenants: &ds.tenant_names,
+                staff: &ds.staff,
+            },
+            stats: LedgerStatsSer {
+                total,
+                closed,
+                open: total - closed,
+                source_deleted,
+            },
+        },
+    };
+    serde_json::to_vec(&envelope).unwrap_or_default()
+}
+
+#[derive(serde::Serialize)]
+struct FireFindingSer<'a> {
+    #[serde(rename = "类型")]
+    typ: &'a str,
+    #[serde(rename = "描述")]
+    desc: &'a str,
+    id: &'a str,
+}
+
+#[derive(serde::Serialize)]
+struct FireSystemSer<'a> {
+    #[serde(rename = "名称")]
+    name: &'a str,
+    #[serde(rename = "状态")]
+    status: &'a str,
+    #[serde(rename = "异常")]
+    findings: Vec<FireFindingSer<'a>>,
+}
+
+#[derive(serde::Serialize)]
+struct FireRecordSer<'a> {
+    #[serde(rename = "日期")]
+    date: &'a str,
+    #[serde(rename = "补测日期")]
+    extra_dates: &'a [String],
+    #[serde(rename = "照片")]
+    photos: &'a [String],
+    #[serde(rename = "系统")]
+    systems: Vec<FireSystemSer<'a>>,
+    #[serde(rename = "处理情况")]
+    handling: &'a str,
+    #[serde(rename = "_photos")]
+    photos2: &'a [String],
+}
+
+fn records_fast_bytes(ds: &Dataset, month: &str) -> Vec<u8> {
+    use std::collections::BTreeMap;
+    let mut dir_cache: BTreeMap<PathBuf, Arc<Vec<String>>> = BTreeMap::new();
+    let items: Vec<(&itm_view::InspectionRow, Arc<Vec<String>>)> = ds.inspections.iter()
+        .filter(|r| r.month == month)
+        .map(|r| {
+            let dir = ds.inspection_photo_dir(r);
+            let photos = dir_cache.entry(dir.clone()).or_insert_with(|| photo_files_arc(&dir)).clone();
+            (r, photos)
+        })
+        .collect();
+    let mut out: BTreeMap<String, FireRecordSer<'_>> = BTreeMap::new();
+    for (r, photos) in &items {
+        let systems: Vec<FireSystemSer<'_>> = r.systems.iter().map(|s| {
+            let findings: Vec<FireFindingSer<'_>> = s.findings.iter().map(|f| {
+                FireFindingSer { typ: &f.desc, desc: &f.desc, id: &f.id }
+            }).collect();
+            FireSystemSer {
+                name: &s.name,
+                status: if s.findings.is_empty() { "正常" } else { "部分异常" },
+                findings,
+            }
+        }).collect();
+        out.insert(r.building.clone(), FireRecordSer {
+            date: &r.date,
+            extra_dates: &r.extra_dates,
+            photos: photos.as_slice(),
+            systems,
+            handling: &r.handling,
+            photos2: photos.as_slice(),
+        });
     }
-    Dataset::load(import_dir)
+    serde_json::to_vec(&OkEnvelope { ok: true, data: out }).unwrap_or_default()
+}
+
+#[derive(serde::Serialize)]
+struct TenantRecordSer<'a> {
+    #[serde(rename = "日期")]
+    date: &'a str,
+    #[serde(rename = "状态")]
+    status: &'a str,
+    #[serde(rename = "问题项")]
+    problems: Vec<&'a str>,
+    #[serde(rename = "整改建议")]
+    advice: &'a str,
+    #[serde(rename = "整改建议来源")]
+    advice_src: &'a str,
+    #[serde(rename = "照片")]
+    photos: &'a [String],
+    #[serde(rename = "_photos")]
+    photos2: &'a [String],
+}
+
+fn tenant_records_fast_bytes(ds: &Dataset, month: &str) -> Vec<u8> {
+    use std::collections::BTreeMap;
+    let mut dir_cache: BTreeMap<PathBuf, Arc<Vec<String>>> = BTreeMap::new();
+    let items: Vec<(&itm_view::TenantVisitRow, Arc<Vec<String>>)> = ds.visits.iter()
+        .filter(|v| v.month == month)
+        .map(|v| {
+            let dir = ds.tenant_photo_dir(v);
+            let photos = dir_cache.entry(dir.clone()).or_insert_with(|| photo_files_arc(&dir)).clone();
+            (v, photos)
+        })
+        .collect();
+    let mut out: BTreeMap<String, TenantRecordSer<'_>> = BTreeMap::new();
+    for (v, photos) in &items {
+        let problems: Vec<&str> = v.issues.iter().map(|i| i.desc.as_str()).collect();
+        out.insert(v.tenant.clone(), TenantRecordSer {
+            date: &v.date,
+            status: &v.status,
+            problems,
+            advice: &v.advice,
+            advice_src: &v.advice_src,
+            photos: photos.as_slice(),
+            photos2: photos.as_slice(),
+        });
+    }
+    serde_json::to_vec(&OkEnvelope { ok: true, data: out }).unwrap_or_default()
+}
+
+/// 台账单行 JSON（与 /api/ledger 输出字段完全一致），供全量台账、每日巡检本日隐患与批量新增返回共用。
+fn ledger_row_json(r: &itm_view::LedgerRow) -> Value {
+    // 手工条目没有来源实体：来源="手工"，且不写来源键/来源ID（否则前端
+    // 会误判为来源条目，锁死事实字段并显示无效的"去来源修改"按钮）。
+    let is_manual = r.source_kind == itm_view::LedgerSource::Manual;
+    let mut row = json!({
+        "id": r.source_key,
+        "发现日期": r.found_date,
+        "楼宇名称": r.building,
+        "问题描述": r.desc,
+        "销号日期": r.close_date,
+        "维修人员": r.repairer,
+        "备注": r.remark,
+        "来源": if is_manual { "手工" } else { r.source_kind.label() },
+        "源已删除": r.source_deleted,
+        "月份": r.month
+    });
+    if !is_manual {
+        row["来源ID"] = json!(r.source_ref);
+        row["来源键"] = json!(r.source_key);
+        row["来源月份"] = json!(r.month);
+        row["来源系统"] = json!(r.system);
+        row["来源记录"] = json!(r.source_ref);
+    }
+    row
 }
 
 /// 净化上传照片文件名：拒绝路径分隔符/绝对路径/控制字符，只留白名单扩展名。
@@ -3432,23 +4071,122 @@ fn collect_ignored(ds: &Dataset, building: bool) -> Vec<String> {
         .collect()
 }
 
-/// 列出目录下的图片文件名（按自然序），与旧版 list_photos 口径一致：只取文件、只认支持的扩展名。
-fn list_photo_files(dir: &PathBuf) -> Vec<String> {
+struct PhotoDirCacheEntry {
+    mtime_ns: u128,
+    files: Arc<Vec<String>>,
+}
+
+/// 照片目录文件名列表缓存：按目录自身 mtime 失效（增删/重命名文件立即改变目录 mtime；
+/// 旋转覆盖同名文件不改变文件名列表，缓存依然正确）。进程内共享，跨请求命中零 read_dir。
+/// 容量硬上限 4096 个目录（红线 7：缓存必须有上限，不常驻大对象，只存文件名）。
+const PHOTO_DIR_CACHE_LIMIT: usize = 4096;
+static PHOTO_DIR_CACHE: std::sync::OnceLock<Mutex<std::collections::HashMap<PathBuf, PhotoDirCacheEntry>>> =
+    std::sync::OnceLock::new();
+
+fn dir_mtime_ns(dir: &Path) -> u128 {
+    std::fs::metadata(dir)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+fn scan_photo_dir_names(dir: &Path) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut out: Vec<String> = entries
-        .flatten()
-        .filter_map(|e| {
-            let p = e.path();
-            if !p.is_file() { return None; }
-            let ext = p.extension()?.to_string_lossy();
-            if !itm_view::gallery::is_supported_image_ext(&ext) { return None; }
-            Some(p.file_name()?.to_string_lossy().into_owned())
-        })
-        .collect();
+    let mut out: Vec<String> = Vec::new();
+    for entry in entries.flatten() {
+        // 用 DirEntry::file_type() 代替 path().is_file()，省掉每个文件一次额外 stat 系统调用。
+        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if let Some(ext) = Path::new(name.as_ref()).extension() {
+            if itm_view::gallery::is_supported_image_ext(&ext.to_string_lossy()) {
+                out.push(name.into_owned());
+            }
+        }
+    }
     out.sort();
     out
+}
+
+fn photo_files_arc(dir: &Path) -> Arc<Vec<String>> {
+    let mtime_ns = dir_mtime_ns(dir);
+    let cache = PHOTO_DIR_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    if mtime_ns != 0 {
+        if let Ok(g) = cache.lock() {
+            if let Some(e) = g.get(dir) {
+                if e.mtime_ns == mtime_ns {
+                    return e.files.clone();
+                }
+            }
+        }
+    }
+    let files = Arc::new(scan_photo_dir_names(dir));
+    if mtime_ns != 0 {
+        if let Ok(mut g) = cache.lock() {
+            if g.len() >= PHOTO_DIR_CACHE_LIMIT {
+                g.clear();
+            }
+            g.insert(dir.to_path_buf(), PhotoDirCacheEntry { mtime_ns, files: files.clone() });
+        }
+    }
+    files
+}
+
+/// 对一批目录中尚未命中 mtime 缓存的目录做并行只读预热（4 线程，纯文件系统扫描，不碰 Dataset/SQLite），
+/// 使首页 `records_overview` 首次统计上千个照片目录也不必在全局请求锁内串行 read_dir 数秒。
+fn prewarm_photo_dir_cache(dirs: Vec<PathBuf>) {
+    let cache = PHOTO_DIR_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let mut missing: Vec<(PathBuf, u128)> = Vec::new();
+    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    if let Ok(g) = cache.lock() {
+        for d in dirs {
+            if !seen.insert(d.clone()) { continue; }
+            let m = dir_mtime_ns(&d);
+            if m == 0 { continue; }
+            if g.get(&d).map(|e| e.mtime_ns != m).unwrap_or(true) {
+                missing.push((d, m));
+            }
+        }
+    }
+    if missing.is_empty() { return; }
+    let workers = 4usize;
+    let chunk = missing.len().div_ceil(workers).max(1);
+    std::thread::scope(|s| {
+        for part in missing.chunks(chunk) {
+            let part = part.to_vec();
+            s.spawn(move || {
+                let scanned: Vec<(PathBuf, u128, Arc<Vec<String>>)> = part
+                    .into_iter()
+                    .map(|(d, m)| {
+                        let f = Arc::new(scan_photo_dir_names(&d));
+                        (d, m, f)
+                    })
+                    .collect();
+                if let Some(cache) = PHOTO_DIR_CACHE.get() {
+                    if let Ok(mut g) = cache.lock() {
+                        if g.len() >= PHOTO_DIR_CACHE_LIMIT {
+                            g.clear();
+                        }
+                        for (d, m, f) in scanned {
+                            g.insert(d, PhotoDirCacheEntry { mtime_ns: m, files: f });
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// 列出目录下的图片文件名（字典序，与原 list_photos 口径一致）：命中目录缓存时直接内存克隆，
+/// 不再每次接口调用都重扫目录和重新排序。
+fn list_photo_files(dir: &PathBuf) -> Vec<String> {
+    photo_files_arc(dir.as_path()).as_ref().clone()
 }
 
 // ===== 任务进度桥接（导出/备份/恢复/合并等耗时操作共用）=====

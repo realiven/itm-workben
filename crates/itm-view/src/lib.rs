@@ -252,6 +252,8 @@ pub struct Dataset {
     /// 导入基线里标记「源记录已删除」的台账行（anomaly:/tenant_issue:/manual:），仅本地派生。
     /// 重建台账视图时要沿用这个标记，不能把它抹掉。
     deleted_sources: BTreeSet<String>,
+    /// 本 Store 实例是否已完成首次 `ensure_initial_ops` 补漏；复用同一连接重载时无需反复全扫 `op_log`。
+    init_ops_done: bool,
 }
 
 impl Dataset {
@@ -288,53 +290,85 @@ impl Dataset {
             building_projects: BTreeMap::new(),
             tenant_projects: BTreeMap::new(),
             deleted_sources: BTreeSet::new(),
+            init_ops_done: false,
         }
     }
 
     pub fn load(dir: PathBuf) -> Self {
-        let result = match Self::try_load(&dir) {
+        Self::load_inner(dir, None, false)
+    }
+
+    /// 进程内热重载：复用已打开的 SQLite `Store` 连接（保留签名时钟与同步密钥，不重跑 quick_check/migrate），
+    /// 并缓存未变更的导入基线 ndjson 解析结果，避免每次写后全量重读文件与重开数据库。
+    pub fn load_reusing(dir: PathBuf, prev_store: Option<Store>, prev_init_ops_done: bool) -> Self {
+        Self::load_inner(dir, prev_store, prev_init_ops_done)
+    }
+
+    pub fn init_ops_done(&self) -> bool {
+        self.init_ops_done
+    }
+
+    fn load_inner(dir: PathBuf, mut prev_store: Option<Store>, prev_init_ops_done: bool) -> Self {
+        let reuse = prev_store.is_some();
+        let result = match Self::try_load(&dir, &mut prev_store, prev_init_ops_done, reuse) {
             Ok(v) => v,
-            Err(e) => Self::empty(dir, e),
+            Err(e) => {
+                let mut d = Self::empty(dir, e);
+                d.store = prev_store;
+                d.init_ops_done = prev_init_ops_done;
+                d
+            }
         };
         bump_rev();
         result
     }
 
-    fn try_load(dir: &Path) -> Result<Self, String> {
+    fn try_load(
+        dir: &Path,
+        store_slot: &mut Option<Store>,
+        prev_init_ops_done: bool,
+        use_baseline_cache: bool,
+    ) -> Result<Self, String> {
         if !dir.is_dir() {
             return Err(format!("数据目录不存在：{}", dir.display()));
         }
 
         let mut warnings = Vec::new();
         // 全新安装时导入目录可能还是空的：没有导入基线就按空库继续，保证能新建第一个项目。
+        // 热重载（reuse=true）时基线文件按 (mtime, len) 走有上限缓存，避免每次写后重解析 ndjson；
+        // 普通 load 始终真读文件，保证测试/导入后立即看到最新基线。
         let entities = if dir.join("entities.ndjson").exists() {
-            read_ndjson(&dir.join("entities.ndjson"), &mut warnings)?
+            read_ndjson_cached(&dir.join("entities.ndjson"), &mut warnings, use_baseline_cache)?
         } else {
             Vec::new()
         };
-        let imported_overrides = read_json_opt(&dir.join("ledger_overrides.json"), &mut warnings);
-        let manual_import = read_ndjson(&dir.join("ledger_manual.ndjson"), &mut warnings)
+        let imported_overrides = if use_baseline_cache {
+            read_json_opt_cached(&dir.join("ledger_overrides.json"), &mut warnings)
+        } else {
+            read_json_opt(&dir.join("ledger_overrides.json"), &mut warnings)
+        };
+        let manual_import = read_ndjson_cached(&dir.join("ledger_manual.ndjson"), &mut warnings, use_baseline_cache)
             .unwrap_or_default();
         let deleted_sources: BTreeSet<String> =
-            read_ndjson(&dir.join("deleted_sources.ndjson"), &mut warnings)
+            read_ndjson_cached(&dir.join("deleted_sources.ndjson"), &mut warnings, use_baseline_cache)
                 .unwrap_or_default()
                 .iter()
                 .map(|v| str_field(v, "source_key"))
                 .filter(|s| !s.is_empty())
                 .collect();
         let quarantine_raw = if dir.join("quarantine.ndjson").exists() {
-            read_ndjson(&dir.join("quarantine.ndjson"), &mut warnings)?
+            read_ndjson_cached(&dir.join("quarantine.ndjson"), &mut warnings, use_baseline_cache)?
         } else {
             Vec::new()
         };
         let problem_library: Vec<(String, String)> =
-            read_ndjson(&dir.join("problem_library.ndjson"), &mut warnings)
+            read_ndjson_cached(&dir.join("problem_library.ndjson"), &mut warnings, use_baseline_cache)
                 .unwrap_or_default()
                 .iter()
                 .map(|v| (str_field(v, "phrase"), str_field(v, "advice")))
                 .filter(|(p, _)| !p.is_empty())
                 .collect();
-        let note_library: Vec<String> = read_ndjson(&dir.join("note_library.ndjson"), &mut warnings)
+        let note_library: Vec<String> = read_ndjson_cached(&dir.join("note_library.ndjson"), &mut warnings, use_baseline_cache)
             .unwrap_or_default()
             .iter()
             .map(|v| str_field(v, "text"))
@@ -343,28 +377,39 @@ impl Dataset {
 
         let db_path = dir.parent().unwrap_or(dir).join("itm.db");
         let photos_root = dir.parent().unwrap_or(dir).join("photos");
-        let (mut store, local_map, mut store_error) = match Store::open(&db_path) {
-            Ok(mut store) => {
-                let mut sync_error: Option<String> = None;
-                if let Some(root) = db_path.parent() {
-                    match DeviceIdentity::load_or_create(&root.join("sync")) {
-                        Ok(identity) => {
-                            if let Err(e) = store.enable_sync(Box::new(identity.keys.clone())) {
-                                sync_error = Some(format!("启用同步签名失败：{e}"));
+        let (mut store, local_map, mut store_error) = if let Some(st) = store_slot.take() {
+            // 复用已有 Store 连接：其 PRAGMA、迁移、签名密钥与逻辑时钟均已就绪，直接重读物化表即可。
+            let edits = store_or_warn(
+                st.all_ledger_edits(),
+                BTreeMap::new(),
+                &mut warnings,
+                "台账编辑",
+            );
+            (Some(st), edits, None)
+        } else {
+            match Store::open(&db_path) {
+                Ok(mut store) => {
+                    let mut sync_error: Option<String> = None;
+                    if let Some(root) = db_path.parent() {
+                        match DeviceIdentity::load_or_create(&root.join("sync")) {
+                            Ok(identity) => {
+                                if let Err(e) = store.enable_sync(Box::new(identity.keys.clone())) {
+                                    sync_error = Some(format!("启用同步签名失败：{e}"));
+                                }
                             }
+                            Err(e) => sync_error = Some(format!("加载设备身份失败：{e}")),
                         }
-                        Err(e) => sync_error = Some(format!("加载设备身份失败：{e}")),
                     }
+                    let edits = store_or_warn(
+                        store.all_ledger_edits(),
+                        BTreeMap::new(),
+                        &mut warnings,
+                        "台账编辑",
+                    );
+                    (Some(store), edits, sync_error)
                 }
-                let edits = store_or_warn(
-                    store.all_ledger_edits(),
-                    BTreeMap::new(),
-                    &mut warnings,
-                    "台账编辑",
-                );
-                (Some(store), edits, sync_error)
+                Err(e) => (None, BTreeMap::new(), Some(e)),
             }
-            Err(e) => (None, BTreeMap::new(), Some(e)),
         };
 
         // ---------- 实体投影（稳定 UUID 为主键，名称只是字段） ----------
@@ -690,7 +735,7 @@ impl Dataset {
                 .filter(|(k, m)| !deleted_projects.contains(*k) && !m.0.trim().is_empty())
                 .map(|(k, m)| (k.clone(), m.0.clone()))
                 .collect();
-            list.sort_by(|a, b| crate::sort::natural(&a.1).cmp(&crate::sort::natural(&b.1)));
+            list.sort_by(|a, b| crate::sort::natural_cmp(&a.1, &b.1));
             list
         };
         let deleted_list: Vec<(String, String)> = {
@@ -699,7 +744,7 @@ impl Dataset {
                 .filter(|(k, m)| deleted_projects.contains(*k) && !m.0.trim().is_empty())
                 .map(|(k, m)| (k.clone(), m.0.clone()))
                 .collect();
-            list.sort_by(|a, b| crate::sort::natural(&a.1).cmp(&crate::sort::natural(&b.1)));
+            list.sort_by(|a, b| crate::sort::natural_cmp(&a.1, &b.1));
             list
         };
         let wanted = active_project();
@@ -1058,14 +1103,33 @@ impl Dataset {
         let mut photo_count = 0usize;
         let mut photo_bytes = 0u64;
         // 还没有项目（全新安装）时不扫描：否则会去扫「未命名」这个兜底目录名。
-        if !first_project_key.is_empty() {
+        let owners_sig = scan_photo_owners_cached(&photos_root, &mut photos_by_owner, use_baseline_cache);
+        let sum_sig = owners_sig ^ PHOTO_STATS_EPOCH.load(Ordering::Relaxed);
+        let sum_cache = photo_sum_cache();
+        let mut reused_sum = false;
+        if use_baseline_cache && !first_project_key.is_empty() {
+            if let Ok(g) = sum_cache.lock() {
+                if let Some((cs, ce, cpk, cc, cb)) = g.as_ref() {
+                    if *cs == sum_sig && *ce == PHOTO_STATS_EPOCH.load(Ordering::Relaxed) && cpk == &first_project_key {
+                        photo_count = *cc;
+                        photo_bytes = *cb;
+                        reused_sum = true;
+                    }
+                }
+            }
+        }
+        if !reused_sum && !first_project_key.is_empty() {
             scan_photos(
                 &photos_root.join(safe_name(&first_project_key)),
                 &mut photo_count,
                 &mut photo_bytes,
             );
+            if use_baseline_cache {
+                if let Ok(mut g) = sum_cache.lock() {
+                    *g = Some((sum_sig, PHOTO_STATS_EPOCH.load(Ordering::Relaxed), first_project_key.clone(), photo_count, photo_bytes));
+                }
+            }
         }
-        scan_photo_owners(&photos_root, &mut photos_by_owner);
 
         // 巡检/走访按所属项目过滤；楼栋/单位即使已从名册删除，历史记录仍保留。
         inspections.retain(|ins| {
@@ -1290,7 +1354,7 @@ impl Dataset {
             sort_date_key(&b.date, &b.month)
                 .cmp(&sort_date_key(&a.date, &a.month))
                 .then_with(|| date_key(&b.month).cmp(&date_key(&a.month)))
-                .then_with(|| crate::sort::natural(&a.building).cmp(&crate::sort::natural(&b.building)))
+                .then_with(|| crate::sort::natural_cmp(&a.building, &b.building))
         });
 
         // ---------- 楼栋 ----------
@@ -1318,7 +1382,7 @@ impl Dataset {
                 photos,
             });
         }
-        building_rows.sort_by(|a, b| crate::sort::natural(&a.name).cmp(&crate::sort::natural(&b.name)));
+        building_rows.sort_by(|a, b| crate::sort::natural_cmp(&a.name, &b.name));
 
         // ---------- 承租单位 ----------
         let mut issue_map = BTreeMap::<String, IssueItem>::new();
@@ -1476,7 +1540,7 @@ impl Dataset {
         visit_rows.sort_by(|a, b| {
             sort_date_key(&b.date, &b.month)
                 .cmp(&sort_date_key(&a.date, &a.month))
-                .then_with(|| crate::sort::natural(&a.tenant).cmp(&crate::sort::natural(&b.tenant)))
+                .then_with(|| crate::sort::natural_cmp(&a.tenant, &b.tenant))
         });
 
         // ---------- 台账（实时派生 + 手工 + 人工字段） ----------
@@ -1759,31 +1823,37 @@ impl Dataset {
         ledger_rows.sort_by(|a, b| {
             date_key(&b.month)
                 .cmp(&date_key(&a.month))
-                .then_with(|| crate::sort::natural(&a.building).cmp(&crate::sort::natural(&b.building)))
-                .then_with(|| crate::sort::natural(&a.system).cmp(&crate::sort::natural(&b.system)))
+                .then_with(|| crate::sort::natural_cmp(&a.building, &b.building))
+                .then_with(|| crate::sort::natural_cmp(&a.system, &b.system))
         });
 
         // 旧记录引用 ID 写回数据库，并刷新首次启用同步的初始 Op。
         // 签名身份加载失败（store_error 非空）或未启用签名时不做任何落库写回。
+        let mut init_ops_done = prev_init_ops_done;
         if let Some(store) = store
             .as_mut()
             .filter(|s| store_error.is_none() && s.sync_enabled())
         {
-            if !inspection_backfill.is_empty()
-                || !visit_backfill.is_empty()
-                || !manual_backfill.is_empty()
-            {
-                if let Err(e) = store.backfill_identity_refs(
-                    &inspection_backfill,
-                    &visit_backfill,
-                    &manual_backfill,
-                ) {
-                    warnings.push(format!("旧记录身份引用回填失败：{e}"));
+            if !prev_init_ops_done {
+                if !inspection_backfill.is_empty()
+                    || !visit_backfill.is_empty()
+                    || !manual_backfill.is_empty()
+                {
+                    if let Err(e) = store.backfill_identity_refs(
+                        &inspection_backfill,
+                        &visit_backfill,
+                        &manual_backfill,
+                    ) {
+                        warnings.push(format!("旧记录身份引用回填失败：{e}"));
+                    }
                 }
-            }
-            if let Err(e) = store.ensure_initial_ops() {
-                if store_error.is_none() {
-                    store_error = Some(format!("初始化操作日志失败：{e}"));
+                match store.ensure_initial_ops() {
+                    Ok(_) => init_ops_done = true,
+                    Err(e) => {
+                        if store_error.is_none() {
+                            store_error = Some(format!("初始化操作日志失败：{e}"));
+                        }
+                    }
                 }
             }
             // 旧忽略名单按名称保存：解析成稳定 ID 后写回一次，改名后仍能对上。
@@ -1798,7 +1868,7 @@ impl Dataset {
                     }
                 }
                 for list in by_month_b.values_mut().chain(by_month_t.values_mut()) {
-                    list.sort_by(|a, b| crate::sort::natural(a).cmp(&crate::sort::natural(b)));
+                    list.sort_by(|a, b| crate::sort::natural_cmp(a, b));
                 }
                 let json_b = serde_json::to_string(&by_month_b).unwrap_or_default();
                 let json_t = serde_json::to_string(&by_month_t).unwrap_or_default();
@@ -1889,7 +1959,7 @@ impl Dataset {
 
         // ---------- 统计 ----------
         let mut tenant_names: Vec<String> = tenants.values().map(|(n, _)| n.clone()).collect();
-        tenant_names.sort_by(|a, b| crate::sort::natural(a).cmp(&crate::sort::natural(b)));
+        tenant_names.sort_by(|a, b| crate::sort::natural_cmp(a, b));
         if let Some(order) = tenant_order.get(&active_key) {
             let mut rank: BTreeMap<&str, usize> = BTreeMap::new();
             for (index, id) in order.iter().enumerate() {
@@ -1907,7 +1977,7 @@ impl Dataset {
                     // 排序表里没有的新单位排在已排好的之后，按名称自然序。
                     (Some(_), None) => std::cmp::Ordering::Less,
                     (None, Some(_)) => std::cmp::Ordering::Greater,
-                    (None, None) => crate::sort::natural(a).cmp(&crate::sort::natural(b)),
+                    (None, None) => crate::sort::natural_cmp(a, b),
                 }
             });
         }
@@ -1963,6 +2033,7 @@ impl Dataset {
             building_projects,
             tenant_projects,
             deleted_sources,
+            init_ops_done,
         })
     }
 
@@ -2046,7 +2117,7 @@ impl Dataset {
             }
         }
         for list in by_month_b.values_mut().chain(by_month_t.values_mut()) {
-            list.sort_by(|a, b| crate::sort::natural(a).cmp(&crate::sort::natural(b)));
+            list.sort_by(|a, b| crate::sort::natural_cmp(a, b));
         }
         let json_b = serde_json::to_string(&by_month_b).map_err(|e| e.to_string())?;
         let json_t = serde_json::to_string(&by_month_t).map_err(|e| e.to_string())?;
@@ -2164,7 +2235,7 @@ impl Dataset {
         }
         self.projects.push((key.clone(), name));
         self.projects
-            .sort_by(|a, b| crate::sort::natural(&a.1).cmp(&crate::sort::natural(&b.1)));
+            .sort_by(|a, b| crate::sort::natural_cmp(&a.1, &b.1));
         bump_rev();
         Ok(key)
     }
@@ -2191,7 +2262,7 @@ impl Dataset {
         let (_, name) = self.projects.remove(index);
         self.deleted_projects.push((key.to_string(), name));
         self.deleted_projects
-            .sort_by(|a, b| crate::sort::natural(&a.1).cmp(&crate::sort::natural(&b.1)));
+            .sort_by(|a, b| crate::sort::natural_cmp(&a.1, &b.1));
         self.stats.projects = self.projects.len();
         bump_rev();
         Ok(())
@@ -2250,7 +2321,7 @@ impl Dataset {
                 }
             }
             self.buildings
-                .sort_by(|a, b| crate::sort::natural(&a.name).cmp(&crate::sort::natural(&b.name)));
+                .sort_by(|a, b| crate::sort::natural_cmp(&a.name, &b.name));
         } else {
             if self.buildings.iter().any(|b| b.name == name) {
                 return Err("已存在同名楼栋".to_string());
@@ -2275,7 +2346,7 @@ impl Dataset {
                 photos: 0,
             });
             self.buildings
-                .sort_by(|a, b| crate::sort::natural(&a.name).cmp(&crate::sort::natural(&b.name)));
+                .sort_by(|a, b| crate::sort::natural_cmp(&a.name, &b.name));
         }
         self.stats.buildings = self.buildings.len();
         bump_rev();
@@ -2589,10 +2660,12 @@ impl Dataset {
         self.ensure_store_writable()?;
         let close_date = close_date.trim();
         let repairer = repairer.trim();
-        // 先全量校验并算好每条的新值，确认没有冲突后再一次性落库。
+        // 先全量校验并算好每条的新值，确认没有冲突后再一次性落库（预建索引避免 keys × 全表 O(N²) 查找）。
+        let row_idx: std::collections::HashMap<String, usize> = self.ledger.iter().enumerate()
+            .map(|(i, r)| (r.source_key.clone(), i)).collect();
         let mut updates: Vec<(String, itm_store::LedgerEdit)> = Vec::new();
         for key in keys {
-            let Some(row) = self.ledger.iter().find(|r| &r.source_key == key) else {
+            let Some(row) = row_idx.get(key.as_str()).and_then(|i| self.ledger.get(*i)) else {
                 continue;
             };
             if !close_date.is_empty()
@@ -2632,7 +2705,8 @@ impl Dataset {
         };
         store.save_ledger_edits_batch(&updates)?;
         for (key, edit) in &updates {
-            if let Some(row) = self.ledger.iter_mut().find(|r| &r.source_key == key) {
+            if let Some(&i) = row_idx.get(key.as_str()) {
+                let row = &mut self.ledger[i];
                 row.remark = edit.remark.clone();
                 row.repairer = edit.repairer.clone();
                 row.close_date = edit.close_date.clone();
@@ -2741,20 +2815,110 @@ impl Dataset {
         let Some(store) = self.store.as_mut() else {
             return Ok(false);
         };
-        let tombstones = store.photo_tombstones_with_path()?;
-        // 查询用的键按存储层同一规则归一（去首尾空白、反斜杠、开头斜杠；哈希不分大小写），避免写法差异漏判。
+        // 查询用的键按存储层同一规则归一；直接用主键索引点查，避免每传一张图都全表拉墓碑。
         let rel = rel.trim().replace('\\', "/").trim_start_matches('/').to_string();
         let hash = hash.trim().to_ascii_lowercase();
-        let has = |path: &str| tombstones.iter().any(|(p, h)| p == path && h == &hash);
-        if has("") {
+        if store.has_photo_tombstone("", &hash)? {
             store.revive_photo(&hash)?;
             return Ok(true);
         }
-        if has(&rel) {
+        if store.has_photo_tombstone(&rel, &hash)? {
             store.revive_photo_at(&rel, &hash)?;
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// 仅增量刷新「手工来源」的台账行（重读手工表与三字段覆盖合并替换 manual 部分，非手工行保持原样不动）。
+    /// 用于手工隐患新增/批量新增/删除后的毫秒级内存刷新，避免全量重载巡检/走访/重建全部投影。
+    pub fn refresh_manual_rows(&mut self) -> Result<(), String> {
+        self.ensure_store_writable()?;
+        let mut manual_rows: Vec<LedgerRow> = Vec::new();
+        {
+            let Some(store) = self.store.as_ref() else {
+                return Err(store_closed_error(&self.store_error));
+            };
+            let manual_store = store.all_manual_ledger_records()?;
+            let manual_tombstones: BTreeSet<String> = store.all_manual_ledger_tombstones()?.into_iter().collect();
+            let local_map = store.all_ledger_edits()?;
+            let active_key = self.project_key.clone();
+            let resolve_pk = |raw: &str| -> String {
+                if raw.is_empty() { return String::new(); }
+                self.projects.iter().find(|(k, n)| k == raw || n == raw)
+                    .map(|(k, _)| k.clone())
+                    .unwrap_or_else(|| raw.to_string())
+            };
+            let merged = |key: &str| -> (String, String, String) {
+                local_map.get(key)
+                    .map(|e| (e.remark.clone(), e.repairer.clone(), e.close_date.clone()))
+                    .unwrap_or_default()
+            };
+            let mut manual_store_keys: BTreeSet<String> = BTreeSet::new();
+            for record in &manual_store {
+                let m = &record.entry;
+                let resolved_pid = if !record.project_id.is_empty() {
+                    resolve_pk(&record.project_id)
+                } else if !m.project.is_empty() {
+                    resolve_pk(&m.project)
+                } else { String::new() };
+                if !resolved_pid.is_empty() && resolved_pid != active_key { continue; }
+                if manual_tombstones.contains(&m.id) { continue; }
+                let key = format!("manual:{}", m.id);
+                manual_store_keys.insert(key.clone());
+                let (remark, repairer, close_date) = merged(&key);
+                manual_rows.push(LedgerRow {
+                    source_key: key.clone(),
+                    source_kind: LedgerSource::Manual,
+                    source_ref: m.id.clone(),
+                    building: m.building.clone(),
+                    month: m.month.clone(),
+                    system: m.system.clone(),
+                    desc: m.desc.clone(),
+                    found_date: m.found_date.clone(),
+                    remark, repairer, close_date,
+                    source_deleted: self.deleted_sources.contains(&key),
+                });
+            }
+            let source_file = self.dir.join("ledger_manual.ndjson");
+            if source_file.is_file() {
+                let manual_import: Vec<Value> = read_ndjson(&source_file, &mut Vec::new()).unwrap_or_default();
+                for source in &manual_import {
+                    let src_proj = text(source, "project");
+                    if !src_proj.is_empty() && resolve_pk(&src_proj) != active_key { continue; }
+                    let key = text(source, "source_key");
+                    if manual_store_keys.contains(&key) { continue; }
+                    if manual_tombstones.contains(key.strip_prefix("manual:").unwrap_or("")) { continue; }
+                    let (remark, repairer, close_date) = merged(&key);
+                    manual_rows.push(LedgerRow {
+                        source_key: key.clone(),
+                        source_kind: LedgerSource::Manual,
+                        source_ref: key.strip_prefix("manual:").unwrap_or("").to_string(),
+                        building: text(source, "building"),
+                        month: text(source, "month"),
+                        system: text(source, "system"),
+                        desc: text(source, "desc"),
+                        found_date: text(source, "found_date"),
+                        remark, repairer, close_date,
+                        source_deleted: self.deleted_sources.contains(&key),
+                    });
+                }
+            }
+        }
+        let mut combined: Vec<LedgerRow> = self.ledger.iter()
+            .filter(|r| r.source_kind != LedgerSource::Manual)
+            .cloned()
+            .collect();
+        combined.extend(manual_rows);
+        combined.sort_by(|a, b| {
+            date_key(&b.month)
+                .cmp(&date_key(&a.month))
+                .then_with(|| crate::sort::natural_cmp(&a.building, &b.building))
+                .then_with(|| crate::sort::natural_cmp(&a.system, &b.system))
+        });
+        self.stats.ledger = combined.len();
+        self.ledger = combined;
+        bump_rev();
+        Ok(())
     }
 
     pub fn delete_manual_ledger(&mut self, source_key: &str) -> Result<(), String> {
@@ -2820,23 +2984,24 @@ impl Dataset {
 
     /// 按当前内存里的巡检/走访/手工行重建台账视图（保留已填的销号三字段）。
     pub fn rebuild_ledger(&mut self) {
-        let old_rows: Vec<LedgerRow> = self.ledger.clone();
-        let old: BTreeMap<String, (String, String, String)> = self
-            .ledger
-            .iter()
-            .map(|r| {
-                (
-                    r.source_key.clone(),
-                    (r.remark.clone(), r.repairer.clone(), r.close_date.clone()),
-                )
-            })
-            .collect();
-        let mut rows = Vec::new();
+        // 避免 clone 整个旧台账（1.4 万行 × 十余个 String）：只对保留源已删除标记所需的非手工行建索引。
+        let mut old: std::collections::HashMap<&str, (&str, &str, &str)> =
+            std::collections::HashMap::with_capacity(self.ledger.len());
+        for r in &self.ledger {
+            old.entry(r.source_key.as_str())
+                .or_insert((r.remark.as_str(), r.repairer.as_str(), r.close_date.as_str()));
+        }
+        let mut rows: Vec<LedgerRow> = Vec::with_capacity(
+            self.ledger.len() + self.inspections.iter().map(|r| r.finding_count()).sum::<usize>(),
+        );
         for row in &self.inspections {
             for system in &row.systems {
                 for finding in &system.findings {
                     let key = format!("anomaly:{}", finding.id);
-                    let (remark, repairer, close_date) = old.get(&key).cloned().unwrap_or_default();
+                    let (remark, repairer, close_date) = old
+                        .get(key.as_str())
+                        .map(|(m, r, c)| (m.to_string(), r.to_string(), c.to_string()))
+                        .unwrap_or_default();
                     // 导入基线的「源已删除」标记要沿用，重建视图不能把它抹掉。
                     let source_deleted = self.deleted_sources.contains(&key);
                     rows.push(LedgerRow {
@@ -2858,54 +3023,73 @@ impl Dataset {
         }
         for row in &self.visits {
             for issue in &row.issues {
-                    let key = format!("tenant_issue:{}", issue.id);
-                    let (remark, repairer, close_date) = old.get(&key).cloned().unwrap_or_default();
-                    let source_deleted = self.deleted_sources.contains(&key);
-                    rows.push(LedgerRow {
-                        source_key: key,
-                        source_kind: LedgerSource::Tenant,
-                        source_ref: row.id.clone(),
-                        building: row.tenant.clone(),
-                        month: row.month.clone(),
-                        system: String::new(),
-                        desc: issue.desc.clone(),
-                        found_date: row.date.clone(),
-                        remark,
-                        repairer,
-                        close_date,
-                        source_deleted,
-                    });
+                let key = format!("tenant_issue:{}", issue.id);
+                let (remark, repairer, close_date) = old
+                    .get(key.as_str())
+                    .map(|(m, r, c)| (m.to_string(), r.to_string(), c.to_string()))
+                    .unwrap_or_default();
+                let source_deleted = self.deleted_sources.contains(&key);
+                rows.push(LedgerRow {
+                    source_key: key,
+                    source_kind: LedgerSource::Tenant,
+                    source_ref: row.id.clone(),
+                    building: row.tenant.clone(),
+                    month: row.month.clone(),
+                    system: String::new(),
+                    desc: issue.desc.clone(),
+                    found_date: row.date.clone(),
+                    remark,
+                    repairer,
+                    close_date,
+                    source_deleted,
+                });
             }
         }
         for row in self.ledger.iter().filter(|r| r.source_kind == LedgerSource::Manual) {
             rows.push(row.clone());
         }
         // 源记录被删除后，台账行保留并标「源已删除」（旧版语义：留痕，不静默消失）。
-        for old_row in &old_rows {
-            if old_row.source_kind == LedgerSource::Manual {
-                continue;
-            }
-            if !rows.iter().any(|r| r.source_key == old_row.source_key) {
-                let mut row = old_row.clone();
+        // 用 HashSet 记录已存在 source_key，消除原先 O(N²) 的 rows.iter().any 全表线性查找（1.4 万行时近 2 亿次字符串比较）。
+        let mut present: std::collections::HashSet<String> =
+            rows.iter().map(|r| r.source_key.clone()).collect();
+        let old_missing: Vec<LedgerRow> = self
+            .ledger
+            .iter()
+            .filter(|r| r.source_kind != LedgerSource::Manual)
+            .filter(|r| !present.contains(r.source_key.as_str()) && present.insert(r.source_key.clone()))
+            .map(|r| {
+                let mut row = r.clone();
                 row.source_deleted = true;
-                rows.push(row);
-            }
-        }
-        rows.sort_by(|a, b| {
-            date_key(&b.month)
-                .cmp(&date_key(&a.month))
-                .then_with(|| crate::sort::natural(&a.building).cmp(&crate::sort::natural(&b.building)))
-                .then_with(|| crate::sort::natural(&a.system).cmp(&crate::sort::natural(&b.system)))
+                row
+            })
+            .collect();
+        rows.extend(old_missing);
+
+        // 预计算排序键（月日期键 + 楼栋/系统自然段），避免 sort_by 每次比较重复 split/parse 与分配字符串。
+        let mut keyed: Vec<((i32, i32, i32), crate::sort::NaturalKey, crate::sort::NaturalKey, LedgerRow)> = rows
+            .into_iter()
+            .map(|r| {
+                let mk = date_key(&r.month);
+                let bk = crate::sort::natural_key(&r.building);
+                let sk = crate::sort::natural_key(&r.system);
+                (mk, bk, sk, r)
+            })
+            .collect();
+        keyed.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
         });
+        rows = keyed.into_iter().map(|(_, _, _, r)| r).collect();
+
         self.stats.ledger = rows.len();
         self.stats.findings = self.inspections.iter().map(|r| r.finding_count()).sum();
+        let mut b_findings: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        for r in &self.inspections {
+            *b_findings.entry(r.building_id.as_str()).or_insert(0) += r.finding_count();
+        }
         for building in &mut self.buildings {
-            building.findings = self
-                .inspections
-                .iter()
-                .filter(|r| r.building_id == building.id)
-                .map(|r| r.finding_count())
-                .sum();
+            building.findings = b_findings.get(building.id.as_str()).copied().unwrap_or(0);
         }
         self.ledger = rows;
         bump_rev();
@@ -2981,8 +3165,8 @@ impl Dataset {
         self.ledger.sort_by(|a, b| {
             date_key(&b.month)
                 .cmp(&date_key(&a.month))
-                .then_with(|| crate::sort::natural(&a.building).cmp(&crate::sort::natural(&b.building)))
-                .then_with(|| crate::sort::natural(&a.system).cmp(&crate::sort::natural(&b.system)))
+                .then_with(|| crate::sort::natural_cmp(&a.building, &b.building))
+                .then_with(|| crate::sort::natural_cmp(&a.system, &b.system))
         });
         bump_rev();
         Ok(())
@@ -3011,7 +3195,7 @@ fn build_system_rows(
                 .filter(|f| f.system == name)
                 .cloned()
                 .collect();
-            items.sort_by(|a, b| crate::sort::natural(&a.desc).cmp(&crate::sort::natural(&b.desc)));
+            items.sort_by(|a, b| crate::sort::natural_cmp(&a.desc, &b.desc));
             // 有异常项就一定不是「正常」（补录异常后状态要跟着变）。
             // 没有异常项时按系统原始状态判；没有状态记录的旧/自定义巡检按无描述视为正常。
             let ok = items.is_empty()
@@ -3138,10 +3322,41 @@ fn scan_photos(dir: &Path, count: &mut usize, bytes: &mut u64) {
     }
 }
 
-/// 统计 `<root>/<项目>/<月份>/<所有者>/<文件>` 的照片数。
-fn scan_photo_owners(root: &Path, out: &mut BTreeMap<(String, String, String), usize>) {
+/// owner 目录照片计数缓存：(路径 -> (目录 mtime_ns, 照片文件数))，容量硬上限 16384 个目录。
+/// 目录下任何文件增删/重命名都会改变目录自身 mtime（`.thumbs` 内部变动不影响且不计入统计），精确自动失效。
+const OWNER_COUNT_CACHE_LIMIT: usize = 16384;
+static OWNER_COUNT_CACHE: std::sync::OnceLock<Mutex<std::collections::HashMap<PathBuf, (u128, usize)>>> =
+    std::sync::OnceLock::new();
+
+fn dir_mtime_ns_raw(path: &Path) -> u128 {
+    fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+/// 照片统计代际：照片覆盖旋转等不改目录 mtime 的操作通过它让字节汇总缓存失效。
+static PHOTO_STATS_EPOCH: AtomicU64 = AtomicU64::new(1);
+pub fn bump_photo_stats_epoch() {
+    PHOTO_STATS_EPOCH.fetch_add(1, Ordering::Relaxed);
+}
+
+/// (目录 mtime 签名, epoch, 当前项目 key) -> (总张数, 总字节数) 单槽缓存。
+static PHOTO_SUM_CACHE: std::sync::OnceLock<Mutex<Option<(u64, u64, String, usize, u64)>>> =
+    std::sync::OnceLock::new();
+
+fn photo_sum_cache() -> &'static Mutex<Option<(u64, u64, String, usize, u64)>> {
+    PHOTO_SUM_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// 统计 `<root>/<项目>/<月份>/<所有者>/<文件>` 的照片数（返回所有 owner 目录 mtime 的滚动签名供汇总缓存复用）。
+fn scan_photo_owners_cached(root: &Path, out: &mut BTreeMap<(String, String, String), usize>, use_cache: bool) -> u64 {
+    let mut sig: u64 = 0x9e3779b97f4a7c15;
+    let cache = OWNER_COUNT_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
     let Ok(projects) = fs::read_dir(root) else {
-        return;
+        return sig;
     };
     for project in projects.flatten() {
         if !is_plain_dir(&project) {
@@ -3163,16 +3378,29 @@ fn scan_photo_owners(root: &Path, out: &mut BTreeMap<(String, String, String), u
                 if !is_plain_dir(&owner) {
                     continue;
                 }
+                let owner_path = owner.path();
                 let owner_name = owner.file_name().to_string_lossy().to_string();
-                let Ok(files) = fs::read_dir(owner.path()) else {
-                    continue;
-                };
-                let mut n = 0usize;
-                for file in files.flatten() {
-                    if is_plain_file(&file) && image_ext(&file.path()) {
-                        n += 1;
+                let mtime = dir_mtime_ns_raw(&owner_path);
+                let m64 = mtime as u64;
+                sig ^= m64.wrapping_mul(owner_path.to_string_lossy().len() as u64 + 1).rotate_left(13);
+                let n = if use_cache && mtime != 0 {
+                    let hit = cache.lock().ok().and_then(|g| {
+                        g.get(&owner_path).and_then(|(cm, cn)| if *cm == mtime { Some(*cn) } else { None })
+                    });
+                    match hit {
+                        Some(v) => v,
+                        None => {
+                            let n = count_owner_dir_files(&owner_path);
+                            if let Ok(mut g) = cache.lock() {
+                                if g.len() >= OWNER_COUNT_CACHE_LIMIT { g.clear(); }
+                                g.insert(owner_path, (mtime, n));
+                            }
+                            n
+                        }
                     }
-                }
+                } else {
+                    count_owner_dir_files(&owner_path)
+                };
                 if n > 0 {
                     *out.entry((project_name.clone(), month_name.clone(), owner_name))
                         .or_default() += n;
@@ -3180,7 +3408,20 @@ fn scan_photo_owners(root: &Path, out: &mut BTreeMap<(String, String, String), u
             }
         }
     }
+    sig
 }
+
+fn count_owner_dir_files(dir: &Path) -> usize {
+    let Ok(files) = fs::read_dir(dir) else { return 0 };
+    let mut n = 0usize;
+    for file in files.flatten() {
+        if is_plain_file(&file) && image_ext(&file.path()) {
+            n += 1;
+        }
+    }
+    n
+}
+
 
 /// 清理照片目录里的缩略图缓存 `.thumbs`（可重建的派生数据，不必跟着迁移）。
 /// 只认这一个已知缓存目录名；其它点开头的文件/目录可能是用户自己的，一律不动。
@@ -3490,6 +3731,111 @@ fn read_json_opt(path: &Path, warnings: &mut Vec<String>) -> Value {
             Value::Null
         }
     }
+}
+
+enum BaselineCacheVal {
+    Ndjson(Vec<Value>),
+    Json(Value),
+}
+
+struct BaselineCacheEntry {
+    path: PathBuf,
+    mtime_ns: u128,
+    len: u64,
+    warnings: Vec<String>,
+    val: BaselineCacheVal,
+}
+
+/// 基线文件缓存硬上限（红线 7：缓存必须有上限；仅 7 个基线文件，给 16 槽足够覆盖多项目目录切换）。
+const BASELINE_CACHE_LIMIT: usize = 16;
+
+static BASELINE_CACHE: std::sync::OnceLock<Mutex<Vec<BaselineCacheEntry>>> = std::sync::OnceLock::new();
+
+fn file_sig(path: &Path) -> Option<(u128, u64)> {
+    let m = fs::metadata(path).ok()?;
+    let len = m.len();
+    let ns = m
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((ns, len))
+}
+
+fn read_ndjson_cached(path: &Path, warnings: &mut Vec<String>, enabled: bool) -> Result<Vec<Value>, String> {
+    if !enabled {
+        return read_ndjson(path, warnings);
+    }
+    let sig = file_sig(path);
+    let cache = BASELINE_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    if let Some((ns, len)) = sig {
+        if let Ok(g) = cache.lock() {
+            for e in g.iter() {
+                if e.path == path && e.mtime_ns == ns && e.len == len {
+                    if let BaselineCacheVal::Ndjson(v) = &e.val {
+                        warnings.extend(e.warnings.iter().cloned());
+                        return Ok(v.clone());
+                    }
+                }
+            }
+        }
+    }
+    let before = warnings.len();
+    let res = read_ndjson(path, warnings);
+    if let (Some((ns, len)), Ok(v)) = (sig, &res) {
+        let new_w: Vec<String> = warnings[before..].to_vec();
+        if let Ok(mut g) = cache.lock() {
+            if g.len() >= BASELINE_CACHE_LIMIT {
+                g.clear();
+            }
+            g.retain(|e| e.path != path);
+            g.push(BaselineCacheEntry {
+                path: path.to_path_buf(),
+                mtime_ns: ns,
+                len,
+                warnings: new_w,
+                val: BaselineCacheVal::Ndjson(v.clone()),
+            });
+        }
+    }
+    res
+}
+
+fn read_json_opt_cached(path: &Path, warnings: &mut Vec<String>) -> Value {
+    let sig = file_sig(path);
+    let cache = BASELINE_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    if let Some((ns, len)) = sig {
+        if let Ok(g) = cache.lock() {
+            for e in g.iter() {
+                if e.path == path && e.mtime_ns == ns && e.len == len {
+                    if let BaselineCacheVal::Json(v) = &e.val {
+                        warnings.extend(e.warnings.iter().cloned());
+                        return v.clone();
+                    }
+                }
+            }
+        }
+    }
+    let before = warnings.len();
+    let v = read_json_opt(path, warnings);
+    if let Some((ns, len)) = sig {
+        let new_w: Vec<String> = warnings[before..].to_vec();
+        if let Ok(mut g) = cache.lock() {
+            if g.len() >= BASELINE_CACHE_LIMIT {
+                g.clear();
+            }
+            g.retain(|e| e.path != path);
+            g.push(BaselineCacheEntry {
+                path: path.to_path_buf(),
+                mtime_ns: ns,
+                len,
+                warnings: new_w,
+                val: BaselineCacheVal::Json(v.clone()),
+            });
+        }
+    }
+    v
 }
 
 fn str_field(value: &Value, key: &str) -> String {

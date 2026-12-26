@@ -197,6 +197,17 @@ pub fn list_origin_files(
     blobs: &itm_sync::blob::BlobStore,
     cache: &mut HashCache,
 ) -> Vec<(String, String)> {
+    let mut out = origin_files_unsorted(origin, blobs, cache);
+    out.sort_by(|a, b| itm_view::sort::natural_cmp(&a.0, &b.0));
+    out
+}
+
+/// 不排序版本：供月速览计数、哈希去重集合、单哈希定位等不需要文件名顺序的场景，省掉每次比较分配。
+pub fn origin_files_unsorted(
+    origin: &PhotoOrigin,
+    blobs: &itm_sync::blob::BlobStore,
+    cache: &mut HashCache,
+) -> Vec<(String, String)> {
     let Ok(rd) = std::fs::read_dir(&origin.dir) else {
         return Vec::new();
     };
@@ -211,9 +222,8 @@ pub fn list_origin_files(
             names.push(name);
         }
     }
-    names.sort_by(|a, b| itm_view::sort::natural(a).cmp(&itm_view::sort::natural(b)));
 
-    let idx = PhotoIndex::load(&origin.dir);
+    let idx = PhotoIndex::load_arc(&origin.dir);
     let mut out = Vec::with_capacity(names.len());
     for name in names {
         let hash = match idx.files.get(&name) {
@@ -275,9 +285,7 @@ pub fn build_day_bundle(
     items.sort_by(|a, b| {
         let an = &a.occurrences[0].1;
         let bn = &b.occurrences[0].1;
-        itm_view::sort::natural(an)
-            .cmp(&itm_view::sort::natural(bn))
-            .then_with(|| a.hash.cmp(&b.hash))
+        itm_view::sort::natural_cmp(an, bn).then_with(|| a.hash.cmp(&b.hash))
     });
 
     DayBundle { origins, items, local_file_count, known_hashes }
@@ -300,15 +308,22 @@ impl DayBundle {
     }
 }
 
-/// 当月每日照片速览：只扫描本月有照片来源的日期（本页目录 + 实测/补测/月检落在本月的日期），
-/// 返回 `(date, 去重后照片数, 本页目录照片数)` 按日期倒序。不新增任何定时任务，按需调用。
+/// 当月每日照片速览：返回 `(date, 去重后照片数, 本页目录照片数)` 按日期倒序。
+/// 性能优化：原来对当月每个日期各调一次 `build_day_bundle`（每次扫全量 inspections/visits 筛选日期，
+/// 再做卡片 BTreeMap 分组与文件名自然排序），月内 20 天就是几十倍冗余开销。
+/// 现改为一次扫描当月记录按天分桶来源目录（目录去重），每天用 HashSet 只做哈希计数（不排序、不建卡片结构）。
+/// 结果数值与原口径逐项一致：count = 当天跨来源去重哈希数；local = 本页目录实际图片文件数。
 pub fn month_day_summaries(
     ds: &Dataset,
     month: &str,
     blobs: &itm_sync::blob::BlobStore,
     cache: &mut HashCache,
 ) -> Vec<(String, usize, usize)> {
+    // date -> 当天来源目录列表（本页目录放最前，其余按路径去重）
+    let mut day_dirs: BTreeMap<String, Vec<(PathBuf, &'static str)>> = BTreeMap::new();
     let mut dates: BTreeSet<String> = BTreeSet::new();
+
+    let local_owner = |d: &str| -> PathBuf { daily_photo_dir(ds, d) };
     let month_dir = ds.tenant_photo_dir_for(&ds.project_key, month, "placeholder");
     if let Some(parent) = month_dir.parent() {
         if let Ok(rd) = std::fs::read_dir(parent) {
@@ -328,27 +343,74 @@ pub fn month_day_summaries(
             }
         }
     }
+
+    // 一次扫描实测记录，直接归入匹配日期桶（不在日期循环里重复扫全表）
+    let mut insp_by_date: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
     for r in &ds.inspections {
         if r.date.starts_with(month) && crate::adapter::valid_date(&r.date) {
             dates.insert(r.date.clone());
+            insp_by_date.entry(r.date.clone()).or_default().push(ds.inspection_photo_dir(r));
         }
         for d in &r.extra_dates {
             let d = d.trim();
             if d.starts_with(month) && crate::adapter::valid_date(d) {
                 dates.insert(d.to_string());
+                insp_by_date.entry(d.to_string()).or_default().push(ds.inspection_photo_dir(r));
             }
         }
     }
+    let mut visit_by_date: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
     for v in &ds.visits {
         if v.date.starts_with(month) && crate::adapter::valid_date(&v.date) {
             dates.insert(v.date.clone());
+            visit_by_date.entry(v.date.clone()).or_default().push(ds.tenant_photo_dir(v));
         }
     }
 
-    let mut out = Vec::new();
-    for d in dates.into_iter().rev() {
-        let bundle = build_day_bundle(ds, &d, blobs, cache);
-        out.push((d, bundle.items.len(), bundle.local_file_count));
+    for d in dates {
+        let mut dirs: Vec<(PathBuf, &'static str)> = Vec::new();
+        let mut seen_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+        let local_dir = local_owner(&d);
+        seen_dirs.insert(local_dir.clone());
+        dirs.push((local_dir, "local"));
+        if let Some(fire_dirs) = insp_by_date.get(&d) {
+            for p in fire_dirs {
+                if seen_dirs.insert(p.clone()) {
+                    dirs.push((p.clone(), "fire"));
+                }
+            }
+        }
+        if let Some(t_dirs) = visit_by_date.get(&d) {
+            for p in t_dirs {
+                if seen_dirs.insert(p.clone()) {
+                    dirs.push((p.clone(), "tenant"));
+                }
+            }
+        }
+        day_dirs.insert(d, dirs);
+    }
+
+    let mut out = Vec::with_capacity(day_dirs.len());
+    for (d, dirs) in day_dirs.into_iter().rev() {
+        let mut hashes: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut local_count = 0usize;
+        for (dir, kind) in dirs {
+            let origin = PhotoOrigin {
+                kind,
+                target: String::new(),
+                dir,
+                dir_month: d[..7].to_string(),
+                owner_dir: String::new(),
+            };
+            let files = origin_files_unsorted(&origin, blobs, cache);
+            if kind == "local" {
+                local_count = files.len();
+            }
+            for (_name, h) in files {
+                hashes.insert(h);
+            }
+        }
+        out.push((d, hashes.len(), local_count));
     }
     out
 }
