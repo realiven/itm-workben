@@ -383,12 +383,46 @@ fn main() -> wry::Result<()> {
     }
     trace("WebView 已创建，进入事件循环");
 
+    // 托盘「退出 / 重启」若遇到后台任务正在跑：先挂起退出意图并拒绝新任务提交，等收尾完成再真正退出。
+    // 仅存在于用户主动点了退出后的有界等待期（最多 60 秒），平时为 None，绝不产生空闲轮询。
+    let mut pending_tray_exit: Option<(u8, std::time::Instant)> = None;
+
     event_loop.run(move |event, _, control_flow| {
         // 有托盘或自检时周期性醒来检查事件；否则纯事件驱动（空闲为零）。
         if _tray_handle.is_some() || selftest.is_some() {
             *control_flow = ControlFlow::WaitUntil(std::time::Instant::now() + std::time::Duration::from_millis(100));
         } else {
             *control_flow = ControlFlow::Wait;
+        }
+
+        if let Some((action_kind, requested_at)) = pending_tray_exit {
+            *control_flow = ControlFlow::WaitUntil(std::time::Instant::now() + std::time::Duration::from_millis(150));
+            let busy = state.tasks.active_count() > 0
+                || state.update.status_snapshot().get("running").and_then(|v| v.as_bool()).unwrap_or(false);
+            if !busy || requested_at.elapsed() >= std::time::Duration::from_secs(60) {
+                pending_tray_exit = None;
+                if action_kind == 2 {
+                    match itm_webui::update_service::spawn_restart_process() {
+                        Ok(()) => {
+                            trace("托盘重启：后台任务已收尾，新进程已拉起");
+                            itm_webui::tray::shutdown_tray();
+                            itm_webui::instance::clear_run_marker(&data_dir);
+                            *control_flow = ControlFlow::Exit;
+                            return;
+                        }
+                        Err(e) => {
+                            trace(&format!("托盘重启失败：{e}"));
+                            state.shutting_down.store(false, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    }
+                } else {
+                    trace("托盘关闭：后台任务已收尾，进程退出");
+                    itm_webui::tray::shutdown_tray();
+                    itm_webui::instance::clear_run_marker(&data_dir);
+                    *control_flow = ControlFlow::Exit;
+                    return;
+                }
+            }
         }
 
         // 自检逻辑（离屏自动化验证用）
@@ -489,6 +523,14 @@ fn main() -> wry::Result<()> {
                     window.set_focus();
                 }
                 TrayEvent::Exit => {
+                    let busy = state.tasks.active_count() > 0
+                        || state.update.status_snapshot().get("running").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if busy {
+                        state.shutting_down.store(true, std::sync::atomic::Ordering::SeqCst);
+                        pending_tray_exit = Some((1, std::time::Instant::now()));
+                        trace("托盘关闭：检测到后台任务进行中，等待其收尾（最多 60 秒）");
+                        return;
+                    }
                     trace("托盘关闭：进程退出");
                     itm_webui::tray::shutdown_tray();
                     // tao 在 Windows 上用 process::exit 结束事件循环，不会跑 SingleInstance::drop，
@@ -498,6 +540,14 @@ fn main() -> wry::Result<()> {
                     return;
                 }
                 TrayEvent::Restart => {
+                    let busy = state.tasks.active_count() > 0
+                        || state.update.status_snapshot().get("running").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if busy {
+                        state.shutting_down.store(true, std::sync::atomic::Ordering::SeqCst);
+                        pending_tray_exit = Some((2, std::time::Instant::now()));
+                        trace("托盘重启：检测到后台任务进行中，等待其收尾（最多 60 秒）");
+                        return;
+                    }
                     match itm_webui::update_service::spawn_restart_process() {
                         Ok(()) => {
                             trace("托盘重启：新进程已拉起，旧进程退出");
@@ -593,9 +643,16 @@ fn handle_request(
         trace(&format!("REQ {} {uri_str} -> path={path}", method));
     }
 
-    // 直接取得 body 所有权；JSON 接口只保留解析后的 Value，二进制 restore 只保留 raw_body，互不复制。
+    // 直接取得 body 所有权；JSON 接口只保留解析后的 Value，二进制上传只保留 raw_body，互不复制。
+    // /api/photo-batch/add 仅在 Content-Type 为 application/octet-stream 时按原始二进制读取，兼容 JSON base64 调用。
+    let content_type_hdr = request
+        .headers()
+        .get("content-type")
+        .map(|v| v.to_str().unwrap_or("").to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_binary_upload = path == "/api/restore"
+        || (path == "/api/photo-batch/add" && content_type_hdr.starts_with("application/octet-stream"));
     let raw_body = request.into_body();
-    let is_binary_upload = path == "/api/restore";
     let body: Value = if raw_body.is_empty() || is_binary_upload {
         Value::Null
     } else {

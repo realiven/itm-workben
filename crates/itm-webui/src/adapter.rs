@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 
 /// 应用状态：Dataset 常驻内存，写操作后重新 load（数据量小，符合内核"投影重建"原则）。
 pub struct AppState {
-    pub ds: Mutex<Dataset>,
+    pub ds: Arc<Mutex<Dataset>>,
     pub data_dir: PathBuf,
     pub exports: crate::export::ExportState,
     pub sync: Option<std::sync::Arc<crate::sync_service::SyncService>>,
@@ -31,11 +31,13 @@ pub struct AppState {
     /// 手动清理未引用照片缓存（blobs GC）是否正在运行，防止并发重复点击。
     pub blobs_gc_running: Arc<AtomicBool>,
     /// 每日巡检照片磁盘哈希缓存（按文件大小+mtime 命中，容量有硬上限，避免切日期重算全部原图哈希）。
-    daily_hash_cache: Mutex<crate::daily::HashCache>,
+    daily_hash_cache: Arc<Mutex<crate::daily::HashCache>>,
     /// 当前复用中的 Store 是否已完成首次 ensure_initial_ops 补漏（热重载不再每次全扫 op_log）。
     init_ops_done: AtomicBool,
     /// 照片目录内容变更计数：照片上传/删除/旋转/清空后递增，使每日速览等缓存精确失效。
-    photo_epoch: std::sync::atomic::AtomicU64,
+    photo_epoch: Arc<std::sync::atomic::AtomicU64>,
+    /// 托盘退出/重启正在等待后台任务收尾：置位后拒绝启动新的耗时任务，保证程序能安全退出。
+    pub shutting_down: Arc<AtomicBool>,
     /// 本月日期速览缓存：(project_key, month, data_rev, photo_epoch, sync_version, days_json)。
     daily_days_cache: Mutex<Option<(String, String, u64, u64, u64, Vec<Value>)>>,
     /// 全量台账 JSON 响应字节缓存：(data_rev, project_key, sync_version, bytes)，rev 变化自动失效。
@@ -84,7 +86,7 @@ impl AppState {
         // 数据根就是 data_dir 本身（itm.db / sync / photos / blobs 都在其下）。
         let sync = crate::sync_service::SyncService::new(data_dir.clone()).ok();
         Self {
-            ds: Mutex::new(ds),
+            ds: Arc::new(Mutex::new(ds)),
             data_dir,
             exports: crate::export::ExportState::new(),
             sync,
@@ -93,9 +95,10 @@ impl AppState {
             request_lock: Mutex::new(()),
             tasks: crate::tasks::TaskRegistry::new(),
             blobs_gc_running: Arc::new(AtomicBool::new(false)),
-            daily_hash_cache: Mutex::new(crate::daily::HashCache::new()),
+            daily_hash_cache: Arc::new(Mutex::new(crate::daily::HashCache::new())),
             init_ops_done: AtomicBool::new(init_done),
-            photo_epoch: std::sync::atomic::AtomicU64::new(0),
+            photo_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            shutting_down: Arc::new(AtomicBool::new(false)),
             daily_days_cache: Mutex::new(None),
             ledger_bytes_cache: Mutex::new(None),
             overview_bytes_cache: Mutex::new(None),
@@ -191,6 +194,91 @@ impl AppState {
             // 下载/验签/安装可能持续几十秒，放到请求锁外，避免界面其它请求排队；
             // 进度查询 /api/update/status 同样在锁外，能实时刷新。
             return Some(Response::json(200, &self.update_apply()));
+        }
+        // ---- 后台任务中心与后台批量上传接口：全部放在 request_lock 外处理 ----
+        // 长任务线程与前端进度查询都不受全局请求锁阻塞；只有 begin/export 启动瞬间短暂借锁拍数据快照。
+        if req.method == "GET" {
+            match req.path.as_str() {
+                "/api/tasks/active" => {
+                    return Some(Response::json(200, &ok_data(json!({
+                        "active": self.tasks.active_snapshots().iter().map(|t| t.to_json()).collect::<Vec<_>>(),
+                        "unacked": self.tasks.unacked_snapshots().iter().map(|t| t.to_json()).collect::<Vec<_>>(),
+                    }))));
+                }
+                "/api/photo-batches/pending" => {
+                    let list = crate::upload_batch::list_unfinished_batches(&self.data_dir, &self.tasks);
+                    return Some(Response::json(200, &ok_data(json!(list))));
+                }
+                "/api/photo-batch/detail" => {
+                    return Some(Response::json(200, &match crate::upload_batch::batch_detail_json(&self.data_dir, req.q("batch")) {
+                        Ok(v) => ok_data(v),
+                        Err(e) => err(e),
+                    }));
+                }
+                _ => {}
+            }
+        }
+        if req.method == "POST" {
+            match req.path.as_str() {
+                "/api/tasks/ack" => {
+                    if req.body.get("all").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        self.tasks.ack_all();
+                    } else {
+                        self.tasks.ack(req.b("task"));
+                    }
+                    return Some(Response::json(200, &ok()));
+                }
+                "/api/tasks/export" => return Some(Response::json(200, &self.start_export_task(req))),
+                "/api/tasks/retry" => return Some(Response::json(200, &self.tasks_retry(req))),
+                "/api/update/restart-now" => return Some(Response::json(200, &self.update_restart_now())),
+                "/api/update/postpone-restart" => {
+                    // 只暂停前端的「自动重启」意图，保留后端 ready_to_restart 标记：
+                    // 用户随时可以手动点「立即重启生效」完成重启，文件已安装好不会丢。
+                    if let Some(sync) = &self.sync { sync.set_paused(false); }
+                    return Some(Response::json(200, &ok()));
+                }
+                "/api/photo-batch/begin" => return Some(Response::json(200, &self.photo_batch_begin(req))),
+                "/api/photo-batch/add" => return Some(Response::json(200, &self.photo_batch_add(req))),
+                "/api/photo-batch/add-staged" => {
+                    let r = crate::upload_batch::append_staged_item(
+                        &self.data_dir, req.b("batch_id"), req.b("staged_batch"), req.b("staged_id"), req.b("name"),
+                    );
+                    return Some(Response::json(200, &match r {
+                        Ok(v) => ok_data(v),
+                        Err(e) => err(e),
+                    }));
+                }
+                "/api/photo-batch/start" => {
+                    let r = crate::upload_batch::start_batch_task(
+                        &self.data_dir, self.ds.clone(), self.daily_hash_cache.clone(),
+                        self.photo_epoch.clone(), self.sync.clone(), &self.tasks,
+                        req.b("batch_id"), "pending", req.b("task"),
+                    );
+                    return Some(Response::json(200, &match r {
+                        Ok(v) => ok_data(v),
+                        Err(e) => err(e),
+                    }));
+                }
+                "/api/photo-batch/retry" => {
+                    let mode = if req.b("mode") == "pending" { "pending" } else { "failed" };
+                    let r = crate::upload_batch::start_batch_task(
+                        &self.data_dir, self.ds.clone(), self.daily_hash_cache.clone(),
+                        self.photo_epoch.clone(), self.sync.clone(), &self.tasks,
+                        req.b("batch_id"), mode, "",
+                    );
+                    return Some(Response::json(200, &match r {
+                        Ok(v) => ok_data(v),
+                        Err(e) => err(e),
+                    }));
+                }
+                "/api/photo-batch/discard" => {
+                    return Some(Response::json(200, &match crate::upload_batch::discard_batch(&self.data_dir, &self.tasks, req.b("batch_id")) {
+                        Ok(n) => ok_data(json!({ "removed_unfinished": n })),
+                        Err(e) => err(e),
+                    }));
+                }
+                _ => {}
+            }
         }
         // 同步进行中不拦截业务操作：用户要求界面不被锁定、可继续编辑。
         // 本地写入照常落库，notify_local_change 会在本轮同步结束后自动再推一轮。
@@ -401,6 +489,10 @@ impl AppState {
             | "/api/sync2/direct/connect-addrs"
             | "/api/sync2/pair/confirm" | "/api/sync2/peer/remove" | "/api/blobs/gc"
             | "/api/clipboard/prepare" | "/api/clipboard/cleanup"
+            // 后台任务控制/暂存类：不改变业务数据，由后台任务自行精确通知缓存与同步
+            | "/api/tasks/ack" | "/api/tasks/export" | "/api/tasks/retry"
+            | "/api/photo-batch/begin" | "/api/photo-batch/add" | "/api/photo-batch/add-staged"
+            | "/api/photo-batch/start" | "/api/photo-batch/retry" | "/api/photo-batch/discard"
             // 纯查询：相似/重复提示不 reload、不 bump_rev、不触发同步推送
             | "/api/ledger/manual/similar"
         ) {
@@ -512,6 +604,9 @@ impl AppState {
 
     /// 自动更新：暂停同步 → 下载并验签 → 安装 → 拉起新进程 → 响应后退出当前进程。
     fn update_apply(&self) -> Value {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return err("程序正在等待后台任务收尾并退出，请稍后再试");
+        }
         let current = env!("CARGO_PKG_VERSION");
         // 兜底：即使前端没先调暂停接口，更新一开始也由后端停住自动同步，
         // 避免替换程序与同步写 data 叠在一起。
@@ -526,16 +621,45 @@ impl AppState {
         };
         match self.update.apply(root, current) {
             Ok((cur, latest, true)) => {
-                // 先拉起新进程（它带 --wait-pid 等本进程退出再初始化，不会抢同步端口）；
-                // 拉不起来就立刻回滚已替换的文件并恢复同步，别把用户晾在坏版本上。
-                if let Err(e) = crate::update_service::spawn_new_process() {
-                    let _ = itm_sync::update::rollback_pending(root);
-                    self.update.clear_restarting();
+                // 最坏情况保护：更新包已落盘安装，但如果此刻还有导出/备份/批量上传等后台任务在跑，
+                // 立刻退出进程会把它们拦腰杀断。此时恢复同步、标记「就绪待重启」，由前端在任务全部收尾后
+                // （或用户手动点「立即重启」确认后）再调 /api/update/restart-now 完成重启。
+                let other_tasks = self.tasks.active_snapshots();
+                if !other_tasks.is_empty() {
                     resume_sync();
-                    return err(format!("启动新版本失败：{e}"));
+                    self.update.mark_pending_restart(&latest);
+                    return ok_data(json!({
+                        "current": cur,
+                        "latest": latest,
+                        "restarting": false,
+                        "ready_to_restart": true,
+                        "pending_tasks": other_tasks.iter().map(|t| t.label.clone()).collect::<Vec<_>>(),
+                    }));
                 }
-                crate::update_service::schedule_exit();
-                ok_data(json!({ "current": cur, "latest": latest, "restarting": true }))
+                // 若没有导出/上传但当前正有一轮同步在传输，短暂等它安全写完临时文件并改名（最多 20 秒，用户取消立即不等）。
+                if let Some(sync) = &self.sync {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                    while sync.is_running() && std::time::Instant::now() < deadline {
+                        if self.update.status_snapshot().get("phase").and_then(|p| p.as_str()) == Some("已取消更新") {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                    }
+                }
+                // 再复核一次刚等其他同步时有没有新任务开始：有则同样转「待重启」。
+                let other_tasks = self.tasks.active_snapshots();
+                if !other_tasks.is_empty() {
+                    resume_sync();
+                    self.update.mark_pending_restart(&latest);
+                    return ok_data(json!({
+                        "current": cur,
+                        "latest": latest,
+                        "restarting": false,
+                        "ready_to_restart": true,
+                        "pending_tasks": other_tasks.iter().map(|t| t.label.clone()).collect::<Vec<_>>(),
+                    }));
+                }
+                self.spawn_and_exit_for_update(&cur, &latest)
             }
             Ok((cur, latest, false)) => {
                 resume_sync();
@@ -546,6 +670,352 @@ impl AppState {
                 resume_sync();
                 err(e)
             }
+        }
+    }
+
+    fn spawn_and_exit_for_update(&self, cur: &str, latest: &str) -> Value {
+        let root = self.data_dir.parent().unwrap_or(&self.data_dir);
+        if let Err(e) = crate::update_service::spawn_new_process() {
+            let _ = itm_sync::update::rollback_pending(root);
+            self.update.clear_restarting();
+            if let Some(sync) = &self.sync {
+                sync.set_paused(false);
+            }
+            return err(format!("启动新版本失败：{e}"));
+        }
+        crate::update_service::schedule_exit();
+        ok_data(json!({ "current": cur, "latest": latest, "restarting": true }))
+    }
+
+    fn update_restart_now(&self) -> Value {
+        if !self.update.is_pending_restart() {
+            return err("当前没有已安装好、等待重启生效的新版本");
+        }
+        self.spawn_and_exit_for_update("", &self.update.status_snapshot()["latest"].as_str().unwrap_or(""))
+    }
+
+    // ===== 后台任务中心：导出 / 备份后台快照执行、一键重试、照片批次上传 =====
+
+    /// 后台导出 / 备份启动：只在锁内短暂克隆内存快照（几毫秒），立刻释放 ds 锁与 request_lock，
+    /// 由独立后台线程慢慢生成文件。导出期间其他页面读写数据完全不等它。
+    fn start_export_task(&self, req: &Request) -> Value {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return err("程序正在收尾退出，请稍后再试");
+        }
+        let export_kind = req.b("export_kind").to_string();
+        let valid_kinds = [
+            "fire-word", "tenant-word", "tenant-ledger-docx", "tenant-ledger-xlsx",
+            "ledger-xlsx", "photos", "backup",
+        ];
+        if !valid_kinds.contains(&export_kind.as_str()) {
+            return err("不支持的导出类型");
+        }
+        // 导出/备份属于重内存与 IO 操作，同时只跑 1 个（超出明确提示并返回正在跑的任务号，前端可直接接管查看）。
+        if self.tasks.running_count_by_kinds(&["export", "backup"]) > 0 {
+            let running = self.tasks.active_snapshots().into_iter().find(|t| t.kind == "export" || t.kind == "backup");
+            return json!({
+                "ok": false,
+                "error": "已有一个导出/备份任务正在进行中，可在左侧任务条查看进度；完成后再发起新的导出",
+                "running_task": running.map(|t| t.id),
+            });
+        }
+
+        let label = match export_kind.as_str() {
+            "fire-word" => "导出消防维保报告",
+            "tenant-word" => "导出承租单位检查报告",
+            "tenant-ledger-docx" => "导出承租隐患台账 Word",
+            "tenant-ledger-xlsx" => "导出承租隐患台账 Excel",
+            "ledger-xlsx" => "导出隐患台账 Excel",
+            "photos" => "导出照片包",
+            "backup" => "生成数据备份",
+            _ => "导出",
+        }
+        .to_string();
+
+        // ---- 备份：不需要 clone Dataset 行，只需在后台短暂借 ds 做 SQLite 快照后立刻放锁打包 ----
+        if export_kind == "backup" {
+            let dir = req.b("dir").to_string();
+            let raw_name = req.b("name").to_string();
+            let name = if raw_name.is_empty() { "联齐消防工作台_数据备份.zip".to_string() } else { raw_name };
+            let target = if dir.is_empty() {
+                self.data_dir.parent().unwrap_or(&self.data_dir).join("backups").join(&name)
+            } else {
+                PathBuf::from(&dir).join(&name)
+            };
+            // 保存目录检查与创建放到后台线程里做：失败时任务明确显示失败阶段与原因（并保留重试参数），
+            // 用户清掉占用同名文件的障碍或换目录后可一键重试。
+            let context = json!({ "export_kind": "backup", "filename": name, "path": target.to_string_lossy(), "label": label });
+            let ds_arc = self.ds.clone();
+            let data_dir = self.data_dir.clone();
+            let name_c = name.clone();
+            let target_c = target.clone();
+            let label_c = label.clone();
+            let spawned = self.tasks.spawn_as(None, &label, "backup", context, move |handle| {
+                if let Some(parent) = target_c.parent() {
+                    if let Err(e) = std::fs::create_dir_all(parent) {
+                        handle.fail(format!("无法创建备份保存目录：{e}"));
+                        return Ok(Value::Null);
+                    }
+                }
+                handle.step("正在制作数据库快照", Some(2), Some("✓ 开始生成一致性数据库快照".into()));
+                let snapshot = data_dir.join(format!("backup-snapshot-{}.tmp.db", std::process::id()));
+                let _ = std::fs::remove_file(&snapshot);
+                let snap_res = {
+                    let ds = ds_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    match ds.store.as_ref() {
+                        Some(store) => store.backup_snapshot(&snapshot).map_err(|e| e.to_string()),
+                        None => Err("数据库未打开".to_string()),
+                    }
+                };
+                if let Err(e) = snap_res {
+                    handle.fail(crate::export::humanize_os_error(&e));
+                    return Ok(Value::Null);
+                }
+                if handle.is_cancelled() {
+                    let _ = std::fs::remove_file(&snapshot);
+                    handle.fail("已停止生成");
+                    return Ok(Value::Null);
+                }
+                handle.step("正在打包数据与照片", Some(5), Some("✓ 数据库快照完成，开始打包数据与照片".into()));
+                let import_dir = Self::ensure_import_dir(&data_dir);
+                let mut progress = |phase: &str, done: usize, total: usize| {
+                    let percent = if total > 0 {
+                        Some((5.0 + (done.min(total) as f64 / total as f64 * 90.0).round()) as u8)
+                    } else { Some(5) };
+                    handle.stage(phase.to_string(), percent);
+                };
+                let write_res = itm_store::write_backup_zip_with_progress(&target_c, &snapshot, &import_dir, &mut progress);
+                let _ = std::fs::remove_file(&snapshot);
+                match write_res {
+                    Ok(_) if !handle.is_cancelled() => {
+                        let real_size = std::fs::metadata(&target_c).map(|m| m.len()).unwrap_or(0);
+                        record_download(&data_dir, &name_c, &target_c, real_size);
+                        let out = json!({ "filename": name_c, "path": target_c.to_string_lossy(), "size": real_size });
+                        handle.succeed(Some(out), format!("✓ 备份已保存：{name_c}"));
+                    }
+                    Ok(_) => {
+                        let _ = std::fs::remove_file(&target_c);
+                        handle.fail("已停止生成");
+                    }
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&target_c);
+                        handle.fail(crate::export::humanize_os_error(&e));
+                    }
+                }
+                Ok(Value::Null)
+            });
+            return match spawned {
+                Ok(h) => {
+                    h.set_retry_payload(json!({ "endpoint": "export", "body": req.body }));
+                    ok_data(json!({ "task": h.id(), "label": label_c }))
+                }
+                Err(e) => err(e),
+            };
+        }
+
+        // ---- 导出文档/照片包：锁内 clone 快照后立刻放锁 ----
+        let project = req.b("project").to_string();
+        let month = req.b("month").to_string();
+        let sort = if req.b("sort").is_empty() { "base".to_string() } else { req.b("sort").to_string() };
+        let sections = match req.body.get("sections").and_then(|v| v.as_array()) {
+            Some(arr) if arr.iter().any(|v| v.as_str() == Some("summary")) => "summary".to_string(),
+            Some(arr) if arr.iter().any(|v| v.as_str() == Some("detail")) => "detail".to_string(),
+            _ => "all".to_string(),
+        };
+        let ids: Vec<String> = req.body.get("ids").and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+            .unwrap_or_default();
+        let photo_kind = if req.b("kind").is_empty() { "all".to_string() } else { req.b("kind").to_string() };
+        let daily_scope = req.b("daily_scope").to_string();
+        let date = req.b("date").to_string();
+
+        if export_kind == "ledger-xlsx" && ids.is_empty() {
+            return err("当前筛选没有可导出的数据");
+        }
+
+        let snap = {
+            let _req_guard = self.request_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !project.is_empty() && !self.ensure_project(&project) {
+                return err("项目不存在或已被移除");
+            }
+            let ds = self.ds.lock().unwrap_or_else(|e| e.into_inner());
+            ds.snapshot_for_export()
+        }; // ds 锁与 request_lock 在这里立刻释放，后台导出全程不持有它们。
+
+        let context = json!({
+            "export_kind": export_kind,
+            "label": label,
+            "project": project,
+            "month": month,
+        });
+        let data_dir = self.data_dir.clone();
+        let exports = self.exports.clone();
+
+        // spawn_as 同步先在注册表建好快照再返回 handle，接口返回 task id 时进度已可立即查询。
+        let handle_res = self.tasks.spawn_as(None, &label, "export", context, move |handle| {
+            let task_str = handle.id().to_string();
+            let is_cancelled = || handle.is_cancelled();
+            let mut progress = task_progress(handle);
+            let result = match export_kind.as_str() {
+                "fire-word" => exports.fire_report(&snap, &data_dir, &project, &month, &sections, &task_str, &mut progress, &is_cancelled),
+                "tenant-word" => exports.tenant_report(&snap, &data_dir, &project, &month, &sort, &task_str, &mut progress, &is_cancelled),
+                "tenant-ledger-docx" => exports.tenant_ledger_docx(&snap, &data_dir, &project, &month, &sort, &task_str, &mut progress, &is_cancelled),
+                "tenant-ledger-xlsx" => exports.tenant_ledger_xlsx(&snap, &data_dir, &project, &month, &sort, &task_str, &mut progress, &is_cancelled),
+                "ledger-xlsx" => exports.ledger_xlsx(&snap, &data_dir, &project, Some(&ids), &task_str, &mut progress, &is_cancelled),
+                "photos" => {
+                    if !daily_scope.is_empty() {
+                        exports.photos_daily_zip(&snap, &data_dir, &project, &daily_scope, &date, &month, photo_kind == "daily", &task_str, &mut progress, &is_cancelled)
+                    } else {
+                        exports.photos_zip(&snap, &data_dir, &project, &month, &photo_kind, &task_str, &mut progress, &is_cancelled)
+                    }
+                }
+                _ => err("不支持的导出类型"),
+            };
+            settle(handle, &result);
+            Ok(Value::Null)
+        });
+        match handle_res {
+            Ok(h) => {
+                h.set_retry_payload(json!({ "endpoint": "export", "body": req.body }));
+                ok_data(json!({ "task": h.id(), "label": label }))
+            }
+            Err(e) => err(e),
+        }
+    }
+
+    fn tasks_retry(&self, req: &Request) -> Value {
+        let id = req.b("task").to_string();
+        let Some(snap) = self.tasks.snapshot(&id) else {
+            return err("原任务记录已不存在，请重新发起操作");
+        };
+        if snap.state == crate::tasks::TaskState::Running {
+            return err("该任务正在运行中，无需重复重试");
+        }
+        match snap.kind.as_str() {
+            "upload" => {
+                let batch_id = snap.context.get("batch_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                if batch_id.is_empty() {
+                    return err("原任务缺少上传批次信息，请重新选择照片上传");
+                }
+                let rem = snap.result.as_ref().and_then(|r| r.get("remaining_pending")).and_then(|v| v.as_u64()).unwrap_or(0);
+                let cancelled = snap.cancelled || snap.result.as_ref().and_then(|r| r.get("cancelled")).and_then(|v| v.as_bool()).unwrap_or(false);
+                let mode = if rem > 0 || cancelled { "pending" } else { "failed" };
+                match crate::upload_batch::start_batch_task(
+                    &self.data_dir, self.ds.clone(), self.daily_hash_cache.clone(),
+                    self.photo_epoch.clone(), self.sync.clone(), &self.tasks,
+                    &batch_id, mode, "",
+                ) {
+                    Ok(v) => ok_data(v),
+                    Err(e) => err(e),
+                }
+            }
+            "export" | "backup" => {
+                let Some(mut body) = self.tasks.retry_payload(&id).and_then(|p| p.get("body").cloned()) else {
+                    return err("原任务的参数已过期，请重新打开发起页面手动导出");
+                };
+                if let Some(obj) = body.as_object_mut() {
+                    obj.remove("task");
+                }
+                let new_req = Request {
+                    method: "POST".into(),
+                    path: "/api/tasks/export".into(),
+                    query: std::collections::HashMap::new(),
+                    body,
+                    raw_body: Vec::new(),
+                };
+                self.start_export_task(&new_req)
+            }
+            "gc" => {
+                let secs = self.tasks.retry_payload(&id).and_then(|p| p.get("older_than_secs").and_then(|v| v.as_u64())).unwrap_or(86_400);
+                let new_req = Request {
+                    method: "POST".into(),
+                    path: "/api/blobs/gc".into(),
+                    query: std::collections::HashMap::new(),
+                    body: json!({ "older_than_secs": secs, "task": "" }),
+                    raw_body: Vec::new(),
+                };
+                self.blobs_gc(&new_req)
+            }
+            _ => err("该类型任务不支持一键重试，请从对应功能入口重新发起"),
+        }
+    }
+
+    /// 创建批量照片上传批次：在锁内解析并固定目标目录与项目 ID（防切项目后传错位置），随即放锁。
+    fn photo_batch_begin(&self, req: &Request) -> Value {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return err("程序正在收尾退出，请稍后再试");
+        }
+        let kind = req.b("kind").to_string();
+        if !matches!(kind.as_str(), "fire" | "tenant" | "daily") {
+            return err("不支持的上传类型");
+        }
+        let month = req.b("month");
+        let date = req.b("date");
+        let building = req.b("building");
+        let tenant = req.b("tenant");
+        let project = req.b("project");
+
+        let (dir, project_key, project_name) = {
+            let _req_guard = self.request_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !project.is_empty() {
+                if !self.ensure_project(project) {
+                    return err("项目不存在");
+                }
+            }
+            let ds = self.ds.lock().unwrap_or_else(|e| e.into_inner());
+            let pkey = ds.project_key.clone();
+            if pkey.is_empty() {
+                return err("请先选择项目");
+            }
+            match kind.as_str() {
+                "fire" => {
+                    if !valid_month(month) { return err("月份格式不正确（应为 YYYY-MM）"); }
+                    let Some(d) = resolve_fire_photo_dir(&ds, &pkey, month, building) else {
+                        return err("名册中找不到该楼栋，请先在「基础信息管理」中确认楼栋名单");
+                    };
+                    (d, pkey, ds.project_name.clone())
+                }
+                "tenant" => {
+                    if !valid_month(month) { return err("月份格式不正确（应为 YYYY-MM）"); }
+                    let Some(d) = resolve_tenant_photo_dir(&ds, &pkey, month, tenant) else {
+                        return err("名册中找不到该承租单位，请先在「基础信息管理」中确认承租名单");
+                    };
+                    (d, pkey, ds.project_name.clone())
+                }
+                "daily" => {
+                    if !valid_date(date) { return err("日期格式不正确（应为 YYYY-MM-DD）"); }
+                    (crate::daily::daily_photo_dir(&ds, date), pkey, ds.project_name.clone())
+                }
+                _ => unreachable!(),
+            }
+        }; // 立刻释放 request_lock 与 ds 锁
+
+        match crate::upload_batch::create_batch(&self.data_dir, &req.body, &dir, &project_key, &project_name) {
+            Ok(batch_id) => ok_data(json!({ "batch_id": batch_id })),
+            Err(e) => err(e),
+        }
+    }
+
+    fn photo_batch_add(&self, req: &Request) -> Value {
+        let (batch_id, name, bytes_owned);
+        if !req.raw_body.is_empty() {
+            batch_id = req.q("batch").to_string();
+            name = req.q("name").to_string();
+            bytes_owned = req.raw_body.clone();
+        } else {
+            batch_id = if !req.b("batch_id").is_empty() { req.b("batch_id").to_string() } else { req.b("batch").to_string() };
+            name = req.b("name").to_string();
+            match base64_decode(req.b("data")) {
+                Ok(b) => bytes_owned = b,
+                Err(_) => return err("照片数据编码损坏"),
+            }
+        }
+        if batch_id.is_empty() || name.is_empty() {
+            return err("缺少批次号或照片文件名");
+        }
+        match crate::upload_batch::append_item_bytes(&self.data_dir, &batch_id, &name, &bytes_owned, false) {
+            Ok(v) => ok_data(v),
+            Err(e) => err(e),
         }
     }
 
@@ -2041,10 +2511,11 @@ impl AppState {
                                 .map(|s| s.to_string_lossy().to_string())
                                 .filter(|s| !s.is_empty())
                                 .unwrap_or_else(|| "photo".to_string());
-                            // 统一给 .jpg 名交由 store_photo_upload_dedup 处理（它本就统一输出 .jpg），
-                            // 但若原名是含中文的「剪贴板截图」也保持友好显示。
                             let candidate_name = format!("{clean_stem}.jpg");
-                            self.store_single_photo(&blobs, dir, &candidate_name, &bytes, &mut saved, &mut names, &mut duplicates, &mut duplicate_names, &mut failed);
+                            accumulate_single(
+                                crate::upload_batch::store_one_standard(&self.ds, &blobs, dir, &candidate_name, &bytes),
+                                &mut saved, &mut names, &mut duplicates, &mut duplicate_names, &mut failed,
+                            );
                             crate::clipboard::remove_staged_photo(&self.data_dir, &batch, &id);
                         }
                         Err(e) => {
@@ -2063,7 +2534,10 @@ impl AppState {
                     }
                     match base64_decode(&data) {
                         Ok(b) if !b.is_empty() => {
-                            self.store_single_photo(&blobs, dir, &name, &b, &mut saved, &mut names, &mut duplicates, &mut duplicate_names, &mut failed);
+                            accumulate_single(
+                                crate::upload_batch::store_one_standard(&self.ds, &blobs, dir, &name, &b),
+                                &mut saved, &mut names, &mut duplicates, &mut duplicate_names, &mut failed,
+                            );
                         }
                         _ => failed.push(format!("{name}：文件数据编码损坏")),
                     }
@@ -2078,39 +2552,6 @@ impl AppState {
             "duplicate_names": duplicate_names,
             "failed": failed,
         }))
-    }
-
-    fn store_single_photo(
-        &self,
-        blobs: &itm_sync::blob::BlobStore,
-        dir: &Path,
-        name: &str,
-        bytes: &[u8],
-        saved: &mut usize,
-        names: &mut Vec<String>,
-        duplicates: &mut usize,
-        duplicate_names: &mut Vec<String>,
-        failed: &mut Vec<String>,
-    ) {
-        use crate::photo_store::UploadPhotoOutcome;
-        match crate::photo_store::store_photo_upload_dedup(blobs, dir, name, bytes) {
-            Ok(UploadPhotoOutcome::Added(_hash, actual_name)) => {
-                let rev_res = { let mut ds = self.ds.lock().unwrap(); revive_photo(&mut ds, dir, &actual_name) };
-                match rev_res {
-                    Ok(()) => { *saved += 1; names.push(actual_name); }
-                    Err(e) => {
-                        crate::photo_store::delete_photo(dir, &actual_name).ok();
-                        failed.push(format!("{actual_name}：{e}"));
-                    }
-                }
-            }
-            Ok(UploadPhotoOutcome::Duplicate(existing_name)) => {
-                // 已存在同内容照片：按拍板默认跳过，不新增文件、不计入新成功数，也不写同步标记。
-                *duplicates += 1;
-                duplicate_names.push(existing_name);
-            }
-            Err(e) => failed.push(format!("{name}：{e}")),
-        }
     }
 
     fn clipboard_prepare(&self) -> Value {
@@ -2457,45 +2898,20 @@ impl AppState {
                 }
             };
 
-            // 每张处理前现算当天全来源已存在哈希表（含本页无索引磁盘文件的兜底哈希），
-            // 使同批前一张刚传完的照片也能被后一张重复命中。
-            let extra_known: BTreeMap<String, String> = {
-                let ds = self.ds.lock().unwrap();
-                let mut cache = self.daily_hash_cache.lock().unwrap();
-                let mut known: BTreeMap<String, String> = BTreeMap::new();
-                for origin in crate::daily::collect_day_origins(&ds, date) {
-                    let place = origin.place_label();
-                    for (_name, h) in crate::daily::list_origin_files(&origin, &blobs, &mut cache) {
-                        known.entry(h).or_insert_with(|| place.clone());
-                    }
+            // 单张去重与入库核心与后台批量上传共用同一份实现，保证行为不分叉。
+            match crate::upload_batch::store_one_daily(&self.ds, &self.daily_hash_cache, &blobs, &dir, date, &candidate_name, &bytes) {
+                crate::upload_batch::SingleUploadOutcome::Added { actual_name, hash } => {
+                    saved += 1;
+                    saved_items.push(json!({ "name": actual_name, "hash": hash }));
+                    names.push(actual_name);
                 }
-                known
-            };
-
-            use crate::photo_store::UploadPhotoOutcome;
-            match crate::photo_store::store_photo_upload_dedup_extra(&blobs, &dir, &candidate_name, &bytes, &extra_known) {
-                Ok(UploadPhotoOutcome::Added(hash, actual_name)) => {
-                    let rev_res = {
-                        let mut ds = self.ds.lock().unwrap();
-                        revive_photo(&mut ds, &dir, &actual_name)
-                    };
-                    match rev_res {
-                        Ok(()) => {
-                            saved += 1;
-                            saved_items.push(json!({ "name": actual_name, "hash": hash }));
-                            names.push(actual_name);
-                        }
-                        Err(e) => {
-                            crate::photo_store::delete_photo(&dir, &actual_name).ok();
-                            failed.push(format!("{actual_name}：{e}"));
-                        }
-                    }
-                }
-                Ok(UploadPhotoOutcome::Duplicate(existing_label)) => {
+                crate::upload_batch::SingleUploadOutcome::Duplicate { label } => {
                     duplicates += 1;
-                    duplicate_names.push(existing_label);
+                    duplicate_names.push(label);
                 }
-                Err(e) => failed.push(format!("{candidate_name}：{e}")),
+                crate::upload_batch::SingleUploadOutcome::Failed { reason } => {
+                    failed.push(reason);
+                }
             }
         }
 
@@ -3211,47 +3627,52 @@ impl AppState {
             .and_then(|v| v.as_u64())
             .unwrap_or(86_400);
 
-        // 用前端给的 task 号登记进度快照（/api/progress?task=<task_id> 立即可查），后台线程用 tasks.spawn 启动。
-        let handle = self.tasks.begin(&task_id, "清理未引用照片缓存");
-        handle.step("正在准备清理未引用照片缓存", Some(0), None);
-        let worker_handle = handle.clone();
+        // 用前端给的 task 号一次性登记并启动后台任务（spawn_as 同步先注册进度再返回，/api/progress 立即可查）。
+        // 修复旧写法 begin + spawn 导致任务表重复登记两条、且 phase 被外层「已完成」覆盖的问题。
         let data_dir = self.data_dir.clone();
         let running_flag = self.blobs_gc_running.clone();
-        let spawn_res = self.tasks.spawn("清理未引用照片缓存", move |_inner| {
-            // 兜底防 panic 时运行标记卡住；正常路径在 succeed/fail 前先复位一次，保证前端看到结束即可立刻再次发起。
-            struct RunningGuard(Arc<AtomicBool>);
-            impl Drop for RunningGuard {
-                fn drop(&mut self) {
-                    self.0.store(false, Ordering::SeqCst);
+        let spawn_res = self.tasks.spawn_as(
+            Some(&task_id),
+            "清理未引用照片缓存",
+            "gc",
+            json!({ "older_than_secs": older_than_secs }),
+            move |worker_handle| {
+                struct RunningGuard(Arc<AtomicBool>);
+                impl Drop for RunningGuard {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::SeqCst);
+                    }
                 }
-            }
-            let _guard = RunningGuard(running_flag.clone());
+                let _guard = RunningGuard(running_flag.clone());
 
-            match run_blobs_gc(&data_dir, older_than_secs, &worker_handle) {
-                Ok((removed_files, freed_bytes, scanned_blobs)) => {
-                    running_flag.store(false, Ordering::SeqCst);
-                    let mb = ((freed_bytes as f64 / 1_048_576.0) * 10.0).round() / 10.0;
-                    let summary = format!(
-                        "✓ 已清理 {removed_files} 个未引用缓存文件，释放 {mb:.1} MB"
-                    );
-                    let result = json!({
-                        "removedFiles": removed_files,
-                        "freedBytes": freed_bytes,
-                        "scannedBlobs": scanned_blobs,
-                    });
-                    worker_handle.succeed(Some(result.clone()), summary);
-                    Ok(result)
+                match run_blobs_gc(&data_dir, older_than_secs, worker_handle) {
+                    Ok((removed_files, freed_bytes, scanned_blobs)) => {
+                        running_flag.store(false, Ordering::SeqCst);
+                        let mb = ((freed_bytes as f64 / 1_048_576.0) * 10.0).round() / 10.0;
+                        let summary = format!(
+                            "✓ 已清理 {removed_files} 个未引用缓存文件，释放 {mb:.1} MB"
+                        );
+                        let result = json!({
+                            "removedFiles": removed_files,
+                            "freedBytes": freed_bytes,
+                            "scannedBlobs": scanned_blobs,
+                        });
+                        worker_handle.succeed(Some(result.clone()), summary);
+                        Ok(Value::Null)
+                    }
+                    Err(e) => {
+                        running_flag.store(false, Ordering::SeqCst);
+                        worker_handle.fail(e.clone());
+                        Ok(Value::Null)
+                    }
                 }
-                Err(e) => {
-                    running_flag.store(false, Ordering::SeqCst);
-                    worker_handle.fail(e.clone());
-                    Err(e)
-                }
-            }
-        });
+            },
+        );
+        if let Ok(h) = &spawn_res {
+            h.set_retry_payload(json!({ "kind": "gc", "older_than_secs": older_than_secs }));
+        }
         if let Err(e) = spawn_res {
             self.blobs_gc_running.store(false, Ordering::SeqCst);
-            handle.fail(e.clone());
             return err(e);
         }
         ok_data(json!({ "task": task_id }))
@@ -3643,7 +4064,7 @@ fn resolve_tenant_photo_dir(ds: &Dataset, project_key: &str, month: &str, tenant
         })
 }
 
-fn safe_photo_name(raw: &str) -> Option<String> {
+pub(crate) fn safe_photo_name(raw: &str) -> Option<String> {
     if raw.is_empty() || raw.len() > 255 { return None; }
     // 拒绝路径分隔符、绝对路径、NTFS ADS、控制字符
     if raw.contains(['/', '\\', ':', '\0']) || raw.chars().any(|c| c.is_control()) { return None; }
@@ -3732,7 +4153,7 @@ fn tombstone_and_delete(ds: &mut Dataset, dir: &Path, filename: &str) -> Result<
 }
 
 /// 重新上传照片时撤销墓碑（否则同步会把刚传的照片当已删除清掉）。
-fn revive_photo(ds: &mut Dataset, dir: &Path, filename: &str) -> Result<(), String> {
+pub(crate) fn revive_photo(ds: &mut Dataset, dir: &Path, filename: &str) -> Result<(), String> {
     let hash = crate::photo_store::hashes_in(dir).get(filename).cloned();
     let rel = {
         let root = ds.photos_root.clone();
@@ -4305,6 +4726,27 @@ fn prewarm_photo_dir_cache(dirs: Vec<PathBuf>) {
 /// 不再每次接口调用都重扫目录和重新排序。
 fn list_photo_files(dir: &PathBuf) -> Vec<String> {
     photo_files_arc(dir.as_path()).as_ref().clone()
+}
+
+fn accumulate_single(
+    outcome: crate::upload_batch::SingleUploadOutcome,
+    saved: &mut usize,
+    names: &mut Vec<String>,
+    duplicates: &mut usize,
+    duplicate_names: &mut Vec<String>,
+    failed: &mut Vec<String>,
+) {
+    match outcome {
+        crate::upload_batch::SingleUploadOutcome::Added { actual_name, .. } => {
+            *saved += 1;
+            names.push(actual_name);
+        }
+        crate::upload_batch::SingleUploadOutcome::Duplicate { label } => {
+            *duplicates += 1;
+            duplicate_names.push(label);
+        }
+        crate::upload_batch::SingleUploadOutcome::Failed { reason } => failed.push(reason),
+    }
 }
 
 // ===== 任务进度桥接（导出/备份/恢复/合并等耗时操作共用）=====

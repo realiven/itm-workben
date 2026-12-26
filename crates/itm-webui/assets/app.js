@@ -1202,10 +1202,56 @@ function toast(msg, isErr, opts) {
   const textStr = String(msg == null ? '' : msg);
   const t = $('#toast');
   if (!t) return null;
-  const holdMs = Number(o.duration) > 0 ? Number(o.duration) : (o.progress ? 0 : (o.actionLabel ? 10000 : (err ? 8000 : 3200)));
+  const holdMs = o.sticky ? 0 : (Number(o.duration) > 0 ? Number(o.duration) : (o.progress ? 0 : (o.actionLabel ? 10000 : (err ? 8000 : 3200))));
+  const actList = Array.isArray(o.actions) ? o.actions.filter((a) => a && a.label) : (o.actionLabel && typeof o.action === 'function' ? [{ label: o.actionLabel, onClick: o.action }] : []);
+
+  // key 去重更新：同一来源（如同一批后台任务的聚合提醒）原地更新文案与按钮，绝不重复堆叠。
+  if (o.key) {
+    for (const item of Array.from(t.children)) {
+      if (item._toastKey === o.key) {
+        clearTimeout(item._timer);
+        item._timer = null;
+        const oldMsg = item.querySelector('.toast-msg');
+        if (oldMsg) oldMsg.textContent = textStr;
+        item.classList.toggle('err', err);
+        item.classList.toggle('sticky-err', !!o.sticky && o.level !== 'warn');
+        item.classList.toggle('sticky-warn', !!o.sticky && o.level === 'warn');
+        const oldActs = item.querySelector('.toast-actions');
+        if (oldActs) oldActs.remove();
+        if (actList.length) {
+          const wrap = document.createElement('div');
+          wrap.className = 'toast-actions';
+          actList.forEach((a) => {
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.className = 'toast-action' + (a.primary ? ' primary' : '');
+            b.textContent = a.label;
+            b.onclick = async () => {
+              if (!a.keepOpen) removeToastItem(item, true);
+              try { if (a.onClick) await a.onClick(); } catch (_) { /* 动作内部自行提示 */ }
+            };
+            wrap.appendChild(b);
+          });
+          item.insertBefore(wrap, item.querySelector('.toast-close'));
+          item.classList.add('has-actions');
+        } else {
+          item.classList.remove('has-actions');
+        }
+        item.classList.toggle('sticky-item', holdMs === 0);
+        t.appendChild(item);
+        t.classList.remove('hidden');
+        item._remain = holdMs;
+        item._startedAt = Date.now();
+        if (holdMs > 0) item._timer = setTimeout(() => removeToastItem(item), holdMs);
+        layoutOverlays();
+        return item;
+      }
+    }
+  }
 
   // 去重：已有相同文案同类型提示时，不再叠第二条，只把它挪到最上面并重置计时。
   for (const item of Array.from(t.children)) {
+    if (o.key) break;
     // A02：带撤销等动作回调的提示绝不合并，避免新一批动作覆盖旧闭包或反之；纯文本提示照旧去重。
     if (item._msg === textStr && !!item._isErr === err && !item._actionable && !(o.actionLabel && typeof o.action === "function")) {
       clearTimeout(item._timer);
@@ -1223,10 +1269,12 @@ function toast(msg, isErr, opts) {
   }
 
   const el = document.createElement('div');
-  el.className = 'toast-item' + (err ? ' err' : '') + (o.progress ? ' progress-toast sticky-item' : '');
+  el.className = 'toast-item' + (err ? ' err' : '') + (o.progress ? ' progress-toast sticky-item' : '')
+    + (o.sticky ? (o.level === 'warn' ? ' sticky-warn sticky-item' : ' sticky-err sticky-item') : '');
   el._msg = textStr;
   el._isErr = err;
-  el._actionable = !!(o.actionLabel && typeof o.action === "function");
+  el._toastKey = o.key || '';
+  el._actionable = !!(o.actionLabel && typeof o.action === "function") || actList.length > 0;
   el._remain = holdMs;
   if (err) {
     const ico = document.createElement('span');
@@ -1238,17 +1286,23 @@ function toast(msg, isErr, opts) {
   text.className = 'toast-msg';
   text.textContent = textStr;
   el.appendChild(text);
-  // 可执行动作（如上传后的「撤销」）：点一下执行并收起这条提示。
-  if (o.actionLabel && typeof o.action === 'function') {
-    const act = document.createElement('button');
-    act.type = 'button';
-    act.className = 'toast-action';
-    act.textContent = o.actionLabel;
-    act.onclick = async () => {
-      removeToastItem(el, true);
-      try { await o.action(); } catch (_) { /* 动作内部自行提示错误 */ }
-    };
-    el.appendChild(act);
+  // 可执行动作（支持单个 actionLabel 或多个 actions）：点一下执行并收起（keepOpen 除外）。
+  if (actList.length) {
+    const wrap = document.createElement('div');
+    wrap.className = 'toast-actions';
+    actList.forEach((a) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'toast-action' + (a.primary ? ' primary' : '');
+      b.textContent = a.label;
+      b.onclick = async () => {
+        if (!a.keepOpen) removeToastItem(el, true);
+        try { if (a.onClick) await a.onClick(); } catch (_) { /* 动作内部自行提示错误 */ }
+      };
+      wrap.appendChild(b);
+    });
+    el.classList.add('has-actions');
+    el.appendChild(wrap);
   }
   const close = document.createElement('button');
   close.type = 'button';
@@ -1266,7 +1320,7 @@ function toast(msg, isErr, opts) {
     el._remain = Math.max(600, el._remain - (Date.now() - (el._startedAt || Date.now())));
   });
   el.addEventListener('mouseleave', () => {
-    if (el._timer || !el.isConnected) return;
+    if (el._timer || !el.isConnected || !holdMs) return;
     el._startedAt = Date.now();
     el._timer = setTimeout(() => removeToastItem(el), el._remain || holdMs);
   });
@@ -1704,6 +1758,9 @@ async function render() {
     if (renderSeq === _renderSeq) {
       main.classList.remove('is-refreshing');
       hidePageBusy();
+      if (typeof window.onViewRendered === 'function') {
+        try { window.onViewRendered(); } catch (_) { /* 原位进度徽标异常不影响页面 */ }
+      }
     }
   }
 }
@@ -2286,6 +2343,7 @@ function openFireWordExport(project, month, months, sec) {
   openExportDialog({
     icon: '📄',
     title: '导出消防维保 Word 报告',
+    exportKind: 'fire-word',
     summary: `项目：${esc(project || '')}`,
     kind: 'docx',
     optionsHtml: `<div class="export-opts">
@@ -2842,7 +2900,8 @@ async function renderEditor(main, proj, buildings) {
   async function afterFirePhotosChanged(r, project, month) {
     if (!r || !r.saved) return;
     _photoCacheVersion = Date.now();
-    refreshPhotos();
+    // 后台化后允许上传途中切走：只在仍停留在原楼栋同一月份时重绘当前照片墙，绝不把旧楼栋照片刷进新页面。
+    if (S.page === 'fire' && S.month === month && S.editing && S.editing.building === bname) refreshPhotos();
     // 传错了楼栋/选错了图片，能一键撤回，不用逐张点垃圾桶。
     const names = (r.names || []).slice();
     if (names.length && !(r.failed && r.failed.length) && !r.duplicates && !r.skippedUnsupported && !r.cancelled) {
@@ -4299,6 +4358,7 @@ async function openTenantWordExport(project, month, months) {
   openExportDialog({
     icon: '📄',
     title: '导出承租单位检查报告',
+    exportKind: 'tenant-word',
     summary: `项目：${esc(project)}`,
     kind: 'docx',
     optionsHtml: `<div class="export-opts">
@@ -4322,6 +4382,7 @@ async function openTenantLedgerDialog(kind, project, month) {
   openExportDialog({
     icon: isXlsx ? '📊' : '📋',
     title: isXlsx ? '导出 Excel 版隐患台账' : '导出 Word 版隐患台账',
+    exportKind: isXlsx ? 'tenant-ledger-xlsx' : 'tenant-ledger-docx',
     summary: `项目：${esc(project)} · 12 列横版 + 隐患内容与现场照片`,
     kind: isXlsx ? 'xlsx' : 'docx',
     optionsHtml: `<div class="alert info">内容与 Word 版一致：按承租单位连排隐患内容，照片每行 3 张；Word/Excel 都按横版 A4 排版。</div>`,
@@ -7043,6 +7104,7 @@ function openDailyExportDialog() {
   openExportDialog({
     icon: '📷',
     title: '导出每日巡检照片包',
+    exportKind: 'photos',
     summary: `项目：${esc(S.project || '')} · 当前日期：${esc(date)}`,
     kind: 'zip',
     optionsHtml: `<div class="grid2" style="margin:8px 0 10px">
@@ -7354,6 +7416,7 @@ async function doLedgerExport() {
   openExportDialog({
     icon: '📊',
     title: '导出隐患台账 Excel',
+    exportKind: 'ledger-xlsx',
     summary: '导出 6 列：发现日期、楼宇名称、问题描述、销号日期、整改人、备注。',
     kind: 'xlsx',
     optionsHtml: `<div class="export-scope">
@@ -8308,6 +8371,7 @@ function openPhotoExportDialog(month, kind) {
   openExportDialog({
     icon: '📷',
     title: '导出照片包',
+    exportKind: 'photos',
     summary: `项目：${esc(S.project || '')} · 月份：${esc(month)} · 类型：${esc(kindText)}`,
     kind: 'zip',
     optionsHtml: '<div class="alert info">按「月份 → 照片类型 → 楼栋或承租单位（每日巡检按日期）」分目录打包；同名文件自动加序号。</div>',
@@ -8324,6 +8388,7 @@ async function doBackup(btn) {
   const cfg = {
     icon: '💾',
     title: '生成数据备份',
+    exportKind: 'backup',
     summary: '把项目、记录、台账和照片打成 zip（跳过缩略图缓存），保存到你选的文件夹。',
     kind: 'download',
     optionsHtml: '<div class="alert info">备份包含全部客户数据，请妥善保管；文件可随时在「备份与恢复」页恢复。<br>点「开始生成」后会先让你选保存文件夹。<br><span class="muted">照片越多备份包越大；缩略图缓存不打包，恢复后浏览时会自动重建，照片原图一张不少。</span></div>',
@@ -9035,6 +9100,13 @@ document.addEventListener('keydown', (e) => {
     if (confirms.length) {
       const no = confirms[confirms.length - 1].querySelector('[data-no]');
       if (no) { e.preventDefault(); no.click(); }
+      return;
+    }
+    // 任务中心独立浮层：关掉它绝不碰底下的业务编辑弹窗草稿。
+    const tcMask = document.getElementById('taskDetailMask');
+    if (tcMask && !tcMask.classList.contains('hidden')) {
+      e.preventDefault();
+      if (typeof window.closeTaskCenterModal === 'function') window.closeTaskCenterModal();
       return;
     }
     const lightbox = document.querySelector('.lightbox:not(.hidden), #lightbox:not(.hidden)');
@@ -10400,7 +10472,7 @@ async function doUpdate() {
 // 服务被关闭时（托盘“彻底关闭”/进程退出），页面自动提示并关闭
 // serverGone 已在 doUpdate 之前声明
 async function watchServer() {
-  if (serverGone || document.hidden) return;
+  if (serverGone || document.hidden || window._itmUpdateRestarting) return;
   try {
     const r = await fetch('/api/version', { headers: { 'X-Session': sessionToken() } });
     if (r.ok) return;

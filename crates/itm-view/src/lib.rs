@@ -308,6 +308,48 @@ impl Dataset {
         self.init_ops_done
     }
 
+    /// 导出/备份专用的内存数据快照：复制全部展示与导出所需的内存字段，但不携带 SQLite 连接。
+    ///
+    /// 用途：后台导出在锁内花几毫秒克隆一份快照后立刻释放 `ds` 锁与 `request_lock`，
+    /// 之后后台线程拿着快照慢慢生成 Word/Excel/ZIP，界面其他页面读写数据完全不等它。
+    /// 快照是纯只读内存数据，落盘文件仍按原规则写 `.tmp` → rename，照片直接读 `photos_root` 磁盘原图。
+    pub fn snapshot_for_export(&self) -> Self {
+        Self {
+            dir: self.dir.clone(),
+            project_name: self.project_name.clone(),
+            project_key: self.project_key.clone(),
+            projects: self.projects.clone(),
+            deleted_projects: self.deleted_projects.clone(),
+            maint_people_full: self.maint_people_full.clone(),
+            photos_root: self.photos_root.clone(),
+            error: self.error.clone(),
+            warnings: self.warnings.clone(),
+            store: None,
+            store_error: self.store_error.clone(),
+            stats: self.stats.clone(),
+            inspections: self.inspections.clone(),
+            buildings: self.buildings.clone(),
+            visits: self.visits.clone(),
+            ledger: self.ledger.clone(),
+            quarantine_rows: self.quarantine_rows.clone(),
+            conflicts: self.conflicts.clone(),
+            staff: self.staff.clone(),
+            problem_library: self.problem_library.clone(),
+            note_library: self.note_library.clone(),
+            building_systems: self.building_systems.clone(),
+            tenant_names: self.tenant_names.clone(),
+            tenant_ids: self.tenant_ids.clone(),
+            maint_unit: self.maint_unit.clone(),
+            maint_people: self.maint_people.clone(),
+            tech_lead: self.tech_lead.clone(),
+            ignored: self.ignored.clone(),
+            building_projects: self.building_projects.clone(),
+            tenant_projects: self.tenant_projects.clone(),
+            deleted_sources: self.deleted_sources.clone(),
+            init_ops_done: self.init_ops_done,
+        }
+    }
+
     fn load_inner(dir: PathBuf, mut prev_store: Option<Store>, prev_init_ops_done: bool) -> Self {
         let reuse = prev_store.is_some();
         let result = match Self::try_load(&dir, &mut prev_store, prev_init_ops_done, reuse) {

@@ -1372,6 +1372,15 @@ fn http_error(url: &str, err: ureq::Error) -> String {
 }
 
 fn http_get_bytes(agent: &ureq::Agent, url: &str, limit: u64) -> Result<Vec<u8>, String> {
+    http_get_bytes_checked(agent, url, limit, &|| false)
+}
+
+/// 带取消检查的流式读取：每读一块前后检查取消标志，一旦取消立即 drop reader 断开 TCP 连接返回。
+/// 解决慢速网络下卡在清单拉取阶段点「取消下载」几十秒无反应的最坏情况。
+fn http_get_bytes_checked(agent: &ureq::Agent, url: &str, limit: u64, cancelled: &dyn Fn() -> bool) -> Result<Vec<u8>, String> {
+    if cancelled() {
+        return Err("更新下载已取消".into());
+    }
     let resp = agent.get(url).call().map_err(|e| http_error(url, e))?;
     if let Some(len) = resp
         .header("Content-Length")
@@ -1381,15 +1390,120 @@ fn http_get_bytes(agent: &ureq::Agent, url: &str, limit: u64) -> Result<Vec<u8>,
             return Err(format!("下载内容超过大小上限：{url}"));
         }
     }
+    let mut reader = resp.into_reader();
     let mut buf = Vec::new();
-    resp.into_reader()
-        .take(limit + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("读取下载内容失败：{e}"))?;
-    if buf.len() as u64 > limit {
-        return Err(format!("下载内容超过大小上限：{url}"));
+    let mut chunk = [0u8; 8192];
+    loop {
+        if cancelled() {
+            drop(reader);
+            return Err("更新下载已取消".into());
+        }
+        let n = reader.read(&mut chunk).map_err(|e| {
+            if cancelled() { "更新下载已取消".to_string() } else { format!("读取下载内容失败：{e}") }
+        })?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.len() as u64 > limit {
+            drop(reader);
+            return Err(format!("下载内容超过大小上限：{url}"));
+        }
     }
     Ok(buf)
+}
+
+/// 可取消的单源清单拉取：串行拉 manifest 与 sig（取消后不遗留游离拉取线程/孤儿连接），每步与每次读块都检查取消。
+fn fetch_manifest_from_cancel(
+    source: &UpdateSource,
+    public: &[u8; 32],
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<FetchedManifest, String> {
+    if cancelled() {
+        return Err("更新下载已取消".into());
+    }
+    let agent = build_agent(source.proxy.as_deref(), 15)?;
+    let base = normalize_base(&source.url);
+    let manifest_bytes = http_get_bytes_checked(&agent, &format!("{base}/{MANIFEST_FILE}"), 1024 * 1024, &|| cancelled())?;
+    if cancelled() {
+        return Err("更新下载已取消".into());
+    }
+    let manifest = UpdateManifest::parse(&manifest_bytes)?;
+    validate_version(&manifest.version)?;
+    let sig_bytes = http_get_bytes_checked(&agent, &format!("{base}/{SIGNATURE_FILE}"), 4096, &|| cancelled())?;
+    let sig_text = std::str::from_utf8(&sig_bytes).map_err(|_| "更新签名不是 UTF-8".to_string())?;
+    let sig = parse_signature(sig_text)?;
+    verify_bytes(&manifest_bytes, &sig, public)?;
+    Ok(FetchedManifest {
+        manifest,
+        signature: sig,
+        manifest_bytes,
+    })
+}
+
+/// 可取消的清单竞速：多源并发时主循环用 200ms 小时间片等待并检查取消，取消立即返回（子线程发送失败即自行退出）；
+/// 单源直接走流式可取消读取，取消信号毫秒级断开连接。
+fn fetch_manifest_race_cancel(
+    sources: &[UpdateSource],
+    public: &[u8; 32],
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<(usize, FetchedManifest), String> {
+    if cancelled() {
+        return Err("更新下载已取消".into());
+    }
+    if sources.is_empty() {
+        return Err("没有可用的更新源".into());
+    }
+    if sources.len() == 1 {
+        return fetch_manifest_from_cancel(&sources[0], public, cancelled)
+            .map(|f| (0, f))
+            .map_err(|e| {
+                if cancelled() { "更新下载已取消".to_string() } else { format!("无法获取线上版本（{}：{e}）", sources[0].label) }
+            });
+    }
+    let (tx, rx) = mpsc::channel();
+    for (idx, src) in sources.iter().enumerate() {
+        let tx = tx.clone();
+        let src = src.clone();
+        let pub_arr = *public;
+        std::thread::spawn(move || {
+            let res = fetch_manifest_from(&src, &pub_arr)
+                .map(|f| (idx, f))
+                .map_err(|e| format!("{}：{e}", src.label));
+            let _ = tx.send(res);
+        });
+    }
+    drop(tx);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut errors = Vec::new();
+    loop {
+        if cancelled() {
+            return Err("更新下载已取消".into());
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let slice = (deadline.saturating_duration_since(now)).min(Duration::from_millis(200));
+        match rx.recv_timeout(slice) {
+            Ok(Ok(ok)) => {
+                if cancelled() {
+                    return Err("更新下载已取消".into());
+                }
+                return Ok(ok);
+            }
+            Ok(Err(e)) => errors.push(e),
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    if cancelled() {
+        return Err("更新下载已取消".into());
+    }
+    if errors.is_empty() {
+        errors.push("查询更新版本超时".into());
+    }
+    Err(format!("无法获取线上版本（{}）", errors.join("；")))
 }
 
 /// 从单个更新源用 ureq 下载到指定的 `part` 临时文件路径（不 rename；由外层校验大小与 SHA-256 后改名）。
@@ -1695,7 +1809,7 @@ where
     }
     let sources = candidate_sources(base_url);
     progress("正在查询线上版本", 4, Some("正在并行连接更新源，使用最快响应的线路…".into()));
-    let (primary_idx, fetched) = fetch_manifest_race(&sources, public)?;
+    let (primary_idx, fetched) = fetch_manifest_race_cancel(&sources, public, cancelled)?;
     if cancelled() {
         return Err("更新下载已取消".into());
     }
@@ -2922,5 +3036,69 @@ mod tests {
         assert_eq!(fs::read(out2.pkg_dir.join("a-small.ico")).unwrap(), small);
         assert_eq!(fs::read(out2.pkg_dir.join("b-big.exe")).unwrap(), big);
         assert!(!updates_root(&root).join(".partial-9.8.7").exists(), "成功后暂存目录应原子改名为正式目录");
+    }
+
+    #[test]
+    fn cancel_during_manifest_fetch_returns_fast_and_closes_socket() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let root = tmp();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = stop.clone();
+        let closed = Arc::new(AtomicBool::new(false));
+        let closed_srv = closed.clone();
+        let srv = std::thread::spawn(move || {
+            let mut conns = 0;
+            while !stop_srv.load(Ordering::SeqCst) && conns < 4 {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                conns += 1;
+                stream.set_read_timeout(Some(Duration::from_millis(500))).ok();
+                stream.set_write_timeout(Some(Duration::from_millis(500))).ok();
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let header = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 1000000\r\nConnection: close\r\n\r\n";
+                if stream.write_all(header.as_bytes()).is_err() { continue; }
+                let chunk = [b'a'; 64];
+                for _ in 0..200 {
+                    if stop_srv.load(Ordering::SeqCst) { break; }
+                    if stream.write_all(&chunk).is_err() {
+                        closed_srv.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    let _ = stream.flush();
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+            }
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_timer = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            cancel_timer.store(true, Ordering::SeqCst);
+        });
+        let url = format!("http://127.0.0.1:{port}/");
+        let id = StaticIdentity::generate().unwrap();
+        let mut progress = |_: &str, _: u8, _: Option<String>| {};
+        let t0 = Instant::now();
+        let err = download_update_with_cancel(
+            root.path(), &url, &id.ed25519_public, "1.0.0",
+            &|| cancel.load(Ordering::SeqCst), &mut progress,
+        )
+        .expect_err("清单拉取阶段取消应立即返回错误");
+        let elapsed = t0.elapsed();
+        assert!(err.contains("已取消"), "取消错误信息应明确: {err}");
+        assert!(elapsed < Duration::from_secs(2), "清单阶段取消应在 2 秒内返回，实际 {elapsed:?}");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !closed.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        stop.store(true, Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+        let _ = srv.join();
+        assert!(closed.load(Ordering::SeqCst), "取消后应主动断开下载 TCP 连接");
     }
 }

@@ -31,13 +31,14 @@ impl Default for ExportProgress {
     }
 }
 
+#[derive(Clone)]
 pub struct ExportState {
-    pub progress: Mutex<HashMap<String, ExportProgress>>,
+    pub progress: std::sync::Arc<Mutex<HashMap<String, ExportProgress>>>,
 }
 
 impl ExportState {
     pub fn new() -> Self {
-        Self { progress: Mutex::new(HashMap::new()) }
+        Self { progress: std::sync::Arc::new(Mutex::new(HashMap::new())) }
     }
 
     /// outputs 目录（数据目录同级）。

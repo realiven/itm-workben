@@ -30,6 +30,8 @@ struct UpdateStatus {
     details: Vec<String>,
     error: String,
     latest: String,
+    /// 更新包已下载安装到磁盘，但旧进程为等其他后台任务（导出/上传等）收尾而尚未退出重启。
+    ready_to_restart: bool,
 }
 
 impl UpdateStatus {
@@ -41,6 +43,7 @@ impl UpdateStatus {
             "details": self.details,
             "error": self.error,
             "latest": self.latest,
+            "ready_to_restart": self.ready_to_restart,
         })
     }
 }
@@ -207,6 +210,37 @@ impl UpdateService {
         }
     }
 
+    /// 标记更新已安装就绪、因存在其他活跃任务而暂缓重启；restarting 保持 true 防重复触发 apply。
+    pub fn mark_pending_restart(&self, latest: &str) {
+        self.restarting.store(true, Ordering::SeqCst);
+        let mut guard = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = guard.take().unwrap_or_default();
+        st.running = false;
+        st.percent = 100;
+        st.latest = latest.to_string();
+        st.ready_to_restart = true;
+        st.phase = "新版本已就绪，等待其他任务完成后重启".into();
+        st.error.clear();
+        st.details.push(format!("✓ 新版本 v{latest} 已下载并安装，等其他后台任务收尾后再重启生效"));
+        *guard = Some(st);
+    }
+
+    pub fn is_pending_restart(&self) -> bool {
+        let guard = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map(|s| s.ready_to_restart).unwrap_or(false)
+    }
+
+    /// 清除「待重启」标记并恢复同步（用于用户明确暂不重启或取消重启意图时保持界面状态一致；
+    /// 注意磁盘文件已是新版，下次自然重启软件即生效）。
+    pub fn clear_pending_restart(&self) {
+        self.restarting.store(false, Ordering::SeqCst);
+        let mut guard = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(st) = guard.as_mut() {
+            st.ready_to_restart = false;
+            st.phase = format!("新版本 v{} 已就绪（下次重启生效）", st.latest);
+        }
+    }
+
     fn status_ok(&self, latest: &str) {
         let mut guard = self.status.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(st) = guard.as_mut() {
@@ -344,6 +378,11 @@ fn spawn_child_waiting_for_current() -> Result<(), String> {
 pub fn schedule_exit() {
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_millis(900));
+        // 集成测试专用保护：测试进程里验证「待重启→触发重启」接口链路时不真退出整个测试二进制。
+        if std::env::var("ITM_TEST_NO_EXIT").map(|v| v == "1").unwrap_or(false) {
+            crate::trace("测试模式 ITM_TEST_NO_EXIT=1：跳过进程退出");
+            return;
+        }
         // 先同步删掉托盘图标再退出；直接 process::exit 会跳过 NIM_DELETE，
         // 在通知区留下一个点不动的死图标。
         crate::tray::shutdown_tray();
@@ -541,5 +580,27 @@ mod tests {
                 .unwrap();
         server.join().unwrap();
         assert!(downloaded.is_none());
+    }
+
+    #[test]
+    fn pending_restart_state_transitions_and_reentry_guard() {
+        let svc = UpdateService::with_url("http://127.0.0.1:1/nonexistent");
+        assert!(!svc.is_pending_restart(), "初始不应处于待重启");
+        svc.mark_pending_restart("9.9.9");
+        assert!(svc.is_pending_restart());
+        let st = svc.status_snapshot();
+        assert_eq!(st["ready_to_restart"], true);
+        assert_eq!(st["running"], false);
+        assert_eq!(st["latest"], "9.9.9");
+        assert_eq!(st["error"], "");
+        assert!(st["phase"].as_str().unwrap_or("").contains("就绪"));
+
+        // 待重启/重启保护期间再次 apply 必须被拒绝，不会重复下载或覆盖已安装文件。
+        let root = tmpdir("pending-guard");
+        let err = svc.apply(&root, "1.0.0").expect_err("待重启状态不得重复 apply");
+        assert!(err.contains("正在重启"), "应提示正在重启: {err}");
+
+        svc.clear_pending_restart();
+        assert!(!svc.is_pending_restart(), "清除后不再处于待重启");
     }
 }

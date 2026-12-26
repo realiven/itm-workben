@@ -17,8 +17,12 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// 允许同时存在的任务数上限：防前端重复点导致线程堆积（超出的会被拒绝并提示）。
 const MAX_ACTIVE_TASKS: usize = 12;
-/// 已完成任务保留时长（秒）：够前端轮询拿到结果即可。
+/// 已确认已完成任务保留时长（秒）：够前端查看结果即可。
 const KEEP_FINISHED_SECS: u64 = 600;
+/// 未确认（用户尚未看过/处理）的完成/失败任务最多保留条数：失败绝不按时间悄悄消失，只按数量兜底防膨胀。
+const MAX_UNACKED_FINISHED: usize = 30;
+/// 任务表总条数上限：超出时优先淘汰最老的已确认完成任务。
+const MAX_TOTAL_TASKS: usize = 80;
 /// 明细最多保留条数。
 const MAX_DETAILS: usize = 200;
 
@@ -34,6 +38,12 @@ pub struct TaskSnapshot {
     pub id: String,
     pub label: String,
     pub state: TaskState,
+    /// 任务类型：export / backup / upload / update / gc / general 等，供前端分发「重试/去处理/打开文件」。
+    pub kind: String,
+    /// 上下文参数（只放小体积描述与路径，绝不放文件字节/base64），供刷新页面后恢复重试或定位。
+    pub context: Value,
+    /// 结束后是否已被用户确认知晓（未确认的完成/失败显示在任务栏未读区且不被定时清理）。
+    pub acknowledged: bool,
     /// 阶段文案，如「正在打包照片（3/120）」。
     pub phase: String,
     /// 0–100；`None` 表示无法估算（前端显示不确定态滚动条）。
@@ -52,6 +62,9 @@ impl TaskSnapshot {
         json!({
             "task": self.id,
             "label": self.label,
+            "kind": self.kind,
+            "context": self.context,
+            "acknowledged": self.acknowledged,
             "running": self.state == TaskState::Running,
             "state": match self.state {
                 TaskState::Running => "running",
@@ -76,6 +89,11 @@ struct Task {
     token: u64,
     label: String,
     state: TaskState,
+    kind: String,
+    context: Value,
+    acknowledged: bool,
+    /// 服务端重放用的原始参数（不进 to_json，避免轮询大 payload；任务被淘汰时随结构体释放）。
+    retry_payload: Option<Value>,
     phase: String,
     percent: Option<u8>,
     details: Vec<String>,
@@ -93,6 +111,9 @@ impl Task {
             id: self.id.clone(),
             label: self.label.clone(),
             state: self.state.clone(),
+            kind: self.kind.clone(),
+            context: self.context.clone(),
+            acknowledged: self.acknowledged,
             phase: self.phase.clone(),
             percent: self.percent,
             details: self.details.clone(),
@@ -176,6 +197,11 @@ impl TaskHandle {
         self.cancelled.load(Ordering::SeqCst)
     }
 
+    /// 记录服务端一键重试所需的原始参数（只存内存，不随进度轮询下发）。
+    pub fn set_retry_payload(&self, payload: Value) {
+        self.with_task(|t| t.retry_payload = Some(payload));
+    }
+
     fn with_task(&self, f: impl FnOnce(&mut Task)) {
         if let Ok(mut map) = self.tasks.lock() {
             if let Some(task) = map.get_mut(&self.id) {
@@ -190,16 +216,20 @@ impl TaskHandle {
     fn finish_ok(&self, result: Option<Value>, final_phase: Option<String>) {
         if let Ok(mut map) = self.tasks.lock() {
             if let Some(task) = map.get_mut(&self.id) {
-                if task.token != self.token {
+                // 幂等：已被 work 内部手动 settle 过或旧令牌句柄一律不再覆盖。
+                if task.token != self.token || task.state != TaskState::Running {
                     return;
                 }
                 task.state = TaskState::Done;
                 task.percent = Some(100);
+                task.acknowledged = false;
                 if let Some(p) = final_phase {
                     task.phase = p;
                 }
                 task.finished_at = Some(Instant::now());
-                task.result = result;
+                if result.is_some() {
+                    task.result = result;
+                }
             }
         }
     }
@@ -214,14 +244,45 @@ impl TaskHandle {
         self.finish_err(error.into(), true);
     }
 
+    /// 部分完成（如批量上传有新增也有失败）：状态记为完成，result 带 failed 列表，
+    /// 由前端据 failed 非空给出琥珀色「部分失败」提示与「仅重试失败项」入口。
+    pub fn partial(&self, result: Value, phase: impl Into<String>) {
+        if let Ok(mut map) = self.tasks.lock() {
+            if let Some(task) = map.get_mut(&self.id) {
+                if task.token != self.token || task.state != TaskState::Running {
+                    return;
+                }
+                task.state = TaskState::Done;
+                task.percent = Some(100);
+                task.acknowledged = false;
+                task.phase = phase.into();
+                task.finished_at = Some(Instant::now());
+                task.result = Some(result);
+            }
+        }
+    }
+
+    /// 失败但同时保留结构化结果（如批量上传失败时仍需把每张失败原因交给前端重试）。
+    pub fn fail_with_result(&self, error: impl Into<String>, result: Value) {
+        self.finish_err(error.into(), true);
+        if let Ok(mut map) = self.tasks.lock() {
+            if let Some(task) = map.get_mut(&self.id) {
+                if task.token == self.token {
+                    task.result = Some(result);
+                }
+            }
+        }
+    }
+
     fn finish_err(&self, error: String, retryable: bool) {
         if let Ok(mut map) = self.tasks.lock() {
             if let Some(task) = map.get_mut(&self.id) {
-                if task.token != self.token {
+                if task.token != self.token || task.state != TaskState::Running {
                     return;
                 }
                 let was_cancelled = task.cancelled.load(Ordering::SeqCst);
                 task.state = TaskState::Failed;
+                task.acknowledged = false;
                 if was_cancelled {
                     // 用户主动取消不是失败：阶段显示「已停止」、不显示错误红字。
                     task.phase = "已停止".into();
@@ -248,10 +309,10 @@ impl TaskHandle {
 }
 
 /// 任务注册表：一个进程一份，挂在 AppState 上。
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct TaskRegistry {
     tasks: Arc<Mutex<BTreeMap<String, Task>>>,
-    seq: AtomicU64,
+    seq: Arc<AtomicU64>,
     /// 正在跑的任务数（用于并发上限判断）；用 Arc 以便任务线程递减。
     active: Arc<AtomicU64>,
 }
@@ -279,8 +340,13 @@ impl TaskRegistry {
     /// 为什么不让后端生成任务号：响应要等操作跑完才返回，任务号必须在那之前就交给前端。
     /// 前端先 showProgress(taskId) 再发 POST，POST 里带上同一个 id，进度就不会断。
     pub fn begin(&self, id: &str, label: &str) -> TaskHandle {
+        self.begin_typed(id, label, "general", Value::Null)
+    }
+
+    /// 带类型与上下文登记任务（耗时操作在请求线程同步执行时使用）。
+    pub fn begin_typed(&self, id: &str, label: &str, kind: &str, context: Value) -> TaskHandle {
         self.purge_finished();
-        // 空任务号不能共用 "" 键反复覆盖（否则进度互相串写且永远无法按 id 查到），自动生成唯一内部任务号。
+        // 空任务号不能共用 "" 键反复覆盖，自动生成唯一内部任务号。
         let owned_id;
         let id: &str = if id.trim().is_empty() {
             owned_id = self.next_id();
@@ -288,6 +354,14 @@ impl TaskRegistry {
         } else {
             id
         };
+        let (task, handle) = self.make_task(id, label, kind, context);
+        if let Ok(mut map) = self.tasks.lock() {
+            map.insert(id.to_string(), task);
+        }
+        handle
+    }
+
+    fn make_task(&self, id: &str, label: &str, kind: &str, context: Value) -> (Task, TaskHandle) {
         let cancelled = Arc::new(AtomicBool::new(false));
         let token = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
         let task = Task {
@@ -295,6 +369,10 @@ impl TaskRegistry {
             token,
             label: label.to_string(),
             state: TaskState::Running,
+            kind: if kind.trim().is_empty() { "general".into() } else { kind.to_string() },
+            context: if context.is_null() { json!({}) } else { context },
+            acknowledged: true, // 运行中无需确认；结束落结果时自动置为未确认。
+            retry_payload: None,
             phase: "准备中".into(),
             percent: None,
             details: Vec::new(),
@@ -305,22 +383,29 @@ impl TaskRegistry {
             result: None,
             retryable: false,
         };
-        if let Ok(mut map) = self.tasks.lock() {
-            map.insert(id.to_string(), task);
-        }
-        TaskHandle {
+        let handle = TaskHandle {
             tasks: self.tasks.clone(),
             id: id.to_string(),
             token,
             cancelled,
-        }
+        };
+        (task, handle)
     }
 
     /// 启动一个后台任务并立刻返回任务号；`work` 在独立线程执行。
     ///
-    /// `work` 返回 `Ok(result)` 视为成功（result 会存下来供前端取用），
-    /// `Err(msg)` 视为失败并原样展示给用户。
+    /// `work` 返回 `Ok(value)` 视为成功（value 非 null 时存入 result），`Err(msg)` 视为失败；
+    /// 若 `work` 内部已手动调用 `succeed/partial/fail` 收尾，外层不重复覆盖其结果与阶段文案。
     pub fn spawn<F>(&self, label: &str, work: F) -> Result<TaskHandle, String>
+    where
+        F: FnOnce(&TaskHandle) -> Result<Value, String> + Send + 'static,
+    {
+        self.spawn_as(None, label, "general", Value::Null, work)
+    }
+
+    /// 指定任务号（None 自动生成）与业务类型/上下文启动后台任务。
+    /// 同一任务号已在运行时拒绝重复启动；计入 active 并发额度，任务结束时自动释放。
+    pub fn spawn_as<F>(&self, id: Option<&str>, label: &str, kind: &str, context: Value, work: F) -> Result<TaskHandle, String>
     where
         F: FnOnce(&TaskHandle) -> Result<Value, String> + Send + 'static,
     {
@@ -328,36 +413,26 @@ impl TaskRegistry {
         if self.active_count() >= MAX_ACTIVE_TASKS as u64 {
             return Err("同时进行的操作太多，请等当前操作完成后再试".into());
         }
-        let id = self.next_id();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let token = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let task = Task {
-            id: id.clone(),
-            token,
-            label: label.to_string(),
-            state: TaskState::Running,
-            phase: "准备中".into(),
-            percent: None,
-            details: Vec::new(),
-            error: None,
-            cancelled: cancelled.clone(),
-            started: Instant::now(),
-            finished_at: None,
-            result: None,
-            retryable: false,
+        let id = match id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => {
+                if let Ok(map) = self.tasks.lock() {
+                    if let Some(existing) = map.get(s) {
+                        if existing.state == TaskState::Running {
+                            return Err("该任务已在运行中，请勿重复启动".into());
+                        }
+                    }
+                }
+                s.to_string()
+            }
+            None => self.next_id(),
         };
+        let (task, handle) = self.make_task(&id, label, kind, context);
         if let Ok(mut map) = self.tasks.lock() {
             map.insert(id.clone(), task);
         } else {
             return Err("任务注册失败".into());
         }
         self.active.fetch_add(1, Ordering::SeqCst);
-        let handle = TaskHandle {
-            tasks: self.tasks.clone(),
-            id: id.clone(),
-            token,
-            cancelled,
-        };
         let worker = handle.clone();
         let active = self.active.clone();
         let spawned = std::thread::Builder::new()
@@ -365,7 +440,10 @@ impl TaskRegistry {
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&worker)));
                 match result {
-                    Ok(Ok(value)) => worker.finish_ok(Some(value), Some("已完成".into())),
+                    Ok(Ok(value)) => {
+                        let final_value = if value.is_null() { None } else { Some(value) };
+                        worker.finish_ok(final_value, Some("已完成".into()));
+                    }
                     Ok(Err(e)) => worker.finish_err(e, true),
                     Err(_) => worker.finish_err("操作异常中断（内部错误），可重试".into(), true),
                 }
@@ -427,14 +505,127 @@ impl TaskRegistry {
         out
     }
 
-    /// 清掉过期的已完成任务记录。
+    /// 正在运行的任务快照（按任务号排序保证顺序稳定），供前端一次请求接管全部进度。
+    pub fn active_snapshots(&self) -> Vec<TaskSnapshot> {
+        self.purge_finished();
+        let mut out: Vec<TaskSnapshot> = self
+            .tasks
+            .lock()
+            .map(|map| {
+                map.values()
+                    .filter(|t| t.state == TaskState::Running)
+                    .map(|t| t.snapshot())
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+
+    /// 已结束但用户尚未确认知晓的任务（失败、部分失败或后台完成的结果），新的在前。
+    pub fn unacked_snapshots(&self) -> Vec<TaskSnapshot> {
+        self.purge_finished();
+        let mut out: Vec<TaskSnapshot> = self
+            .tasks
+            .lock()
+            .map(|map| {
+                map.values()
+                    .filter(|t| t.state != TaskState::Running && !t.acknowledged)
+                    .map(|t| t.snapshot())
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.reverse();
+        out
+    }
+
+    /// 确认已知悉某条任务结果（清除未读/红点标记；记录仍保留在 recent 供追溯）。
+    pub fn ack(&self, id: &str) -> bool {
+        if let Ok(mut map) = self.tasks.lock() {
+            if let Some(t) = map.get_mut(id) {
+                if t.state != TaskState::Running {
+                    t.acknowledged = true;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// 全部标记为已知悉。
+    pub fn ack_all(&self) {
+        if let Ok(mut map) = self.tasks.lock() {
+            for t in map.values_mut() {
+                if t.state != TaskState::Running {
+                    t.acknowledged = true;
+                }
+            }
+        }
+    }
+
+    /// 指定类型的运行中任务数（用于导出/备份并发上限、同批次防重入等判断）。
+    pub fn running_count_by_kinds(&self, kinds: &[&str]) -> usize {
+        self.tasks
+            .lock()
+            .map(|map| {
+                map.values()
+                    .filter(|t| t.state == TaskState::Running && kinds.iter().any(|k| t.kind == *k))
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    /// 查询某 id 的任务当前是否在运行。
+    pub fn is_running(&self, id: &str) -> bool {
+        self.snapshot(id).map(|s| s.state == TaskState::Running).unwrap_or(false)
+    }
+
+    /// 读取任务保存的服务端重试参数（供一键重试重放）。
+    pub fn retry_payload(&self, id: &str) -> Option<Value> {
+        self.tasks.lock().ok().and_then(|map| map.get(id).and_then(|t| t.retry_payload.clone()))
+    }
+
+    /// 清掉过期任务：正在跑与「未确认结果」的绝不按时间清理（失败不静默消失）；
+    /// 只对已确认且超过保留期的记录按时间清理，再按数量上限淘汰最老项防无界增长。
     fn purge_finished(&self) {
         let now = Instant::now();
         if let Ok(mut map) = self.tasks.lock() {
-            map.retain(|_, t| match t.finished_at {
-                Some(at) => now.saturating_duration_since(at).as_secs() < KEEP_FINISHED_SECS,
-                None => true,
+            map.retain(|_, t| {
+                if t.state == TaskState::Running || !t.acknowledged {
+                    return true;
+                }
+                match t.finished_at {
+                    Some(at) => now.saturating_duration_since(at).as_secs() < KEEP_FINISHED_SECS,
+                    None => true,
+                }
             });
+            // 未确认完成的任务数量硬上限：超出时把最老的未确认项视为已确认，交给保留期/总上限回收。
+            let mut unacked_ids: Vec<String> = map
+                .iter()
+                .filter(|(_, t)| t.state != TaskState::Running && !t.acknowledged)
+                .map(|(k, _)| k.clone())
+                .collect();
+            if unacked_ids.len() > MAX_UNACKED_FINISHED {
+                unacked_ids.sort();
+                let drop_n = unacked_ids.len() - MAX_UNACKED_FINISHED;
+                for k in unacked_ids.into_iter().take(drop_n) {
+                    if let Some(t) = map.get_mut(&k) {
+                        t.acknowledged = true;
+                    }
+                }
+            }
+            if map.len() > MAX_TOTAL_TASKS {
+                let mut acked_keys: Vec<String> = map
+                    .iter()
+                    .filter(|(_, t)| t.state != TaskState::Running && t.acknowledged)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                acked_keys.sort();
+                let need = map.len() - MAX_TOTAL_TASKS;
+                for k in acked_keys.into_iter().take(need) {
+                    map.remove(&k);
+                }
+            }
         }
     }
 }
@@ -570,5 +761,63 @@ mod tests {
         let snap2 = reg.snapshot("dup-task").unwrap();
         assert_eq!(snap2.state, TaskState::Done);
         assert_eq!(snap2.result, Some(json!("new")));
+    }
+
+    #[test]
+    fn unacked_results_stay_until_ack_and_are_bounded_by_count() {
+        let reg = TaskRegistry::new();
+        let h = reg.spawn("失败任务", |_h| Err("磁盘满".to_string())).unwrap();
+        let snap = wait_done(&reg, h.id());
+        assert_eq!(snap.state, TaskState::Failed);
+        assert!(!snap.acknowledged, "结束的任务默认未确认");
+        let unacked = reg.unacked_snapshots();
+        assert!(unacked.iter().any(|t| t.id == h.id()), "失败任务应出现在未确认列表");
+        assert!(reg.ack(h.id()), "已结束任务可确认");
+        assert!(reg.unacked_snapshots().iter().all(|t| t.id != h.id()), "ack 后应从未确认列表消失");
+
+        // 运行中的任务不能被 ack，且同 id 重复 spawn_as 被拒绝。
+        let long = reg.spawn_as(Some("busy-id"), "长任务", "export", json!({}), |h| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !h.is_cancelled() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(Value::Null)
+        }).unwrap();
+        assert!(!reg.ack("busy-id"), "运行中任务不能确认");
+        let dup = reg.spawn_as(Some("busy-id"), "重复启动", "export", json!({}), |_h| Ok(Value::Null));
+        assert!(dup.is_err(), "同 id 运行中不得重复启动");
+        reg.cancel("busy-id");
+        wait_done(&reg, long.id());
+
+        // 未确认任务数量上限：连续完成 40 个未 ack 任务后未确认条数不超过 MAX_UNACKED_FINISHED。
+        for i in 0..40 {
+            let id = format!("bulk-{i:03}");
+            reg.spawn_as(Some(&id), "批量", "upload", json!({}), move |_h| Ok(json!({ "i": i }))).unwrap();
+            wait_done(&reg, &id);
+        }
+        assert!(
+            reg.unacked_snapshots().len() <= MAX_UNACKED_FINISHED,
+            "未确认结果数量必须有上限，实际 {}",
+            reg.unacked_snapshots().len()
+        );
+    }
+
+    #[test]
+    fn manual_settle_not_overwritten_and_retry_payload_hidden_from_json() {
+        let reg = TaskRegistry::new();
+        let h = reg.spawn_as(Some("manual-1"), "手动收尾", "upload", json!({"batch_id":"b1"}), |h| {
+            h.partial(json!({"saved": 2, "failed": ["bad.jpg：损坏"]}), "部分完成：新增 2 张");
+            Ok(Value::Null)
+        }).unwrap();
+        h.set_retry_payload(json!({ "secret_retry_blob": "x".repeat(100) }));
+        let snap = wait_done(&reg, "manual-1");
+        assert_eq!(snap.state, TaskState::Done);
+        assert_eq!(snap.phase, "部分完成：新增 2 张", "外层默认收尾不得覆盖手动 partial 的阶段");
+        assert_eq!(snap.result.as_ref().unwrap()["saved"], 2);
+        assert!(snap.kind == "upload" && snap.context["batch_id"] == "b1");
+        let json_val = snap.to_json();
+        assert!(json_val.get("retry_payload").is_none(), "重试载荷绝不能随轮询下发");
+        assert!(!json_val.to_string().contains("secret_retry_blob"));
+        assert!(reg.retry_payload("manual-1").is_some(), "服务端应保留重试载荷供一键重试");
     }
 }

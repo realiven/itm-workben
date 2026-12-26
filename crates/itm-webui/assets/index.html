@@ -38,7 +38,7 @@
 <div class="boot-mask" id="bootMask"><div class="boot-mask-text">正在启动工作台…</div></div>
 
 <div class="app" id="appRoot" hidden>
-  <!-- 侧边栏 -->
+  <!-- 侧边栏：中间弹性滚动导航 + 底部固定两行状态，任何功能扩展都不挤底部、不遮正文 -->
   <aside class="sidebar">
     <div class="brand">
       <div class="brand-mark brand-img"><img src="/logo.png" alt="联齐消防"></div>
@@ -48,60 +48,72 @@
       <button class="theme-toggle" id="themeToggle" type="button" title="外观：跟随系统（点击切换）" aria-label="外观：跟随系统，点击切换">🖥️</button>
     </div>
 
-    <div class="nav">
-      <div class="nav-label">工作流</div>
-      <a class="nav-item" data-page="home">
-        <span class="nav-ico"><svg viewBox="0 0 24 24"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M9 21v-6h6v6"/></svg></span>首页
-      </a>
-      <a class="nav-item" data-page="fire">
-        <span class="nav-ico"><svg viewBox="0 0 24 24"><path d="M12 3c1.2 2.6-.8 4-1.8 5.6-.7 1.1-.7 2.4.3 3.3 1 1 2.5.7 3.2-.4.5-.8.6-1.7.5-2.5 2 1.6 3.3 3.8 3.3 6a5.5 5.5 0 0 1-11 0c0-4 3.2-6.2 5.5-12z"/></svg></span>消防维保实测记录
-      </a>
-      <a class="nav-item" data-page="tenant">
-        <span class="nav-ico"><svg viewBox="0 0 24 24"><path d="M4 21V8l8-5 8 5v13"/><path d="M9 21v-6h6v6"/><path d="M8 10h.01M12 10h.01M16 10h.01"/></svg></span>承租单位月检查
-      </a>
-      <a class="nav-item" data-page="daily">
-        <span class="nav-ico"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="17" rx="2"/><path d="M8 2v4M16 2v4M3 9h18"/><path d="M8.5 14.5l2.5 2.5 4.5-4.5"/></svg></span>每日消防巡检
-      </a>
-      <a class="nav-item" data-page="ledger">
-        <span class="nav-ico"><svg viewBox="0 0 24 24"><path d="M5 3h11l3 3v15H5z"/><path d="M9 3v18"/><path d="M12 8h4M12 12h4M12 16h4"/></svg></span>隐患台账
-      </a>
-      <a class="nav-item" data-page="baseinfo">
-        <span class="nav-ico"><svg viewBox="0 0 24 24"><path d="M3 7h7l2 2h9v10H3z"/><path d="M3 7V5h7l2 2"/></svg></span>基础信息管理
-      </a>
-      <a class="nav-item" data-page="rules">
-        <span class="nav-ico"><svg viewBox="0 0 24 24"><path d="M4 4h7v16H4z"/><path d="M13 4h7v16h-7z"/><path d="M6.5 8h2M6.5 12h2M15.5 8h2M15.5 12h2"/></svg></span>规则库管理
-      </a>
-      <a class="nav-item" data-page="data">
-        <span class="nav-ico"><svg viewBox="0 0 24 24"><path d="M4 4h16v6H4zM4 14h16v6H4z"/><path d="M7 7h.01M7 17h.01"/></svg></span>备份与恢复
-      </a>
+    <div class="project-box">
+      <div class="project-select-line">
+        <select id="projectSelect" class="select" title="当前项目" aria-label="当前项目"></select>
+        <!-- 场所码入口缩为图标：仅「亳州学院」项目显示，点击弹大图，平时不占大块高度 -->
+        <button type="button" class="qr-mini-btn hidden" id="sidebarQrBtn" title="查看消防安全场所码（亳州学院）" aria-label="查看消防安全场所码">▦</button>
+      </div>
+      <div class="dirty-flag hidden" id="globalDirty" role="status" title="有尚未保存的内容">● 有未保存内容</div>
     </div>
-    <div class="nav project-nav">
-      <div class="nav-label">当前项目</div>
-      <select id="projectSelect" class="select"></select>
+
+    <div class="nav nav-main" id="mainNav">
+      <div class="nav-label nav-group-toggle" id="navGroupToggle" role="button" tabindex="0" title="点击折叠 / 展开工作流菜单">
+        <span>工作流</span><span class="nav-group-caret" id="navGroupCaret">▾</span>
+      </div>
+      <div class="nav-group-body" id="navGroupWork">
+        <a class="nav-item" data-page="home">
+          <span class="nav-ico"><svg viewBox="0 0 24 24"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M9 21v-6h6v6"/></svg></span>首页
+        </a>
+        <a class="nav-item" data-page="fire">
+          <span class="nav-ico"><svg viewBox="0 0 24 24"><path d="M12 3c1.2 2.6-.8 4-1.8 5.6-.7 1.1-.7 2.4.3 3.3 1 1 2.5.7 3.2-.4.5-.8.6-1.7.5-2.5 2 1.6 3.3 3.8 3.3 6a5.5 5.5 0 0 1-11 0c0-4 3.2-6.2 5.5-12z"/></svg></span>消防维保实测记录
+        </a>
+        <a class="nav-item" data-page="tenant">
+          <span class="nav-ico"><svg viewBox="0 0 24 24"><path d="M4 21V8l8-5 8 5v13"/><path d="M9 21v-6h6v6"/><path d="M8 10h.01M12 10h.01M16 10h.01"/></svg></span>承租单位月检查
+        </a>
+        <a class="nav-item" data-page="daily">
+          <span class="nav-ico"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="17" rx="2"/><path d="M8 2v4M16 2v4M3 9h18"/><path d="M8.5 14.5l2.5 2.5 4.5-4.5"/></svg></span>每日消防巡检
+        </a>
+        <a class="nav-item" data-page="ledger">
+          <span class="nav-ico"><svg viewBox="0 0 24 24"><path d="M5 3h11l3 3v15H5z"/><path d="M9 3v18"/><path d="M12 8h4M12 12h4M12 16h4"/></svg></span>隐患台账
+        </a>
+        <a class="nav-item" data-page="baseinfo">
+          <span class="nav-ico"><svg viewBox="0 0 24 24"><path d="M3 7h7l2 2h9v10H3z"/><path d="M3 7V5h7l2 2"/></svg></span>基础信息管理
+        </a>
+        <a class="nav-item" data-page="rules">
+          <span class="nav-ico"><svg viewBox="0 0 24 24"><path d="M4 4h7v16H4z"/><path d="M13 4h7v16h-7z"/><path d="M6.5 8h2M6.5 12h2M15.5 8h2M15.5 12h2"/></svg></span>规则库管理
+        </a>
+        <a class="nav-item" data-page="data">
+          <span class="nav-ico"><svg viewBox="0 0 24 24"><path d="M4 4h16v6H4zM4 14h16v6H4z"/><path d="M7 7h.01M7 17h.01"/></svg></span>备份与恢复
+        </a>
+      </div>
     </div>
-    <!-- 场所码：仅在「亳州学院」项目显示（由 updateSidebarQr 控制显隐） -->
-    <div class="sidebar-qr" id="sidebarQr" hidden>
-      <button type="button" class="sidebar-qr-btn" id="sidebarQrBtn" title="点击放大查看场所码">
-        <img id="sidebarQrImg" src="/project-qr.png" alt="消防安全场所码">
-      </button>
-      <div class="sidebar-qr-caption">消防安全场所码·亳州学院</div>
-    </div>
-    <div class="sidebar-foot">
-      <div class="sync-switch-row" id="syncSwitchRow" title="关闭后立即暂停同步，打开后立即恢复自动同步">
-        <label class="sync-switch">
+
+    <!-- 后台任务汇总条：平时完全隐藏（0 高度），有任务时也只占一行，点击打开任务中心大面板 -->
+    <button type="button" class="task-summary-bar hidden" id="taskSummaryBar" title="点击查看后台任务中心（进度、明细、重试、取消）">
+      <span class="ts-dot" id="taskSummaryDot"></span>
+      <span class="ts-text" id="taskSummaryText">后台任务进行中…</span>
+      <span class="ts-pct" id="taskSummaryPct"></span>
+    </button>
+
+    <div class="sidebar-foot" title="本机运行 · 数据保存在本机 · 按住 Ctrl 滚动鼠标可缩放界面">
+      <div class="sync-switch-row is-off" id="syncSwitchRow" title="左侧开关控制自动同步；点右侧文字查看同步详情">
+        <label class="sync-switch" title="自动同步开关">
           <input type="checkbox" id="syncGlobalToggle" checked>
           <span class="sync-switch-track"><i></i></span>
         </label>
         <span class="sync-switch-label" id="syncSwitchLabel">自动同步</span>
+        <button class="sync-bar" id="syncBar" type="button" title="点击查看同步详情">
+          <span class="sync-dot" id="syncDot"></span>
+          <span class="sync-bar-text" id="syncBarText">自动同步 · 等待其他电脑</span>
+        </button>
       </div>
-      <button class="sync-bar" id="syncBar" type="button" title="点击查看同步详情">
-        <span class="sync-dot" id="syncDot"></span>
-        <span class="sync-bar-text" id="syncBarText">自动同步 · 等待其他电脑</span>
-      </button>
-      <div class="version" id="versionText">⚙️ 版本获取中…</div>
-      <div class="local-note" id="zoomHint" title="按住 Ctrl 并滚动鼠标滚轮可缩放界面，Ctrl+0 恢复 100%">本机运行 · 数据在本机 · 缩放 100%</div>
-      <div class="dirty-flag hidden" id="globalDirty" role="status">● 有未保存内容</div>
-      <button class="help-btn" id="helpBtn" type="button">❓ 使用帮助</button>
+      <div class="foot-util-row">
+        <div class="version" id="versionText">⚙️ 版本获取中…</div>
+        <button type="button" class="zoom-reset-btn hidden" id="zoomResetBtn" title="恢复 100% 缩放（Ctrl+0）">100%</button>
+        <button class="help-btn help-mini-btn" id="helpBtn" type="button" title="使用帮助与桌面快捷方式" aria-label="使用帮助">?</button>
+      </div>
+      <span class="sr-only" id="zoomHint">本机运行 · 数据在本机 · 缩放 100%</span>
     </div>
   </aside>
 
@@ -124,7 +136,15 @@
   <div class="modal" id="modalBox"></div>
 </div>
 
+<!-- 任务中心独立浮层：与业务编辑弹窗完全分离，绝不销毁正在填写的表单草稿 -->
+<div id="taskDetailMask" class="task-detail-mask hidden">
+  <div class="task-center-card" id="taskDetailBox" role="dialog" aria-modal="true" aria-label="后台任务中心"></div>
+</div>
+
 <script src="/pinyin.js"></script>
 <script src="/app.js"></script>
+<script src="/ui-sidebar.js"></script>
+<script src="/ui-task-center.js"></script>
+<script src="/ui-task-runners.js"></script>
 </body>
 </html>
