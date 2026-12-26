@@ -3092,3 +3092,88 @@ button:focus-visible, a:focus-visible, .nav-item:focus-visible, [role="button"]:
 /* 进度明细中「重复跳过」行的配色（走设计令牌） */
 .progress-detail .progress-skip { color: var(--warn-deep); }
 
+
+/* ==================== 每日消防巡检（按天照片汇总 + 日常隐患登记，全部走设计令牌） ==================== */
+.daily-strip-card { padding: 12px 16px; margin-bottom: 14px; }
+.daily-strip-head { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 12px; margin-bottom: 8px; }
+.daily-days-strip { display: flex; flex-wrap: wrap; gap: 6px; max-height: 86px; overflow-y: auto; align-content: flex-start; }
+.daily-day-chip {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 4px 10px; border-radius: var(--radius-sm);
+  border: 1px solid var(--border); background: var(--surface-2); color: var(--text-2);
+  font-size: 12px; line-height: 1.5; cursor: pointer;
+}
+.daily-day-chip i { font-style: normal; color: var(--text-3); }
+.daily-day-chip:hover { border-color: var(--primary-border); background: var(--primary-soft); }
+.daily-day-chip.is-on { background: var(--primary-soft); border-color: var(--primary); color: var(--primary); font-weight: 600; }
+
+.daily-toolbar-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; margin-bottom: 8px; }
+.daily-toolbar-row input.daily-search-inp { width: 268px; flex: 0 1 268px; min-width: 170px; }
+.daily-actions-group { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-left: auto; flex: none; }
+.daily-chip-group { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.daily-chip {
+  border: 1px solid var(--border); background: var(--surface); color: var(--text-2);
+  padding: 5px 12px; border-radius: 999px; font-size: 12.5px; line-height: 1.4; cursor: pointer;
+}
+.daily-chip:hover { border-color: var(--primary-border); color: var(--primary); }
+.daily-chip.is-on { background: var(--primary-soft); border-color: var(--primary); color: var(--primary); font-weight: 600; }
+.daily-search-inp { width: 250px; max-width: 100%; }
+.daily-photo-hint { font-size: 12px; margin: 2px 0 10px; line-height: 1.6; }
+
+.daily-photo-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); gap: 12px; margin-top: 4px; }
+.daily-photo-card { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.daily-thumb-wrap {
+  position: relative; width: 100%; aspect-ratio: 3 / 4;
+  border-radius: var(--radius-sm); overflow: hidden;
+  border: 1px solid var(--border); background: var(--surface-2); cursor: zoom-in;
+}
+.daily-thumb-wrap:hover { border-color: var(--primary-border); }
+.daily-thumb { width: 100%; height: 100%; object-fit: contain; display: block; }
+.daily-src-badges {
+  position: absolute; left: 4px; top: 4px; right: 4px;
+  display: flex; flex-wrap: wrap; gap: 3px; pointer-events: none;
+}
+.daily-src-badge {
+  display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  padding: 1px 6px; border-radius: 4px; font-size: 10.5px; line-height: 1.5;
+  background: var(--surface); color: var(--text-2); border: 1px solid var(--border);
+  opacity: .94;
+}
+.daily-photo-foot { display: flex; justify-content: space-between; align-items: center; gap: 4px; font-size: 11.5px; color: var(--muted); }
+.daily-photo-foot .photo-cap-actions { display: inline-flex; align-items: center; gap: 3px; flex: none; }
+.daily-photo-foot .photo-cap-actions button {
+  width: 26px; height: 24px; padding: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--surface-2); color: var(--text-2); font-size: 13px; line-height: 1; cursor: pointer;
+}
+.daily-photo-foot .photo-cap-actions button:hover { background: var(--primary-soft); color: var(--primary); border-color: var(--primary-border); }
+.daily-photo-foot .photo-cap-actions button[data-dh-del]:hover { background: var(--danger-soft); color: var(--danger); border-color: var(--danger-border); }
+.daily-empty {
+  padding: 28px 16px; text-align: center; color: var(--muted); font-size: 13px; line-height: 1.7;
+  background: var(--surface-2); border: 1px dashed var(--border-strong); border-radius: var(--radius-sm);
+}
+
+.daily-hazard-subhead { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; font-size: 12.5px; margin-top: 6px; margin-bottom: 12px; }
+.daily-quick-form { padding: 12px; background: var(--surface-2); border: 1px solid var(--border-subtle); border-radius: var(--radius); }
+.daily-form-top { display: grid; grid-template-columns: 175px minmax(0, 1.2fr) minmax(0, 1fr); gap: 10px; }
+.daily-form-actions { display: flex; align-items: center; gap: 10px; margin-top: 10px; font-size: 12px; }
+.daily-hint-tip { font-size: 12px; margin-top: 6px; }
+.daily-similar-box { font-size: 12px; margin-top: 8px; }
+.daily-similar-line { margin-top: 3px; color: var(--text-2); }
+
+.modal.daily-viewer-modal { width: min(960px, calc(100vw - 32px)); }
+.daily-viewer-stage { background: var(--surface-2); border-radius: var(--radius-sm); padding: 8px; text-align: center; }
+.daily-viewer-img { max-width: 100%; max-height: 64vh; object-fit: contain; display: block; margin: 0 auto; }
+.daily-viewer-meta { font-size: 12px; margin-top: 8px; line-height: 1.6; word-break: break-all; }
+
+.daily-photo-foot .photo-cap-actions button .ui-ico {
+  width: 14px; height: 14px;
+  fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round;
+}
+.daily-viewer-modal .toolbar .ui-ico { width: 15px; height: 15px; }
+
+@media (max-width: 960px) {
+  .daily-form-top { grid-template-columns: 1fr; }
+  .daily-search-inp { width: 100%; }
+}

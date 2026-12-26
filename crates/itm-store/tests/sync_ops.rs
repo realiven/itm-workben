@@ -1873,3 +1873,59 @@ fn unsigned_local_soft_delete_is_backfilled_as_deleted_op_on_initial_sync() {
     assert!(b.deleted_issues_for_ledger().unwrap().iter().any(|r| r.0 == "q-u-del"));
     assert_eq!(a.deleted_findings_for_ledger().unwrap(), b.deleted_findings_for_ledger().unwrap());
 }
+
+#[test]
+fn manual_ledger_fact_edit_syncs_and_converges_between_peers() {
+    let dir = tmp();
+    let mut a = open(dir.path(), "manual-a.db", 11);
+    let mut b = open(dir.path(), "manual-b.db", 12);
+
+    let entry = ManualLedger {
+        id: "m-sync-edit-1".into(),
+        project: "P1".into(),
+        building: "1#公寓".into(),
+        month: "2026-12".into(),
+        system: "".into(),
+        desc: "初始隐患描述".into(),
+        found_date: "2026-12-20".into(),
+    };
+    let e1 = LedgerEdit { remark: "原备注".into(), repairer: "原整改人".into(), close_date: "".into() };
+    a.add_manual_ledger_atomic(&entry, "P1", &e1).unwrap();
+
+    let dev_a = a.device_id();
+    for op in a.ops_after(dev_a, 0, 100).unwrap() {
+        b.apply_remote_op(&op).unwrap();
+    }
+    assert_eq!(b.all_manual_ledger().unwrap().len(), 1);
+    assert_eq!(b.all_manual_ledger().unwrap()[0].desc, "初始隐患描述");
+
+    // A 端修改手工隐患的事实字段与三字段（每日巡检页与隐患台账共用此原子更新）。
+    let entry2 = ManualLedger {
+        building: "2#公寓".into(),
+        desc: "修正后隐患描述".into(),
+        found_date: "2026-12-21".into(),
+        ..entry.clone()
+    };
+    let e2 = LedgerEdit { remark: "新备注".into(), repairer: "新整改人".into(), close_date: "2026-12-22".into() };
+    a.update_manual_ledger_atomic(&entry2, "P1", &e2).unwrap();
+
+    let last_a_seq = a.ops_after(dev_a, 0, 100).unwrap().last().unwrap().seq;
+    for op in a.ops_after(dev_a, last_a_seq - 2, 100).unwrap() {
+        b.apply_remote_op(&op).unwrap();
+    }
+
+    let la = a.all_manual_ledger().unwrap();
+    let lb = b.all_manual_ledger().unwrap();
+    assert_eq!(la.len(), 1);
+    assert_eq!(lb.len(), 1, "同步后不能多出重复手工台账行");
+    assert_eq!(la[0].building, "2#公寓");
+    assert_eq!(la[0].desc, "修正后隐患描述");
+    assert_eq!(la[0].found_date, "2026-12-21");
+    assert_eq!(lb[0].building, la[0].building);
+    assert_eq!(lb[0].desc, la[0].desc);
+    assert_eq!(lb[0].found_date, la[0].found_date);
+    assert_eq!(lb[0].month, la[0].month);
+    let eb = b.all_ledger_edits().unwrap();
+    assert_eq!(eb.get("manual:m-sync-edit-1").map(|e| e.close_date.as_str()), Some("2026-12-22"));
+    assert_eq!(eb.get("manual:m-sync-edit-1").map(|e| e.remark.as_str()), Some("新备注"));
+}

@@ -1688,37 +1688,10 @@ impl Dataset {
                 });
             }
         }
-        for source in &manual_import {
-            let src_proj = text(source, "project");
-            if !src_proj.is_empty() && canonical_project_of(&src_proj) != active_key {
-                continue;
-            }
-            let key = text(source, "source_key");
-            if manual_tombstones.contains(key.strip_prefix("manual:").unwrap_or("")) {
-                continue;
-            }
-            let (remark, repairer, close_date) = merged(&key);
-            ledger_rows.push(LedgerRow {
-                source_key: key.clone(),
-                source_kind: LedgerSource::Manual,
-                source_ref: key.strip_prefix("manual:").unwrap_or("").to_string(),
-                building: text(source, "building"),
-                month: text(source, "month"),
-                system: text(source, "system"),
-                desc: text(source, "desc"),
-                found_date: text(source, "found_date"),
-                remark,
-                repairer,
-                close_date,
-                source_deleted: deleted_sources.contains(&key),
-            });
-        }
+        // 本机 SQLite 手工台账优先于同名导入基线手工行：本机对手工行（含基线来源行）做过编辑后，
+        // 写入同 id 的 LedgerManual Op 覆盖行，重载视图时必须显示本机最新修改，不能被基线旧值盖回。
         let mut manual_backfill: Vec<(String, String)> = Vec::new();
-        // 已有台账行按 source_key 建索引，避免每条手工记录都把整张表线性扫一遍。
-        let mut ledger_keys: BTreeSet<String> = ledger_rows
-            .iter()
-            .map(|r| r.source_key.clone())
-            .collect();
+        let mut manual_store_keys: BTreeSet<String> = BTreeSet::new();
         for record in &manual_store {
             let m = &record.entry;
             let resolved_pid = if !record.project_id.is_empty() {
@@ -1738,9 +1711,7 @@ impl Dataset {
                 continue;
             }
             let key = format!("manual:{}", m.id);
-            if !ledger_keys.insert(key.clone()) {
-                continue;
-            }
+            manual_store_keys.insert(key.clone());
             let (remark, repairer, close_date) = merged(&key);
             ledger_rows.push(LedgerRow {
                 source_key: key.clone(),
@@ -1751,6 +1722,34 @@ impl Dataset {
                 system: m.system.clone(),
                 desc: m.desc.clone(),
                 found_date: m.found_date.clone(),
+                remark,
+                repairer,
+                close_date,
+                source_deleted: deleted_sources.contains(&key),
+            });
+        }
+        for source in &manual_import {
+            let src_proj = text(source, "project");
+            if !src_proj.is_empty() && canonical_project_of(&src_proj) != active_key {
+                continue;
+            }
+            let key = text(source, "source_key");
+            if manual_store_keys.contains(&key) {
+                continue;
+            }
+            if manual_tombstones.contains(key.strip_prefix("manual:").unwrap_or("")) {
+                continue;
+            }
+            let (remark, repairer, close_date) = merged(&key);
+            ledger_rows.push(LedgerRow {
+                source_key: key.clone(),
+                source_kind: LedgerSource::Manual,
+                source_ref: key.strip_prefix("manual:").unwrap_or("").to_string(),
+                building: text(source, "building"),
+                month: text(source, "month"),
+                system: text(source, "system"),
+                desc: text(source, "desc"),
+                found_date: text(source, "found_date"),
                 remark,
                 repairer,
                 close_date,
@@ -2930,6 +2929,61 @@ impl Dataset {
             row.repairer = edit.repairer;
             row.close_date = edit.close_date;
         }
+        bump_rev();
+        Ok(())
+    }
+
+    /// 更新手工台账隐患的事实字段（楼宇/单位、问题描述、发现日期、月份）与三字段：
+    /// 保持 source_key / id 不变，单事务落库后同步刷新内存行，对基线来源与本机新增手工行均生效。
+    pub fn update_manual_ledger(
+        &mut self,
+        source_key: &str,
+        building: String,
+        month: String,
+        desc: String,
+        found_date: String,
+        edit: itm_store::LedgerEdit,
+    ) -> Result<(), String> {
+        let Some(id) = source_key.strip_prefix("manual:") else {
+            return Err("只有手工新增的隐患可以修改内容".to_string());
+        };
+        let Some(pos) = self
+            .ledger
+            .iter()
+            .position(|r| r.source_key == source_key && r.source_kind == LedgerSource::Manual)
+        else {
+            return Err("找不到要修改的手工隐患（可能已被删除）".to_string());
+        };
+        self.ensure_store_writable()?;
+        let project_key = self.project_key.clone();
+        let system = self.ledger[pos].system.clone();
+        let Some(store) = self.store.as_mut() else {
+            return Err(store_closed_error(&self.store_error));
+        };
+        let entry = itm_store::ManualLedger {
+            id: id.to_string(),
+            project: project_key.clone(),
+            building: building.clone(),
+            month: month.clone(),
+            system,
+            desc: desc.clone(),
+            found_date: found_date.clone(),
+        };
+        store.update_manual_ledger_atomic(&entry, &project_key, &edit)?;
+        let row = &mut self.ledger[pos];
+        row.building = building;
+        row.month = month;
+        row.desc = desc;
+        row.found_date = found_date;
+        row.remark = edit.remark;
+        row.repairer = edit.repairer;
+        row.close_date = edit.close_date;
+        self.ledger.sort_by(|a, b| {
+            date_key(&b.month)
+                .cmp(&date_key(&a.month))
+                .then_with(|| crate::sort::natural(&a.building).cmp(&crate::sort::natural(&b.building)))
+                .then_with(|| crate::sort::natural(&a.system).cmp(&crate::sort::natural(&b.system)))
+        });
         bump_rev();
         Ok(())
     }

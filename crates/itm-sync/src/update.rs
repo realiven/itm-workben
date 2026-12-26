@@ -2823,13 +2823,25 @@ mod tests {
         fs::write(web.join(MANIFEST_FILE), manifest.encode()).unwrap();
         fs::write(web.join(SIGNATURE_FILE), encode_signature(&sig)).unwrap();
 
-        // 第 1 轮：限速下 b-big.exe，外部 350ms 后触发取消。
+        // 第 1 轮：限速下 b-big.exe，等到小文件 a-small.ico 已完整写入暂存目录后再触发取消。
+        // 不用固定 sleep 350ms 猜时序：高负载或多连接探测时简易服务器可能尚未发出小文件，
+        // 固定时间会在小文件落盘前过早取消；改为等真实落盘事件（15 秒超时兜底），大文件 4MB 限速仍在传。
         let stop1 = Arc::new(AtomicBool::new(false));
         let (url1, log1, srv1) = serve_limit(web.clone(), 4, true, stop1.clone());
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let cf = cancel_flag.clone();
+        let partial_small = updates_root(&root).join(".partial-9.8.7").join("a-small.ico");
+        let expected_small_len = small.len() as u64;
         let stopper = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(350));
+            let t0 = std::time::Instant::now();
+            while t0.elapsed() < Duration::from_secs(15) {
+                if let Ok(meta) = fs::metadata(&partial_small) {
+                    if meta.is_file() && meta.len() == expected_small_len {
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
             cf.store(true, Ordering::SeqCst);
         });
         let mut nop = |_: &str, _: u8, _: Option<String>| {};

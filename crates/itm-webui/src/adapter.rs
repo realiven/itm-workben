@@ -30,6 +30,8 @@ pub struct AppState {
     pub tasks: crate::tasks::TaskRegistry,
     /// 手动清理未引用照片缓存（blobs GC）是否正在运行，防止并发重复点击。
     pub blobs_gc_running: Arc<AtomicBool>,
+    /// 每日巡检照片磁盘哈希缓存（按文件大小+mtime 命中，容量有硬上限，避免切日期重算全部原图哈希）。
+    daily_hash_cache: Mutex<crate::daily::HashCache>,
 }
 
 impl AppState {
@@ -51,7 +53,7 @@ impl AppState {
         let ds = Dataset::load(import_dir);
         // 数据根就是 data_dir 本身（itm.db / sync / photos / blobs 都在其下）。
         let sync = crate::sync_service::SyncService::new(data_dir.clone()).ok();
-        Self { ds: Mutex::new(ds), data_dir, exports: crate::export::ExportState::new(), sync, update: std::sync::Arc::new(update), last_sync_version: std::sync::atomic::AtomicU64::new(0), request_lock: Mutex::new(()), tasks: crate::tasks::TaskRegistry::new(), blobs_gc_running: Arc::new(AtomicBool::new(false)) }
+        Self { ds: Mutex::new(ds), data_dir, exports: crate::export::ExportState::new(), sync, update: std::sync::Arc::new(update), last_sync_version: std::sync::atomic::AtomicU64::new(0), request_lock: Mutex::new(()), tasks: crate::tasks::TaskRegistry::new(), blobs_gc_running: Arc::new(AtomicBool::new(false)), daily_hash_cache: Mutex::new(crate::daily::HashCache::new()) }
     }
 
     /// 保证 data/import 存在并返回它，避免回退到 data_dir 导致数据根错位。
@@ -225,6 +227,11 @@ impl AppState {
             "/api/photo/clear" => self.photo_clear(req),
             "/api/tenant/photo/upload" => self.tenant_photo_upload(req),
             "/api/tenant/photo/delete" => self.tenant_photo_delete(req),
+            "/api/daily/photos" => self.daily_photos(req),
+            "/api/daily/photo/upload" => self.daily_photo_upload(req),
+            "/api/daily/photo/delete" => self.daily_photo_delete(req),
+            "/api/daily/photo/rotate" => self.daily_photo_rotate(req),
+            "/api/daily/photo/clear" => self.daily_photo_clear(req),
             "/api/clipboard/prepare" => self.clipboard_prepare(),
             "/api/clipboard/cleanup" => {
                 crate::clipboard::cleanup_clipboard_batch(&self.data_dir, req.b("batch_id"));
@@ -940,12 +947,18 @@ impl AppState {
         let project = req.b("project");
         let month = req.b("month");
         let kind = req.b("kind");
+        let daily_scope = req.b("daily_scope");
+        let date = req.b("date");
         let task = req.b("task");
         let handle = self.tasks.begin(&task, "导出照片包");
         let mut progress = task_progress(&handle);
         let ds = self.ds.lock().unwrap();
         let is_cancelled = || self.tasks.is_cancelled(&task) || self.exports.is_cancelled(&task);
-        let result = self.exports.photos_zip(&ds, &self.data_dir, &project, &month, &kind, &task, &mut progress, &is_cancelled);
+        let result = if !daily_scope.is_empty() {
+            self.exports.photos_daily_zip(&ds, &self.data_dir, &project, daily_scope, &date, &month, kind == "daily", &task, &mut progress, &is_cancelled)
+        } else {
+            self.exports.photos_zip(&ds, &self.data_dir, &project, &month, &kind, &task, &mut progress, &is_cancelled)
+        };
         settle(&handle, &result);
         result
     }
@@ -1820,36 +1833,10 @@ impl AppState {
 
         let blobs_root = self.data_dir.join("blobs");
         let Ok(blobs) = itm_sync::blob::BlobStore::new(&blobs_root) else { return err("照片存储初始化失败"); };
-        let Some(old_bytes) = crate::photo_store::read_photo(&blobs, &dir, &filename) else {
-            return err("未找到该照片文件");
-        };
-        let old_hash = sha256_hex_local(&old_bytes);
-        let img = match image::load_from_memory(&old_bytes) {
-            Ok(im) => im,
-            Err(e) => return err(format!("照片文件损坏无法旋转：{e}")),
-        };
-        // image crate：rotate90 为顺时针（向右），rotate270 为逆时针（向左）。
-        let rotated = if direction == "left" { img.rotate270() } else { img.rotate90() };
-        let mut cursor = std::io::Cursor::new(Vec::new());
-        if let Err(e) = rotated.write_to(&mut cursor, image::ImageFormat::Jpeg) {
-            return err(format!("旋转后图像编码失败：{e}"));
+        match rotate_one_photo_file(&mut ds, &blobs, &dir, &filename, direction) {
+            Ok(new_hash) => ok_data(json!({ "filename": filename, "hash": new_hash, "direction": direction })),
+            Err(e) => err(e),
         }
-        let tagged = crate::photo_store::insert_processed_tag(&cursor.into_inner());
-
-        let rel = {
-            let root = ds.photos_root.clone();
-            dir.strip_prefix(&root).unwrap_or(&dir).join(&filename).to_string_lossy().replace('\\', "/")
-        };
-        // 红线 1：先落旧像素删除标记（写失败则不改原图），再替换文件。
-        if let Err(e) = ds.record_photo_tombstone_at(&rel, &old_hash) {
-            return err(format!("写入照片旋转同步标记失败，原照片未改动：{e}"));
-        }
-        let new_hash = match crate::photo_store::replace_photo_bytes(&blobs, &dir, &filename, &tagged) {
-            Ok(h) => h,
-            Err(e) => return err(format!("保存旋转后照片失败：{e}")),
-        };
-        let _ = ds.revive_photo_if_tombstoned_at(&rel, &new_hash);
-        ok_data(json!({ "filename": filename, "hash": new_hash, "direction": direction }))
     }
 
     fn photo_clear(&self, req: &Request) -> Value {
@@ -1884,6 +1871,352 @@ impl AppState {
             }
         }
         ok_data(json!({ "deleted": deleted }))
+    }
+
+    // ===== 每日消防巡检（按天照片汇总 + 本页直传去重）=====
+
+    fn daily_photos(&self, req: &Request) -> Value {
+        let project = req.q("project");
+        if project.is_empty() { return err("请先选择项目"); }
+        if !self.ensure_project(project) { return err("项目不存在"); }
+        let date = req.q("date");
+        if !valid_date(date) { return err("日期格式不正确（应为 YYYY-MM-DD）"); }
+        let source = req.q("source");
+        if !matches!(source, "" | "all" | "local" | "fire" | "tenant") {
+            return err("照片来源筛选不正确");
+        }
+        let month = req.q("month");
+        let month = if valid_month(month) { month.to_string() } else { date[..7].to_string() };
+
+        let ds = self.ds.lock().unwrap();
+        if ds.project_key.is_empty() { return err("请先选择项目"); }
+        let Ok(blobs) = itm_sync::blob::BlobStore::new(&self.data_dir.join("blobs")) else {
+            return err("照片存储初始化失败");
+        };
+        let mut cache = self.daily_hash_cache.lock().unwrap();
+        let bundle = crate::daily::build_day_bundle(&ds, date, &blobs, &mut cache);
+        let mut items: Vec<Value> = Vec::new();
+        for it in &bundle.items {
+            if !crate::daily::DayBundle::matches_kind(it, source) {
+                continue;
+            }
+            let Some((first_origin, first_name)) = it.occurrences.first() else { continue };
+            let first_rel = format!("{}/{}", first_origin.rel_dir(&ds.photos_root), first_name);
+            let sources: Vec<Value> = it.occurrences.iter().map(|(origin, name)| {
+                let rel = format!("{}/{}", origin.rel_dir(&ds.photos_root), name);
+                json!({
+                    "kind": origin.kind,
+                    "label": origin.source_label(),
+                    "target": origin.target,
+                    "name": name,
+                    "rel": rel,
+                })
+            }).collect();
+            items.push(json!({
+                "hash": it.hash,
+                "name": first_name,
+                "rel": first_rel,
+                "sources": sources,
+            }));
+        }
+        let counts = json!({
+            "all": bundle.count_kind("all"),
+            "local": bundle.count_kind("local"),
+            "fire": bundle.count_kind("fire"),
+            "tenant": bundle.count_kind("tenant"),
+        });
+        let days: Vec<Value> = crate::daily::month_day_summaries(&ds, &month, &blobs, &mut cache)
+            .into_iter()
+            .map(|(d, count, local)| json!({ "date": d, "count": count, "local": local }))
+            .collect();
+        ok_data(json!({
+            "date": date,
+            "month": month,
+            "items": items,
+            "counts": counts,
+            "localFiles": bundle.local_file_count,
+            "days": days,
+        }))
+    }
+
+    /// 往指定日期的本页直传目录上传照片：跨「当天全部来源目录（本页+当天实测+当天月检）」按内容哈希去重。
+    /// 兼容系统剪贴板暂存项（staged_batch/staged_id）与 base64 files，与现有上传接口返回结构一致。
+    fn daily_photo_upload(&self, req: &Request) -> Value {
+        let project = req.b("project");
+        if project.is_empty() || !self.ensure_project(project) { return err("项目不存在"); }
+        let date = req.b("date");
+        if !valid_date(date) { return err("日期格式不正确（应为 YYYY-MM-DD）"); }
+        let dir = {
+            let ds = self.ds.lock().unwrap();
+            if ds.project_key.is_empty() { return err("请先选择项目"); }
+            crate::daily::daily_photo_dir(&ds, date)
+        };
+        let Ok(blobs) = itm_sync::blob::BlobStore::new(&self.data_dir.join("blobs")) else {
+            return err("照片存储初始化失败");
+        };
+
+        enum PendingSource {
+            Base64(String),
+            Staged { batch: String, id: String },
+        }
+        let mut pending: Vec<(String, PendingSource)> = Vec::new();
+        let staged_batch = req.b("staged_batch");
+        let staged_id = req.b("staged_id");
+        if !staged_batch.is_empty() || !staged_id.is_empty() {
+            let label = req.b("staged_name");
+            let label = if label.is_empty() { "剪贴板照片".to_string() } else { label.to_string() };
+            pending.push((label, PendingSource::Staged { batch: staged_batch.to_string(), id: staged_id.to_string() }));
+        } else if let Some(arr) = req.body.get("files").and_then(|v| v.as_array()) {
+            for f in arr {
+                let raw_name = f.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let data = f.get("data").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                pending.push((raw_name, PendingSource::Base64(data)));
+            }
+        }
+
+        let mut saved = 0usize;
+        let mut names: Vec<String> = Vec::new();
+        let mut duplicates = 0usize;
+        let mut duplicate_names: Vec<String> = Vec::new();
+        let mut failed: Vec<String> = Vec::new();
+
+        for (raw_name, src) in pending {
+            // 解析本次待上传字节（暂存文件读后即删，与 run_photo_upload 一致）。
+            let (candidate_name, bytes): (String, Vec<u8>) = match src {
+                PendingSource::Staged { batch, id } => {
+                    match crate::clipboard::read_staged_photo(&self.data_dir, &batch, &id) {
+                        Ok((_staged_name, b)) => {
+                            crate::clipboard::remove_staged_photo(&self.data_dir, &batch, &id);
+                            let stem = Path::new(&raw_name).file_stem()
+                                .map(|s| s.to_string_lossy().to_string())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| "photo".to_string());
+                            (format!("{stem}.jpg"), b)
+                        }
+                        Err(e) => {
+                            failed.push(format!("{raw_name}：{e}"));
+                            continue;
+                        }
+                    }
+                }
+                PendingSource::Base64(data) => {
+                    let Some(name) = safe_photo_name(&raw_name) else {
+                        failed.push(format!("{raw_name}：文件名或格式不支持（仅支持 JPG/PNG/BMP，文件名不含路径符号）"));
+                        continue;
+                    };
+                    if data.is_empty() {
+                        failed.push(format!("{name}：文件内容为空"));
+                        continue;
+                    }
+                    match base64_decode(&data) {
+                        Ok(b) if !b.is_empty() => (name, b),
+                        _ => {
+                            failed.push(format!("{name}：文件数据编码损坏"));
+                            continue;
+                        }
+                    }
+                }
+            };
+
+            // 每张处理前现算当天全来源已存在哈希表（含本页无索引磁盘文件的兜底哈希），
+            // 使同批前一张刚传完的照片也能被后一张重复命中。
+            let extra_known: BTreeMap<String, String> = {
+                let ds = self.ds.lock().unwrap();
+                let mut cache = self.daily_hash_cache.lock().unwrap();
+                let mut known: BTreeMap<String, String> = BTreeMap::new();
+                for origin in crate::daily::collect_day_origins(&ds, date) {
+                    let place = origin.place_label();
+                    for (_name, h) in crate::daily::list_origin_files(&origin, &blobs, &mut cache) {
+                        known.entry(h).or_insert_with(|| place.clone());
+                    }
+                }
+                known
+            };
+
+            use crate::photo_store::UploadPhotoOutcome;
+            match crate::photo_store::store_photo_upload_dedup_extra(&blobs, &dir, &candidate_name, &bytes, &extra_known) {
+                Ok(UploadPhotoOutcome::Added(_hash, actual_name)) => {
+                    let rev_res = {
+                        let mut ds = self.ds.lock().unwrap();
+                        revive_photo(&mut ds, &dir, &actual_name)
+                    };
+                    match rev_res {
+                        Ok(()) => { saved += 1; names.push(actual_name); }
+                        Err(e) => {
+                            crate::photo_store::delete_photo(&dir, &actual_name).ok();
+                            failed.push(format!("{actual_name}：{e}"));
+                        }
+                    }
+                }
+                Ok(UploadPhotoOutcome::Duplicate(existing_label)) => {
+                    duplicates += 1;
+                    duplicate_names.push(existing_label);
+                }
+                Err(e) => failed.push(format!("{candidate_name}：{e}")),
+            }
+        }
+
+        ok_data(json!({
+            "saved": saved,
+            "names": names,
+            "photos": names,
+            "duplicates": duplicates,
+            "duplicate_names": duplicate_names,
+            "failed": failed,
+        }))
+    }
+
+    /// 收集某一天汇总中指定内容哈希对应的所有物理文件位置（目录绝对路径 + 文件名）。
+    fn daily_locations_for_hash(&self, date: &str, hash: &str) -> Vec<(PathBuf, String)> {
+        let Ok(blobs) = itm_sync::blob::BlobStore::new(&self.data_dir.join("blobs")) else {
+            return Vec::new();
+        };
+        let ds = self.ds.lock().unwrap();
+        let mut cache = self.daily_hash_cache.lock().unwrap();
+        let mut out: Vec<(PathBuf, String)> = Vec::new();
+        for origin in crate::daily::collect_day_origins(&ds, date) {
+            for (name, h) in crate::daily::list_origin_files(&origin, &blobs, &mut cache) {
+                if h == hash {
+                    out.push((origin.dir.clone(), name));
+                }
+            }
+        }
+        out
+    }
+
+    /// 删除当天汇总中的一张照片：对该哈希在当天所有来源目录（含本页、实测、月检）中的对应文件
+    /// 逐个先写删除墓碑再删文件，保证合并视图里删干净、不同步复活。
+    fn daily_photo_delete(&self, req: &Request) -> Value {
+        let project = req.b("project");
+        if project.is_empty() || !self.ensure_project(project) { return err("项目不存在"); }
+        let date = req.b("date");
+        if !valid_date(date) { return err("日期格式不正确（应为 YYYY-MM-DD）"); }
+        let filename_param = req.b("filename");
+        let targets: Vec<(PathBuf, String)> = if !filename_param.is_empty() {
+            // 精确撤销/删除本页刚上传的文件名：只动本页直传目录，绝不碰月检/实测源目录。
+            let Some(name) = safe_photo_name(filename_param) else {
+                return err("照片文件名不合法");
+            };
+            let dir = {
+                let ds = self.ds.lock().unwrap();
+                crate::daily::daily_photo_dir(&ds, date)
+            };
+            if !dir.join(&name).is_file() {
+                return err("本页上传目录中未找到该照片文件");
+            }
+            vec![(dir, name)]
+        } else {
+            let hash = req.b("hash").trim().to_ascii_lowercase();
+            if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return err("照片哈希参数不正确");
+            }
+            self.daily_locations_for_hash(date, &hash)
+        };
+        if targets.is_empty() {
+            return err("未找到该照片，可能已被删除，请刷新后重试");
+        }
+        let mut deleted = 0usize;
+        let mut failed: Vec<String> = Vec::new();
+        {
+            let mut ds = self.ds.lock().unwrap();
+            for (dir, name) in &targets {
+                match tombstone_and_delete(&mut ds, dir, name) {
+                    Ok(()) => deleted += 1,
+                    Err(e) => failed.push(format!("{name}：{e}")),
+                }
+            }
+        }
+        {
+            let mut cache = self.daily_hash_cache.lock().unwrap();
+            for (dir, _) in &targets {
+                cache.invalidate_dir(dir);
+            }
+        }
+        ok_data(json!({ "deleted": deleted, "failed": failed }))
+    }
+
+    /// 旋转当天汇总中的一张照片：对该哈希在所有来源目录中的对应文件统一旋转写回，
+    /// 使各来源文件旋转后仍保持同一像素与同一哈希，合并视图不拆散。
+    fn daily_photo_rotate(&self, req: &Request) -> Value {
+        let project = req.b("project");
+        if project.is_empty() || !self.ensure_project(project) { return err("项目不存在"); }
+        let date = req.b("date");
+        if !valid_date(date) { return err("日期格式不正确（应为 YYYY-MM-DD）"); }
+        let hash = req.b("hash").trim().to_ascii_lowercase();
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return err("照片哈希参数不正确");
+        }
+        let direction = req.b("direction");
+        if direction != "left" && direction != "right" { return err("旋转方向不正确（应为 left 或 right）"); }
+        let targets = self.daily_locations_for_hash(date, &hash);
+        if targets.is_empty() {
+            return err("未找到该照片，可能已被删除，请刷新后重试");
+        }
+        let Ok(blobs) = itm_sync::blob::BlobStore::new(&self.data_dir.join("blobs")) else {
+            return err("照片存储初始化失败");
+        };
+        let mut rotated = 0usize;
+        let mut failed: Vec<String> = Vec::new();
+        {
+            let mut ds = self.ds.lock().unwrap();
+            for (dir, name) in &targets {
+                match rotate_one_photo_file(&mut ds, &blobs, dir, name, direction) {
+                    Ok(_) => rotated += 1,
+                    Err(e) => failed.push(format!("{name}：{e}")),
+                }
+            }
+        }
+        {
+            let mut cache = self.daily_hash_cache.lock().unwrap();
+            for (dir, _) in &targets {
+                cache.invalidate_dir(dir);
+            }
+        }
+        ok_data(json!({ "rotated": rotated, "failed": failed }))
+    }
+
+    /// 清空本页直传照片：只清 `daily-YYYY-MM-DD` 目录，绝不触碰实测或月检目录的照片。
+    fn daily_photo_clear(&self, req: &Request) -> Value {
+        let project = req.b("project");
+        if project.is_empty() || !self.ensure_project(project) { return err("项目不存在"); }
+        let date = req.b("date");
+        if !valid_date(date) { return err("日期格式不正确（应为 YYYY-MM-DD）"); }
+        let dir = {
+            let ds = self.ds.lock().unwrap();
+            crate::daily::daily_photo_dir(&ds, date)
+        };
+        let mut deleted = 0usize;
+        let mut failed: Vec<String> = Vec::new();
+        let handle = self.tasks.begin(&req.b("task"), &format!("清空 {date} 本页上传的照片"));
+        let files: Vec<String> = list_photo_files(&dir);
+        let total = files.len().max(1);
+        {
+            let mut ds = self.ds.lock().unwrap();
+            for (i, f) in files.iter().enumerate() {
+                handle.step(
+                    format!("正在删除照片（{}/{}）：{f}", i + 1, total),
+                    Some(((i + 1) * 90 / total) as u8),
+                    Some(format!("已删除 {deleted} 张")),
+                );
+                match tombstone_and_delete(&mut ds, &dir, f) {
+                    Ok(()) => deleted += 1,
+                    Err(e) => failed.push(format!("{f}：{e}")),
+                }
+            }
+        }
+        {
+            let mut cache = self.daily_hash_cache.lock().unwrap();
+            cache.invalidate_dir(&dir);
+        }
+        if failed.is_empty() {
+            handle.succeed(Some(json!({ "deleted": deleted })), format!("✓ 已删除 {deleted} 张照片"));
+        } else {
+            handle.succeed(
+                Some(json!({ "deleted": deleted, "failed": failed })),
+                format!("✓ 已删除 {deleted} 张，{} 张因写入失败已保留", failed.len()),
+            );
+        }
+        ok_data(json!({ "deleted": deleted, "failed": failed }))
     }
 
     fn tenant_photo_upload(&self, req: &Request) -> Value {
@@ -1933,10 +2266,10 @@ impl AppState {
         let s = |k: &str| rec.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
         let mut ds = self.ds.lock().unwrap();
         // 校验（对齐旧版 normalize_entry）：必填、日期格式、销号不早于发现、文本截断。
-        let found = s("发现日期");
-        let close = s("销号日期");
-        let building = truncate_text(&s("楼宇名称"), 120);
-        let desc = truncate_text(&s("问题描述"), 1000);
+        let found = s("发现日期").trim().to_string();
+        let close = s("销号日期").trim().to_string();
+        let building = truncate_text(&s("楼宇名称"), 120).trim().to_string();
+        let desc = truncate_text(&s("问题描述"), 1000).trim().to_string();
         let remark = truncate_text(&s("备注"), 1000);
         if source_key.is_empty() {
             if !valid_date(&found) { return err("发现日期格式不正确（应为 YYYY-MM-DD）"); }
@@ -1972,12 +2305,32 @@ impl AppState {
                 Err(e) => err(e),
             }
         } else {
-            // 编辑：只改 remark/repairer/close_date 三个字段
-            if !close.is_empty() && !valid_date(&close) { return err("销号日期格式不正确"); }
-            let row_found = ds.ledger.iter().find(|r| r.source_key == source_key).map(|r| r.found_date.clone());
-            let Some(row_found) = row_found else {
+            // 手工来源行（manual:...）允许更正发现日期、楼宇/单位名称、问题描述；
+            // 实测/月检来源行仍只改 remark/repairer/close_date 三个字段（事实内容去来源改）。
+            let meta = ds.ledger.iter().find(|r| r.source_key == source_key)
+                .map(|r| (r.source_kind == itm_view::LedgerSource::Manual, r.found_date.clone()));
+            let Some((is_manual, row_found)) = meta else {
                 return err("要编辑的台账行不存在或已删除，请刷新后重试");
             };
+            if is_manual {
+                if !valid_date(&found) { return err("发现日期格式不正确（应为 YYYY-MM-DD）"); }
+                if building.is_empty() { return err("楼宇名称不能为空"); }
+                if desc.is_empty() { return err("问题描述不能为空"); }
+                if !close.is_empty() && !valid_date(&close) { return err("销号日期格式不正确"); }
+                if !close.is_empty() && close < found { return err("销号日期不能早于发现日期"); }
+                // 月份始终跟随发现日期所在月，避免修改日期跨月后月份字段残留旧月导致筛选错位。
+                let month = found[..7].to_string();
+                let edit = itm_store::LedgerEdit {
+                    remark,
+                    repairer: truncate_text(&s("维修人员"), 120),
+                    close_date: close,
+                };
+                return match ds.update_manual_ledger(source_key, building, month, desc, found, edit) {
+                    Ok(()) => ok_data(json!({ "id": source_key })),
+                    Err(e) => err(e),
+                };
+            }
+            if !close.is_empty() && !valid_date(&close) { return err("销号日期格式不正确"); }
             if !close.is_empty() && !row_found.is_empty() && close < row_found {
                 return err("销号日期不能早于发现日期");
             }
@@ -2560,6 +2913,39 @@ fn safe_photo_name(raw: &str) -> Option<String> {
     Some(base)
 }
 
+/// 单文件像素旋转写回（公共实现：写旧像素删除墓碑 → 覆盖字节并打已处理标记 → 撤销新哈希墓碑）。
+/// 返回新内容哈希；任何失败保留现场并返回原因。
+fn rotate_one_photo_file(
+    ds: &mut Dataset,
+    blobs: &itm_sync::blob::BlobStore,
+    dir: &Path,
+    filename: &str,
+    direction: &str,
+) -> Result<String, String> {
+    let Some(old_bytes) = crate::photo_store::read_photo(blobs, dir, filename) else {
+        return Err("未找到该照片文件".into());
+    };
+    let old_hash = sha256_hex_local(&old_bytes);
+    let img = image::load_from_memory(&old_bytes).map_err(|e| format!("照片文件损坏无法旋转：{e}"))?;
+    // image crate：rotate90 为顺时针（向右），rotate270 为逆时针（向左）。
+    let rotated = if direction == "left" { img.rotate270() } else { img.rotate90() };
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    rotated.write_to(&mut cursor, image::ImageFormat::Jpeg).map_err(|e| format!("旋转后图像编码失败：{e}"))?;
+    let tagged = crate::photo_store::insert_processed_tag(&cursor.into_inner());
+
+    let rel = {
+        let root = ds.photos_root.clone();
+        dir.strip_prefix(&root).unwrap_or(dir).join(filename).to_string_lossy().replace('\\', "/")
+    };
+    // 红线 1：先落旧像素删除标记（写失败则不改原图），再替换文件。
+    ds.record_photo_tombstone_at(&rel, &old_hash)
+        .map_err(|e| format!("写入照片旋转同步标记失败，原照片未改动：{e}"))?;
+    let new_hash = crate::photo_store::replace_photo_bytes(blobs, dir, filename, &tagged)
+        .map_err(|e| format!("保存旋转后照片失败：{e}"))?;
+    let _ = ds.revive_photo_if_tombstoned_at(&rel, &new_hash);
+    Ok(new_hash)
+}
+
 /// 删照片并写同步墓碑（否则对端同步会把照片"复活"）。
 /// hash 从目录索引取；rel 是相对 photos 根的路径（用 / 分隔）。
 fn tombstone_and_delete(ds: &mut Dataset, dir: &Path, filename: &str) -> Result<(), String> {
@@ -2637,7 +3023,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
 }
 
 /// 校验 YYYY-MM。
-fn valid_month(s: &str) -> bool {
+pub(crate) fn valid_month(s: &str) -> bool {
     // 用字节切片，避免非 ASCII 输入落在 char boundary 中间导致 panic。
     let b = s.as_bytes();
     if b.len() != 7 || b[4] != b'-' { return false; }
@@ -2662,6 +3048,10 @@ fn conflict_field_label(field: &str) -> String {
         "repairer" => "维修人员".to_string(),
         "advice" => "整改建议".to_string(),
         "status" => "状态".to_string(),
+        "building" => "楼宇/单位名称".to_string(),
+        "desc" => "问题描述".to_string(),
+        "found_date" => "发现日期".to_string(),
+        "month" => "月份".to_string(),
         other => other.to_string(),
     }
 }
@@ -2903,7 +3293,7 @@ fn truncate_text(s: &str, max: usize) -> String {
 }
 
 /// 校验 YYYY-MM-DD（含闰年）。
-fn valid_date(s: &str) -> bool {
+pub(crate) fn valid_date(s: &str) -> bool {
     let p: Vec<&str> = s.split('-').collect();
     if p.len() != 3
         || !p.iter().all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))

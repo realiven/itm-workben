@@ -298,25 +298,45 @@ impl ExportState {
         self.finish(task, result, &out, &name, cancelled)
     }
 
-    /// 照片包 zip（按 月份→类型→楼栋/单位 分目录，全部输出统一 JPEG 竖版/已处理方向）。
+    /// 照片包 zip（按月导出：按 月份→类型→楼栋/单位/日期 分目录，全部输出统一 JPEG 竖版/已处理方向）。
+    /// `kind` 支持 `all / fire / tenant / daily`；`all` 在原有实测+承租之外附带每日巡检本页直传目录。
     pub fn photos_zip(&self, ds: &Dataset, data_dir: &Path, project: &str, month: &str, kind: &str, task: &str, progress: Progress<'_>, cancelled: &dyn Fn() -> bool) -> Value {
-        // 照片包同样按 r.month == month / v.month == month 过滤，空月份不表示全部月份。
         if !valid_month(month) {
             return self.fail(task, "月份格式不正确（应为 YYYY-MM）");
         }
-        if !matches!(kind, "" | "all" | "fire" | "tenant") {
+        if !matches!(kind, "" | "all" | "fire" | "tenant" | "daily") {
             return self.fail(task, "照片类型不正确");
         }
         let safe_month = safe_file_part(month);
         let mut entries: Vec<(String, PathBuf)> = Vec::new();
         let mut skipped = 0usize;
-        let fire_rows: Vec<&InspectionRow> = if kind != "tenant" {
+        let fire_rows: Vec<&InspectionRow> = if kind != "tenant" && kind != "daily" {
             ds.inspections.iter().filter(|r| r.month == month).collect()
         } else { Vec::new() };
-        let tenant_rows: Vec<&TenantVisitRow> = if kind != "fire" {
+        let tenant_rows: Vec<&TenantVisitRow> = if kind != "fire" && kind != "daily" {
             ds.visits.iter().filter(|v| v.month == month).collect()
         } else { Vec::new() };
-        let total_units = fire_rows.len() + tenant_rows.len();
+        let mut daily_dirs: Vec<(String, PathBuf)> = Vec::new();
+        if kind == "all" || kind == "daily" || kind.is_empty() {
+            // 只扫 <项目ID>/<月份>/daily-YYYY-MM-DD/ 目录，其它目录一律不碰。
+            let pid_dir = ds.tenant_photo_dir_for(&ds.project_key, month, "placeholder")
+                .parent().map(|p| p.to_path_buf()).unwrap_or_default();
+            if let Ok(rd) = std::fs::read_dir(&pid_dir) {
+                for e in rd.flatten() {
+                    if !e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                        continue;
+                    }
+                    let name = e.file_name().to_string_lossy().to_string();
+                    if let Some(d) = name.strip_prefix(crate::daily::DAILY_DIR_PREFIX) {
+                        if crate::adapter::valid_date(d) {
+                            daily_dirs.push((d.to_string(), e.path()));
+                        }
+                    }
+                }
+            }
+            daily_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        let total_units = (fire_rows.len() + tenant_rows.len() + daily_dirs.len()).max(1);
         let mut done_units = 0usize;
         for r in &fire_rows {
             progress(&format!("正在收集照片（{}/{total_units}）：{}", done_units + 1, r.building), done_units, total_units);
@@ -328,6 +348,11 @@ impl ExportState {
             progress(&format!("正在收集照片（{}/{total_units}）：{}", done_units + 1, v.tenant), done_units, total_units);
             let dir = ds.tenant_photo_dir(v);
             collect_images(&dir, &format!("{safe_month}/租赁单位检查照片/{}", safe_file_part(&v.tenant)), &mut entries, &mut skipped);
+            done_units += 1;
+        }
+        for (d, dir) in &daily_dirs {
+            progress(&format!("正在收集每日巡检照片（{}/{}）：{d}", done_units + 1, total_units), done_units, total_units);
+            collect_images(dir, &format!("{safe_month}/每日巡检照片/{d}"), &mut entries, &mut skipped);
             done_units += 1;
         }
         if entries.is_empty() {
@@ -355,6 +380,152 @@ impl ExportState {
         let total_to_pack = unique.len();
         progress(&format!("正在打包 {total_to_pack} 张照片"), total_units, total_units);
         let result = write_zip_progress(&out, &unique, progress, total_units, cancelled);
+        if cancelled() || matches!(&result, Err(e) if e.contains("取消") || e.contains("已停止")) {
+            return self.finish_cancelled(task, &out);
+        }
+        match result {
+            Ok((packed, decode_skipped, details)) => {
+                if packed == 0 {
+                    let _ = std::fs::remove_file(&out);
+                    return self.fail(task, "照片损坏或无法解码，未能打包任何照片");
+                }
+                let skipped_total = skipped + decode_skipped;
+                let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+                let notice = if skipped_total > 0 { Some(format!("{skipped_total} 张照片损坏或无法读取，已跳过")) } else { None };
+                self.progress.lock().unwrap().insert(task.to_string(), ExportProgress {
+                    detail: details, ..Default::default()
+                });
+                json!({ "ok": true, "data": {
+                    "filename": name, "path": name, "size": size,
+                    "photos": packed, "skipped": skipped_total, "notice": notice, "groups": []
+                }})
+            }
+            Err(e) => self.fail(task, &e),
+        }
+    }
+
+    /// 每日巡检页面专用照片包：按天汇总当天「本页上传 + 实测记录（含补测日命中）+ 承租月检」照片，
+    /// 包内固定为 `<日期>/每日巡检照片|实测记录照片/<楼栋>|租赁单位检查照片/<单位>/...` 结构，
+    /// 同一日期内按内容哈希去重（不同日期各自保留，不跨天吞照片）；只打包照片，不产出任何隐患表格。
+    pub fn photos_daily_zip(&self, ds: &Dataset, data_dir: &Path, project: &str, scope: &str, date: &str, month: &str, only_local: bool, task: &str, progress: Progress<'_>, cancelled: &dyn Fn() -> bool) -> Value {
+        let (dates, range_label, empty_msg): (Vec<String>, String, &str) = match scope {
+            "day" => {
+                if !crate::adapter::valid_date(date) {
+                    return self.fail(task, "日期格式不正确（应为 YYYY-MM-DD）");
+                }
+                (vec![date.to_string()], date.to_string(), "所选日期没有可导出的照片")
+            }
+            "month" => {
+                if !valid_month(month) {
+                    return self.fail(task, "月份格式不正确（应为 YYYY-MM）");
+                }
+                let mut set = std::collections::BTreeSet::new();
+                let pid_month = ds.tenant_photo_dir_for(&ds.project_key, month, "placeholder")
+                    .parent().map(|p| p.to_path_buf()).unwrap_or_default();
+                if let Ok(rd) = std::fs::read_dir(&pid_month) {
+                    for e in rd.flatten() {
+                        if !e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                            continue;
+                        }
+                        let name = e.file_name().to_string_lossy().to_string();
+                        if let Some(d) = name.strip_prefix(crate::daily::DAILY_DIR_PREFIX) {
+                            if d.starts_with(month) && crate::adapter::valid_date(d) {
+                                set.insert(d.to_string());
+                            }
+                        }
+                    }
+                }
+                for r in &ds.inspections {
+                    if r.date.starts_with(month) && crate::adapter::valid_date(&r.date) {
+                        set.insert(r.date.clone());
+                    }
+                    for ex in &r.extra_dates {
+                        let ex = ex.trim();
+                        if ex.starts_with(month) && crate::adapter::valid_date(ex) {
+                            set.insert(ex.to_string());
+                        }
+                    }
+                }
+                for v in &ds.visits {
+                    if v.date.starts_with(month) && crate::adapter::valid_date(&v.date) {
+                        set.insert(v.date.clone());
+                    }
+                }
+                (set.into_iter().collect(), month.to_string(), "所选月份没有可导出的照片")
+            }
+            _ => return self.fail(task, "导出时间范围不正确"),
+        };
+
+        let Ok(blobs) = itm_sync::blob::BlobStore::new(&data_dir.join("blobs")) else {
+            return self.fail(task, "照片存储初始化失败");
+        };
+        let mut entries: Vec<(String, PathBuf)> = Vec::new();
+        let mut skipped = 0usize;
+        let total_units = dates.len().max(1);
+        let mut seen_paths = std::collections::HashSet::new();
+        let mut cache = crate::daily::HashCache::new();
+
+        for (idx, d) in dates.iter().enumerate() {
+            progress(&format!("正在收集 {d} 的照片（{}/{}）", idx + 1, total_units), idx, total_units);
+            let safe_d = safe_file_part(d);
+            let mut day_seen_hashes = std::collections::HashSet::new();
+            for origin in crate::daily::collect_day_origins(ds, d) {
+                if only_local && origin.kind != "local" {
+                    continue;
+                }
+                let prefix = match origin.kind {
+                    "local" => format!("{safe_d}/每日巡检照片"),
+                    "fire" => format!("{safe_d}/实测记录照片/{}", safe_file_part(&origin.target)),
+                    _ => format!("{safe_d}/租赁单位检查照片/{}", safe_file_part(&origin.target)),
+                };
+                let files = crate::daily::list_origin_files(&origin, &blobs, &mut cache);
+                for (filename, hash) in files {
+                    // 同一日期内相同内容只保留先收集的一份（本页直传优先于源目录别名）。
+                    if !day_seen_hashes.insert(hash) {
+                        continue;
+                    }
+                    let src = origin.dir.join(&filename);
+                    let magic_ok = (|| -> Option<bool> {
+                        use std::io::Read;
+                        let mut f = std::fs::File::open(&src).ok()?;
+                        let mut head = [0u8; 16];
+                        let n = f.read(&mut head).ok()?;
+                        Some(is_image_magic(&head[..n]))
+                    })().unwrap_or(false);
+                    if !magic_ok {
+                        skipped += 1;
+                        continue;
+                    }
+                    let raw_stem = std::path::Path::new(&filename)
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "photo".to_string());
+                    let base_name = format!("{}/{}.jpg", prefix, safe_file_part(&raw_stem));
+                    let mut final_name = base_name.clone();
+                    let mut n = 1usize;
+                    while !seen_paths.insert(final_name.clone()) {
+                        n += 1;
+                        let (b, ext) = match base_name.rsplit_once('.') {
+                            Some((b, e)) => (b.to_string(), format!(".{e}")),
+                            None => (base_name.clone(), ".jpg".to_string()),
+                        };
+                        final_name = format!("{b}({n}){ext}");
+                    }
+                    entries.push((final_name, src));
+                }
+            }
+        }
+
+        if entries.is_empty() {
+            return self.fail(task, empty_msg);
+        }
+        let name = Self::filename(project, "照片包", &range_label, "zip");
+        let out = Self::outputs_dir(data_dir).join(&name);
+        if let Err(e) = ensure_parent_dir(&out) { return self.fail(task, &e); }
+        let total_to_pack = entries.len();
+        progress(&format!("正在打包 {total_to_pack} 张照片"), total_units, total_units);
+        let result = write_zip_progress(&out, &entries, progress, total_units, cancelled);
         if cancelled() || matches!(&result, Err(e) if e.contains("取消") || e.contains("已停止")) {
             return self.finish_cancelled(task, &out);
         }

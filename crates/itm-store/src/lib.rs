@@ -3880,6 +3880,43 @@ impl Store {
         Ok(())
     }
 
+    /// 更新手工台账事实字段与三字段：沿用原 id，全量写入 LedgerManual 字段（保证无签名增量投影
+    /// 与签名回放投影两条路径结果一致），并与 LedgerOverride 在同一事务落库，ID 与关联不断。
+    pub fn update_manual_ledger_atomic(
+        &mut self,
+        entry: &ManualLedger,
+        project_id: &str,
+        edit: &LedgerEdit,
+    ) -> Result<(), String> {
+        let Self { conn, signer, clock, device, .. } = self;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        let mut fields = fields_of(&[
+            ("id", entry.id.as_str()),
+            ("project", entry.project.as_str()),
+            ("building", entry.building.as_str()),
+            ("month", entry.month.as_str()),
+            ("system", entry.system.as_str()),
+            ("desc", entry.desc.as_str()),
+            ("found_date", entry.found_date.as_str()),
+            ("project_id", project_id),
+        ]);
+        fields.insert("deleted".into(), Value::Bool(false));
+        write_op_in_tx(&tx, signer.as_deref(), clock, *device, EntityKind::LedgerManual, &entry.id, fields)?;
+
+        let edit_key = format!("manual:{}", entry.id);
+        let efields = fields_of(&[
+            ("source_key", edit_key.as_str()),
+            ("remark", edit.remark.as_str()),
+            ("repairer", edit.repairer.as_str()),
+            ("close_date", edit.close_date.as_str()),
+        ]);
+        write_op_in_tx(&tx, signer.as_deref(), clock, *device, EntityKind::LedgerOverride, &edit_key, efields)?;
+        tx.commit().map_err(|e| format!("提交手工台账修改失败：{}", db_err(e)))?;
+        Ok(())
+    }
+
     pub fn save_ledger_edit(&mut self, source_key: &str, edit: &LedgerEdit) -> Result<(), String> {
         let fields = fields_of(&[
             ("source_key", source_key),

@@ -199,6 +199,35 @@ pub fn store_photo_upload_dedup(
     Ok(UploadPhotoOutcome::Added(meta.hash, actual))
 }
 
+/// 录入上传（跨来源去重版）：先查本目录索引，再查调用方提供的额外已存在哈希表
+/// （`hash -> 已存在位置的中文说明`）。命中额外表时返回 `Duplicate(位置说明)`，
+/// 不往本目录写重复副本；位置说明经 `duplicate_names` 透传给前端进度明细展示。
+pub fn store_photo_upload_dedup_extra(
+    blobs: &itm_sync::blob::BlobStore,
+    dir: &Path,
+    filename: &str,
+    raw_bytes: &[u8],
+    extra_known: &BTreeMap<String, String>,
+) -> Result<UploadPhotoOutcome, String> {
+    if raw_bytes.is_empty() {
+        return Err("照片文件为空".into());
+    }
+    let processed = itm_docs::process_photo_pixels_jpeg(raw_bytes, 95)
+        .map_err(|e| format!("照片处理失败：{e}"))?;
+    let meta = blobs.put_bytes(&processed)?;
+    let idx = PhotoIndex::load(dir);
+    for (existing_name, existing_hash) in &idx.files {
+        if existing_hash == &meta.hash && dir.join(existing_name).is_file() {
+            return Ok(UploadPhotoOutcome::Duplicate(existing_name.clone()));
+        }
+    }
+    if let Some(where_label) = extra_known.get(&meta.hash) {
+        return Ok(UploadPhotoOutcome::Duplicate(where_label.clone()));
+    }
+    let (_h, actual, _reused) = write_processed_named(blobs, dir, filename, &processed, &meta.hash)?;
+    Ok(UploadPhotoOutcome::Added(meta.hash, actual))
+}
+
 /// 覆盖指定文件名的新像素（用于手动旋转后写回，不换文件名）：刷新 blobs、原子写盘、索引与缩略图缓存。
 pub fn replace_photo_bytes(
     blobs: &itm_sync::blob::BlobStore,
