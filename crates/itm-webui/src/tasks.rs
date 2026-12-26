@@ -72,6 +72,8 @@ impl TaskSnapshot {
 
 struct Task {
     id: String,
+    /// 实例令牌：同 id 被重新登记时递增，旧 TaskHandle 只允许修改仍持有该令牌的同一届任务。
+    token: u64,
     label: String,
     state: TaskState,
     phase: String,
@@ -112,6 +114,7 @@ impl Task {
 pub struct TaskHandle {
     tasks: Arc<Mutex<BTreeMap<String, Task>>>,
     id: String,
+    token: u64,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -176,6 +179,9 @@ impl TaskHandle {
     fn with_task(&self, f: impl FnOnce(&mut Task)) {
         if let Ok(mut map) = self.tasks.lock() {
             if let Some(task) = map.get_mut(&self.id) {
+                if task.token != self.token {
+                    return;
+                }
                 f(task);
             }
         }
@@ -184,6 +190,9 @@ impl TaskHandle {
     fn finish_ok(&self, result: Option<Value>, final_phase: Option<String>) {
         if let Ok(mut map) = self.tasks.lock() {
             if let Some(task) = map.get_mut(&self.id) {
+                if task.token != self.token {
+                    return;
+                }
                 task.state = TaskState::Done;
                 task.percent = Some(100);
                 if let Some(p) = final_phase {
@@ -208,6 +217,9 @@ impl TaskHandle {
     fn finish_err(&self, error: String, retryable: bool) {
         if let Ok(mut map) = self.tasks.lock() {
             if let Some(task) = map.get_mut(&self.id) {
+                if task.token != self.token {
+                    return;
+                }
                 let was_cancelled = task.cancelled.load(Ordering::SeqCst);
                 task.state = TaskState::Failed;
                 if was_cancelled {
@@ -277,8 +289,10 @@ impl TaskRegistry {
             id
         };
         let cancelled = Arc::new(AtomicBool::new(false));
+        let token = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
         let task = Task {
             id: id.to_string(),
+            token,
             label: label.to_string(),
             state: TaskState::Running,
             phase: "准备中".into(),
@@ -297,6 +311,7 @@ impl TaskRegistry {
         TaskHandle {
             tasks: self.tasks.clone(),
             id: id.to_string(),
+            token,
             cancelled,
         }
     }
@@ -315,8 +330,10 @@ impl TaskRegistry {
         }
         let id = self.next_id();
         let cancelled = Arc::new(AtomicBool::new(false));
+        let token = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
         let task = Task {
             id: id.clone(),
+            token,
             label: label.to_string(),
             state: TaskState::Running,
             phase: "准备中".into(),
@@ -338,6 +355,7 @@ impl TaskRegistry {
         let handle = TaskHandle {
             tasks: self.tasks.clone(),
             id: id.clone(),
+            token,
             cancelled,
         };
         let worker = handle.clone();
@@ -530,5 +548,27 @@ mod tests {
         let snap = wait_done(&reg, handle.id());
         assert!(snap.details.is_empty());
         assert_eq!(snap.phase, "已完成");
+    }
+
+    #[test]
+    fn same_id_rebegin_old_handle_cannot_overwrite_new_task() {
+        let reg = TaskRegistry::new();
+        let h1 = reg.begin("dup-task", "第一批");
+        h1.stage("旧阶段", Some(30));
+        let h2 = reg.begin("dup-task", "第二批");
+        h1.stage("旧任务晚到阶段", Some(99));
+        h1.succeed(Some(json!("old")), "旧完成");
+        h1.fail("旧失败");
+
+        let snap = reg.snapshot("dup-task").expect("新任务应在 map 中");
+        assert_eq!(snap.label, "第二批");
+        assert_eq!(snap.state, TaskState::Running, "旧 handle 不得把新任务标完成");
+        assert_eq!(snap.error, None);
+        assert_ne!(snap.result, Some(json!("old")));
+
+        h2.succeed(Some(json!("new")), "已完成");
+        let snap2 = reg.snapshot("dup-task").unwrap();
+        assert_eq!(snap2.state, TaskState::Done);
+        assert_eq!(snap2.result, Some(json!("new")));
     }
 }

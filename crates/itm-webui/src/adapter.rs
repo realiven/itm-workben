@@ -47,6 +47,22 @@ pub struct AppState {
     tenant_records_bytes_cache: Mutex<Option<(u64, String, String, u64, Arc<Vec<u8>>)>>,
 }
 
+/// 明确只接受 POST 的业务数据写路由：防止 PUT/GET 等非 POST 写入落库却跳过写后刷新块。
+fn is_strict_post_business_write(path: &str) -> bool {
+    matches!(path,
+        "/api/project/create" | "/api/project/save" | "/api/project/rename" | "/api/project/delete"
+        | "/api/project/staff/add" | "/api/ignore/set" | "/api/tenant/base/save" | "/api/tenant/rename"
+        | "/api/record/save" | "/api/record/delete" | "/api/tenant/records/save" | "/api/tenant/record/delete"
+        | "/api/building/save"
+        | "/api/photo/upload" | "/api/photo/delete" | "/api/photo/rotate" | "/api/photo/clear"
+        | "/api/tenant/photo/upload" | "/api/tenant/photo/delete"
+        | "/api/daily/photo/upload" | "/api/daily/photo/delete" | "/api/daily/photo/rotate" | "/api/daily/photo/clear"
+        | "/api/ledger/save" | "/api/ledger/delete" | "/api/ledger/batch" | "/api/ledger/manual/batch-add"
+        | "/api/tenant/library/save" | "/api/note/library/save" | "/api/conflict/resolve"
+        | "/api/restore" | "/api/trash/restore" | "/api/trash/purge"
+    )
+}
+
 impl AppState {
     pub fn new(data_dir: PathBuf) -> Self {
         Self::new_inner(data_dir, crate::update_service::UpdateService::new())
@@ -182,6 +198,10 @@ impl AppState {
         // 否则请求 A 切到项目 A 后、handler 执行前被请求 B 切到项目 B，数据会写错项目。
         let _req_guard = self.request_lock.lock().unwrap_or_else(|e| e.into_inner());
         let path = req.path.as_str();
+        // C06 修复：业务写接口严格只收 POST，非 POST（如 PUT）直接拒绝，杜绝落库后跳过写后刷新。
+        if is_strict_post_business_write(path) && req.method != "POST" {
+            return Some(Response::json(405, &err("写操作接口仅支持 POST 请求")));
+        }
         // 后台同步拉取/推送成功后，GET 请求时自动 reload 内存视图，让对端数据即时可见。
         if req.method == "GET" {
             if let Some(sync) = &self.sync {
@@ -201,8 +221,9 @@ impl AppState {
         } else if !req.b("project").is_empty() {
             req.b("project")
         } else { "" };
-        if !wanted.is_empty() {
-            self.ensure_project(wanted);
+        if !wanted.is_empty() && path != "/api/project/create" && !self.ensure_project(wanted) {
+            // C03：传入不存在的项目名必须拒绝，绝不能忽略 ensure_project(false) 改写/删除当前项目数据。
+            return Some(Response::json(200, &err("项目不存在或已被移除")));
         }
         // 大列表读接口：按 (数据版本 rev, 项目, 同步版本) 缓存序列化后的响应字节。
         // 命中时直接拷贝字节返回，省去每次构造 1.4 万个 JSON 对象（约 28 万次键名分配）再序列化的数百 ms 开销。
@@ -380,6 +401,8 @@ impl AppState {
             | "/api/sync2/direct/connect-addrs"
             | "/api/sync2/pair/confirm" | "/api/sync2/peer/remove" | "/api/blobs/gc"
             | "/api/clipboard/prepare" | "/api/clipboard/cleanup"
+            // 纯查询：相似/重复提示不 reload、不 bump_rev、不触发同步推送
+            | "/api/ledger/manual/similar"
         ) {
             // 只有写入成功才重建内存视图：失败（校验不通过等）没有改动数据，省掉一次全量加载。
             if result.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -400,7 +423,7 @@ impl AppState {
                     // 或精确增量刷新、项目词库忽略名单已写内存、冲突处理内部已重载），无需全量重读整库投影。
                     "/api/ledger/save" | "/api/ledger/delete" | "/api/ledger/batch" | "/api/ledger/manual/batch-add"
                     | "/api/conflict/resolve" | "/api/project/staff/add" | "/api/ignore/set"
-                    | "/api/tenant/base/save" | "/api/tenant/rename"
+                    | "/api/tenant/rename"
                     | "/api/tenant/library/save" | "/api/note/library/save"
                 ) {
                     itm_view::bump_rev();
@@ -1382,6 +1405,31 @@ impl AppState {
     fn project_save(&self, req: &Request) -> Value {
         let name = req.b("name");
         let data = &req.body["data"];
+        // C01：优先用 body.project 定位目标项目；未传 project 时按 name 定位并确保 ds 切到该项目，
+        // 绝不把请求内容写到当前恰好停驻的另一项目上。
+        let req_project = req.b("project");
+        let target_project = if !req_project.trim().is_empty() { req_project.trim() } else { name.trim() };
+        if !target_project.is_empty() && !self.ensure_project(target_project) {
+            return err(format!("项目「{target_project}」不存在"));
+        }
+        // C02：楼栋名称合法性预检全部前置到 save_project_info（封面提交）之前，非法楼栋整批 0 写入。
+        let prechecked_buildings: Option<Vec<(String, Option<Vec<String>>)>> =
+            if let Some(buildings) = data.get("楼栋").and_then(|v| v.as_array()) {
+                let mut list: Vec<(String, Option<Vec<String>>)> = Vec::new();
+                for b in buildings {
+                    let nm = b.get("名称").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                    if nm.is_empty() { continue; }
+                    if !valid_entity_name(&nm) {
+                        return err(format!("楼栋名称「{nm}」不合法：不能含路径符号或特殊字符"));
+                    }
+                    let systems = b.get("系统").and_then(|v| v.as_array())
+                        .map(|a| a.iter().filter_map(|s| s.get("名称").and_then(|n| n.as_str()).map(|x| x.to_string())).collect());
+                    list.push((nm, systems));
+                }
+                Some(list)
+            } else {
+                None
+            };
         let s = |k: &str| data.get(k).and_then(|v| v.as_str()).unwrap_or("");
         // 人员库数组 → 换行分隔字符串
         let staff = match data.get("人员库").and_then(|v| v.as_array()) {
@@ -1400,20 +1448,8 @@ impl AppState {
         }
         // 楼栋增删：旧版前端把整个 proj（含楼栋）放进 data，必须按它同步楼栋名单。
         // 红线 1：所有落库错误如实返回且同步 reload 内存视图，绝不 let _ = 吞错仍报 ok()。
-        if let Some(buildings) = data.get("楼栋").and_then(|v| v.as_array()) {
-            let mut wanted: Vec<(String, Option<Vec<String>>)> = Vec::new();
-            for b in buildings {
-                let nm = b.get("名称").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-                if nm.is_empty() { continue; }
-                if !valid_entity_name(&nm) {
-                    drop(ds);
-                    self.reload();
-                    return err(format!("楼栋名称「{nm}」不合法：不能含路径符号或特殊字符"));
-                }
-                let systems = b.get("系统").and_then(|v| v.as_array())
-                    .map(|a| a.iter().filter_map(|s| s.get("名称").and_then(|n| n.as_str()).map(|x| x.to_string())).collect());
-                wanted.push((nm, systems));
-            }
+        if let Some(wanted) = prechecked_buildings {
+            let wanted = wanted;
             let wanted_names: Vec<String> = wanted.iter().map(|(n, _)| n.clone()).collect();
             let existing: Vec<String> = ds.buildings.iter().map(|b| b.name.clone()).collect();
             for nm in &existing {
@@ -1514,6 +1550,11 @@ impl AppState {
         }
         if names.len() > 300 { return err("承租单位最多 300 家"); }
         let mut ds = self.ds.lock().unwrap();
+        // C05：本次名单里被去掉的原名册单位必须写软删墓碑（保留历史走访与照片），不能只写排序导致重载复活。
+        let removed: Vec<String> = ds.tenant_names.iter().filter(|n| !names.contains(n)).cloned().collect();
+        for n in &removed {
+            if let Err(e) = ds.delete_tenant(n) { return err(format!("删除承租单位「{n}」失败：{e}")); }
+        }
         // 逐一确保单位存在
         for n in &names {
             if let Err(e) = ds.ensure_tenant(n) { return err(e); }
@@ -1554,9 +1595,13 @@ impl AppState {
         let handling = truncate_text(&s("处理情况"), 5000);
 
         // 补测日期数组 → 顿号分隔
-        let extra_dates: Vec<String> = rec.get("补测日期").and_then(|v| v.as_array())
+        // D11：补测日期强制剔除与主日期相同项、非法日期并去重，保证「主日期+1 补测」计数一致。
+        let mut extra_dates: Vec<String> = rec.get("补测日期").and_then(|v| v.as_array())
             .map(|a| a.iter().filter_map(|v| v.as_str().map(|x| x.to_string())).collect())
             .unwrap_or_default();
+        extra_dates.retain(|d| d != &date && valid_date(d));
+        extra_dates.sort();
+        extra_dates.dedup();
 
         // 系统清单 + 异常
         let mut system_names: Vec<String> = Vec::new();
@@ -1585,17 +1630,29 @@ impl AppState {
         let systems_json = serde_json::to_string(&system_names).unwrap_or_default();
 
         let mut ds = self.ds.lock().unwrap();
-        if ds.building_id_by_name(building).is_none() {
+        let active_bid = ds.building_id_by_name(building);
+        // D12（用户拍板方案①）：名册内的楼正常定位；已从名册移除（软删）的楼允许维护它「已存在的历史记录」，
+        // 但禁止用它新建记录；优先按稳定 building_id 匹配，不拿名字当身份（红线 3）。
+        let existing = match &active_bid {
+            Some(bid) => ds.inspections.iter()
+                .find(|r| r.building_id == *bid && r.month == month)
+                .or_else(|| ds.inspections.iter().find(|r| r.building == building && r.month == month))
+                .map(|r| (r.id.clone(), r.building_id.clone())),
+            None => ds.inspections.iter()
+                .find(|r| r.building == building && r.month == month)
+                .map(|r| (r.id.clone(), r.building_id.clone())),
+        };
+        if active_bid.is_none() && existing.is_none() {
             return err(format!("楼栋「{building}」不在当前项目名册中，请先在「基础信息管理」添加该楼栋"));
         }
-        // 定位已有巡检 id（按楼栋名 + 月份）
-        let existing = ds.inspections.iter()
-            .find(|r| r.building == building && r.month == month)
-            .map(|r| (r.id.clone(), r.building_id.clone()));
+        if active_bid.is_none() {
+            // 孤儿楼栋仅允许在已有记录上修改；若前端误传 create_only=true 也按更新既有历史处理，不新建。
+        }
         // create_only=true 表示"新建"：已有记录时跳过，避免静默覆盖（旧版语义）。
-        let create_only = req.body.get("create_only").and_then(|v| v.as_bool()).unwrap_or(false);
+        let create_only = req.body.get("create_only").and_then(|v| v.as_bool()).unwrap_or(false) && active_bid.is_some();
         if create_only && existing.is_some() {
-            return ok();
+            // B05：未实际写入绝不能返回裸 ok() 让前端清草稿假成功；返回明确错误保留用户编辑器与草稿。
+            return err("该楼栋本月已有实测记录，已保留现有记录未覆盖；请刷新后在现有记录上修改");
         }
 
         // 新建记录不再先插空壳再二次保存，改为下面一次性原子事务提交（失败整笔回滚不留空巡检记录）。
@@ -1653,7 +1710,7 @@ impl AppState {
             });
         }
         let pid_for_new = ds.project_key.clone();
-        let bld_id_for_new = ds.building_id_by_name(building).unwrap_or_default();
+        let bld_id_for_new = active_bid.clone().unwrap_or_default();
         let result = if let Some(store) = ds.store.as_mut() {
             if is_new_record {
                 store.save_new_inspection_atomic(
@@ -1684,6 +1741,10 @@ impl AppState {
     }
 
     fn record_delete(&self, req: &Request) -> Value {
+        let req_project = req.b("project");
+        if !req_project.is_empty() && !self.ensure_project(req_project) {
+            return err("项目不存在或已被移除，未删除任何记录");
+        }
         let month = req.b("month");
         let building = req.b("building");
         let mut ds = self.ds.lock().unwrap();
@@ -1711,6 +1772,25 @@ impl AppState {
         let mut saved = 0;
         let mut out = Map::new();
         let handle = self.tasks.begin(&req.b("task"), "保存承租单位检查记录");
+        // D00：进入逐户写入前先整批预检名册与日期参数——任一单位不在名册或日期非法立即整批拒绝（0 写入），
+        // 绝不出现「前 X 家已落库、遇到后一家报错中止」的部分写入。
+        if let Some(map) = records.as_object() {
+            for (tenant, rec) in map.iter() {
+                let tid_ok = ds.tenant_id_by_name(tenant).map(|t| !t.is_empty()).unwrap_or(false);
+                if !tid_ok {
+                    let msg = format!("承租单位「{tenant}」不在当前项目名册中（或名册标识缺失），整批未保存；请核对名册后重试");
+                    handle.fail(msg.clone());
+                    return err(msg);
+                }
+                let d = rec.get("日期").and_then(|v| v.as_str()).unwrap_or("");
+                let eff_date = if d.is_empty() { default_date } else { d };
+                if !eff_date.is_empty() && !valid_date(eff_date) {
+                    let msg = format!("承租单位「{tenant}」的检查日期格式不正确（应为 YYYY-MM-DD），整批未保存");
+                    handle.fail(msg.clone());
+                    return err(msg);
+                }
+            }
+        }
         if let Some(map) = records.as_object() {
             let total = map.len().max(1);
             for (idx, (tenant, rec)) in map.iter().enumerate() {
@@ -2334,6 +2414,7 @@ impl AppState {
 
         let mut saved = 0usize;
         let mut names: Vec<String> = Vec::new();
+        let mut saved_items: Vec<Value> = Vec::new();
         let mut duplicates = 0usize;
         let mut duplicate_names: Vec<String> = Vec::new();
         let mut failed: Vec<String> = Vec::new();
@@ -2393,13 +2474,17 @@ impl AppState {
 
             use crate::photo_store::UploadPhotoOutcome;
             match crate::photo_store::store_photo_upload_dedup_extra(&blobs, &dir, &candidate_name, &bytes, &extra_known) {
-                Ok(UploadPhotoOutcome::Added(_hash, actual_name)) => {
+                Ok(UploadPhotoOutcome::Added(hash, actual_name)) => {
                     let rev_res = {
                         let mut ds = self.ds.lock().unwrap();
                         revive_photo(&mut ds, &dir, &actual_name)
                     };
                     match rev_res {
-                        Ok(()) => { saved += 1; names.push(actual_name); }
+                        Ok(()) => {
+                            saved += 1;
+                            saved_items.push(json!({ "name": actual_name, "hash": hash }));
+                            names.push(actual_name);
+                        }
                         Err(e) => {
                             crate::photo_store::delete_photo(&dir, &actual_name).ok();
                             failed.push(format!("{actual_name}：{e}"));
@@ -2418,6 +2503,7 @@ impl AppState {
             "saved": saved,
             "names": names,
             "photos": names,
+            "saved_items": saved_items,
             "duplicates": duplicates,
             "duplicate_names": duplicate_names,
             "failed": failed,
@@ -2479,6 +2565,19 @@ impl AppState {
             };
             if !dir.join(&name).is_file() {
                 return err("本页上传目录中未找到该照片文件");
+            }
+            // 撤销可附 expect_hash 核对文件当前字节内容：若同名文件已被删掉重传了新内容，绝不误删新图。
+            let expect_hash = req.b("expect_hash").trim().to_ascii_lowercase();
+            if !expect_hash.is_empty() {
+                if expect_hash.len() != 64 || !expect_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return err("expect_hash 参数不正确");
+                }
+                let actual = itm_sync::photosync::sha256_file(&dir.join(&name))
+                    .map(|h| itm_sync::blob::hex(&h))
+                    .unwrap_or_default();
+                if actual != expect_hash {
+                    return err("照片内容已变化（可能被重新上传过），为避免误删已取消本次撤销");
+                }
             }
             vec![(dir, name)]
         } else {
@@ -2553,6 +2652,9 @@ impl AppState {
             for (dir, _) in &targets {
                 cache.invalidate_dir(dir);
             }
+        }
+        if rotated == 0 && !failed.is_empty() {
+            return err(format!("照片旋转失败（原图与同步标记未改动）：{}", failed.join("；")));
         }
         ok_data(json!({ "rotated": rotated, "failed": failed }))
     }
@@ -2747,32 +2849,22 @@ impl AppState {
             handle.fail(msg.clone());
             return err(msg);
         }
-        let total = ids.len().max(1);
-        let mut n = 0usize;
-        let mut failed: Vec<String> = Vec::new();
-        for (i, id) in ids.iter().enumerate() {
-            match ds.delete_manual_ledger(id) {
-                Ok(()) => n += 1,
-                Err(e) => failed.push(format!("{id}：{e}")),
+        // C11：单事务整批提交——全成或全败；失败时 0 行被删，重试时数据仍在，绝不会误报「非手工来源」。
+        handle.step(format!("正在整批删除 {} 条隐患", ids.len()), Some(40), None);
+        match ds.delete_manual_ledger_batch(&ids) {
+            Ok(n) => {
+                handle.step("正在刷新台账", Some(95), Some(format!("✓ 已删除 {n} 条")));
+                let _ = ds.refresh_manual_rows();
+                handle.succeed(Some(json!({ "删除": n })), format!("✓ 已删除 {n} 条隐患"));
+                ok_data(json!({ "删除": n }))
             }
-            if i % 10 == 0 || i + 1 == total {
-                handle.step(
-                    format!("正在删除隐患（{}/{}）", i + 1, total),
-                    Some(((i + 1) * 90 / total) as u8),
-                    Some(format!("已删除 {n} 条")),
-                );
+            Err(e) => {
+                // 事务已回滚未删任何行，对齐一次内存视图确保与磁盘一致（不吞库内真实状态）。
+                let _ = ds.refresh_manual_rows();
+                let msg = format!("批量删除失败（整批已回滚，未删除任何条目）：{e}");
+                handle.fail(msg.clone());
+                err(msg)
             }
-        }
-        if failed.is_empty() && n == ids.len() {
-            handle.step("正在刷新台账", Some(95), Some(format!("✓ 已删除 {n} 条")));
-            // delete_manual_ledger 已逐条从内存移除；再按库内手工表精确对齐一次，保持销号统计一致。
-            let _ = ds.refresh_manual_rows();
-            handle.succeed(Some(json!({ "删除": n })), format!("✓ 已删除 {n} 条隐患"));
-            ok_data(json!({ "删除": n }))
-        } else {
-            let msg = format!("删除未全部完成：成功 {n} 条、失败 {} 条（{}）。请刷新核对后重试失败项", failed.len(), failed.join("；"));
-            handle.fail(msg.clone());
-            err(msg)
         }
     }
 
@@ -3001,7 +3093,18 @@ impl AppState {
         if read_purged_projects(&self.data_dir).iter().any(|p| p == entry) {
             return err("该项目已永久删除，无法恢复");
         }
+        if entry.is_empty()
+            || entry == "."
+            || entry == ".."
+            || entry.contains(['/', '\\', ':', '\0'])
+            || entry.chars().any(|c| c.is_control())
+        {
+            return err("项目标识非法");
+        }
         let mut ds = self.ds.lock().unwrap();
+        if !ds.deleted_projects.iter().any(|(k, _)| k == entry) {
+            return err("该项目不在回收站中，未执行任何恢复写入");
+        }
         let result = if let Some(store) = ds.store.as_mut() {
             store.set_project_deleted(entry, false)
         } else { return err("数据库未打开"); };
@@ -3576,11 +3679,18 @@ fn rotate_one_photo_file(
         let root = ds.photos_root.clone();
         dir.strip_prefix(&root).unwrap_or(dir).join(filename).to_string_lossy().replace('\\', "/")
     };
-    // 红线 1：先落旧像素删除标记（写失败则不改原图），再替换文件。
-    ds.record_photo_tombstone_at(&rel, &old_hash)
-        .map_err(|e| format!("写入照片旋转同步标记失败，原照片未改动：{e}"))?;
+    // C12a/C12b：先在内存备好新像素再替换文件（replace_photo_bytes 内部自带索引失败回滚像素），
+    // 像素与索引就绪后再写旧 hash 墓碑；墓碑若写失败立即用内存 old_bytes 把原像素与索引恢复回去，
+    // 保证「要么像素与墓碑一起成，要么完全退回原样」，绝不残留标记删除原图的孤儿墓碑。
     let new_hash = crate::photo_store::replace_photo_bytes(blobs, dir, filename, &tagged)
-        .map_err(|e| format!("保存旋转后照片失败：{e}"))?;
+        .map_err(|e| format!("保存旋转后照片失败（原图未改动）：{e}"))?;
+    if let Err(e) = ds.record_photo_tombstone_at(&rel, &old_hash) {
+        let rb = crate::photo_store::restore_photo_local(dir, filename, &old_bytes, &old_hash);
+        return match rb {
+            Ok(()) => Err(format!("写入照片旋转同步标记失败，已恢复原照片与原索引：{e}")),
+            Err(rb_e) => Err(format!("写入照片旋转同步标记失败且原图恢复异常：{e}；恢复错误：{rb_e}")),
+        };
+    }
     let _ = ds.revive_photo_if_tombstoned_at(&rel, &new_hash);
     Ok(new_hash)
 }
@@ -3604,13 +3714,21 @@ fn tombstone_and_delete(ds: &mut Dataset, dir: &Path, filename: &str) -> Result<
         dir.strip_prefix(&root).unwrap_or(dir)
             .join(filename).to_string_lossy().replace('\\', "/")
     };
-    if let Some(h) = hash {
-        // 红线 1：必须先落库再删文件。墓碑写失败就绝不删本地文件，
-        // 否则下次同步会把照片从对端「复活」，用户的删除操作静默丢失。
-        ds.record_photo_tombstone_at(&rel, &h)
-            .map_err(|e| format!("照片删除标记写入失败，已保留原文件：{e}"))?;
+    // C10：先确认磁盘文件确实删除成功（Windows 文件锁/占用时 delete_photo 返回 Err，此时墓碑未写、索引未动），
+    // 再写同步删除墓碑；若墓碑落库失败，用预先读入内存的原字节与旧索引哈希把文件完整恢复，绝不丢图也不留错墓碑。
+    let path = dir.join(filename);
+    let original_bytes = std::fs::read(&path).ok();
+    let orig_index_hash = crate::photo_store::hashes_in(dir).get(filename).cloned().unwrap_or_default();
+    crate::photo_store::delete_photo(dir, filename)?;
+    if let Some(h) = &hash {
+        if let Err(e) = ds.record_photo_tombstone_at(&rel, h) {
+            if let Some(ob) = &original_bytes {
+                let _ = crate::photo_store::restore_photo_local(dir, filename, ob, &orig_index_hash);
+            }
+            return Err(format!("照片删除标记写入失败，已恢复原文件：{e}"));
+        }
     }
-    crate::photo_store::delete_photo(dir, filename)
+    Ok(())
 }
 
 /// 重新上传照片时撤销墓碑（否则同步会把刚传的照片当已删除清掉）。

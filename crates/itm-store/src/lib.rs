@@ -4039,6 +4039,24 @@ impl Store {
         Ok(())
     }
 
+    /// 批量删除手工台账（单事务原子提交）：要么全部写入删除标记并落库，要么整批回滚 0 写入。
+    pub fn delete_manual_ledger_batch_atomic(&mut self, ids: &[String]) -> Result<usize, String> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let Self { conn, signer, clock, device, .. } = self;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        for id in ids {
+            let mut fields = fields_of(&[("id", id.as_str())]);
+            fields.insert("deleted".into(), Value::Bool(true));
+            write_op_in_tx(&tx, signer.as_deref(), clock, *device, EntityKind::LedgerManual, id.as_str(), fields)?;
+        }
+        tx.commit().map_err(|e| format!("批量删除手工台账提交失败：{}", db_err(e)))?;
+        Ok(ids.len())
+    }
+
     pub fn save_ledger_edit(&mut self, source_key: &str, edit: &LedgerEdit) -> Result<(), String> {
         let fields = fields_of(&[
             ("source_key", source_key),
@@ -6423,6 +6441,10 @@ fn restore_backup_zip_inner(
         // 1. 把所有将被替换的当前数据挪到回滚目录（同盘 rename，瞬间完成）。
         let move_old = |original: PathBuf, backup: PathBuf, moved: &mut Vec<(PathBuf, PathBuf)>| -> Result<(), String> {
             if original.exists() {
+                // R_CFG：old_dir/sync 等子目录尚不存在时，rename 会因父目录缺失失败；与 place 一样先建父目录。
+                if let Some(parent) = backup.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| format!("创建恢复留底目录失败：{e}"))?;
+                }
                 std::fs::rename(&original, &backup).map_err(|e| {
                     format!("备份当前数据失败（{}）：{e}", original.display())
                 })?;
@@ -8570,5 +8592,56 @@ mod tests {
         })
         .unwrap();
         assert_eq!(s.all_findings_extra().unwrap().len(), 1, "迁移后恢复父巡检子项应重新可见");
+    }
+
+    #[test]
+    fn wf3_restore_with_sync_config_and_atomic_batch_delete() {
+        // ---- #01 R_CFG：备份含 sync/config.json，恢复时 move_old 到 old_dir/sync/config.json 不再因父目录缺失失败 ----
+        let td = temp_dir("wf3-rcfg");
+        let data = td.path().join("data");
+        std::fs::create_dir_all(data.join("import")).unwrap();
+        std::fs::create_dir_all(data.join("sync")).unwrap();
+        std::fs::write(data.join("sync").join("config.json"), br#"{"enabled":true,"auto_discover":false}"#).unwrap();
+        let db = data.join("itm.db");
+        {
+            let mut st = Store::open(&db).unwrap();
+            st.save_ledger_edit("anomaly:rcfg", &LedgerEdit { remark: "备份时内容".into(), ..Default::default() }).unwrap();
+            let snap = td.path().join("snap.db");
+            st.backup_snapshot(&snap).unwrap();
+            write_backup_zip(&td.path().join("bak.zip"), &snap, &data.join("import")).unwrap();
+        }
+        // 本地随后改过同步配置（data/sync/config.json 存在）→ 恢复时必然触发 move_old(cfg_to, old_dir/sync/config.json)
+        std::fs::write(data.join("sync").join("config.json"), br#"{"enabled":false}"#).unwrap();
+        let restored = restore_backup_zip(&td.path().join("bak.zip"), &data);
+        assert!(restored.is_ok(), "含 sync/config.json 的备份恢复必须成功: {restored:?}");
+        let cfg_after = std::fs::read_to_string(data.join("sync").join("config.json")).unwrap();
+        assert!(cfg_after.contains("auto_discover"), "应恢复为备份里的同步配置: {cfg_after}");
+
+        // ---- #08 C11：单事务批量删除，第 2 条 op_log 写入触发器 ABORT 时整批回滚 0 写入 ----
+        let mut st2 = Store::open(&db).unwrap();
+        for key in ["manual-batch-a", "manual-batch-b"] {
+            let mut fields = fields_of(&[("id", key), ("project", "P"), ("building", "B"), ("month", "2026-12"), ("desc", "测试"), ("found_date", "2026-12-26")]);
+            fields.insert("deleted".into(), Value::Bool(false));
+            st2.write_op(EntityKind::LedgerManual, key, fields).unwrap();
+        }
+        let cnt_tombs = |st: &Store| -> i64 { st.conn.query_row("SELECT COUNT(*) FROM manual_ledger_tombstone", [], |r| r.get(0)).unwrap() };
+        let cnt_rows = |st: &Store| -> i64 { st.conn.query_row("SELECT COUNT(*) FROM ledger_manual_extra", [], |r| r.get(0)).unwrap() };
+        let before_tombs = cnt_tombs(&st2);
+        let before_rows = cnt_rows(&st2);
+        assert_eq!(before_rows, 2, "刚插入的 2 条手工台账应在投影表中");
+        // 删除投影写 manual_ledger_tombstone 墓碑：在墓碑表 AFTER INSERT 触发器内计数到第 2 条即 RAISE(ABORT)
+        st2.conn.execute_batch(
+            "CREATE TABLE tmp_fail_cnt(n INTEGER); INSERT INTO tmp_fail_cnt VALUES(0);              CREATE TRIGGER wf3_fail_second AFTER INSERT ON manual_ledger_tombstone BEGIN              UPDATE tmp_fail_cnt SET n = n + 1;              SELECT RAISE(ABORT, 'injected mid batch') WHERE (SELECT n FROM tmp_fail_cnt) >= 2;              END;"
+        ).unwrap();
+        let ids = vec!["manual-batch-a".to_string(), "manual-batch-b".to_string()];
+        let r1 = st2.delete_manual_ledger_batch_atomic(&ids);
+        assert!(r1.is_err(), "第 2 条注入失败时整批必须返回 Err: {r1:?}");
+        assert_eq!(cnt_tombs(&st2), before_tombs, "单事务回滚后墓碑表一行都不能多（0 部分写入）");
+        assert_eq!(cnt_rows(&st2), before_rows, "单事务回滚后已删的第 1 条也必须还在投影表");
+        st2.conn.execute_batch("DROP TRIGGER wf3_fail_second; DROP TABLE tmp_fail_cnt;").unwrap();
+        let r2 = st2.delete_manual_ledger_batch_atomic(&ids).unwrap();
+        assert_eq!(r2, 2);
+        assert_eq!(cnt_tombs(&st2), before_tombs + 2);
+        assert_eq!(cnt_rows(&st2), before_rows - 2);
     }
 }

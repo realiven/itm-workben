@@ -166,7 +166,7 @@ function validateRequired(fields) {
 /// 搜索走全局 textSearchMatch（含拼音首字母），和搜索框一致。
 function attachCombo(input, opts) {
   if (!input) return null;
-  const o = Object.assign({ strict: true, allowAdd: false, source: [], onChange: null, emptyText: '' }, opts || {});
+  const o = Object.assign({ strict: true, allowAdd: false, source: [], onChange: null, emptyText: '', extraValid: null }, opts || {});
   const wrap = document.createElement('div');
   wrap.className = 'combo-wrap';
   input.parentNode.insertBefore(wrap, input);
@@ -235,7 +235,7 @@ function attachCombo(input, opts) {
   };
   const commit = () => {
     const v = String(input.value || '').trim();
-    if (o.strict && v && !src().includes(v) && !(o.allowAdd && v)) {
+    if (o.strict && v && !src().includes(v) && !(o.allowAdd && v) && !(typeof o.extraValid === 'function' && o.extraValid(v))) {
       // 不匹配：按未填处理，交由 validateRequired 在保存时拦截。
       input.classList.add('field-missing');
     } else {
@@ -251,6 +251,8 @@ function attachCombo(input, opts) {
   input.onclick = () => { if (list.hidden) renderList(); };
   input.onblur = () => setTimeout(() => { hide(); commit(); }, 120);
   input.onkeydown = (e) => {
+    // A17：中文输入法组合态方向键/回车/Esc 属于选候选字，不截走。
+    if (e.isComposing || e.keyCode === 229) return;
     if (list.hidden && (e.key === 'ArrowDown')) { renderList(); return; }
     if (e.key === 'ArrowDown') { e.preventDefault(); active = Math.min(items.length - 1, active + 1); renderList(); }
     else if (e.key === 'ArrowUp') { e.preventDefault(); active = Math.max(0, active - 1); renderList(); }
@@ -261,7 +263,7 @@ function attachCombo(input, opts) {
   };
   return {
     el: input,
-    isValid: () => { const v = String(input.value || '').trim(); return !o.strict || (!!v && src().includes(v)); },
+    isValid: () => { const v = String(input.value || '').trim(); return !o.strict || (!!v && (src().includes(v) || (typeof o.extraValid === 'function' && o.extraValid(v)))); },
     value: () => String(input.value || '').trim(),
     destroy: () => { if (wrap.parentNode) wrap.parentNode.replaceChild(input, wrap); },
   };
@@ -1117,9 +1119,21 @@ document.addEventListener('click', (e) => {
 // Ctrl+V 直接粘贴到当前唯一落点（等价于点「粘贴照片」按钮，不需要先点按钮）。
 // 只拦截剪贴板里确实带文件/图片的情况；粘贴纯文字到输入框一律放行不打扰。
 document.addEventListener('paste', (e) => {
+  // A16：确认框开着一律不粘照片到背景页；普通模态弹窗开着时只允许该弹窗自己注册的落点（如承租编辑本户）粘照片。
+  const confirms = document.querySelectorAll('.confirm-mask');
+  if (confirms.length) return;
+  const dt = e.clipboardData;
+  const t = e.target;
+  const isTextTarget = !!(t && (t.tagName === 'TEXTAREA' || t.isContentEditable
+    || (t.tagName === 'INPUT' && !['file', 'checkbox', 'radio', 'button', 'date', 'number'].includes(String(t.type || '').toLowerCase()))));
+  const textContent = dt ? String(dt.getData('text/plain') || '') : '';
+  // 文本输入焦点且剪贴板含文本：放行原生文字粘贴，绝不吞字去传照片。
+  if (isTextTarget && textContent.trim()) return;
+  const mask = document.getElementById('modalMask');
+  const modalOpen = !!(mask && !mask.classList.contains('hidden'));
   const fb = photoPasteFallback;
   if (!fb || (fb.isActive && !fb.isActive())) return;
-  const dt = e.clipboardData;
+  if (modalOpen && fb.kind !== 'tenant') return;
   const hasFiles = !!(dt && (
     (dt.files && dt.files.length > 0)
     || Array.from(dt.types || []).includes('Files')
@@ -1192,7 +1206,8 @@ function toast(msg, isErr, opts) {
 
   // 去重：已有相同文案同类型提示时，不再叠第二条，只把它挪到最上面并重置计时。
   for (const item of Array.from(t.children)) {
-    if (item._msg === textStr && !!item._isErr === err) {
+    // A02：带撤销等动作回调的提示绝不合并，避免新一批动作覆盖旧闭包或反之；纯文本提示照旧去重。
+    if (item._msg === textStr && !!item._isErr === err && !item._actionable && !(o.actionLabel && typeof o.action === "function")) {
       clearTimeout(item._timer);
       item._remain = holdMs;
       item._startedAt = Date.now();
@@ -1211,6 +1226,7 @@ function toast(msg, isErr, opts) {
   el.className = 'toast-item' + (err ? ' err' : '') + (o.progress ? ' progress-toast sticky-item' : '');
   el._msg = textStr;
   el._isErr = err;
+  el._actionable = !!(o.actionLabel && typeof o.action === "function");
   el._remain = holdMs;
   if (err) {
     const ico = document.createElement('span');
@@ -1400,7 +1416,7 @@ async function api(path, body, authAttempt, timeoutMs) {
     if (body !== undefined && j && j.ok && typeof path === 'string' && path.startsWith('/api/')
       && !path.startsWith('/api/sync2/') && !path.startsWith('/api/update/')
       && !path.startsWith('/api/clipboard/') && !path.startsWith('/api/progress')
-      && !path.startsWith('/api/auth/')) {
+      && !path.startsWith('/api/auth/') && !path.startsWith('/api/ledger/manual/similar')) {
       _ledgerFresh = false;
     }
     return j;
@@ -1455,6 +1471,9 @@ function wtSaveState(kind, st) {
   } catch (_) { /* 隐私模式等禁写 localStorage 时静默降级 */ }
 }
 function wtLoadState(kind, st) {
+  // B02：只在状态对象首次创建时从 localStorage 恢复一次，避免每次重绘把用户刚改/刚清的搜索与排序弹回旧值。
+  if (st._wtLoaded) return;
+  st._wtLoaded = true;
   try {
     const raw = localStorage.getItem('wb_wt_' + kind);
     if (!raw) return;
@@ -1508,6 +1527,10 @@ function baseinfoSnapshotValue() {
   return JSON.stringify(vals);
 }
 function hasUnsavedWork() {
+  // B01：承租编辑弹窗打开期间视为有在途编辑，同步自动刷新延后到保存/取消后，避免后台重排 T.rows。
+  const teRoot = document.getElementById('teEditorRoot');
+  const mm = document.getElementById('modalMask');
+  if (teRoot && mm && !mm.classList.contains('hidden')) return true;
   if ((T && T.dirty) || (S.page === 'fire' && S.editing && S.editorDirty)) return true;
   // 基础信息页改了封面字段/整改人名单但还没点保存
   if (S.page === 'baseinfo' && _baseinfoSavedSnapshot !== null && document.getElementById('pName')) {
@@ -1520,9 +1543,26 @@ function hasUnsavedWork() {
 
 // 每日巡检页「添加即写库」，不存在未落库的大表单，不点亮侧栏全局「有未保存内容」角标；
 // 但正在输入未提交的隐患文本或勾选了批量行时，后台同步自动刷新要延后，避免冲掉输入或勾选。
+let _dhImeComposing = false;
+document.addEventListener('compositionstart', (e) => {
+  const t = e.target;
+  if (t && t.closest && t.closest('#dhProblem, #dhBuilding, #dhNote, #dhPhotoSearch, #dhHazardSearch')) _dhImeComposing = true;
+}, true);
+document.addEventListener('compositionend', () => { _dhImeComposing = false; }, true);
+document.addEventListener('blur', (e) => {
+  const t = e.target;
+  if (t && t.id && ['dhProblem', 'dhBuilding', 'dhNote', 'dhPhotoSearch', 'dhHazardSearch'].includes(t.id)) {
+    setTimeout(() => { _dhImeComposing = false; }, 0);
+  }
+}, true);
 function dailyTypingInProgress() {
   if (S.page !== 'daily' || !D) return false;
+  // A13/A14：输入法组合态、任一隐患/搜索输入框持有焦点、或勾选行未处理时延后同步自动刷新，
+  // 避免重建 DOM 把光标拽走；失焦后未提交草稿已实时存进 D.draft*，重绘会恢复值且不会永久卡死刷新。
+  if (_dhImeComposing) return true;
   if (D.selected && D.selected.size > 0) return true;
+  const ae = document.activeElement;
+  if (ae && ['dhProblem', 'dhBuilding', 'dhNote', 'dhPhotoSearch', 'dhHazardSearch'].includes(ae.id || '')) return true;
   const dhP = document.getElementById('dhProblem');
   return !!(dhP && dhP.value.trim());
 }
@@ -1634,6 +1674,8 @@ async function render() {
           _viewDomPool.delete(ck);
           main.innerHTML = '';
           main.appendChild(entry.frag);
+          // A01：DOM 缓存恢复时按当前 L.search/筛选同步一次表体，杜绝「搜索框有词、表格未筛、导出范围不一致」。
+          if (S.page === 'ledger' && L) renderLedgerBody();
           main.scrollTop = entry.scrollTop;
           _lastRenderedPage = S.page;
           return;
@@ -1642,17 +1684,20 @@ async function render() {
         _viewDomPool.delete(ck);
       }
     }
-    if (S.page === 'home') await renderHome(main);
-    else if (S.page === 'fire') await renderFire(main);
-    else if (S.page === 'tenant') await renderTenant(main);
-    else if (S.page === 'daily') await renderDaily(main);
-    else if (S.page === 'ledger') await renderLedger(main);
-    else if (S.page === 'rules') await renderRules(main);
-    else if (S.page === 'data') await renderDataPage(main);
-    else await renderBaseinfo(main);
+    if (S.page === 'home') await renderHome(main, renderSeq);
+    else if (S.page === 'fire') await renderFire(main, renderSeq);
+    else if (S.page === 'tenant') await renderTenant(main, renderSeq);
+    else if (S.page === 'daily') await renderDaily(main, renderSeq);
+    else if (S.page === 'ledger') await renderLedger(main, renderSeq);
+    else if (S.page === 'rules') await renderRules(main, renderSeq);
+    else if (S.page === 'data') await renderDataPage(main, renderSeq);
+    else await renderBaseinfo(main, renderSeq);
+    // C16：写状态/滚动前再次核对代次，过期渲染绝不影响当前页面。
+    if (renderSeq !== _renderSeq) return;
     main.scrollTop = VIEW_SCROLL.get(key) || 0;
     _lastRenderedPage = S.page;
   } catch (e) {
+    if (renderSeq !== _renderSeq) return;
     main.innerHTML = `<div class="alert err">页面出错：${esc(e.message)}</div>`;
     _lastRenderedPage = S.page;
   } finally {
@@ -1664,7 +1709,7 @@ async function render() {
 }
 
 // ==================== 首页看板 ====================
-async function renderHome(main) {
+async function renderHome(main, renderSeq) {
   if (!S.projects.length) {
     main.innerHTML = `<h1 class="page-title">🏠 首页 · 数据看板</h1>
       <div class="card onboard-card">
@@ -1687,6 +1732,7 @@ async function renderHome(main) {
     api(`/api/months?project=${encodeURIComponent(S.project)}`),
     api(`/api/records/overview?project=${encodeURIComponent(S.project)}`),
   ]);
+  if (renderSeq !== _renderSeq) return;
   if (!projResp.ok) {
     showLoadError(main, '🏠 首页 · 数据看板', '读取项目失败', projResp);
     return;
@@ -1745,10 +1791,10 @@ async function renderHome(main) {
   })();
 
   main.innerHTML = `
-    <div class="page-head">
-      <div>
-        <h1 class="page-title">首页 · 数据看板</h1>
-        <div class="page-desc">项目总览、录入进度和历月记录。</div>
+    <div class="page-head sticky-head" title="项目总览、录入进度和历月记录">
+      <div class="page-bar-left">
+        <h1 class="page-title">${uiIco('home')} 首页 · 数据看板</h1>
+        <span class="page-bar-summary">${latest ? `${esc(latest.m)} · 已录 ${done}/${total} 栋 · 进度 ${pct}%` : '项目总览 · 暂无实测记录'}</span>
       </div>
     </div>
 
@@ -1879,9 +1925,9 @@ function ignoredNamesFor(obj, field, month) {
   return Array.isArray(list) ? list.map(x => String(x || '').trim()).filter(Boolean) : [];
 }
 
-async function renderFire(main) {
+async function renderFire(main, renderSeq) {
   if (!S.projects.length) {
-    main.innerHTML = `<h1 class="page-title">🧯 消防维保实测记录</h1>
+    main.innerHTML = `<div class="page-head sticky-head"><div class="page-bar-left"><h1 class="page-title">${uiIco('flame')} 消防维保实测记录</h1></div></div>
       <div class="alert info">还没有项目。请先到「🗂️ 基础信息管理」创建项目。</div>`;
     return;
   }
@@ -1891,6 +1937,7 @@ async function renderFire(main) {
     api(`/api/months?project=${encodeURIComponent(S.project)}`),
     api(`/api/project?name=${encodeURIComponent(S.project)}`),
   ]);
+  if (renderSeq !== _renderSeq) return;
   if (!monthsResp.ok) {
     showLoadError(main, '🧯 消防维保实测记录', '读取月份失败', monthsResp);
     return;
@@ -1916,6 +1963,7 @@ async function renderFire(main) {
   }
 
   const recResp = await api(`/api/records?project=${encodeURIComponent(S.project)}&month=${encodeURIComponent(S.month)}`);
+  if (renderSeq !== _renderSeq) return;
   if (!recResp.ok) {
     showLoadError(main, '🧯 消防维保实测记录', `读取 ${S.month} 记录失败`, recResp);
     return;
@@ -1951,26 +1999,24 @@ async function renderFire(main) {
   const leftBuildings = activeBuildings.filter(b => !S.records[b['名称']]).map(b => b['名称']);
 
   main.innerHTML = `
-    <div class="page-head">
-      <div>
-        <h1 class="page-title">🧯 消防维保实测记录 <span class="page-title-month">${esc(S.month)}</span></h1>
-        <div class="page-desc">逐楼栋录入日期、照片和系统状态；修改请点每行「编辑」。</div>
+    <div class="page-head sticky-head" title="逐楼栋录入日期、照片和系统状态；修改请点每行「编辑」。">
+      <div class="page-bar-left">
+        <h1 class="page-title">${uiIco('flame')} 消防维保实测记录</h1>
+        <span class="page-bar-summary" id="fInlineStat">已录 ${doneCount}/${activeBuildings.length} 栋 · 进度 ${activeBuildings.length ? Math.round(doneCount / activeBuildings.length * 100) : 0}%</span>
       </div>
       <div class="page-actions">
-        <div class="field-inline">
-          <span class="muted">月份</span>
-          <select class="inp" id="monthSel" style="width:130px">
+        <label class="field-inline"><span class="muted">月份</span>
+          <select class="inp bar-sel-month" id="monthSel">
             ${opts.map(m => `<option value="${esc(m)}" ${m === S.month ? 'selected' : ''}>${esc(m)}</option>`).join('')}
           </select>
-        </div>
-        <div class="field-inline">
-          <span class="muted">内容</span>
-          <select class="inp" id="secSel" style="width:150px">
+        </label>
+        <label class="field-inline" title="导出 Word 报告的内容范围"><span class="muted">内容</span>
+          <select class="inp bar-sel-sec" id="secSel">
             <option value="all">全套</option>
             <option value="summary">仅汇总</option>
             <option value="detail">仅明细</option>
           </select>
-        </div>
+        </label>
         <button class="btn primary" id="exportBtn">${uiIco('doc')}导出 Word</button>
         <button class="btn" id="addBld">${uiIco('plus')}新增楼栋实测</button>
       </div>
@@ -2047,14 +2093,14 @@ async function renderFire(main) {
       <table class="tbl work-tbl">
         <colgroup>
           <col style="width:180px"><col style="width:130px"><col style="width:80px">
-          <col style="width:80px"><col style="width:170px"><col style="width:190px">
+          <col class="work-col-photos" style="width:80px"><col style="width:170px"><col style="width:190px">
         </colgroup>
         <thead><tr>
           ${wtHeadCells(st, [
             { key: '楼栋', label: '楼栋' },
             { key: '检查日期', label: '检查日期' },
             { key: '补测', label: '补测' },
-            { key: '照片', label: '照片' },
+            { key: '照片', label: '照片', cls: 'work-photos' },
             { key: '系统情况', label: '系统情况' },
             { label: '操作', cls: 'work-ops-col' },
           ])}
@@ -2353,13 +2399,13 @@ async function renderEditor(main, proj, buildings) {
   const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
 
   main.innerHTML = `
-    <div class="page-head">
-      <div>
-        <h1 class="page-title">楼栋实测录入</h1>
-        <div class="page-desc">${esc(bname)} · ${esc(S.month)}</div>
+    <div class="page-head sticky-head" title="逐楼栋录入日期、照片和系统状态">
+      <div class="page-bar-left">
+        <h1 class="page-title">${uiIco('edit')} 楼栋实测录入</h1>
+        <span class="page-bar-summary">${esc(bname)} · ${esc(S.month)}</span>
       </div>
       <div class="page-actions">
-        <button class="btn" id="cancelTop">↩️ 返回列表</button>
+        <button class="btn" id="cancelTop">返回列表</button>
       </div>
     </div>
 
@@ -2508,7 +2554,7 @@ async function renderEditor(main, proj, buildings) {
         ? (a['类型'] && a['描述'] !== a['类型'] ? `${a['类型']}：${a['描述']}` : a['描述'])
         : (a['类型'] || '');
       return `<div class="anomaly-row is-editing">
-        <input type="text" class="inp" data-edit-desc="${si}:${ai}" value="${esc(oldText)}" placeholder="异常项描述，如：3F 东侧走廊消火栓箱门无法打开">
+        <input type="text" class="inp" data-edit-desc="${si}:${ai}" value="${esc(a._editDraft != null ? a._editDraft : oldText)}" placeholder="异常项描述，如：3F 东侧走廊消火栓箱门无法打开">
         <div class="toolbar" style="margin-top:6px">
           <button type="button" class="btn sm primary" data-saveabn="${si}:${ai}">✔ 保存修改</button>
           <button type="button" class="btn sm" data-canceledit="${si}:${ai}">✖ 取消</button>
@@ -2608,9 +2654,21 @@ async function renderEditor(main, proj, buildings) {
         renderSystems();
       };
     });
+    // B06：行内编辑输入实时写进草稿缓存并标脏（不重绘，不丢焦点），折叠面板/切行重绘后再渲染也完整保留。
+    area.querySelectorAll('[data-edit-desc]').forEach((inp) => {
+      const [si, ai] = inp.dataset.editDesc.split(':').map(Number);
+      inp.addEventListener('input', () => {
+        if (state[si] && state[si].异常[ai]) {
+          state[si].异常[ai]._editDraft = inp.value;
+          markFireDirty();
+        }
+      });
+    });
     area.querySelectorAll('[data-canceledit]').forEach(el => {
       el.onclick = () => {
         const [si] = el.dataset.canceledit.split(':').map(Number);
+        const aiCancel = state[si] ? state[si]._editingIdx : -1;
+        if (aiCancel >= 0 && state[si].异常[aiCancel]) delete state[si].异常[aiCancel]._editDraft;
         state[si]._editingIdx = -1;
         renderSystems();
       };
@@ -2629,6 +2687,7 @@ async function renderEditor(main, proj, buildings) {
           描述: desc,
         };
         delete s.异常[ai]['设备'];
+        delete s.异常[ai]._editDraft;
         s._editingIdx = -1;
         markFireDirty();
         renderSystems();
@@ -2885,7 +2944,15 @@ async function renderEditor(main, proj, buildings) {
   }
   renderExtraDates();
   const dateInputEl = $('#dateInput');
-  if (dateInputEl) dateInputEl.onchange = markFireDirty;
+  if (dateInputEl) dateInputEl.onchange = () => {
+    const mainD = dateInputEl.value || '';
+    const beforeLen = extraDatesLive.length;
+    for (let k = extraDatesLive.length - 1; k >= 0; k--) {
+      if (extraDatesLive[k] === mainD) extraDatesLive.splice(k, 1);
+    }
+    if (extraDatesLive.length !== beforeLen) renderExtraDates();
+    markFireDirty();
+  };
 
   // 保存
   $('#saveBtn').onclick = async () => {
@@ -2897,7 +2964,7 @@ async function renderEditor(main, proj, buildings) {
       const list = (await api(`/api/photos?project=${encodeURIComponent(S.project)}&month=${encodeURIComponent(S.month)}&building=${encodeURIComponent(bname)}`)).data || [];
       const sys = state.map(s => {
         // 设备层已移除：顺手清掉旧记录里可能残留的「设备」字段
-        const abn = s.异常.map(a => { const b = { ...a }; delete b['设备']; return b; });
+        const abn = s.异常.map(a => { const b = { ...a }; delete b['设备']; delete b['_editDraft']; return b; });
         return {
           名称: s.名称,
           // 有没有异常只看已登记的异常条数：录了就是“部分异常”，一条没录就是“正常”。
@@ -2915,7 +2982,8 @@ async function renderEditor(main, proj, buildings) {
         处理情况: draft['处理情况'] || '',
       };
       // 有补测日期才写这个字段；没有就不写，保持老记录的字段结构不变
-      if (extraDatesLive.length) record['补测日期'] = extraDatesLive.slice();
+      const cleanExtra = extraDatesLive.filter(d => d && d !== ($('#dateInput').value || ''));
+      if (cleanExtra.length) record['补测日期'] = cleanExtra.slice();
       const r = await api('/api/record/save', {
         project: S.project, month: S.month, building: bname, record, create_only: isNew,
       });
@@ -2923,6 +2991,8 @@ async function renderEditor(main, proj, buildings) {
         // 本月/以后月份：把本楼栋的系统清单同步到基础信息，之后新建记录按新清单。
         // 历史月份只保存记录，不动基础信息。
         let syncErr = '';
+        // B04：只在记录中出现了基础信息尚未登记的新系统时才合并补入；绝不拿本页旧系统列表整体覆盖
+        // （否则基础信息刚新增的系统会被一次普通保存删掉）；无新增时完全不发 project/save。
         if (S.month >= currentMonth()) {
           try {
             const pr = await api(`/api/project?name=${encodeURIComponent(S.project)}`);
@@ -2930,9 +3000,18 @@ async function renderEditor(main, proj, buildings) {
             const bld = proj && Array.isArray(proj['楼栋'])
               ? proj['楼栋'].find(x => x['名称'] === bname) : null;
             if (bld) {
-              bld['系统'] = state.filter(s => s.名称 !== OTHER_SYS).map(s => ({ '名称': s.名称 }));
-              const sr = await api('/api/project/save', { name: S.project, data: proj });
-              if (!sr.ok) syncErr = sr.error || '保存基础信息失败';
+              const wantNames = state.filter(s => s.名称 !== OTHER_SYS).map(s => s.名称).filter(Boolean);
+              const curSystems = Array.isArray(bld['系统']) ? bld['系统'].map(x => ({ ...x })) : [];
+              const have = new Set(curSystems.map(x => x && x['名称']).filter(Boolean));
+              let added = false;
+              for (const nm of wantNames) {
+                if (!have.has(nm)) { curSystems.push({ '名称': nm }); have.add(nm); added = true; }
+              }
+              if (added) {
+                bld['系统'] = curSystems;
+                const sr = await api('/api/project/save', { project: S.project, name: S.project, data: proj });
+                if (!sr.ok) syncErr = sr.error || '保存基础信息失败';
+              }
             }
           } catch (e) {
             syncErr = e.message || '保存基础信息失败';
@@ -3182,6 +3261,14 @@ function openTenantRecordView(idx) {
 function openTenantEditor(idx) {
   const row = T && T.rows[idx];
   if (!row) return;
+  // B01：绑定打开时的稳定身份（项目+月份+户名），T.rows 重排时按身份重新定位当前行号，绝不把甲户表单写进乙户。
+  const teOwnerProject = T.project;
+  const teOwnerMonth = T.month;
+  const teOwnerName = row.name;
+  const curIdx = () => {
+    if (!T || T.project !== teOwnerProject || T.month !== teOwnerMonth) return -1;
+    return T.rows.findIndex((r) => r.name === teOwnerName);
+  };
   const status = row.rec.状态 === '异常' ? '异常' : row.rec.状态 === '正常' ? '正常' : '未检查';
   const problems = (row.rec.问题项 || []).slice();
   let advice = String(row.rec.整改建议 || '');
@@ -3200,8 +3287,8 @@ function openTenantEditor(idx) {
     $('#tePhotoWrap').querySelectorAll('[data-tedelphoto]').forEach((b) => {
       b.onclick = (e) => {
         e.preventDefault(); e.stopPropagation();
-        editTenantDeletePhoto(idx, b.dataset.tedelphoto, () => {
-          if (!T || !T.rows[idx] || !$('#tePhotoWrap')) return;
+        editTenantDeletePhoto(curIdx(), b.dataset.tedelphoto, () => {
+          if (!T || !T.rows[curIdx()] || !$('#tePhotoWrap')) return;
           renderBody();
         });
       };
@@ -3221,11 +3308,11 @@ function openTenantEditor(idx) {
         _photoCacheVersion = Date.now();
         const lr = await api(`/api/tenant/photos?project=${encodeURIComponent(project)}&month=${encodeURIComponent(month)}&tenant=${encodeURIComponent(tenant)}`);
         // 旋转/拉列表期间用户已关弹窗或切了月份：照片已在服务端转好，不再往旧弹窗 DOM 写。
-        if (!T || T.project !== project || T.month !== month || !T.rows[idx]) return;
+        if (!T || T.project !== project || T.month !== month || !T.rows[curIdx()]) return;
         if (lr.ok && Array.isArray(lr.data)) {
-          T.rows[idx].rec._photos = lr.data;
+          T.rows[curIdx()].rec._photos = lr.data;
         }
-        updateTenantRow(idx);
+        if (curIdx() >= 0) updateTenantRow(curIdx());
         if (refreshEditorPhotoDom) refreshEditorPhotoDom();
       };
     });
@@ -3390,7 +3477,7 @@ function openTenantEditor(idx) {
     const files = Array.from($('#teUpload').files || []);
     $('#teUpload').value = '';
     if (!files.length) return;
-    await uploadTenantPhotoFiles(idx, files);
+    await uploadTenantPhotoFiles(curIdx(), files);
     refreshEditorPhotoDom();
   };
   $('#teDrop').onclick = () => { const inp = $('#teUpload'); if (inp) inp.click(); };
@@ -3398,7 +3485,7 @@ function openTenantEditor(idx) {
     if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); const inp = $('#teUpload'); if (inp) inp.click(); }
   };
   $('#tePaste').onclick = async () => {
-    await pasteTenantPhotosInEditor(idx);
+    await pasteTenantPhotosInEditor(curIdx());
     refreshEditorPhotoDom();
   };
   $('#teCancel').onclick = async () => {
@@ -3416,7 +3503,7 @@ function openTenantEditor(idx) {
     const oldText = btn.textContent;
     btn.textContent = '保存中…';
     try {
-      const okSaved = await saveSingleTenantRecord(idx, payload);
+      const okSaved = await saveSingleTenantRecord(curIdx(), payload);
       if (!okSaved) return;
       clearDraftKey(teDraftKey);
       clearTimeout(teDraftTimer);
@@ -3431,14 +3518,14 @@ function openTenantEditor(idx) {
   // Ctrl+V 直接落到本户（等价于点「粘贴照片」按钮）。
   setPhotoPasteFallback({ kind: 'tenant', idx },
     async () => {
-      await pasteTenantPhotosInEditor(idx);
+      await pasteTenantPhotosInEditor(curIdx());
       refreshEditorPhotoDom();
     },
     () => !$('#modalMask').classList.contains('hidden') && !!$('#teSave'));
   _activeDraftFlush = flushTenantDraft;
 
   // 打开弹窗时现读一次本户照片目录（若之前已传过照片但检查记录尚未落库，也能原样显示）。
-  syncTenantEditorPhotosFromDisk(idx).then(() => refreshEditorPhotoDom());
+  syncTenantEditorPhotosFromDisk(curIdx()).then(() => refreshEditorPhotoDom());
 
   // 收集当前弹窗表单快照（不写内存行对象，只有保存成功才回填，取消零副作用）。
   const collectTenantEditorPayload = () => {
@@ -3487,16 +3574,19 @@ function openTenantEditor(idx) {
 }
 
 async function editTenantDeletePhoto(idx, filename, onDone) {
+  const ownerName0 = T && T.rows[idx] ? T.rows[idx].name : '';
   if (!(await askConfirm(`确定删除照片「${filename}」？`, { okText: '删除', danger: true }))) return;
-  if (!T || !T.rows[idx]) return;
-  const project = T.project, month = T.month, tenant = T.rows[idx].name;
+  const findOwner = () => (T ? T.rows.findIndex((r) => r.name === ownerName0) : -1);
+  if (!T || findOwner() < 0) return;
+  const project = T.project, month = T.month, tenant = T.rows[findOwner()].name;
   const r = await api('/api/tenant/photo/delete', { project, month, tenant, filename });
-  if (!T || !T.rows[idx] || T.project !== project || T.month !== month) return;
+  const curI = findOwner();
+  if (!T || curI < 0 || T.project !== project || T.month !== month) return;
   if (r.ok) {
     // 照片删除已即时落盘并写同步墓碑，立即生效；不影响本户检查记录本身的已存状态。
-    T.rows[idx].rec._photos = r.data || [];
+    T.rows[curI].rec._photos = r.data || [];
     _photoCacheVersion = Date.now();
-    updateTenantRow(idx);
+    updateTenantRow(curI);
     if (onDone) onDone();
     toast('已删除照片');
   } else toast(r.error || '删除失败', true);
@@ -3548,8 +3638,10 @@ async function syncTenantEditorPhotosFromDisk(idx) {
   const project = T.project, month = T.month, tenant = T.rows[idx].name;
   const r = await api(`/api/tenant/photos?project=${encodeURIComponent(project)}&month=${encodeURIComponent(month)}&tenant=${encodeURIComponent(tenant)}`);
   if (!r || !r.ok || !Array.isArray(r.data)) return;
-  if (!T || T.project !== project || T.month !== month || !T.rows[idx]) return;
-  T.rows[idx].rec._photos = r.data;
+  if (!T || T.project !== project || T.month !== month) return;
+  const curI = T.rows.findIndex((x) => x.name === tenant);
+  if (curI < 0) return;
+  T.rows[curI].rec._photos = r.data;
 }
 
 async function pasteTenantPhotosInEditor(idx) {
@@ -3568,9 +3660,9 @@ async function pasteTenantPhotosInEditor(idx) {
   return r;
 }
 
-async function renderTenant(main) {
+async function renderTenant(main, renderSeq) {
   if (!S.projects.length) {
-    main.innerHTML = `<h1 class="page-title">🏬 承租单位月检查</h1>
+    main.innerHTML = `<div class="page-head sticky-head"><div class="page-bar-left"><h1 class="page-title">${uiIco('building')} 承租单位月检查</h1></div></div>
       <div class="alert info">还没有项目。请先到「🗂️ 基础信息管理」创建项目。</div>`;
     return;
   }
@@ -3581,6 +3673,7 @@ async function renderTenant(main) {
     api(`/api/tenant/months?project=${encodeURIComponent(S.project)}`),
     api(`/api/months?project=${encodeURIComponent(S.project)}`),
   ]);
+  if (renderSeq !== _renderSeq) return;
   if (!projResp.ok) {
     showLoadError(main, '🏬 承租单位月检查', '读取项目失败', projResp);
     return;
@@ -3611,6 +3704,7 @@ async function renderTenant(main) {
   }
 
   const recResp = await api(`/api/tenant/records?project=${encodeURIComponent(S.project)}&month=${encodeURIComponent(S.tenantMonth)}`);
+  if (renderSeq !== _renderSeq) return;
   if (!recResp.ok) {
     showLoadError(main, '🏬 承租单位月检查', `读取 ${S.tenantMonth} 检查记录失败`, recResp);
     return;
@@ -3622,15 +3716,19 @@ async function renderTenant(main) {
   }
 
   if (!names.length) {
-    main.innerHTML = `<div class="page-head">
-        <div>
-          <h1 class="page-title">承租单位月检查</h1>
-          <div class="page-desc">先维护承租单位名单，再按月逐户检查。</div>
+    main.innerHTML = `<div class="page-head sticky-head" title="先维护承租单位名单，再按月逐户检查。">
+        <div class="page-bar-left">
+          <h1 class="page-title">${uiIco('building')} 承租单位月检查</h1>
+        </div>
+        <div class="page-actions">
+          <button type="button" class="btn" id="toBaseHead">${uiIco('building')}去基础信息添加</button>
         </div>
       </div>
       <div class="alert info">还没有承租单位。请先到「基础信息管理」添加承租单位名称。</div>
       <button class="btn primary" id="toBase">🗂️ 去基础信息添加</button>`;
     document.querySelector('#toBase').onclick = () => go('baseinfo');
+    const toBaseHead = document.querySelector('#toBaseHead');
+    if (toBaseHead) toBaseHead.onclick = () => go('baseinfo');
     return;
   }
 
@@ -3707,28 +3805,26 @@ async function renderTenant(main) {
   const photos = activeRows.reduce((n, r) => n + (r.rec._photos || []).length, 0);
   const savedCount = activeRows.filter((r) => r.saved).length;
 
-  main.innerHTML = `<div class="page-head">
-      <div>
-        <h1 class="page-title">🏬 承租单位月检查 <span class="page-title-month" id="tMonthText">${esc(S.tenantMonth)}</span></h1>
-        <div class="page-desc">逐户检查并登记问题项；修改请点每行「编辑」，列表仅作展示。</div>
+  main.innerHTML = `<div class="page-head sticky-head" title="逐户检查并登记问题项；修改请点每行「编辑」，列表仅作展示。">
+      <div class="page-bar-left">
+        <h1 class="page-title">${uiIco('building')} 承租单位月检查</h1>
+        <span class="page-bar-summary" id="tInlineStat">已检 ${checked}/${activeRows.length} 户 · 异常 ${abn}</span>
       </div>
       <div class="page-actions">
-        <div class="field-inline">
-          <span class="muted">月份</span>
-          <select class="inp" id="tMonthSel" style="width:130px">
+        <label class="field-inline"><span class="muted">月份</span>
+          <select class="inp bar-sel-month" id="tMonthSel">
             ${opts.map(m => `<option value="${esc(m)}" ${m === S.tenantMonth ? 'selected' : ''}>${esc(m)}</option>`).join('')}
           </select>
-        </div>
-        <div class="field-inline">
-          <span class="muted">排序</span>
-          <select class="inp" id="tSortSel" style="width:140px" title="工作台显示和 Word 导出使用同一排序">
+        </label>
+        <label class="field-inline" title="工作台显示和 Word 导出使用同一排序"><span class="muted">排序</span>
+          <select class="inp bar-sel-sort" id="tSortSel">
             ${TENANT_SORT_OPTIONS.map(([v, label]) => `<option value="${v}" ${S.tenantSort === v ? 'selected' : ''}>${label}</option>`).join('')}
           </select>
-        </div>
+        </label>
         <div class="export-group">
-          <button class="btn primary" id="tenantExportBtn">📄 导出报告</button>
-          <button class="btn" id="tenantLedgerBtn" title="横版仿宋 12 列表格 + 隐患清单与现场照片">📋 导出 Word 版台账</button>
-          <button class="btn" id="tenantLedgerXlsxBtn" title="与 Word 版台账内容一致，可直接在 Excel 中编辑">📊 导出 Excel 版台账</button>
+          <button class="btn primary" id="tenantExportBtn" title="导出承租单位月检查报告（Word）">${uiIco('doc')}导出报告</button>
+          <button class="btn" id="tenantLedgerBtn" title="横版仿宋 12 列表格 + 隐患清单与现场照片">Word 台账</button>
+          <button class="btn" id="tenantLedgerXlsxBtn" title="与 Word 版台账内容一致，可直接在 Excel 中编辑打印">Excel 台账</button>
         </div>
       </div>
     </div>
@@ -3788,7 +3884,7 @@ async function renderTenant(main) {
       `<div class="table-wrap work-table-wrap" id="tenantList">
       <table class="tbl work-tbl tenant-work-tbl">
         <colgroup>
-          <col style="width:170px"><col style="width:132px"><col style="width:100px"><col style="width:84px">
+          <col style="width:170px"><col style="width:132px"><col style="width:100px"><col class="work-col-photos" style="width:84px">
           <col><col style="width:88px"><col style="width:190px">
         </colgroup>
         <thead><tr>
@@ -3796,7 +3892,7 @@ async function renderTenant(main) {
             { key: '承租单位', label: '承租单位' },
             { key: '检查日期', label: '检查日期' },
             { key: '状态', label: '状态' },
-            { key: '照片', label: '照片' },
+            { key: '照片', label: '照片', cls: 'work-photos' },
             { key: '问题项', label: '问题项' },
             { key: '保存', label: '保存' },
             { label: '操作', cls: 'work-ops-col' },
@@ -3925,6 +4021,7 @@ function updateTenantStats() {
   set('tMetricUnchecked', unchecked);
   set('tMetricPhotos', photos);
   set('tSavedText', `${saved} / ${total} 户`);
+  set('tInlineStat', `已检 ${checked}/${total} 户 · 异常 ${abn}`);
 }
 
 // 底部轻量提示：仅当确实还有未落库的改动时才出现警示和小号兜底保存按钮。
@@ -4856,8 +4953,12 @@ function wtBind(root, st, kind, refresh) {
   // 搜索框重建后把焦点和光标还回来。承租页/实测页的 refresh 是 async 的：
   // 数据回来才重建整页，如果像以前一样在 refresh() 后立刻找焦点，
   // 那时旧输入框还在、新页面还没来，等页面重建后焦点就丢了（只能输入一个字母）。
+  const boundPage = S.page;
   const refreshAndRestore = () => {
+    // B03：切页或原 DOM 已摘下后，旧防抖计时器直接作废，不重画旧页也不抢焦点。
+    if (S.page !== boundPage || !root.isConnected) return;
     const done = () => {
+      if (S.page !== boundPage || !root.isConnected) return;
       const again = root.querySelector(`[data-wtsearch="${kind}"]`);
       if (!again) return;
       again.focus({ preventScroll: true });
@@ -5472,14 +5573,14 @@ function ledgerBulkBarHtml() {
 
 function ledgerHtml() {
   const { rows, all } = ledgerVisibleRows();
-  return `<div class="page-head ledger-head">
-    <div>
-      <h1 class="page-title">📒 隐患台账</h1>
-      <div class="page-desc">来源条目只读，可登记销号/整改人/备注；要改内容请到来源记录。</div>
+  return `<div class="page-head sticky-head ledger-head" title="来源条目只读，可登记销号/整改人/备注；要改内容请到来源记录。">
+    <div class="page-bar-left">
+      <h1 class="page-title">${uiIco('book')} 隐患台账</h1>
+      <span class="page-bar-summary">共 ${L.rows.length} 条</span>
     </div>
     <div class="page-actions">
-      <button type="button" class="btn primary" id="ledgerAdd">＋ 新增隐患</button>
-      <button type="button" class="btn" id="ledgerExport">⬇️ 导出 Excel</button>
+      <button type="button" class="btn primary" id="ledgerAdd">${uiIco('plus')}新增隐患</button>
+      <button type="button" class="btn" id="ledgerExport">${uiIco('download')}导出 Excel</button>
     </div>
   </div>
   ${ledgerMetricsHtml()}
@@ -5586,6 +5687,8 @@ function restoreLedgerView(snap) {
   L.filters = snap.filters || {};
   if (snap.sort) L.sort = snap.sort;
   L.search = snap.search || '';
+  if (snap.limit) L.limit = snap.limit;
+  L._sig = JSON.stringify([L.filters, L.sort, L.search]);
   L.selected = new Set(snap.selected || []);
   paintLedger();
   const main = $('#main');
@@ -5660,7 +5763,7 @@ async function returnToLedgerIfNeeded(okText) {
   return true;
 }
 
-async function renderLedger(main) {
+async function renderLedger(main, renderSeq) {
   _ledgerMetaOverride = null;
   if (!S.project) {
     main.innerHTML = `<h1 class="page-title">📒 隐患台账</h1><div class="alert info">请先在左上角选择项目。</div>`;
@@ -5674,6 +5777,7 @@ async function renderLedger(main) {
   }
   main.innerHTML = '<div class="loading">加载中……</div>';
   const r = await api('/api/ledger?slim=1&project=' + encodeURIComponent(S.project));
+  if (renderSeq !== _renderSeq) return;
   if (S.page !== 'ledger') return;
   if (!r.ok) {
     main.innerHTML = `<h1 class="page-title">📒 隐患台账</h1><div class="alert err">读取台账失败：${esc(r.error || '未知错误')}</div>`;
@@ -5684,8 +5788,11 @@ async function renderLedger(main) {
   paintLedger();
 }
 
+let _ledgerReqSeq = 0;
 async function reloadLedger(keepView, silent) {
   if (!L) return false;
+  const wantProject = S.project;
+  const reqSeq = ++_ledgerReqSeq;
   const old = keepView ? {
     filters: L.filters,
     sort: L.sort,
@@ -5693,15 +5800,15 @@ async function reloadLedger(keepView, silent) {
     selected: L.selected,
     limit: L.limit,
   } : null;
-  const r = await api('/api/ledger?slim=1&project=' + encodeURIComponent(S.project));
+  const r = await api('/api/ledger?slim=1&project=' + encodeURIComponent(wantProject));
   if (!r.ok) {
     if (!silent) toast(r.error || '刷新台账失败', true);
     return false;
   }
+  // C15：只有项目未变、代次最新、且仍停留在台账页时才写入 L 与 DOM；否则直接丢弃，绝不给旧响应建错项目缓存。
+  if (S.project !== wantProject || reqSeq !== _ledgerReqSeq || S.page !== 'ledger') return false;
   _ledgerFresh = true;
-  // 竞态保护：若响应返回时用户已经切去别的页面，只更新内存缓存 L，绝不覆盖当前页面 DOM！
-  if (S.page !== 'ledger') return true;
-  L = ledgerState(S.project, r.data);
+  L = ledgerState(wantProject, r.data);
   if (old) {
     L.filters = old.filters;
     L.sort = old.sort;
@@ -5709,6 +5816,8 @@ async function reloadLedger(keepView, silent) {
     L.selected = old.selected;
     L.limit = old.limit || 100;
   }
+  // B09：恢复 limit 后同步 _sig，防止下次 keepView 刷新时 ledgerVisibleRows 误判筛选变化把 limit 重置回 100。
+  L._sig = JSON.stringify([L.filters, L.sort, L.search]);
   paintLedger();
   return true;
 }
@@ -5905,12 +6014,13 @@ function openLedgerEditor(id, opts) {
     ? `<div style="margin:8px 0 12px"><button type="button" class="btn sm" id="leGoSource">去${esc(sourceName)}里查看 →</button></div>`
     : '';
   const ro = locked ? 'readonly' : '';
+  const lockDate = !!o.lockDate;
   // 整改人是否可用：必须先有销号日期。未填销号日期时整块隐藏（需求：不填销号日期不显示整改人）。
   const hasClose = !!String(row['销号日期'] || '').trim();
   showModal(`<h3>${editing ? (locked ? '✏️ 销号登记' : '✏️ 编辑隐患') : '＋ 新增隐患'}</h3>
     ${info}${jumpBtn}
     <div class="grid2 ledger-edit-grid">
-      <label class="field">${reqLabel('发现日期')}<input type="date" id="leDate" class="inp ${locked ? 'inp-readonly' : ''}" ${ro} value="${esc(row['发现日期'] || '')}"></label>
+      <label class="field">${reqLabel('发现日期')}<input type="date" id="leDate" class="inp ${locked || lockDate ? 'inp-readonly' : ''}" ${locked || lockDate ? 'readonly aria-readonly="true"' : ''} title="${lockDate ? '每日巡检只处理所选日期；如需改到其他日期，请到隐患台账页编辑' : ''}" value="${esc(row['发现日期'] || '')}"></label>
       <label class="field">${reqLabel('楼宇名称')}<input id="leBuilding" class="inp ${locked ? 'inp-readonly' : ''}" ${ro} value="${esc(row['楼宇名称'] || '')}" placeholder="点选或输入楼栋/承租单位（可用拼音首字母）" autocomplete="off"></label>
       <label class="field">${tagLabel('销号日期', '销号')}<input type="date" id="leClose" class="inp" value="${esc(row['销号日期'] || '')}"></label>
       <label class="field">${optLabel('备注')}<input id="leNote" class="inp" value="${esc(row['备注'] || '')}" placeholder="整改情况、现场处理说明"></label>
@@ -5934,9 +6044,12 @@ function openLedgerEditor(id, opts) {
   const problem = $('#leProblem');
   const preview = $('#leSplitPreview');
   // 楼宇名称：可搜索、必须匹配（楼栋 + 承租单位）。只读时不改造。
+  const origRowBuilding = String(row['楼宇名称'] || '').trim();
   const buildingCombo = locked ? null : attachCombo($('#leBuilding'), {
     source: () => ledgerBuildingNames(o.meta),
     strict: true,
+    // A18：历史手工行楼宇若已移出名册，编辑销号时放行该行原楼宇名（与后端非空契约一致）。
+    extraValid: (v) => !!(editing && origRowBuilding && v === origRowBuilding),
     onChange: () => updatePreview(),
   });
   // 整改人：仅当有销号日期时可用；清空销号日期则隐藏并清空已选。
@@ -6033,7 +6146,7 @@ function openLedgerEditor(id, opts) {
       '备注': $('#leNote').value.trim(),
     } : {
       ...row,
-      '发现日期': $('#leDate').value.trim(),
+      '发现日期': lockDate ? (o.defaultDate || row['发现日期'] || $('#leDate').value.trim()) : $('#leDate').value.trim(),
       '楼宇名称': $('#leBuilding').value.trim(),
       '问题描述': problem.value.trim(),
       '销号日期': $('#leClose').value.trim(),
@@ -6152,7 +6265,13 @@ function openLedgerBulkClose(opts) {
       return;
     }
     closeModal();
-    if (!Array.isArray(o.ids) && L) L.selected.clear();
+    const doneIds = Array.isArray(o.ids) ? o.ids : ids;
+    if (L) doneIds.forEach((id) => L.selected.delete(id));
+    if (D) doneIds.forEach((id) => D.selected.delete(id));
+    if (!Array.isArray(o.ids)) {
+      if (L) L.selected.clear();
+      if (D) D.selected.clear();
+    }
     if (typeof o.onSaved === 'function') await o.onSaved();
     else await reloadLedger(true);
     flash(`已销号 ${Number(r.data && r.data['更新'] || 0)} 条`);
@@ -6193,6 +6312,7 @@ function openLedgerDelete(ids, opts) {
     }
     closeModal();
     if (L) manualIds.forEach((id) => L.selected.delete(id));
+    if (D) manualIds.forEach((id) => D.selected.delete(id));
     if (typeof o.onSaved === 'function') await o.onSaved();
     else await reloadLedger(true);
     flash(`已删除 ${Number(r.data && r.data['删除'] || 0)} 条`);
@@ -6244,14 +6364,20 @@ function setDailyDate(nextDate) {
   saveState();
 }
 
+let _dailyLoadSeq = 0;
 async function loadDailyData() {
   if (!D) return false;
   const wantDate = D.date;
   const wantMonth = D.month;
+  const wantProject = S.project;
+  const targetD = D;
+  const loadSeq = ++_dailyLoadSeq;
   // 固定拉当天「全部来源合并」的照片明细 + 本日手工隐患 + 本月每日计数与隐患数（一次轻量请求替代原照片+6.8MB全量台账两个请求）。
   const q = `project=${encodeURIComponent(S.project)}&date=${encodeURIComponent(wantDate)}&month=${encodeURIComponent(wantMonth)}&source=all`;
   const ph = await api('/api/daily/photos?' + q);
   if (!D || S.page !== 'daily') return false;
+  // A04：同时核对项目、D 实例与请求代次，杜绝项目 A 迟到响应写进项目 B 的内存 D。
+  if (S.project !== wantProject || D !== targetD || loadSeq !== _dailyLoadSeq) return false;
   // 快速连续切换日期时丢弃过期响应，绝不把旧日期的照片画到新日期上。
   if (D.date !== wantDate || D.month !== wantMonth) return false;
   if (!ph.ok) { toast(ph.error || '读取每日巡检照片失败', true); return false; }
@@ -6259,6 +6385,14 @@ async function loadDailyData() {
   D.counts = ph.data.counts || { all: 0, local: 0, fire: 0, tenant: 0 };
   D.localFiles = Number(ph.data.localFiles) || 0;
   D.days = Array.isArray(ph.data.days) ? ph.data.days : [];
+  if (!Array.isArray(D.monthCandidates)) {
+    api(`/api/months?project=${encodeURIComponent(wantProject)}`).then((mr) => {
+      if (D === targetD && mr && mr.ok && Array.isArray(mr.data)) {
+        D.monthCandidates = mr.data.map((m) => (typeof m === 'string' ? m : (m && (m.month || m['月份'])) || '')).filter(Boolean);
+        dailyRefreshStatsDom();
+      }
+    }).catch(() => {});
+  }
   D.hazards = Array.isArray(ph.data.hazards) ? ph.data.hazards : [];
   D.hazardCounts = ph.data.hazardCounts || {};
   D.meta = ph.data['元数据'] || D.meta || {};
@@ -6438,7 +6572,14 @@ function dailyRefreshStatsDom() {
   }
   const monthSel = document.getElementById('dhMonthSel');
   if (monthSel) {
-    const opts = monthOptions([...D.days.map((d) => d.date.slice(0, 7)), D.month]);
+    // A08：候选除当月有记录日期外，合并项目有月份数据的月份与近 18 个月，回看历史月/跨月切换后下拉不消失。
+    const recent = [];
+    const nowD = new Date();
+    for (let k = 0; k < 18; k++) {
+      const dt = new Date(nowD.getFullYear(), nowD.getMonth() - k, 1);
+      recent.push(`${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}`);
+    }
+    const opts = monthOptions([...recent, ...(D.monthCandidates || []), ...D.days.map((d) => d.date.slice(0, 7)), D.month]);
     const sig = opts.join(',');
     if (monthSel.dataset.optsSig !== sig) {
       monthSel.dataset.optsSig = sig;
@@ -6463,35 +6604,37 @@ function dailyRefreshHazardDom() {
       const id = esc(row.id);
       const closed = !!row['销号日期'];
       const closeHtml = closed
-        ? `<span class="ledger-date">${esc(row['销号日期'])}</span> <span class="pill pill-ok ledger-pill">已销号</span>`
-        : `<span class="pill pill-warn ledger-pill">未销号</span> <span class="muted">${esc(ledgerDaysOpen(row))}天</span>`;
-      const staff = parseStaffText(row['维修人员']).join(' ') || '—';
-      const note = row['备注'] || '—';
+        ? `<span class="pill pill-ok ledger-pill">已销号</span><span class="dh-status-sub">${esc(row['销号日期'])}</span>`
+        : `<span class="pill pill-warn ledger-pill">未销号</span><span class="dh-status-sub">持续 ${esc(ledgerDaysOpen(row))} 天</span>`;
+      const statusTitle = closed ? `销号日期：${row['销号日期']}` : `未销号，自发现之日起 ${ledgerDaysOpen(row)} 天`;
+      const staffRaw = parseStaffText(row['维修人员']).join(' ');
+      const noteRaw = String(row['备注'] || '');
+      const bldRaw = String(row['楼宇名称'] || '');
+      const descRaw = String(row['问题描述'] || '');
       return `<tr class="ledger-row ${closed ? 'is-closed' : 'is-open'} ${D.selected.has(row.id) ? 'is-selected' : ''}" data-dh-id="${id}">
         <td class="ledger-check-cell"><input type="checkbox" class="dh-row-check" data-dh-check="${id}" ${D.selected.has(row.id) ? 'checked' : ''}></td>
-        <td class="ledger-cell"><span class="cell-text">${esc(row['发现日期'] || '')}</span></td>
-        <td class="ledger-cell"><span class="cell-text">${esc(row['楼宇名称'] || '')}</span></td>
-        <td class="ledger-cell ledger-desc-cell"><div class="ledger-problem">${esc(row['问题描述'] || '')}</div></td>
-        <td class="ledger-cell">${closeHtml}</td>
-        <td class="ledger-cell">${esc(staff)}</td>
-        <td class="ledger-cell"><span class="cell-text ledger-note" title="${esc(row['备注'] || '')}">${esc(note)}</span></td>
-        <td class="ledger-ops">
+        <td class="ledger-cell dh-building-cell" title="${esc(bldRaw)}"><span class="dh-building-text">${esc(bldRaw)}</span></td>
+        <td class="ledger-cell ledger-desc-cell dh-problem-cell" title="${esc(descRaw)}"><div class="ledger-problem">${esc(descRaw)}</div></td>
+        <td class="ledger-cell dh-status-cell" title="${esc(statusTitle)}">${closeHtml}</td>
+        <td class="ledger-cell dh-staff-cell" title="${esc(staffRaw)}">${staffRaw ? `<span class="dh-staff-text">${esc(staffRaw)}</span>` : '<span class="muted">—</span>'}</td>
+        <td class="ledger-cell dh-note-cell" title="${esc(noteRaw)}">${noteRaw ? `<span class="dh-note-text">${esc(noteRaw)}</span>` : '<span class="muted">—</span>'}</td>
+        <td class="ledger-ops dh-ops-cell">
           <button type="button" class="btn sm" data-dh-edit="${id}">编辑</button>
           <button type="button" class="btn sm danger" data-dh-hdel="${id}">删除</button>
         </td>
       </tr>`;
     }).join('')
-    : `<tr><td colspan="8" class="ledger-empty">${D.hazards.length ? '没有符合当前搜索词的本日隐患。' : `所选日期（${esc(D.date)}）还没有日常手工隐患，可在上方录入第一条；在「隐患台账」手动新增且发现日期为当天的隐患也会同步显示在这里。`}</td></tr>`;
+    : `<tr><td colspan="7" class="ledger-empty">${D.hazards.length ? '没有符合当前搜索词的本日隐患。' : `所选日期（${esc(D.date)}）还没有日常手工隐患，可在上方录入第一条；在「隐患台账」手动新增且发现日期为当天的隐患也会同步显示在这里。`}</td></tr>`;
 
-  wrap.innerHTML = `<div class="table-wrap ledger-table-wrap">
-    <table class="tbl ledger-tbl">
+  wrap.innerHTML = `<div class="table-wrap dh-hazard-table-wrap">
+    <table class="tbl ledger-tbl dh-hazard-tbl">
       <colgroup>
-        <col style="width:34px"><col style="width:100px"><col style="width:136px">
-        <col><col style="width:138px"><col style="width:92px"><col style="width:130px"><col style="width:122px">
+        <col class="dh-col-check"><col class="dh-col-building"><col class="dh-col-problem">
+        <col class="dh-col-status"><col class="dh-col-staff"><col class="dh-col-note"><col class="dh-col-ops">
       </colgroup>
       <thead><tr>
         <th class="ledger-check-cell"><input type="checkbox" id="dhCheckAll" title="全选本日显示结果" ${allChecked ? 'checked' : ''}></th>
-        <th>发现日期</th><th>楼宇/单位</th><th>问题描述</th><th>销号状态</th><th>整改人</th><th>备注</th><th class="ledger-ops">操作</th>
+        <th>楼宇/单位</th><th>问题描述</th><th>销号状态</th><th>整改人</th><th>备注</th><th class="dh-ops-cell">操作</th>
       </tr></thead>
       <tbody>${tbody}</tbody>
     </table>
@@ -6524,6 +6667,12 @@ function dailyFormDraftItems() {
 // 相似/重复提示走后端内存轻量接口（防抖 200ms + 序号防乱序），不拉全量历史台账到前端。
 let _dhHintTimer = null;
 let _dhHintSeq = 0;
+let _dhHintResult = null; // { key, exact, similar } 仅对 key 匹配的当前输入生效，输入一变旧提示立即失效
+function dailyHintQueryKey(raw, building, date) {
+  return String(date || '') + '|' + String(building || '').trim() + '|' + String(raw || '').trim();
+}
+// A10a/A09 修复：查询调度与纯渲染彻底分离。结果只在 _dhHintResult.key 等于当前输入 key 时展示，
+// 展示完直接 return，绝不以 immediate=true 自调重查；输入变化 key 改变自动作废旧结果并防抖查询新 key。
 function dailyRenderFormHints(immediate) {
   const box = document.getElementById('dhFormHints');
   if (!box || !D) return;
@@ -6532,52 +6681,73 @@ function dailyRenderFormHints(immediate) {
   const raw = p ? p.value.trim() : '';
   const building = b ? b.value.trim() : '';
   const date = D.date;
+  const key = dailyHintQueryKey(raw, building, date);
   if (!raw) {
     _dhHintSeq += 1;
+    _dhHintResult = null;
     if (_dhHintTimer) { clearTimeout(_dhHintTimer); _dhHintTimer = null; }
     box.innerHTML = '<div class="muted daily-hint-tip">录入即写入当天（' + esc(date) + '）隐患台账（来源「手工」）；同一楼宇/单位下完全相同的历史手工隐患会自动跳过不重复入库。</div>';
     return;
   }
   const items = dailyFormDraftItems();
-  let html = ledgerSplitPreviewHtml(items, false, { building, date });
-  if (typeof D._hintExact !== 'undefined' || Array.isArray(D._hintSimilar)) {
-    const exactDup = D._hintExact || [];
-    const sim = D._hintSimilar || [];
+  const baseHtml = ledgerSplitPreviewHtml(items, false, { building, date });
+  const hit = _dhHintResult && _dhHintResult.key === key ? _dhHintResult : null;
+  let html = baseHtml;
+  if (hit) {
+    const exactDup = hit.exact || [];
+    const sim = hit.similar || [];
     if (exactDup.length) {
-      box.innerHTML = html + `<div class="alert warn daily-similar-box">注意：有 ${exactDup.length} 条与已有手工隐患完全相同（保存时将自动跳过）：${exactDup.slice(0, 4).map((t) => `「${esc(t)}」`).join('、')}${exactDup.length > 4 ? ' 等' : ''}</div>`;
-      return;
-    }
-    if (sim.length) {
+      html = baseHtml + `<div class="alert warn daily-similar-box">注意：有 ${exactDup.length} 条与已有手工隐患完全相同（保存时将自动跳过）：${exactDup.slice(0, 4).map((t) => `「${esc(t)}」`).join('、')}${exactDup.length > 4 ? ' 等' : ''}</div>`;
+    } else if (sim.length) {
       const rowsTxt = sim.map((h) => `${esc(h.building || '')}：${esc(h.desc || '')}（${esc(h.found_date || '')}${h.close_date ? ' · 已销号' : ' · 未销号'}）`);
-      box.innerHTML = html + `<div class="daily-similar-box"><div class="muted">已有相似手工隐患供核对（避免重复录入）：</div>${rowsTxt.map((t) => `<div class="daily-similar-line">· ${t}</div>`).join('')}</div>`;
-      return;
+      html = baseHtml + `<div class="daily-similar-box"><div class="muted">已有相似手工隐患供核对（避免重复录入）：</div>${rowsTxt.map((t) => `<div class="daily-similar-line">· ${t}</div>`).join('')}</div>`;
     }
+    box.innerHTML = html;
+    return; // 已有当前输入的查询结果（含两数组皆空的命中）：只画框，绝不再触发查询
   }
   box.innerHTML = html;
 
+  const projectAtQuery = S.project;
   const runQuery = async () => {
     _dhHintTimer = null;
+    if (!D || S.page !== 'daily') return;
+    const curP = document.getElementById('dhProblem');
+    const curB = document.getElementById('dhBuilding');
+    const curRaw = curP ? curP.value.trim() : '';
+    const curBuilding = curB ? curB.value.trim() : '';
+    if (!curRaw) return;
+    const queryKey = dailyHintQueryKey(curRaw, curBuilding, D.date);
+    if (_dhHintResult && _dhHintResult.key === queryKey) return;
     const seq = ++_dhHintSeq;
-    const curBuilding = (document.getElementById('dhBuilding') || {}).value || '';
-    const curRaw = (document.getElementById('dhProblem') || {}).value || '';
-    if (!curRaw.trim()) return;
-    const r = await api('/api/ledger/manual/similar', {
-      project: S.project, building: curBuilding.trim(), problem: curRaw, date: D ? D.date : date,
-    });
-    if (seq !== _dhHintSeq || !D || S.page !== 'daily') return;
-    if (r.ok && r.data) {
-      D._hintExact = Array.isArray(r.data.exactTexts) ? r.data.exactTexts : [];
-      D._hintSimilar = Array.isArray(r.data.similar) ? r.data.similar : [];
-      dailyRenderFormHints(true);
+    let r;
+    try {
+      r = await api('/api/ledger/manual/similar', {
+        project: projectAtQuery, building: curBuilding, problem: curRaw, date: D.date,
+      });
+    } catch (e) {
+      return; // 网络异常不连环重试；保持当前基础预览，下次输入再查
     }
+    if (seq !== _dhHintSeq || !D || S.page !== 'daily' || S.project !== projectAtQuery) return;
+    const nowKey = dailyHintQueryKey(
+      (document.getElementById('dhProblem') || {}).value || '',
+      (document.getElementById('dhBuilding') || {}).value || '',
+      D.date,
+    );
+    if (queryKey !== nowKey) {
+      // 等待期间用户又改了字：丢弃迟到旧结果，为新输入重新排一次防抖查询
+      dailyRenderFormHints(false);
+      return;
+    }
+    const exact = r && r.ok && r.data && Array.isArray(r.data.exactTexts) ? r.data.exactTexts : [];
+    const similar = r && r.ok && r.data && Array.isArray(r.data.similar) ? r.data.similar : [];
+    _dhHintResult = { key: queryKey, exact, similar };
+    D._hintExact = exact;
+    D._hintSimilar = similar;
+    dailyRenderFormHints(false); // 命中上面 _dhHintResult.key === key 分支，只渲染不查询，100% 收敛
   };
-  if (immediate === true) {
-    if (_dhHintTimer) { clearTimeout(_dhHintTimer); _dhHintTimer = null; }
-    runQuery();
-  } else {
-    if (_dhHintTimer) clearTimeout(_dhHintTimer);
-    _dhHintTimer = setTimeout(runQuery, 200);
-  }
+  if (_dhHintTimer) clearTimeout(_dhHintTimer);
+  if (immediate === true) runQuery();
+  else _dhHintTimer = setTimeout(runQuery, 200);
 }
 
 async function reloadDailyKeep() {
@@ -6591,59 +6761,76 @@ function setDailyDateAndReload(nextDate) {
   setDailyDate(nextDate);
   D.date = nextDate;
   D.month = nextDate.slice(0, 7);
+  // A06：切日期开始加载即清空旧日期照片列表并显示加载占位，旧卡片立刻不可点，杜绝误删新日期同哈希照片。
+  D.loaded = false;
+  D.items = [];
   D.photoRenderLimit = 30;
   D.selected.clear();
   D._hintExact = undefined;
   D._hintSimilar = undefined;
+  _dhHintResult = null;
+  _dhHintSeq += 1;
+  if (_dhHintTimer) { clearTimeout(_dhHintTimer); _dhHintTimer = null; }
   const df = document.getElementById('dhDateFound');
   if (df) df.value = nextDate; // 只读框同步显示新选日期
   const dInput = document.getElementById('dhDate');
   if (dInput) dInput.value = nextDate;
   dailyRefreshStatsDom();
+  dailyRefreshPhotosDom();
   return reloadDailyKeep();
 }
 
 async function uploadDailyPhotoFiles(files) {
   if (!D) return;
   const dateAtStart = D.date;
+  const projectAtStart = S.project;
   const r = await uploadPhotosWithProgress(
     '上传每日巡检照片',
     files,
     '/api/daily/photo/upload',
-    (extra) => ({ project: S.project, date: dateAtStart, ...extra }),
+    (extra) => ({ project: projectAtStart, date: dateAtStart, ...extra }),
     {},
   );
-  await afterDailyPhotosChanged(r);
+  await afterDailyPhotosChanged(r, { project: projectAtStart, date: dateAtStart });
 }
 
 async function pasteDailyPhotos() {
   if (!D) return;
   const dateAtStart = D.date;
+  const projectAtStart = S.project;
   const r = await pastePhotosFromSystemClipboard({
     prefix: '粘贴每日巡检照片',
     endpoint: '/api/daily/photo/upload',
-    buildBody: (extra) => ({ project: S.project, date: dateAtStart, ...extra }),
+    buildBody: (extra) => ({ project: projectAtStart, date: dateAtStart, ...extra }),
   });
-  if (r) await afterDailyPhotosChanged(r);
+  if (r) await afterDailyPhotosChanged(r, { project: projectAtStart, date: dateAtStart });
 }
 
-async function afterDailyPhotosChanged(r) {
+async function afterDailyPhotosChanged(r, ctx) {
   if (!D || !r) return;
+  // A03：闭包固定「上传那一刻」的项目、日期与文件哈希快照，跨日/切项目后点撤销绝不会按新日期或文件名误删。
+  const undoProject = (ctx && ctx.project) || S.project;
+  const undoDate = (ctx && ctx.date) || (D && D.date) || S.dailyDate;
   await reloadDailyKeep();
   if (r.saved > 0 && !r.duplicates && !(r.failed || []).length && !r.cancelled) {
-    const addedNames = (r.names || []).slice();
+    const addedItems = Array.isArray(r.saved_items) && r.saved_items.length
+      ? r.saved_items.map((it) => ({ name: it.name, hash: it.hash || '' }))
+      : (r.names || []).map((n) => ({ name: n, hash: '' }));
     toast(`已加入 ${r.saved} 张照片`, false, {
       duration: 6000,
       actionLabel: '撤销',
       action: async () => {
         let undone = 0;
-        // 只按文件名撤销本页刚上传的文件，绝不触碰实测/月检目录。
-        for (const name of addedNames) {
-          const res = await api('/api/daily/photo/delete', { project: S.project, date: D ? D.date : S.dailyDate, filename: name });
-          if (res.ok) undone += 1;
+        // 只撤销本页直传目录中本批文件名且内容哈希一致的文件，绝不触碰实测/月检目录或其它日期目录。
+        for (const it of addedItems) {
+          const res = await api('/api/daily/photo/delete', {
+            project: undoProject, date: undoDate, filename: it.name, expect_hash: it.hash,
+          });
+          if (res.ok && res.data && Number(res.data.deleted || 0) > 0 && !(res.data.failed || []).length) undone += 1;
         }
         await reloadDailyKeep();
-        toast(`已撤销 ${undone} 张照片`);
+        if (undone === addedItems.length) toast(`已撤销 ${undone} 张照片`);
+        else toast(`已撤销 ${undone} 张，${addedItems.length - undone} 张未撤销（内容已变化或正被占用，未强行删除）`, true, { duration: 5000 });
       },
     });
   }
@@ -6651,6 +6838,7 @@ async function afterDailyPhotosChanged(r) {
 
 async function rotateDailyPhotoByHash(hash, direction, isFromViewer) {
   if (!D) return;
+  if (!D.loaded) { toast('正在加载所选日期的照片，请稍候再操作', true); return; }
   const item = D.items.find((x) => x.hash === hash);
   if (item && !dailyIsPureLocal(item)) {
     const ext = dailyExternalSummary(item);
@@ -6670,6 +6858,7 @@ async function rotateDailyPhotoByHash(hash, direction, isFromViewer) {
 
 async function deleteDailyPhotoByHash(hash) {
   if (!D) return;
+  if (!D.loaded) { toast('正在加载所选日期的照片，请稍候再操作', true); return; }
   const item = D.items.find((x) => x.hash === hash);
   if (!item) { toast('该照片已不在当前列表，请刷新查看'); return; }
   if (!dailyIsPureLocal(item)) {
@@ -6806,6 +6995,9 @@ async function submitDailyHazards() {
 
   const btn = document.getElementById('dhAddBtn');
   if (btn) { btn.disabled = true; btn.textContent = '保存中…'; }
+  // A11/A12：记录本次提交文本快照，回来后只在真正入库且用户未继续改动时才清空对应输入框。
+  const submittedProblem = probEl ? probEl.value : '';
+  const submittedNote = noteEl ? noteEl.value : '';
   // 一次批量请求：服务端单事务写入 + 按「同楼宇+同问题」跨历史去重跳过 + 强制使用当天日期。
   const r = await api('/api/ledger/manual/batch-add', {
     project: S.project,
@@ -6820,12 +7012,17 @@ async function submitDailyHazards() {
   const saved = Number(r.data && r.data.saved) || 0;
   const skipped = Number(r.data && r.data.skipped) || 0;
   if (note) await ensureNoteInLibrary(note);
-  if (probEl) probEl.value = '';
-  if (noteEl) noteEl.value = '';
-  D.draftProblem = '';
-  D.draftNote = '';
-  D._hintExact = undefined;
-  D._hintSimilar = undefined;
+  if (saved > 0) {
+    if (probEl && probEl.value === submittedProblem) probEl.value = '';
+    if (noteEl && noteEl.value === submittedNote) noteEl.value = '';
+  }
+  if (D) {
+    D.draftProblem = probEl ? probEl.value : '';
+    D.draftNote = noteEl ? noteEl.value : '';
+    D._hintExact = undefined;
+    D._hintSimilar = undefined;
+  }
+  _dhHintResult = null;
   await reloadDailyKeep();
 
   const parts = [];
@@ -6834,7 +7031,8 @@ async function submitDailyHazards() {
   if (saved > 0) {
     toast(`已同步到隐患台账（${found}）：${parts.join('，') || '无变化'}`, false, { duration: skipped ? 4200 : 3000 });
   } else {
-    toast(skipped ? `有 ${skipped} 条与已有手工隐患完全相同，已自动跳过未重复入库` : '没有需要新增的隐患', true, { duration: 4200 });
+    // 全重复 saved=0：保留用户原稿不抹掉，用温和提示而非红错。
+    toast(skipped ? `有 ${skipped} 条与已有手工隐患完全相同，未重复入库（已保留输入内容，可直接修改后重试）` : '没有需要新增的隐患', false, { duration: 4800 });
   }
 }
 
@@ -6876,7 +7074,7 @@ function openDailyExportDialog() {
   });
 }
 
-async function renderDaily(main) {
+async function renderDaily(main, renderSeq) {
   if (!S.project) {
     main.innerHTML = `<h1 class="page-title">${uiIco('calendar')} 每日消防巡检</h1><div class="alert info">请先在左上角选择项目。</div>`;
     D = null;
@@ -6911,15 +7109,15 @@ async function renderDaily(main) {
 
   main.innerHTML = `
     <div class="page-head sticky-head daily-sticky-bar">
-      <div class="daily-bar-left">
+      <div class="page-bar-left daily-bar-left">
         <h1 class="page-title">${uiIco('calendar')} 每日消防巡检</h1>
-        <span class="daily-bar-summary" id="dhInlineStat">照片 0 张 · 本日隐患 0 条</span>
+        <span class="daily-bar-summary page-bar-summary" id="dhInlineStat">照片 0 张 · 本日隐患 0 条</span>
       </div>
       <div class="page-actions">
-        <label class="field-inline"><span class="muted">月份</span><select class="inp" id="dhMonthSel" style="width:114px"></select></label>
-        <button type="button" class="btn" id="dhPrevDay" title="前一天" aria-label="前一天">‹</button>
-        <input type="date" class="inp" id="dhDate" value="${esc(date)}" style="width:138px" title="切换查看与登记的日期（本页隐患只登记并显示此日期）">
-        <button type="button" class="btn" id="dhNextDay" title="后一天" aria-label="后一天">›</button>
+        <label class="field-inline"><span class="muted">月份</span><select class="inp bar-sel-month" id="dhMonthSel"></select></label>
+        <button type="button" class="btn btn-sq" id="dhPrevDay" title="前一天" aria-label="前一天">‹</button>
+        <input type="date" class="inp bar-sel-date" id="dhDate" value="${esc(date)}" title="切换查看与登记的日期（本页隐患只登记并显示此日期）">
+        <button type="button" class="btn btn-sq" id="dhNextDay" title="后一天" aria-label="后一天">›</button>
         <button type="button" class="btn" id="dhTodayBtn">今天</button>
         <button type="button" class="btn primary" id="dhExportBtn">${uiIco('download')}导出照片包</button>
       </div>
@@ -6971,10 +7169,10 @@ async function renderDaily(main) {
           <span class="muted">添加即写入隐患台账（日期固定为上方所选日期），无需二次保存</span>
         </div>
       </div>
-      <div class="daily-toolbar-row" style="margin-top:12px">
-        <div><span class="daily-hazard-list-title">本日隐患（<span id="dhHazardDayLabel">${esc(date)}</span>）</span> <span class="muted" style="font-size:11.5px">只显示所选日期的手工隐患</span></div>
+      <div class="daily-toolbar-row dh-hazard-bar">
+        <span class="daily-hazard-list-title">本日隐患（<span id="dhHazardDayLabel">${esc(date)}</span>）</span>
         <span class="spacer"></span>
-        <input type="search" class="inp daily-search-inp" id="dhHazardSearch" placeholder="搜索本日隐患" value="${esc(D.hazardSearch || '')}">
+        <input type="search" class="inp daily-search-inp" id="dhHazardSearch" placeholder="搜索楼宇、问题、整改人、备注" value="${esc(D.hazardSearch || '')}">
         <span class="muted" id="dhHazardCountText"></span>
         <button type="button" class="btn sm" id="dhBulkClose" disabled>批量销号</button>
         <button type="button" class="btn sm danger" id="dhBulkDel" disabled>批量删除</button>
@@ -7081,7 +7279,7 @@ async function renderDaily(main) {
   $('#dhHazardTableWrap').onclick = (e) => {
     const editBtn = e.target.closest('[data-dh-edit]');
     if (editBtn) {
-      openLedgerEditor(editBtn.dataset.dhEdit, { rows: D.hazards, meta: D.meta, defaultDate: D.date, onSaved: reloadDailyKeep });
+      openLedgerEditor(editBtn.dataset.dhEdit, { rows: D.hazards, meta: D.meta, defaultDate: D.date, lockDate: true, onSaved: reloadDailyKeep });
       return;
     }
     const delBtn = e.target.closest('[data-dh-hdel]');
@@ -7180,9 +7378,13 @@ function bindLedgerShellEvents(main) {
     let timer = null;
     // 只重绘表格区域，输入框和输入法状态保持不变——中文拼音不会再被打断。
     search.oninput = () => {
+      // A01：先把搜索词同步进 L.search（导出与筛选立即一致），DOM 重绘再做 180ms 防抖且只针对仍在文档中的节点。
+      L.search = search.value;
+      const scNow = main.querySelector('#ledgerSearchClear');
+      if (scNow) scNow.hidden = !L.search;
       clearTimeout(timer);
       timer = setTimeout(() => {
-        L.search = search.value;
+        if (!search.isConnected || S.page !== 'ledger' || !L) return;
         renderLedgerBody();
       }, 180);
     };
@@ -7319,12 +7521,13 @@ function bindLedgerBulkEvents() {
 
 
 // ==================== 隐患规则库 ====================
-async function renderRules(main) {
+async function renderRules(main, renderSeq) {
   // 每次进入页面都从服务端取一次（两个请求并行发出），保证改完立即看到。
   const [libResp, noteResp] = await Promise.all([
     api('/api/tenant/library'),
     api('/api/note/library'),
   ]);
+  if (renderSeq !== _renderSeq) return;
   if (libResp.ok) applyTenantLibrary(libResp.data);
   // 备注快捷常用语库（全局共用）
   const noteLib = (noteResp.ok && Array.isArray(noteResp.data)) ? noteResp.data : [];
@@ -7412,10 +7615,10 @@ async function renderRules(main) {
     </tr>`;
   }).join('');
 
-  main.innerHTML = `<div class="page-head">
-      <div>
-        <h1 class="page-title">📚 规则库管理</h1>
-        <div class="page-desc">维护高频短语、匹配规则与备注常用语，保存后立即用于预填与 Word 导出。</div>
+  main.innerHTML = `<div class="page-head sticky-head" title="维护高频短语、匹配规则与备注常用语，保存后立即用于预填与 Word 导出。">
+      <div class="page-bar-left">
+        <h1 class="page-title">${uiIco('book')} 规则库管理</h1>
+        <span class="page-bar-summary">短语 ${phraseCount} · 规则 ${ruleCount} · 备注 ${noteCount}</span>
       </div>
       <div class="page-actions">
         <button type="button" class="btn" id="ruleReset">恢复内置词库</button>
@@ -7671,7 +7874,7 @@ async function renderRules(main) {
   switchTab(prefer);
 }
 
-async function renderBaseinfo(main) {
+async function renderBaseinfo(main, renderSeq) {
   _baseinfoSavedSnapshot = null;
   if (!S.projects.length) {
     main.innerHTML = `
@@ -7711,6 +7914,7 @@ async function renderBaseinfo(main) {
   const projPromise = api(`/api/project?name=${encodeURIComponent(S.project)}`);
   const tbasePromise = api(`/api/tenant/base?project=${encodeURIComponent(S.project)}`);
   const projResp = await projPromise;
+  if (renderSeq !== _renderSeq) return;
   if (!projResp.ok) {
     showLoadError(main, '🗂️ 基础信息管理', '读取项目失败', projResp);
     return;
@@ -7726,6 +7930,7 @@ async function renderBaseinfo(main) {
   );
 
   const tbaseResp = await tbasePromise;
+  if (renderSeq !== _renderSeq) return;
   if (!tbaseResp.ok) {
     showLoadError(main, '🗂️ 基础信息管理', '读取承租单位基础数据失败', tbaseResp);
     return;
@@ -7734,10 +7939,10 @@ async function renderBaseinfo(main) {
   const tenants = Array.isArray(tbase['承租单位']) ? tbase['承租单位'] : [];
 
   main.innerHTML = `
-    <div class="page-head">
-      <div>
-        <h1 class="page-title">基础信息管理</h1>
-        <div class="page-desc">维护项目和楼栋的系统清单，录一次，每月实测直接复用。</div>
+    <div class="page-head sticky-head" title="维护项目和楼栋的系统清单，录一次，每月实测直接复用。">
+      <div class="page-bar-left">
+        <h1 class="page-title">${uiIco('building')} 基础信息管理</h1>
+        <span class="page-bar-summary">当前项目：${esc(S.project || '未选择')}</span>
       </div>
     </div>
 
@@ -7965,7 +8170,7 @@ async function renderBaseinfo(main) {
       '人员库': staffLib,
     };
     const ok = await saveWithStatus($('#saveCover'), '/api/project/save',
-      { name: S.project, data },
+      { project: S.project, name: S.project, data },
       { okText: '封面信息已保存', failText: '保存封面信息失败' });
     if (ok) _baseinfoSavedSnapshot = baseinfoSnapshotValue();
   };
@@ -8068,7 +8273,7 @@ async function renderBaseinfo(main) {
       const name = S._bldSel || bname;
       if (!(await askConfirm(`确定删除楼栋「${name}」？（记录和照片会保留）`, { okText: '删除', danger: true }))) return;
       const data = { ...proj, '楼栋': buildings.filter(b => b['名称'] !== name) };
-      const r = await api('/api/project/save', { name: S.project, data });
+      const r = await api('/api/project/save', { project: S.project, name: S.project, data });
       if (r.ok) { toast('已删除'); S._bldEditing = false; render(); } else toast(r.error, true);
     };
   }
@@ -8083,7 +8288,7 @@ async function renderBaseinfo(main) {
       if (!name) return toast('请输入楼栋名称', true);
       if (buildings.some(b => b['名称'] === name)) return toast('楼栋已存在', true);
       const data = { ...proj, '楼栋': [...buildings, { '名称': name, '系统': [] }] };
-      const r = await api('/api/project/save', { name: S.project, data });
+      const r = await api('/api/project/save', { project: S.project, name: S.project, data });
       if (r.ok) { toast('已添加'); render(); } else toast(r.error, true);
       } finally {
           btn.disabled = false;
@@ -8196,15 +8401,16 @@ async function doRestore(input, btn) {
 }
 
 // 独立于项目的「备份与恢复」页：刚登录、还没建项目时也能恢复备份。
-async function renderDataPage(main) {
+async function renderDataPage(main, renderSeq) {
   const months = S.project ? await exportMonthsFor(S.project) : [];
+  if (renderSeq !== _renderSeq) return;
   const selected = months.includes(S.month) ? S.month : months[0] || '';
   const monthOpts = months.map((m) => `<option value="${esc(m)}" ${m === selected ? 'selected' : ''}>${esc(m)}</option>`).join('');
   main.innerHTML = `
-    <div class="page-head sticky-head">
-      <div>
-        <h1 class="page-title">💾 备份与恢复</h1>
-        <div class="page-desc">数据只保存在本机；备份导出、恢复与日常维护都在这里，自动同步在左下角「同步」里。</div>
+    <div class="page-head sticky-head" title="数据只保存在本机；备份导出、恢复与日常维护都在这里，自动同步在左下角「同步」里。">
+      <div class="page-bar-left">
+        <h1 class="page-title">${uiIco('save')} 备份与恢复</h1>
+        <span class="page-bar-summary">本机备份 · 照片包导出</span>
       </div>
     </div>
 
@@ -8619,6 +8825,7 @@ function watchTaskProgress(op, taskId, opts) {
     if (stopped) return;
     try {
       const r = await api('/api/progress?task=' + encodeURIComponent(taskId));
+      if (stopped) return; // C14：停止后晚到的在途轮询响应直接丢弃，不覆盖已写入的失败原因与明细。
       // 后端 /api/progress 直接返回任务快照（不是 {ok,data} 包装）。
       const st = (r && (r.state || r.running !== undefined)) ? r : (r && r.data ? r.data : null);
       if (st && st.state !== 'idle') {
@@ -8725,7 +8932,7 @@ async function renderBldConfig(bname, buildings, proj, target) {
         ...proj,
         '楼栋': buildings.map(x => x['名称'] === bname ? { ...x, '系统': newSystems } : x),
       };
-      const r = await api('/api/project/save', { name: S.project, data });
+      const r = await api('/api/project/save', { project: S.project, name: S.project, data });
       if (r.ok) toast('已保存'); else toast(r.error, true);
       } finally {
           btn.disabled = false;
@@ -8822,6 +9029,8 @@ document.addEventListener('click', (e) => {
 // 正在运行的进度弹窗/进度遮罩不响应 Esc，避免误丢正在执行的任务状态。
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
+    // A15：输入法按 Esc 是取消候选词，绝不因此销毁编辑弹窗丢表单。
+    if (e.isComposing || e.keyCode === 229) return;
     const confirms = document.querySelectorAll('.confirm-mask');
     if (confirms.length) {
       const no = confirms[confirms.length - 1].querySelector('[data-no]');

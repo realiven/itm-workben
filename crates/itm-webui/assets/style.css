@@ -2466,8 +2466,24 @@ table.work-tbl tbody tr:last-child td { border-bottom: none; }
 .tenant-work-row.is-ok .work-inline-status { border-color: var(--ok-border); background: var(--ok-soft); color: var(--ok-ink); font-weight: 600; }
 
 @media (max-width: 1180px) {
-  .work-tbl { min-width: 760px; }
-  table.work-tbl .work-photos, table.work-tbl td:nth-child(4) { display: none; }
+  /* B10：必须用 table.work-tbl（优先级 0,1,1）压过第 2394 行基础 table.work-tbl 的 min-width:880px，让表格宽随容器不横滚 */
+  table.work-tbl { min-width: 0; width: 100%; }
+  table.work-tbl .work-col-photos, table.work-tbl .work-photos,
+  table.work-tbl th:nth-child(4), table.work-tbl td:nth-child(4) { display: none; }
+  /* 实测 5 可见列百分比之和=100%，操作列 28% 保证「查看/编辑/删除」完整显示 */
+  table.work-tbl col:nth-child(1) { width: 21%; }
+  table.work-tbl col:nth-child(2) { width: 17%; }
+  table.work-tbl col:nth-child(3) { width: 11%; }
+  table.work-tbl col:nth-child(5) { width: 23%; }
+  table.work-tbl col:nth-child(6) { width: 28%; }
+  /* 月检 6 可见列百分比之和=100%（优先级高于上面通用规则，单独适配月检各列） */
+  table.tenant-work-tbl col:nth-child(1) { width: 19%; }
+  table.tenant-work-tbl col:nth-child(2) { width: 15%; }
+  table.tenant-work-tbl col:nth-child(3) { width: 11%; }
+  table.tenant-work-tbl col:nth-child(5) { width: 20%; }
+  table.tenant-work-tbl col:nth-child(6) { width: 10%; }
+  table.tenant-work-tbl col:nth-child(7) { width: 25%; }
+  table.work-tbl td.work-ops, table.work-tbl .work-ops-col { white-space: nowrap; }
 }
 
 /* ================================================================
@@ -3337,3 +3353,249 @@ button:focus-visible, a:focus-visible, .nav-item:focus-visible, [role="button"]:
   margin-top: 10px; margin-bottom: 6px; font-size: 12.5px;
 }
 .daily-hazard-list-title { font-weight: 700; color: var(--text); }
+/* ==================== 2026-12-26 全站页头统一「单行吸顶」+ 本日隐患列宽重做 ====================
+   与每日消防巡检同一结构：左侧「线性图标标题 + 摘要胶囊」，右侧当前月份/日期与主操作；
+   所有页面 flex-wrap:nowrap 严格一行、position:sticky 吸在主滚动区顶边不随滚轮移动。 */
+.page-head, .sticky-head, .page-head.ledger-head {
+  container-type: inline-size;
+  position: sticky;
+  top: 0;
+  z-index: 30;
+  display: flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 0;
+  margin: 0 0 10px 0;
+  padding: 9px 0 9px 0;
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  box-shadow: none;
+}
+.page-head > .page-bar-left,
+.page-head > div.page-bar-left,
+.sticky-head > .page-bar-left,
+.page-head .daily-bar-left {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+}
+.page-head .page-title, .sticky-head .page-title {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 7px;
+  flex: 0 0 auto;
+  margin: 0;
+  font-size: 17px;
+  line-height: 1.3;
+  white-space: nowrap;
+  letter-spacing: .2px;
+}
+.page-head .page-title .ui-ico, .sticky-head .page-title .ui-ico {
+  width: 18px; height: 18px; flex: none; color: var(--primary);
+}
+.page-head .page-desc, .sticky-head .page-desc { display: none; }
+.page-head .page-title-month, .sticky-head .page-title-month { display: none; }
+.page-bar-summary, .page-head .daily-bar-summary {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 11.5px;
+  line-height: 1.3;
+  color: var(--text-2);
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.page-head .page-actions, .sticky-head .page-actions, .ledger-head .page-actions {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 6px;
+  margin-left: auto;
+  min-width: 0;
+  flex: 0 1 auto;
+  white-space: nowrap;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  padding-bottom: 1px;
+}
+.page-head .page-actions::-webkit-scrollbar, .sticky-head .page-actions::-webkit-scrollbar { display: none; }
+.page-head .page-actions > *, .sticky-head .page-actions > * { flex: none; }
+.page-head .export-group, .sticky-head .export-group {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 5px;
+  margin-left: 0;
+  flex: none;
+}
+.page-head .field-inline, .sticky-head .field-inline {
+  display: inline-flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 400;
+  letter-spacing: 0;
+  white-space: nowrap;
+  flex: none;
+}
+.page-head .field-inline > .muted, .sticky-head .field-inline > .muted { white-space: nowrap; }
+.page-head .inp, .sticky-head .inp {
+  height: 30px;
+  padding: 0 8px;
+  font-size: 12.5px;
+  line-height: 1;
+}
+.page-head .btn, .sticky-head .btn {
+  height: 30px;
+  padding: 0 10px;
+  font-size: 12.5px;
+  gap: 4px;
+  border-radius: var(--radius-sm);
+  white-space: nowrap;
+  flex: none;
+}
+.page-head .btn .ui-ico, .sticky-head .btn .ui-ico { width: 14px; height: 14px; flex: none; }
+.page-head .btn.sm, .sticky-head .btn.sm { height: 28px; padding: 0 9px; font-size: 12px; }
+.page-head .btn.btn-sq, .sticky-head .btn.btn-sq { width: 28px; padding: 0; }
+.page-head .page-actions .bar-sel-month, .sticky-head .page-actions .bar-sel-month,
+.page-head .field-inline .bar-sel-month, .sticky-head .field-inline .bar-sel-month { width: 110px; flex: 0 0 110px; }
+.page-head .page-actions .bar-sel-sec, .sticky-head .page-actions .bar-sel-sec { width: 88px; flex: 0 0 88px; }
+.page-head .page-actions .bar-sel-sort, .sticky-head .page-actions .bar-sel-sort { width: 122px; flex: 0 0 122px; }
+.page-head .page-actions .bar-sel-date, .sticky-head .page-actions .bar-sel-date { width: 130px; flex: 0 0 130px; }
+
+/* 用容器查询而非 @media：根元素 CSS zoom 缩放后媒体查询仍按未缩放窗口宽判断，会漏判真实挤压。 */
+@container (max-width: 1120px) {
+  .page-head .page-bar-summary, .sticky-head .page-bar-summary { display: none; }
+}
+@container (max-width: 760px) {
+  .page-head .field-inline > .muted, .sticky-head .field-inline > .muted { display: none; }
+}
+
+/* 每日消防巡检「本日隐患」专用表格：
+   1) 列表标题已标明所选日期，去掉每行重复的发现日期列，把宽度还给内容列；
+   2) 不套内嵌纵向滚动框，整页统一由 .main 滚动，避免双滚动条与表头嵌套吸顶；
+   3) 操作列不钉右侧（避免遮住备注），固定列宽度压紧，弹性列全部留给问题描述。 */
+.dh-hazard-bar { flex-wrap: wrap; row-gap: 6px; }
+.dh-hazard-bar .daily-search-inp { width: 236px; flex: 0 1 236px; min-width: 150px; }
+.dh-hazard-bar .dh-hazard-count, .dh-hazard-bar #dhHazardCountText { white-space: nowrap; font-size: 12px; }
+.dh-hazard-table-wrap {
+  overflow-x: auto;
+  overflow-y: visible;
+  max-height: none !important;
+  min-height: 0 !important;
+  background: var(--surface);
+}
+table.dh-hazard-tbl {
+  table-layout: fixed;
+  width: 100%;
+  min-width: 760px;
+  border-collapse: separate;
+  border-spacing: 0;
+}
+table.dh-hazard-tbl col.dh-col-check { width: 34px; }
+table.dh-hazard-tbl col.dh-col-building { width: 16%; }
+table.dh-hazard-tbl col.dh-col-problem { width: auto; }
+table.dh-hazard-tbl col.dh-col-status { width: 102px; }
+table.dh-hazard-tbl col.dh-col-staff { width: 92px; }
+table.dh-hazard-tbl col.dh-col-note { width: 14%; }
+table.dh-hazard-tbl col.dh-col-ops { width: 104px; }
+table.dh-hazard-tbl thead th {
+  position: static;
+  cursor: default;
+  padding: 8px;
+  font-size: 12px;
+  line-height: 1.3;
+  vertical-align: middle;
+  white-space: nowrap;
+}
+table.dh-hazard-tbl thead th.ledger-check-cell { text-align: center; }
+table.dh-hazard-tbl tbody td {
+  padding: 8px;
+  vertical-align: middle;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+table.dh-hazard-tbl tbody td.ledger-check-cell { text-align: center; }
+.dh-building-cell { overflow-wrap: anywhere; }
+.dh-building-text {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.4;
+}
+.dh-problem-cell { min-width: 0; }
+table.dh-hazard-tbl .dh-problem-cell .ledger-problem {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+  white-space: normal;
+  color: var(--text);
+}
+.dh-status-cell .pill { margin: 0; line-height: 1.45; }
+.dh-status-sub {
+  display: block;
+  margin-top: 3px;
+  font-size: 11px;
+  line-height: 1.2;
+  color: var(--text-2);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.dh-staff-text {
+  display: block;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.4;
+  color: var(--text);
+}
+.dh-note-text {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  line-height: 1.4;
+  color: var(--text-2);
+}
+table.dh-hazard-tbl td.dh-ops-cell, table.dh-hazard-tbl th.dh-ops-cell {
+  position: static;
+  white-space: nowrap;
+  text-align: left;
+}
+table.dh-hazard-tbl td.dh-ops-cell { padding-left: 6px; padding-right: 6px; }
+table.dh-hazard-tbl td.dh-ops-cell .btn {
+  height: 27px;
+  padding: 0 7px;
+  margin: 0;
+  font-size: 12px;
+}
+table.dh-hazard-tbl td.dh-ops-cell .btn + .btn { margin-left: 4px; }
+table.dh-hazard-tbl .ledger-empty { padding: 24px 14px !important; }

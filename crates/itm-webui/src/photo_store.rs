@@ -216,6 +216,33 @@ fn write_processed_named(
     Ok((hash.to_string(), actual, reused_existing))
 }
 
+/// D01 磁盘兜底：备份恢复后 `.photo-index.json` 可能不存在或漏项，此时索引查不到已落盘照片。
+/// 对「索引里未登记的」目录图片文件流式算内容 SHA-256，命中同内容哈希即视为重复并返回现有文件名。
+fn find_unindexed_disk_photo(
+    blobs: &itm_sync::blob::BlobStore,
+    dir: &Path,
+    hash: &str,
+    idx: &PhotoIndex,
+) -> Option<String> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    for e in entries.flatten() {
+        let path = e.path();
+        if !path.is_file() { continue; }
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') || idx.files.contains_key(&name) { continue; }
+        let ext_ok = path.extension().and_then(|s| s.to_str())
+            .map(|x| matches!(x.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png" | "bmp"))
+            .unwrap_or(false);
+        if !ext_ok { continue; }
+        if let Ok(meta) = blobs.put_file(&path) {
+            if meta.hash == hash {
+                return Some(name);
+            }
+        }
+    }
+    None
+}
+
 /// 带去重语义的上传结果。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UploadPhotoOutcome {
@@ -245,6 +272,9 @@ pub fn store_photo_upload_dedup(
             return Ok(UploadPhotoOutcome::Duplicate(existing_name.clone()));
         }
     }
+    if let Some(existing_name) = find_unindexed_disk_photo(blobs, dir, &meta.hash, &idx) {
+        return Ok(UploadPhotoOutcome::Duplicate(existing_name));
+    }
     let (_h, actual, _reused) = write_processed_named(blobs, dir, filename, &processed, &meta.hash)?;
     Ok(UploadPhotoOutcome::Added(meta.hash, actual))
 }
@@ -271,6 +301,9 @@ pub fn store_photo_upload_dedup_extra(
             return Ok(UploadPhotoOutcome::Duplicate(existing_name.clone()));
         }
     }
+    if let Some(existing_name) = find_unindexed_disk_photo(blobs, dir, &meta.hash, &idx) {
+        return Ok(UploadPhotoOutcome::Duplicate(existing_name));
+    }
     if let Some(where_label) = extra_known.get(&meta.hash) {
         return Ok(UploadPhotoOutcome::Duplicate(where_label.clone()));
     }
@@ -285,13 +318,49 @@ pub fn replace_photo_bytes(
     filename: &str,
     new_jpeg_bytes: &[u8],
 ) -> Result<String, String> {
+    let target = dir.join(filename);
+    let old_bytes = std::fs::read(&target).ok();
+    let mut old_idx = PhotoIndex::load(dir);
+    let old_index_hash = old_idx.files.get(filename).cloned();
     let meta = blobs.put_bytes(new_jpeg_bytes)?;
-    write_file_atomic(&dir.join(filename), new_jpeg_bytes)?;
+    write_file_atomic(&target, new_jpeg_bytes)?;
     let mut idx = PhotoIndex::load(dir);
     idx.files.insert(filename.to_string(), meta.hash.clone());
-    idx.save(dir)?;
+    if let Err(e) = idx.save(dir) {
+        // C12b 回滚补偿：索引保存失败时把磁盘像素与索引退回旧状态，杜绝「像素已换、索引仍旧」三方撕裂。
+        match &old_bytes {
+            Some(ob) => {
+                let _ = write_file_atomic(&target, ob);
+            }
+            None => {
+                let _ = std::fs::remove_file(&target);
+            }
+        }
+        match old_index_hash {
+            Some(h) => { old_idx.files.insert(filename.to_string(), h); }
+            None => { old_idx.files.remove(filename); }
+        }
+        let _ = old_idx.save(dir);
+        purge_thumb_cache(dir, filename);
+        return Err(format!("照片索引保存失败，已恢复原照片与索引：{e}"));
+    }
     purge_thumb_cache(dir, filename);
     Ok(meta.hash)
+}
+
+/// 本地删除/旋转中途失败后的文件与索引恢复：按内存备份的原字节与旧索引哈希写回并落盘。
+pub fn restore_photo_local(dir: &Path, filename: &str, bytes: &[u8], index_hash: &str) -> Result<(), String> {
+    let target = dir.join(filename);
+    write_file_atomic(&target, bytes)?;
+    let mut idx = PhotoIndex::load(dir);
+    if index_hash.is_empty() {
+        idx.files.remove(filename);
+    } else {
+        idx.files.insert(filename.to_string(), index_hash.to_string());
+    }
+    idx.save(dir)?;
+    purge_thumb_cache(dir, filename);
+    Ok(())
 }
 
 /// 给手动旋转编码后的 JPEG 打上「已处理像素」标记（幂等，已有则不重复插）。
@@ -329,7 +398,13 @@ pub fn read_photo(blobs: &itm_sync::blob::BlobStore, dir: &Path, filename: &str)
 
 /// 删除照片：移除文件名文件、索引项与缩略图缓存；blob 保留（避免误删共享内容）。
 pub fn delete_photo(dir: &Path, filename: &str) -> Result<(), String> {
-    let _ = std::fs::remove_file(dir.join(filename));
+    let path = dir.join(filename);
+    if let Err(e) = std::fs::remove_file(&path) {
+        // C10：文件被占用等删除失败必须如实返回 Err（不删索引、不清缓存），绝不吞错报成功。
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(format!("照片文件删除失败（可能正被其它程序占用）：{e}"));
+        }
+    }
     purge_thumb_cache(dir, filename);
     let mut idx = PhotoIndex::load(dir);
     idx.files.remove(filename);

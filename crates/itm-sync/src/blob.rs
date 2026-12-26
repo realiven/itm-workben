@@ -190,9 +190,27 @@ impl BlobStore {
         Ok(out)
     }
 
+    fn part_path(&self, session: &str, hash: &str) -> PathBuf {
+        let clean: String = session
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .take(64)
+            .collect();
+        if clean.is_empty() {
+            self.root.join(".tmp").join(format!("{hash}.part"))
+        } else {
+            self.root.join(".tmp").join(format!("{hash}.{clean}.part"))
+        }
+    }
+
     /// 接收端：把分块按序号写入临时文件，最后用整文件哈希校验并落盘。
     pub fn write_part(&self, hash: &str, index: u64, data: &[u8]) -> Result<(), String> {
-        let part = self.root.join(".tmp").join(format!("{hash}.part"));
+        self.write_part_in("", hash, index, data)
+    }
+
+    /// 带下载会话标识的分块写入：不同会话各写各的临时文件，杜绝并发会话互相移走/覆盖 `.part`。
+    pub fn write_part_in(&self, session: &str, hash: &str, index: u64, data: &[u8]) -> Result<(), String> {
+        let part = self.part_path(session, hash);
         let mut file = fs::OpenOptions::new()
             .create(true)
             .write(true)
@@ -203,6 +221,11 @@ impl BlobStore {
         file.write_all(data)
             .map_err(|e| format!("写入临时对象失败：{e}"))?;
         Ok(())
+    }
+
+    /// 清理指定会话自己的分块临时文件（已成功改名时不存在，忽略即可；中断/取消时立即清不留半截）。
+    pub fn discard_part_in(&self, session: &str, hash: &str) {
+        let _ = fs::remove_file(self.part_path(session, hash));
     }
 
     /// 清掉对象库 `.tmp` 下的残留（写入中断留下的 `*.tmp`、同步中断留下的 `*.part`）。
@@ -224,7 +247,11 @@ impl BlobStore {
     }
 
     pub fn commit_part(&self, hash: &str) -> Result<BlobMeta, String> {
-        let part = self.root.join(".tmp").join(format!("{hash}.part"));
+        self.commit_part_in("", hash)
+    }
+
+    pub fn commit_part_in(&self, session: &str, hash: &str) -> Result<BlobMeta, String> {
+        let part = self.part_path(session, hash);
         // 以可写方式打开：读完校验后要把内容真正刷到磁盘再改名，
         // 断电时才不会留下「文件名是正常对象、内容却是半截」的坏对象。
         let mut file = fs::OpenOptions::new()
@@ -344,6 +371,39 @@ mod tests {
         }
         let committed = store.commit_part(&meta.hash).unwrap();
         assert_eq!(committed.hash, meta.hash);
+    }
+
+    #[test]
+    fn concurrent_part_sessions_do_not_clobber_each_other() {
+        let dir = tmp_root();
+        let store = BlobStore::new(dir.path()).unwrap();
+        let c0 = vec![1u8; CHUNK_SIZE];
+        let c1 = vec![2u8; CHUNK_SIZE];
+        let c2 = vec![3u8; 456];
+        let mut full = Vec::new();
+        full.extend_from_slice(&c0);
+        full.extend_from_slice(&c1);
+        full.extend_from_slice(&c2);
+        let hash = hex(&Sha256::digest(&full));
+
+        // A、B 两个会话交错写同一 hash：A 先提交移走文件后，B 写最后一块提交也不能丢前两块。
+        store.write_part_in("sA", &hash, 0, &c0).unwrap();
+        store.write_part_in("sB", &hash, 0, &c0).unwrap();
+        store.write_part_in("sB", &hash, 1, &c1).unwrap();
+        store.write_part_in("sA", &hash, 1, &c1).unwrap();
+        store.write_part_in("sA", &hash, 2, &c2).unwrap();
+        store.commit_part_in("sA", &hash).unwrap();
+
+        store.write_part_in("sB", &hash, 2, &c2).unwrap();
+        store.commit_part_in("sB", &hash).unwrap();
+        assert_eq!(store.read_all(&hash).unwrap(), full);
+        store.discard_part_in("sA", &hash);
+        store.discard_part_in("sB", &hash);
+        let leftovers: Vec<_> = fs::read_dir(dir.path().join(".tmp")).unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
+            .collect();
+        assert!(leftovers.is_empty(), "会话结束后不应残留 .part: {leftovers:?}");
     }
 
     #[test]

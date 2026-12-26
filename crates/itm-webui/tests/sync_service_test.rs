@@ -311,3 +311,56 @@ fn quiet_sync_no_work_and_repeat_auto_round_merged_but_local_write_pushes_now() 
     let _ = std::fs::remove_dir_all(&root_a);
     let _ = std::fs::remove_dir_all(&root_b);
 }
+
+fn count_files(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir).map(|rd| rd.filter_map(|e| e.ok()).count()).unwrap_or(0)
+}
+
+/// 回归（同步漏推根因）：A 第一轮同步进行期间落盘第二批照片并触发 notify_local_change，
+/// 本轮结束释放锁后必须自动补推收齐第二批，绝不因本轮成功清 retry_seq 而静默停滞。
+#[test]
+fn local_write_during_active_sync_is_auto_repushed_without_manual_retry() {
+    let (a, root_a, _port_a) = make_service("repush-a");
+    let (b, root_b, port_b) = make_service("repush-b");
+    a.sync_now(&format!("127.0.0.1:{port_b}")).expect("初始配对成功");
+    assert!(wait_until(Duration::from_secs(5), || !a.is_running() && !b.is_running()));
+    std::thread::sleep(Duration::from_millis(300));
+
+    let rel_dir = std::path::Path::new("proj-1").join("2026-12").join("daily-2026-12-26");
+    let adir = root_a.join("photos").join(&rel_dir);
+    let bdir = root_b.join("photos").join(&rel_dir);
+    std::fs::create_dir_all(&adir).unwrap();
+    // 第一批 20 张 × 2.5MB = 50MB，确保照片阶段持续远超 150ms 去抖窗口
+    for i in 0..20 {
+        let mut data = vec![(i % 251) as u8; 2560 * 1024];
+        data[0] = i as u8;
+        std::fs::write(adir.join(format!("batch1-{i:02}.jpg")), &data).unwrap();
+    }
+    a.notify_local_change();
+
+    // 等进入「同步照片」且已传字节 >2MB（本地清单早已收集完，第二批绝不在本轮清单内）
+    assert!(wait_until(Duration::from_secs(20), || {
+        let st = a.status_json();
+        st["running"].as_bool().unwrap_or(false)
+            && st["phase"] == "同步照片"
+            && st["bytes_done"].as_u64().unwrap_or(0) >= 2 * 1024 * 1024
+    }), "A 应进入照片传输阶段: {:?}", a.status_json()["phase"]);
+
+    for i in 0..6 {
+        let mut data = vec![200u8 + i as u8; 512 * 1024];
+        data[0] = (i + 1) as u8;
+        std::fs::write(adir.join(format!("batch2-{i:02}.jpg")), &data).unwrap();
+    }
+    a.notify_local_change();
+    std::thread::sleep(Duration::from_millis(160));
+    let still_running_at_debounce = a.is_running();
+
+    // 不做任何手动同步、不重启，只等自动补推把第二批补齐
+    assert!(wait_until(Duration::from_secs(10), || {
+        (0..6).all(|i| bdir.join(format!("batch2-{i:02}.jpg")).is_file())
+    }), "第一轮进行中写入的第二批照片必须由自动补推收齐（160ms 时仍在跑={still_running_at_debounce}）: bFiles={}", count_files(&bdir));
+    assert!(still_running_at_debounce, "测试需确认写入去抖时本轮确实仍在进行，确保命中了原 bug 的触发窗口");
+
+    a.stop();
+    b.stop();
+}

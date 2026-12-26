@@ -2944,6 +2944,37 @@ impl Dataset {
         Ok(())
     }
 
+    /// 批量删除手工台账：先整批校验目标存在且均为手工行，再单事务提交，最后一次性同步内存投影。
+    pub fn delete_manual_ledger_batch(&mut self, source_keys: &[String]) -> Result<usize, String> {
+        if source_keys.is_empty() {
+            return Ok(0);
+        }
+        let mut key_set: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for sk in source_keys {
+            key_set.insert(sk.as_str());
+        }
+        for sk in &key_set {
+            if !sk.starts_with("manual:") {
+                return Err("只有手工新增的台账行可以删除".to_string());
+            }
+            if !self.ledger.iter().any(|r| r.source_key == *sk && r.source_kind == LedgerSource::Manual) {
+                return Err("找不到要删除的手工台账".to_string());
+            }
+        }
+        self.ensure_store_writable()?;
+        let ids: Vec<String> = key_set.iter().filter_map(|sk| sk.strip_prefix("manual:")).map(|s| s.to_string()).collect();
+        {
+            let Some(store) = self.store.as_mut() else {
+                return Err(store_closed_error(&self.store_error));
+            };
+            store.delete_manual_ledger_batch_atomic(&ids)?;
+        }
+        self.ledger.retain(|r| !key_set.contains(r.source_key.as_str()));
+        self.stats.ledger = self.ledger.len();
+        bump_rev();
+        Ok(ids.len())
+    }
+
     pub fn delete_inspection(&mut self, inspection_id: &str) -> Result<(), String> {
         // 目标必须存在：对不存在的 id 写墓碑会留下幽灵记录，还会把统计数减错。
         let Some(row) = self.inspections.iter().find(|r| r.id == inspection_id) else {

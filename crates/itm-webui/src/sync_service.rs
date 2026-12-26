@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const SYNC_PORT: u16 = 7837;
@@ -208,6 +208,9 @@ impl Drop for SessionGuard<'_> {
             self.svc.refresh_conflicts_count();
             self.svc.sync_gate.store(false, Ordering::SeqCst);
         }
+        // 会话释放总锁后的事件驱动接力：若本地还有未经出站同步确认覆盖的新写入（无论本轮入站/出站、成败），
+        // 排一轮补推。已覆盖时内部零线程直接返回，保证空闲零开销。
+        self.svc.kick_unpushed_push_after_session();
     }
 }
 
@@ -229,7 +232,17 @@ pub struct SyncService {
     /// 都会清空本窗口立即真连，保证该同步时绝不被延迟。
     peer_last_ok_ms: Mutex<HashMap<String, u64>>,
     change_seq: AtomicU64,
+    /// 最近一次「完整成功的出站同步」在会话开始时刻覆盖到的本地 `change_seq` 水位。
+    /// 只要 `change_seq > covered_change_seq`，说明本地仍有新写入没被出站同步确认带走，必须补推。
+    covered_change_seq: AtomicU64,
+    /// 本地写入补推专用的排程序号：只被「新补推排程接管」推进，任何同步成功都不会碰它，
+    /// 杜绝原先借用 `retry_seq` 导致「本轮成功把本轮期间新写入的补推任务误杀」的根因。
+    push_seq: AtomicU64,
+    /// 连续补推未成功时的退避截止时间（毫秒），会话结束钩子接力时尊重该下限，防止把退避压成 150ms 自旋。
+    push_not_before_ms: AtomicU64,
+    push_retry_attempt: AtomicU64,
     retry_seq: AtomicU64,
+    self_weak: OnceLock<Weak<SyncService>>,
     local_machine: String,
     sync_port: u16,
     discover_port: u16,
@@ -284,7 +297,7 @@ impl SyncService {
                 .ok()
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or_default();
-        Ok(Arc::new(Self {
+        let svc = Arc::new(Self {
             root,
             config: Mutex::new(config),
             state: Mutex::new(SyncStatsSnapshot::default()),
@@ -295,7 +308,12 @@ impl SyncService {
             peer_cooldown: Mutex::new(HashMap::new()),
             peer_last_ok_ms: Mutex::new(HashMap::new()),
             change_seq: AtomicU64::new(0),
+            covered_change_seq: AtomicU64::new(0),
+            push_seq: AtomicU64::new(0),
+            push_not_before_ms: AtomicU64::new(0),
+            push_retry_attempt: AtomicU64::new(0),
             retry_seq: AtomicU64::new(0),
+            self_weak: OnceLock::new(),
             local_machine: name.clone(),
             sync_port: port,
             discover_port,
@@ -312,7 +330,9 @@ impl SyncService {
             peers_cache: Mutex::new(None),
             conflict_count_cache: AtomicU64::new(conflict_count_init),
             trusted_keys: Arc::new(Mutex::new(trusted_keys_init)),
-        }))
+        });
+        let _ = svc.self_weak.set(Arc::downgrade(&svc));
+        Ok(svc)
     }
 
     fn invalidate_peers_cache(&self) {
@@ -730,15 +750,20 @@ impl SyncService {
                     if peer_name.is_empty() { &peer_addr } else { &peer_name },
                 )?;
                 self.invalidate_peers_cache();
-                let msg = if stats.pulled == 0 && stats.photos_pulled == 0 {
+                let msg = if stats.pulled == 0 && stats.photos_pulled == 0 && stats.pushed == 0 {
                     "同步完成，数据已是最新".to_string()
+                } else if stats.pulled == 0 && stats.photos_pulled == 0 {
+                    format!("同步完成：对方拉取本机 {} 条记录（本机未收到新记录）", stats.pushed)
                 } else {
-                    format!("同步完成：收到 {} 条，照片 {} 张", stats.pulled, stats.photos_pulled)
+                    format!(
+                        "同步完成：收到 {} 条，照片 {} 张；对方拉取本机 {} 条",
+                        stats.pulled, stats.photos_pulled, stats.pushed
+                    )
                 };
                 {
                     let mut st = self.state.lock().unwrap();
                     st.pulled = stats.pulled;
-                    st.pushed = 0;
+                    st.pushed = stats.pushed;
                     st.photos_pulled = stats.photos_pulled;
                     st.photos_skipped = stats.photos_skipped;
                     st.photos_notice = stats.photos_notice.clone().unwrap_or_default();
@@ -829,6 +854,9 @@ impl SyncService {
         if self.sync_gate.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             return Err("正在同步中".into());
         }
+        // 拿到同步总锁即记下水位：本轮成功结束后只把该水位之前的本地写入记为已覆盖；
+        // 会话进行期间新落盘的照片/新写入的记录 `change_seq` 会超过它，由会话结束钩子自动补推。
+        let start_change_seq = self.change_seq.load(Ordering::SeqCst);
         let guard = SessionGuard { svc: self, active: true };
         let identity = match DeviceIdentity::load_or_create(&self.root.join("sync")) {
             Ok(i) => i,
@@ -863,6 +891,8 @@ impl SyncService {
                         st.push_detail(&notice);
                     }
                 }
+                self.covered_change_seq.fetch_max(start_change_seq, Ordering::SeqCst);
+                self.push_not_before_ms.store(0, Ordering::SeqCst);
                 let done_dev = self.state.lock().unwrap().peer_device.clone();
                 if !done_dev.is_empty() {
                     self.peer_last_ok_ms.lock().unwrap().insert(done_dev, now_millis());
@@ -1243,7 +1273,11 @@ impl SyncService {
                 std::thread::sleep(Duration::from_millis(delay));
             }
         }
+        // 「对方正在同步（busy）」说明网络通、设备在线，只是正忙：不记入不可达失败冷却表，
+        // 否则 4 次快重试撞上对方正常传照片就会误拉黑 15~120 秒，后续自动推送全被冷却挡掉。
         if !user_initiated && real_attempt
+            && last_err != "cooldown"
+            && !last_err.contains("正在同步")
             && last_err != "同步已取消"
             && !last_err.contains("同步已暂停")
             && !last_err.contains("同步未开启，请先开启自动同步")
@@ -1337,37 +1371,112 @@ impl SyncService {
     }
 
     /// 本机业务数据写盘成功后调用：150ms 去抖后自动推送已配对设备，空闲时零开销。
+    /// 补推是否完成以「`change_seq` 是否被完整出站同步覆盖」为准，绝不借用失败重试计数器判活。
     pub fn notify_local_change(self: &Arc<Self>) {
         if self.paused.load(Ordering::SeqCst)
             || !self.config.lock().unwrap().enabled
             || !self.started.load(Ordering::SeqCst)
         { return; }
-        let seq = self.change_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        self.change_seq.fetch_add(1, Ordering::SeqCst);
+        self.request_unpushed_push(150, true);
+    }
+
+    fn kick_unpushed_push_after_session(&self) {
+        if !self.has_unpushed_local_changes() {
+            return;
+        }
+        if let Some(svc) = self.self_weak.get().and_then(|w| w.upgrade()) {
+            svc.request_unpushed_push(150, false);
+        }
+    }
+
+    fn has_unpushed_local_changes(&self) -> bool {
+        self.change_seq.load(Ordering::SeqCst) > self.covered_change_seq.load(Ordering::SeqCst)
+    }
+
+    /// 排一轮本地未推送数据的补推：`push_seq` 只用于「更新的排程接管旧排程」（防抖合并），
+    /// 同步成功只更新 `covered_change_seq`，绝不 bump `push_seq` 杀补推任务。
+    fn request_unpushed_push(self: &Arc<Self>, delay_ms: u64, reset_backoff: bool) {
+        if self.paused.load(Ordering::SeqCst)
+            || !self.config.lock().unwrap().enabled
+            || !self.started.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        if !self.has_unpushed_local_changes() {
+            self.push_retry_attempt.store(0, Ordering::SeqCst);
+            self.push_not_before_ms.store(0, Ordering::SeqCst);
+            return;
+        }
+        if reset_backoff {
+            // 本地又有新写入是新的推动力：清掉旧失败退避立即尝试（真不可达仍由对端连接冷却限流）。
+            self.push_retry_attempt.store(0, Ordering::SeqCst);
+            self.push_not_before_ms.store(0, Ordering::SeqCst);
+        }
+        let floor_wait = self.push_not_before_ms.load(Ordering::SeqCst).saturating_sub(now_millis());
+        let effective_delay = delay_ms.max(floor_wait);
+        let token = self.push_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let svc = self.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(150));
-            if svc.change_seq.load(Ordering::SeqCst) != seq { return; }
-            if svc.sync_gate.load(Ordering::SeqCst) {
-                // 正在同步中：稍后再推，避免本地新改动被落下。
-                svc.schedule_retry(1);
-                return;
+            if effective_delay > 0 {
+                std::thread::sleep(Duration::from_millis(effective_delay));
             }
-            let peers = svc.list_peers().map(|p| p.len()).unwrap_or(0);
-            if peers == 0 {
-                if svc.config.lock().unwrap().auto_discover && !no_autodiscover() {
-                    svc.auto_sync_now();
-                }
-                return;
-            }
-            // 本地确有新写入数据：立即推送，不受 4 秒重复连接合并窗口限制。
-            svc.peer_last_ok_ms.lock().unwrap().clear();
-            if svc.sync_all_paired() == 0 && svc.has_known_peers() {
-                svc.schedule_retry(1);
-            }
+            svc.run_unpushed_push_once(token);
         });
     }
 
-    /// 同步失败后的退避重试（1.5s → 4s → 10s → 30s 封顶，最多 5 轮），成功或配置变更即取消。
+    fn run_unpushed_push_once(self: &Arc<Self>, token: u64) {
+        if self.paused.load(Ordering::SeqCst)
+            || !self.config.lock().unwrap().enabled
+            || !self.started.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        if !self.has_unpushed_local_changes() {
+            self.push_retry_attempt.store(0, Ordering::SeqCst);
+            self.push_not_before_ms.store(0, Ordering::SeqCst);
+            return;
+        }
+        if self.push_seq.load(Ordering::SeqCst) != token {
+            // 已有更新的补推排程接管本次推送责任，本线程直接退出，新排程会核对未覆盖水位不漏推。
+            return;
+        }
+        if self.sync_gate.load(Ordering::SeqCst) {
+            // 本机正忙：不 sleep 空转也不耗重试次数；当前会话释放锁时 SessionGuard 钩子会立即接力。
+            return;
+        }
+        self.push_not_before_ms.store(0, Ordering::SeqCst);
+        let peers = self.list_peers().map(|p| p.len()).unwrap_or(0);
+        if peers == 0 && !self.has_known_peers() {
+            // 尚无任何已知对端：不自排无限等待，交给后续发现/新写入事件触发。
+            if self.config.lock().unwrap().auto_discover && !no_autodiscover() {
+                self.auto_sync_now();
+            }
+            return;
+        }
+        // 本地确有未覆盖写入：清掉 4 秒合并窗口豁免限制，立即尝试推给已配对设备。
+        self.peer_last_ok_ms.lock().unwrap().clear();
+        let _ = self.sync_all_paired_inner(false);
+        if self.has_unpushed_local_changes() {
+            // 仍未覆盖（对端忙/暂时连不上）：按有界退避继续补推直到覆盖或暂停关闭，绝不设 5 次硬上限抛弃数据。
+            let attempt = self.push_retry_attempt.fetch_add(1, Ordering::SeqCst) + 1;
+            let delay = match attempt {
+                0 | 1 => 1500u64,
+                2 => 3000,
+                3 => 6000,
+                4 => 12_000,
+                _ => 30_000,
+            };
+            self.push_not_before_ms.store(now_millis() + delay, Ordering::SeqCst);
+            self.request_unpushed_push(delay, false);
+        } else {
+            self.push_retry_attempt.store(0, Ordering::SeqCst);
+            self.push_not_before_ms.store(0, Ordering::SeqCst);
+        }
+    }
+
+    /// 自动同步轮（广播发现/手动立即同步）失败后的退避重试（1.5s → 4s → 10s → 30s 封顶，最多 5 轮），
+    /// 只服务 `sync_round`，不再承担本地业务写入补推；本机正忙时不消耗失败次数。
     fn schedule_retry(self: &Arc<Self>, attempt: u32) {
         if attempt > 5 || self.paused.load(Ordering::SeqCst) || !self.config.lock().unwrap().enabled {
             return;
@@ -1388,7 +1497,7 @@ impl SyncService {
                 return;
             }
             if svc.sync_gate.load(Ordering::SeqCst) {
-                svc.schedule_retry(attempt + 1);
+                svc.schedule_retry(attempt);
                 return;
             }
             let ok = svc.sync_all_paired();

@@ -875,7 +875,8 @@ pub fn write_tenant_ledger_xlsx_titled_cancel(
 /// Excel 打印版 12 列列宽（像素）：按 Word 版 `tenant_ledger_widths()` 的版心比例微调窄列，
 /// 总宽严格 971px（≈14570 twips = 25.7cm），正好等于 A4 横向减去左右各 2cm 页边距后的版心宽。
 const TENANT_LEDGER_XLSX_COL_PX: [u16; 12] =
-    [48, 88, 84, 80, 117, 56, 117, 85, 64, 62, 84, 86];
+    // D06：总宽仍精确 971px；从宽裕窄列匀出 39px 给第 5 列「存在的安全隐患」（117→156px），减少长隐患折行。
+    [46, 84, 80, 76, 156, 56, 112, 78, 64, 62, 80, 77];
 
 /// 估算一段文本在指定像素宽度内的折行数（中文/全角按全宽，ASCII 按半宽，保守略放大避免截断）。
 fn excel_text_lines(text: &str, avail_px: f64, font_pt: f64) -> usize {
@@ -902,6 +903,46 @@ fn excel_est_row_height(values: &[&str], col_px: &[u16], font_pt: f64, min_h: f6
         lines = lines.max(excel_text_lines(v, w, font_pt));
     }
     (lines as f64 * (font_pt * 1.45) + 8.0).clamp(min_h, 360.0)
+}
+
+/// 把超长单元格文本按列可用像素宽度拆成多块，保证每一块估算行数 <= max_lines
+/// （从而估算行高 <= max_lines * font_pt * 1.45 + 8，严格低于 360pt 上限、绝不被 customHeight 截字）。
+/// 二分查找在当前列宽估算下恰好不超过 max_lines 的最大字符数切点，按 UTF-8 字符边界切分，不丢任何字符。
+fn split_text_for_height(text: &str, avail_px: f64, font_pt: f64, max_lines: usize) -> Vec<String> {
+    if text.is_empty() {
+        return vec![String::new()];
+    }
+    let mut rest = text;
+    let mut out = Vec::new();
+    while !rest.is_empty() {
+        if excel_text_lines(rest, avail_px, font_pt) <= max_lines {
+            out.push(rest.to_string());
+            break;
+        }
+        let char_starts: Vec<usize> = rest.char_indices().map(|(b, _)| b).collect();
+        let n_chars = char_starts.len();
+        if n_chars <= 1 {
+            out.push(rest.to_string());
+            break;
+        }
+        let mut lo = 1usize;
+        let mut hi = n_chars - 1;
+        let mut best = 1usize;
+        while lo <= hi {
+            let mid = (lo + hi) / 2;
+            let byte_end = char_starts[mid];
+            if excel_text_lines(&rest[..byte_end], avail_px, font_pt) <= max_lines {
+                best = mid;
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        let cut_byte = char_starts[best];
+        out.push(rest[..cut_byte].to_string());
+        rest = &rest[cut_byte..];
+    }
+    out
 }
 
 /// 统一的 A4 横向可打印页面设置：1 页宽、水平居中、左右 2cm（与 Word 一致）、重复打印抬头与表头、页脚页码。
@@ -1022,8 +1063,13 @@ fn write_tenant_ledger_xlsx_impl(
     let hdr_row = write_ledger_title_header(
         sheet, title, subtitle, &headers, &title_fmt, &sub_left_fmt, &sub_right_fmt, &header,
     )?;
-    for (index, row) in rows.iter().enumerate() {
-        let r = (hdr_row as usize + 1 + index) as u32;
+    // D06：每行数据按各列宽度把长文本拆成若干「主行 + 续行」，所有物理行高都 <= 360pt 上限（不截后半截、
+    // 也不超出 Excel 物理行高上限）；续行只在原本超长的列写后续片段，序号等短列留空并照常画边框。
+    const BODY_FONT_PT: f64 = 10.5;
+    // 22 行 * (10.5*1.45) + 8pt = 342.95pt，距 360pt 拍板上限留有 17pt 余量。
+    let max_lines_per_part = (((360.0 - 8.0 - 17.0) / (BODY_FONT_PT * 1.45)).floor() as usize).max(1);
+    let mut r_cursor: u32 = hdr_row + 1;
+    for row in rows.iter() {
         let cells = [
             row.seq.to_string(),
             row.dept.clone(),
@@ -1038,14 +1084,34 @@ fn write_tenant_ledger_xlsx_impl(
             row.close_date.clone(),
             row.remark.clone(),
         ];
+        let mut col_chunks: Vec<Vec<String>> = Vec::with_capacity(12);
+        let mut num_parts = 1usize;
         for (col, value) in cells.iter().enumerate() {
-            sheet
-                .write_string_with_format(r, col as u16, value.as_str(), &body)
-                .map_err(|e| e.to_string())?;
+            let avail = (TENANT_LEDGER_XLSX_COL_PX[col] as f64 - 12.0).max(10.0);
+            let parts = split_text_for_height(value, avail, BODY_FONT_PT, max_lines_per_part);
+            num_parts = num_parts.max(parts.len());
+            col_chunks.push(parts);
         }
-        let refs: Vec<&str> = cells.iter().map(|s| s.as_str()).collect();
-        sheet.set_row_height(r, excel_est_row_height(&refs, &TENANT_LEDGER_XLSX_COL_PX, 10.5, 24.0))
-            .map_err(|e| e.to_string())?;
+        for part_idx in 0..num_parts {
+            let part_vals: Vec<String> = (0..12)
+                .map(|col| {
+                    if part_idx == 0 && col == 0 {
+                        cells[0].clone()
+                    } else {
+                        col_chunks[col].get(part_idx).cloned().unwrap_or_default()
+                    }
+                })
+                .collect();
+            for (col, value) in part_vals.iter().enumerate() {
+                sheet
+                    .write_string_with_format(r_cursor, col as u16, value.as_str(), &body)
+                    .map_err(|e| e.to_string())?;
+            }
+            let refs: Vec<&str> = part_vals.iter().map(|s| s.as_str()).collect();
+            sheet.set_row_height(r_cursor, excel_est_row_height(&refs, &TENANT_LEDGER_XLSX_COL_PX, BODY_FONT_PT, 24.0))
+                .map_err(|e| e.to_string())?;
+            r_cursor += 1;
+        }
     }
     sheet.set_freeze_panes(hdr_row + 1, 0).map_err(|e| e.to_string())?;
 

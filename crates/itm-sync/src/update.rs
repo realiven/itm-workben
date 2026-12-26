@@ -326,17 +326,30 @@ fn clear_readonly_and_remove(path: &Path) {
     let _ = fs::remove_file(path);
 }
 
-/// 安全地把回滚备份 `backup` 放回 `target`：
-/// 1) `target` 已存在时先 rename 到同目录 `<文件名>.pre-rollback` 旁路名（Windows 允许 rename 正在运行的 exe，但不允许 remove）；
-/// 2) 再把 `backup` rename 到 `target`；成功后删除旁路文件；
-/// 3) 第二步失败时把旁路文件 rename 回 `target` 恢复原文件，备份仍留在 `rollback_dir`。
+/// 安全地把回滚备份 `backup` 放回 `target`（H1 幂等可重入版）：
+/// 先把 `backup` 复制到同目录临时文件（绝不移动/删除 `rollback_dir/old/` 里的唯一备份），
+/// 再把 `target` 旁路改名后把临时文件 rename 到位；任一步失败清理临时文件并恢复旁路文件。
+/// 这样第一次部分回滚成功后备份原件仍在，二次重试绝不会把已恢复文件误判为「更新新增文件」删除。
 fn restore_backup_file(backup: &Path, target: &Path) -> Result<(), String> {
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{e}"))?;
     }
+    static COPY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let copy_tmp_name = format!(
+        ".restore-copy-{}-{}.tmp",
+        std::process::id(),
+        COPY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let copy_tmp = target.with_file_name(copy_tmp_name);
+    let _ = fs::remove_file(&copy_tmp);
+    fs::copy(backup, &copy_tmp)
+        .map_err(|e| format!("读取回滚备份失败 {}：{e}（回滚备份保留）", backup.display()))?;
     if !target.exists() {
-        return fs::rename(backup, target)
-            .map_err(|e| format!("恢复旧文件失败 {}：{e}", target.display()));
+        if let Err(e) = fs::rename(&copy_tmp, target) {
+            let _ = fs::remove_file(&copy_tmp);
+            return Err(format!("恢复旧文件失败 {}：{e}", target.display()));
+        }
+        return Ok(());
     }
     let mut side_name = target
         .file_name()
@@ -347,15 +360,18 @@ fn restore_backup_file(backup: &Path, target: &Path) -> Result<(), String> {
     if sideline.exists() {
         clear_readonly_and_remove(&sideline);
     }
-    fs::rename(target, &sideline)
-        .map_err(|e| format!("移开现有文件失败 {}：{e}", target.display()))?;
-    match fs::rename(backup, target) {
+    if let Err(e) = fs::rename(target, &sideline) {
+        let _ = fs::remove_file(&copy_tmp);
+        return Err(format!("移开现有文件失败 {}：{e}", target.display()));
+    }
+    match fs::rename(&copy_tmp, target) {
         Ok(()) => {
             clear_readonly_and_remove(&sideline);
             Ok(())
         }
         Err(e) => {
             let _ = fs::rename(&sideline, target);
+            let _ = fs::remove_file(&copy_tmp);
             Err(format!("恢复旧文件失败 {}：{e}", target.display()))
         }
     }
@@ -374,8 +390,10 @@ fn restore_from_rollback(root: &Path, rollback_dir: &Path) -> Result<(), String>
                 format!("{e}（回滚备份保留在 {}）", rollback_dir.display())
             })?;
         } else if target.exists() {
-            // 更新新增的文件，回滚时删除；删除失败不阻断其余恢复。
-            let _ = fs::remove_file(&target);
+            // 更新新增的文件，回滚时删除；删除失败必须报错保留备份目录供重试，绝不带着残留文件假报成功清备份。
+            if let Err(e) = fs::remove_file(&target) {
+                return Err(format!("清理新增文件失败 {}：{e}（回滚备份保留在 {}）", target.display(), rollback_dir.display()));
+            }
         }
     }
     Ok(())
@@ -2554,12 +2572,12 @@ mod tests {
         let rb = updates.join(ROLLBACK_DIR).join(&report.rollback_id);
         assert!(rb.is_dir());
 
-        // 对回滚备份文件加「不共享删除」锁（std File::open 默认共享删除，需显式去掉 FILE_SHARE_DELETE），
-        // 使 target→旁路 rename 成功、backup→target rename 失败，验证能自动把旁路恢复原文件且不丢备份。
+        // 对回滚备份文件加「独占不共享读/写/删除」锁，使第一步读取备份 copy 失败（H1 改复制备份后不再移动备份），
+        // 验证备份原样保留、标记保留、原目标文件不被破坏，解锁后可重新回滚成功。
         use std::os::windows::fs::OpenOptionsExt;
         let locked = fs::OpenOptions::new()
             .read(true)
-            .share_mode(0x1 | 0x2)
+            .share_mode(0)
             .open(rb.join("old/app.exe"))
             .unwrap();
         let err = startup_check(&root, "1.0.0").unwrap_err();
@@ -2575,6 +2593,42 @@ mod tests {
         assert!(msg.contains("回滚"), "{msg}");
         assert_eq!(fs::read(root.join("app.exe")).unwrap(), b"old-exe");
         assert!(!rb.exists(), "回滚成功后才清理备份目录");
+        assert_eq!(pending_version(&root), None);
+    }
+
+    /// H1：第一次回滚 a.dll 成功、b.dll 被锁失败；第二次重试绝不能把已恢复的 a.dll 当新增文件删掉。
+    #[cfg(windows)]
+    #[test]
+    fn rollback_retry_after_partial_failure_is_idempotent() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tmp();
+        let root = dir.path().join("app");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a.dll"), b"old-a").unwrap();
+        fs::write(root.join("b.dll"), b"old-b").unwrap();
+        let seed = [42u8; 32];
+        let public = make_package(dir.path(), "1.0.1", &[("a.dll", b"new-a"), ("b.dll", b"new-b")], &seed);
+        let report = install_update(&root, &dir.path().join("pkg-src"), &public).unwrap();
+        let updates = updates_root(&root);
+        let rb = updates.join(ROLLBACK_DIR).join(&report.rollback_id);
+        assert_eq!(fs::read(root.join("a.dll")).unwrap(), b"new-a");
+        assert_eq!(fs::read(root.join("b.dll")).unwrap(), b"new-b");
+
+        // 锁 old/b.dll（独占，禁止 copy 读取），使第一次回滚在处理完 a.dll 后于 b.dll 失败
+        let lock_b = fs::OpenOptions::new().read(true).share_mode(0).open(rb.join("old/b.dll")).unwrap();
+        let first = rollback_pending(&root);
+        assert!(first.is_err(), "b.dll 备份被锁时第一次回滚必须报错: {first:?}");
+        assert_eq!(fs::read(root.join("a.dll")).unwrap(), b"old-a", "a.dll 第一次已恢复为旧版");
+        assert!(rb.join("old/a.dll").is_file(), "H1：a.dll 恢复后备份原件仍须保留（不得 rename 移走）");
+        assert!(updates.join(PENDING_FILE).exists(), "失败时待确认标记必须保留");
+        drop(lock_b);
+
+        // 第二次重试：必须成功且幂等，a.dll 不被当新增文件删除
+        let second = rollback_pending(&root).expect("解锁后二次回滚必须成功");
+        assert_eq!(second.as_deref(), Some("1.0.1"));
+        assert_eq!(fs::read(root.join("a.dll")).unwrap(), b"old-a", "二次重试绝不能删掉已恢复的 a.dll！");
+        assert_eq!(fs::read(root.join("b.dll")).unwrap(), b"old-b");
+        assert!(!rb.exists(), "全部恢复成功后才清理备份目录");
         assert_eq!(pending_version(&root), None);
     }
 

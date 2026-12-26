@@ -730,6 +730,25 @@ fn fetch_blob_from_peer(
     if chunks == 0 || chunks > u32::MAX as u64 {
         return Err("照片大小非法".into());
     }
+    // 每次下载使用独立会话临时文件 `{hash}.{session}.part` 并在退出时自清：
+    // 多会话并发拉同一 hash 时互不抢文件、不残留半截 `.part` 污染后续写入。
+    static FETCH_SESSION_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let session = format!(
+        "p{}-{}",
+        std::process::id(),
+        FETCH_SESSION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    struct PartCleanup<'a> {
+        blobs: &'a BlobStore,
+        session: &'a str,
+        hash_hex: &'a str,
+    }
+    impl Drop for PartCleanup<'_> {
+        fn drop(&mut self) {
+            self.blobs.discard_part_in(self.session, self.hash_hex);
+        }
+    }
+    let _cleanup = PartCleanup { blobs, session: &session, hash_hex: &hash_hex };
     let mut got = 0u64;
     for index in 0..chunks {
         check_cancel(cancel)?;
@@ -758,7 +777,7 @@ fn fetch_blob_from_peer(
         if data.len() != want {
             return Err(format!("照片分块大小非法：{}", entry.path));
         }
-        blobs.write_part(&hash_hex, index, &data)?;
+        blobs.write_part_in(&session, &hash_hex, index, &data)?;
         got += data.len() as u64;
         if let Some(cb) = on_bytes.as_deref_mut() {
             cb(got);
@@ -767,7 +786,7 @@ fn fetch_blob_from_peer(
     if send_done {
         conn.send(&Message::BlobDone { hash: entry.hash })?;
     }
-    let meta = blobs.commit_part(&hash_hex)?;
+    let meta = blobs.commit_part_in(&session, &hash_hex)?;
     if meta.size != entry.size || meta.chunks as u64 != chunks {
         return Err(format!("照片大小与清单不符：{}", entry.path));
     }

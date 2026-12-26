@@ -854,6 +854,7 @@ fn serve_once_inner(
             _ => return Err("同步会话中出现意外消息".into()),
         }
     }
+    stats.pushed = send_done as usize;
     Ok(stats)
 }
 /// 客户端：按块拉取一个内容寻址对象，断点续传由调用方决定从哪个块开始。
