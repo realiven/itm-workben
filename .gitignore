@@ -17,3 +17,4 @@
 Thumbs.db
 
 /.dsh
+__pycache__/

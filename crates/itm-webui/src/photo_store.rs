@@ -311,6 +311,69 @@ pub fn store_photo_upload_dedup_extra(
     Ok(UploadPhotoOutcome::Added(meta.hash, actual))
 }
 
+/// 跨目录关联专用（从每日巡检把已在库的照片关联到实测/承租目录）：
+/// 直接按源文件原字节写入，绝不重新编码像素（重编码会改变哈希，导致每日巡检按哈希汇总时把同一张照片裂成两张卡）。
+/// 保留源文件扩展名（兼容外部同步/导入进来的 PNG/BMP），同目录按内容哈希去重，同名不同内容自动加序号不覆盖。
+pub fn store_photo_bytes_dedup(
+    blobs: &itm_sync::blob::BlobStore,
+    dir: &Path,
+    filename: &str,
+    raw_bytes: &[u8],
+) -> Result<UploadPhotoOutcome, String> {
+    if raw_bytes.is_empty() {
+        return Err("照片文件为空".into());
+    }
+    let meta = blobs.put_bytes(raw_bytes)?;
+    let hash = meta.hash.as_str();
+    let idx = PhotoIndex::load(dir);
+    for (existing_name, existing_hash) in &idx.files {
+        if existing_hash == hash && dir.join(existing_name).is_file() {
+            return Ok(UploadPhotoOutcome::Duplicate(existing_name.clone()));
+        }
+    }
+    if let Some(existing_name) = find_unindexed_disk_photo(blobs, dir, hash, &idx) {
+        return Ok(UploadPhotoOutcome::Duplicate(existing_name));
+    }
+
+    let stem = Path::new(filename)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "photo".to_string());
+    let ext = Path::new(filename)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("jpg")
+        .to_ascii_lowercase();
+    let mut actual = format!("{stem}.{ext}");
+    if dir.join(&actual).exists() {
+        let mut found = None;
+        for n in 2..=9999u32 {
+            let cand = format!("{stem} ({n}).{ext}");
+            if !dir.join(&cand).exists() {
+                found = Some(cand);
+                break;
+            }
+            if idx_hash(dir, &cand).as_deref() == Some(hash) {
+                return Ok(UploadPhotoOutcome::Duplicate(cand));
+            }
+        }
+        actual = found.ok_or("同名照片过多，无法分配文件名")?;
+    }
+
+    if let Err(e) = write_file_atomic(&dir.join(&actual), raw_bytes) {
+        return Err(e);
+    }
+    let mut idx = PhotoIndex::load(dir);
+    idx.files.insert(actual.clone(), hash.to_string());
+    if let Err(e) = idx.save(dir) {
+        let _ = std::fs::remove_file(dir.join(&actual));
+        return Err(format!("照片索引保存失败：{e}"));
+    }
+    purge_thumb_cache(dir, &actual);
+    Ok(UploadPhotoOutcome::Added(hash.to_string(), actual))
+}
+
 /// 覆盖指定文件名的新像素（用于手动旋转后写回，不换文件名）：刷新 blobs、原子写盘、索引与缩略图缓存。
 pub fn replace_photo_bytes(
     blobs: &itm_sync::blob::BlobStore,

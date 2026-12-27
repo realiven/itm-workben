@@ -71,6 +71,7 @@ pub fn static_resource(path: &str) -> Option<Response> {
         "/ui-sidebar.js" => ("application/javascript; charset=utf-8", include_bytes!("../assets/ui-sidebar.js")),
         "/ui-task-runners.js" => ("application/javascript; charset=utf-8", include_bytes!("../assets/ui-task-runners.js")),
         "/ui-task-center.js" => ("application/javascript; charset=utf-8", include_bytes!("../assets/ui-task-center.js")),
+        "/ui-daily-link.js" => ("application/javascript; charset=utf-8", include_bytes!("../assets/ui-daily-link.js")),
         "/pinyin.js" => ("application/javascript; charset=utf-8", include_bytes!("../assets/pinyin.js")),
         "/style.css" => ("text/css; charset=utf-8", include_bytes!("../assets/style.css")),
         "/favicon.ico" | "/app.ico" => ("image/x-icon", include_bytes!("../assets/app.ico")),

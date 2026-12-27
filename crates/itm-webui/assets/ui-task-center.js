@@ -56,6 +56,10 @@
       const rem = Number(r.remaining_pending || 0);
       if (f > 0 || rem > 0) return 'warn';
     }
+    if (t.kind === 'photo_link') {
+      const f = Array.isArray(r.failed) ? r.failed.length : 0;
+      if (f > 0) return 'warn';
+    }
     return 'ok';
   };
 
@@ -397,6 +401,8 @@
     { key: 'gc-clean', sel: '#dataCacheCleanBtn', match: (t) => t.kind === 'gc' },
     { key: 'up-daily', sel: '#dhPickBtn', match: (t) => t.kind === 'upload' },
     { key: 'up-fire', sel: '#firePhotoDrop', match: (t) => t.kind === 'upload' && (t.context || {}).upload_kind === 'fire' },
+    { key: 'plk-fire', sel: '#linkDailyFirePhotos', match: (t) => t.kind === 'photo_link' && (t.context || {}).target_kind === 'fire' },
+    { key: 'plk-tenant', sel: '#teLinkDaily', match: (t) => t.kind === 'photo_link' && (t.context || {}).target_kind === 'tenant' },
   ];
 
   function syncInlineAnchors() {
@@ -893,6 +899,45 @@
       const snap = findSnapById(id);
       const ctx = (snap && snap.context) || {};
       const kind = (snap && snap.kind) || '';
+      if (kind === 'photo_link') {
+        const failedItems = (snap && snap.result && Array.isArray(snap.result.failed_items)) ? snap.result.failed_items : [];
+        window.closeTaskCenterModal();
+        try {
+          const wantPage = ctx.target_kind === 'tenant' ? 'tenant' : 'fire';
+          if (ctx.project && typeof S !== 'undefined' && S.project !== ctx.project) S.project = ctx.project;
+          if (typeof S !== 'undefined' && S.page !== wantPage) await go(wantPage);
+          // go() 可能被用户「离开未保存内容」确认框取消：只有确实到达目标页才继续，绝不乱弹浮层。
+          if (typeof S === 'undefined' || S.page !== wantPage) return;
+
+          if (wantPage === 'tenant') {
+            if (ctx.month && S.tenantMonth !== ctx.month) {
+              S.tenantMonth = ctx.month;
+              if (typeof render === 'function') await render();
+            }
+            const idx = (typeof T !== 'undefined' && T && Array.isArray(T.rows)) ? T.rows.findIndex((r) => r.name === ctx.tenant) : -1;
+            if (idx >= 0 && typeof openTenantEditor === 'function') {
+              openTenantEditor(idx);
+            } else {
+              toast('名册中暂未找到该承租单位，已回到承租月检页', true);
+              return;
+            }
+          } else {
+            if (ctx.month) { S.month = ctx.month; S.monthPicked = true; }
+            S.editing = null;
+            if (typeof render === 'function') await render(); // 等 S.records 拉取完成
+            if (ctx.building && S.page === 'fire' && typeof render === 'function') {
+              S.editing = { building: ctx.building, draft: (S.records || {})[ctx.building] || null, isNew: !((S.records || {})[ctx.building]) };
+              await render();
+            }
+            if (!(S.editing && S.editing.building === ctx.building)) return;
+          }
+          // 目标编辑器已就绪：重开选择器并预选上次未关联成功的照片，让用户直接接着处理。
+          if (typeof window._openDailyLinkAfterGoto === 'function') {
+            window._openDailyLinkAfterGoto(ctx, failedItems);
+          }
+        } catch (_) {}
+        return;
+      }
       let page = 'fire';
       if (kind === 'upload') {
         page = ctx.upload_kind === 'daily' ? 'daily' : (ctx.upload_kind === 'tenant' ? 'tenant' : 'fire');

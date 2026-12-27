@@ -59,6 +59,7 @@ fn is_strict_post_business_write(path: &str) -> bool {
         | "/api/photo/upload" | "/api/photo/delete" | "/api/photo/rotate" | "/api/photo/clear"
         | "/api/tenant/photo/upload" | "/api/tenant/photo/delete"
         | "/api/daily/photo/upload" | "/api/daily/photo/delete" | "/api/daily/photo/rotate" | "/api/daily/photo/clear"
+        | "/api/daily/link"
         | "/api/ledger/save" | "/api/ledger/delete" | "/api/ledger/batch" | "/api/ledger/manual/batch-add"
         | "/api/tenant/library/save" | "/api/note/library/save" | "/api/conflict/resolve"
         | "/api/restore" | "/api/trash/restore" | "/api/trash/purge"
@@ -413,6 +414,7 @@ impl AppState {
             "/api/daily/photo/delete" => self.daily_photo_delete(req),
             "/api/daily/photo/rotate" => self.daily_photo_rotate(req),
             "/api/daily/photo/clear" => self.daily_photo_clear(req),
+            "/api/daily/link" => self.daily_link_start(req),
             "/api/clipboard/prepare" => self.clipboard_prepare(),
             "/api/clipboard/cleanup" => {
                 crate::clipboard::cleanup_clipboard_batch(&self.data_dir, req.b("batch_id"));
@@ -493,6 +495,7 @@ impl AppState {
             | "/api/tasks/ack" | "/api/tasks/export" | "/api/tasks/retry"
             | "/api/photo-batch/begin" | "/api/photo-batch/add" | "/api/photo-batch/add-staged"
             | "/api/photo-batch/start" | "/api/photo-batch/retry" | "/api/photo-batch/discard"
+            | "/api/daily/link"
             // 纯查询：相似/重复提示不 reload、不 bump_rev、不触发同步推送
             | "/api/ledger/manual/similar"
         ) {
@@ -935,6 +938,24 @@ impl AppState {
                     raw_body: Vec::new(),
                 };
                 self.blobs_gc(&new_req)
+            }
+            "photo_link" => {
+                let Some(body) = self.tasks.retry_payload(&id).and_then(|p| p.get("body").cloned()) else {
+                    return err("原关联任务的参数已过期，请重新从每日巡检选择照片");
+                };
+                let mut new_req = Request {
+                    method: "POST".into(),
+                    path: "/api/daily/link".into(),
+                    query: std::collections::HashMap::new(),
+                    body,
+                    raw_body: Vec::new(),
+                };
+                let proj = new_req.b("project").to_string();
+                if !proj.is_empty() && !self.ensure_project(&proj) {
+                    return err("原项目已不存在，无法重试该关联任务");
+                }
+                if let Some(m) = new_req.body.as_object_mut() { m.remove("task"); }
+                self.daily_link_start(&new_req)
             }
             _ => err("该类型任务不支持一键重试，请从对应功能入口重新发起"),
         }
@@ -2572,6 +2593,9 @@ impl AppState {
         let dir = resolve_fire_photo_dir(&ds, &ds.project_key, month, building);
         match dir {
             Some(dir) => {
+                if let Err(e) = verify_photo_expect_hash(&dir, &filename, req.b("expect_hash")) {
+                    return err(e);
+                }
                 if let Err(e) = tombstone_and_delete(&mut ds, &dir, &filename) {
                     return err(e);
                 }
@@ -2706,7 +2730,33 @@ impl AppState {
         let Ok(blobs) = itm_sync::blob::BlobStore::new(&self.data_dir.join("blobs")) else {
             return err("照片存储初始化失败");
         };
+        // 可选「关联选择器」模式：传入 link_kind(fire/tenant) + link_month + building/tenant 时，
+        // 直接按「目标目录里实际已有的内容哈希集合」计算 linked——即使用户刚关联完照片还没点保存记录，
+        // linked 也立即为真，绝不会漏判或重复关联（不依赖 collect_day_origins 只收已落库记录的口径）。
+        let link_kind = req.q("link_kind");
+        let link_month = req.q("link_month");
+        let link_month: &str = if valid_month(link_month) { link_month } else { month.as_str() };
+        let target_dir_opt = match link_kind {
+            "fire" => resolve_fire_photo_dir(&ds, &ds.project_key, link_month, req.q("building")),
+            "tenant" => resolve_tenant_photo_dir(&ds, &ds.project_key, link_month, req.q("tenant")),
+            _ => None,
+        };
+
         let mut cache = self.daily_hash_cache.lock().unwrap();
+        let target_info: Option<(String, std::collections::HashSet<String>)> = target_dir_opt.and_then(|d| {
+            let rel_dir = d.strip_prefix(&ds.photos_root).ok().map(|p| p.to_string_lossy().replace('\\', "/"))?;
+            let origin = crate::daily::PhotoOrigin {
+                kind: "fire",
+                target: String::new(),
+                dir: d,
+                dir_month: link_month.to_string(),
+                owner_dir: String::new(),
+            };
+            let set = crate::daily::origin_files_unsorted(&origin, &blobs, &mut cache)
+                .into_iter().map(|(_, h)| h).collect();
+            Some((rel_dir, set))
+        });
+
         let bundle = crate::daily::build_day_bundle(&ds, date, &blobs, &mut cache);
         let mut items: Vec<Value> = Vec::new();
         for it in &bundle.items {
@@ -2715,8 +2765,10 @@ impl AppState {
             }
             let Some((first_origin, first_name)) = it.occurrences.first() else { continue };
             let first_rel = format!("{}/{}", first_origin.rel_dir(&ds.photos_root), first_name);
+            let linked = target_info.as_ref().map(|(_, set)| set.contains(&it.hash)).unwrap_or(false);
             let sources: Vec<Value> = it.occurrences.iter().map(|(origin, name)| {
-                let rel = format!("{}/{}", origin.rel_dir(&ds.photos_root), name);
+                let orel = origin.rel_dir(&ds.photos_root);
+                let rel = format!("{orel}/{name}");
                 json!({
                     "kind": origin.kind,
                     "label": origin.source_label(),
@@ -2730,6 +2782,7 @@ impl AppState {
                 "name": first_name,
                 "rel": first_rel,
                 "sources": sources,
+                "linked": linked,
             }));
         }
         let counts = json!({
@@ -2806,6 +2859,7 @@ impl AppState {
             "items": items,
             "counts": counts,
             "localFiles": bundle.local_file_count,
+            "targetRel": target_info.map(|(r, _)| r).unwrap_or_default(),
             "days": days,
             "hazards": day_hazards,
             "hazardCounts": {
@@ -3119,6 +3173,23 @@ impl AppState {
         ok_data(json!({ "deleted": deleted, "failed": failed }))
     }
 
+    /// 发起「从每日巡检选照片关联到实测/承租」后台任务：参数与目标目录在 request_lock 内固定后立即返回任务号。
+    fn daily_link_start(&self, req: &Request) -> Value {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return err("程序正在收尾退出，请稍后再试");
+        }
+        let project = req.b("project");
+        if project.is_empty() || !self.ensure_project(project) {
+            return err("项目不存在，请先选择项目");
+        }
+        match crate::daily_link::start_link_task(
+            &self.data_dir, &self.ds, &self.photo_epoch, self.sync.as_ref(), &self.tasks, &req.body,
+        ) {
+            Ok(v) => ok_data(v),
+            Err(e) => err(e),
+        }
+    }
+
     fn tenant_photo_upload(&self, req: &Request) -> Value {
         // 照片目录按项目/月份/单位稳定 ID 定位：不要求检查记录预先落库，粘贴/选择照片即可立即上传。
         let month = req.b("month");
@@ -3146,6 +3217,9 @@ impl AppState {
             let dir = resolve_tenant_photo_dir(&ds, &ds.project_key, month, tenant);
             match dir {
                 Some(d) => {
+                    if let Err(e) = verify_photo_expect_hash(&d, &filename, req.b("expect_hash")) {
+                        return err(e);
+                    }
                     if let Err(e) = tombstone_and_delete(&mut ds, &d, &filename) {
                         return err(e);
                     }
@@ -4024,7 +4098,7 @@ fn ledger_row_json(r: &itm_view::LedgerRow) -> Value {
 /// 返回 None 表示非法文件名（应进 failed 列表）。
 /// 解析楼栋照片目录：优先取已落库记录上的稳定 ID，未保存记录时按名册楼栋 ID 定位同一目录。
 /// 同时兼容传入楼栋名或楼栋 ID。
-fn resolve_fire_photo_dir(ds: &Dataset, project_key: &str, month: &str, building: &str) -> Option<PathBuf> {
+pub(crate) fn resolve_fire_photo_dir(ds: &Dataset, project_key: &str, month: &str, building: &str) -> Option<PathBuf> {
     if month.is_empty() || building.is_empty() {
         return None;
     }
@@ -4045,7 +4119,7 @@ fn resolve_fire_photo_dir(ds: &Dataset, project_key: &str, month: &str, building
 
 /// 解析承租单位照片目录：优先取已落库记录上的稳定 ID，未保存记录时按名册单位 ID 定位同一目录。
 /// 同时兼容传入单位名或单位 ID。
-fn resolve_tenant_photo_dir(ds: &Dataset, project_key: &str, month: &str, tenant: &str) -> Option<PathBuf> {
+pub(crate) fn resolve_tenant_photo_dir(ds: &Dataset, project_key: &str, month: &str, tenant: &str) -> Option<PathBuf> {
     if month.is_empty() || tenant.is_empty() {
         return None;
     }
@@ -4148,6 +4222,29 @@ fn tombstone_and_delete(ds: &mut Dataset, dir: &Path, filename: &str) -> Result<
             }
             return Err(format!("照片删除标记写入失败，已恢复原文件：{e}"));
         }
+    }
+    Ok(())
+}
+
+/// 可选 `expect_hash` 核对（撤销本次关联/上传专用）：传了哈希就要求磁盘当前字节哈希一致才允许删除，
+/// 防止关联后同名文件被用户删掉重传了新内容时，旧撤销请求误删新照片。
+fn verify_photo_expect_hash(dir: &Path, filename: &str, expect_hash: &str) -> Result<(), String> {
+    let eh = expect_hash.trim().to_ascii_lowercase();
+    if eh.is_empty() {
+        return Ok(());
+    }
+    if eh.len() != 64 || !eh.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("expect_hash 参数不正确".into());
+    }
+    let path = dir.join(filename);
+    if !path.is_file() {
+        return Err(format!("{filename}：文件已不在原位置，未重复删除"));
+    }
+    let actual = itm_sync::photosync::sha256_file(&path)
+        .map(|h| itm_sync::blob::hex(&h))
+        .unwrap_or_default();
+    if !actual.eq_ignore_ascii_case(&eh) {
+        return Err(format!("{filename}：照片内容已变化（可能被重新上传过），为避免误删已保留"));
     }
     Ok(())
 }

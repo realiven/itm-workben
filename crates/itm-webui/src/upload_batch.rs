@@ -84,6 +84,36 @@ pub(crate) fn store_one_standard(
     }
 }
 
+/// 从每日巡检关联已入库照片：按源文件原字节去重写入目标目录（不重编码、哈希不变）+ 撤销目标位置旧墓碑。
+pub(crate) fn store_one_existing_bytes(
+    ds: &Arc<Mutex<itm_view::Dataset>>,
+    blobs: &itm_sync::blob::BlobStore,
+    dir: &Path,
+    candidate_name: &str,
+    bytes: &[u8],
+) -> SingleUploadOutcome {
+    if safe_photo_name(candidate_name).is_none() {
+        return SingleUploadOutcome::Failed { reason: format!("{candidate_name}：文件名或格式不支持") };
+    }
+    match photo_store::store_photo_bytes_dedup(blobs, dir, candidate_name, bytes) {
+        Ok(UploadPhotoOutcome::Added(hash, actual_name)) => {
+            let rev_res = {
+                let mut d = ds.lock().unwrap_or_else(|e| e.into_inner());
+                revive_photo(&mut d, dir, &actual_name)
+            };
+            match rev_res {
+                Ok(()) => SingleUploadOutcome::Added { actual_name, hash },
+                Err(e) => {
+                    let _ = photo_store::delete_photo(dir, &actual_name);
+                    SingleUploadOutcome::Failed { reason: format!("{actual_name}：{e}") }
+                }
+            }
+        }
+        Ok(UploadPhotoOutcome::Duplicate(existing_name)) => SingleUploadOutcome::Duplicate { label: existing_name },
+        Err(e) => SingleUploadOutcome::Failed { reason: format!("{candidate_name}：{e}") },
+    }
+}
+
 /// 每日巡检单张照片入库：与旧 `daily_photo_upload` 单张逻辑完全一致（当天全来源哈希去重）。
 pub(crate) fn store_one_daily(
     ds: &Arc<Mutex<itm_view::Dataset>>,

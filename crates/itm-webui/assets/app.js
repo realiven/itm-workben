@@ -997,6 +997,7 @@ const PHOTO_PASTE_HINT = '复制照片文件或截图后，点「粘贴照片」
 // 防连点重入：正在读取剪贴板/上传时再次点击粘贴只提示不并发。
 let _clipboardPasteRunning = false;
 let _tenantEditorPhotoRefresh = null;
+let _fireEditorPhotoRefresh = null;
 
 /**
  * 一键从系统剪贴板粘贴照片：点一次按钮即读取剪贴板（支持多选文件、截图），
@@ -1122,6 +1123,8 @@ document.addEventListener('paste', (e) => {
   // A16：确认框开着一律不粘照片到背景页；普通模态弹窗开着时只允许该弹窗自己注册的落点（如承租编辑本户）粘照片。
   const confirms = document.querySelectorAll('.confirm-mask');
   if (confirms.length) return;
+  const dlPickMask = document.getElementById('dailyLinkMask');
+  if (dlPickMask && !dlPickMask.classList.contains('hidden')) return;
   const dt = e.clipboardData;
   const t = e.target;
   const isTextTarget = !!(t && (t.tagName === 'TEXTAREA' || t.isContentEditable
@@ -2503,6 +2506,7 @@ async function renderEditor(main, proj, buildings) {
         </div>
         <div class="photo-upload-actions">
           <button type="button" class="btn" id="pasteFirePhotos">📋 粘贴照片</button>
+          <button type="button" class="btn" id="linkDailyFirePhotos" title="从每日消防巡检已录入的照片里勾选一部分关联到本楼栋">🗂️ 从每日巡检选</button>
           <span class="photo-paste-hint" id="firePasteHint">${PHOTO_PASTE_HINT}</span>
         </div>
       </div>
@@ -2868,7 +2872,7 @@ async function renderEditor(main, proj, buildings) {
     const resp = await api(`/api/photos?project=${encodeURIComponent(S.project)}&month=${encodeURIComponent(S.month)}&building=${encodeURIComponent(bname)}`);
     const list = (resp && resp.ok && Array.isArray(resp.data)) ? resp.data : [];
     const grid = $('#photoGrid');
-    if (!grid) return;
+    if (!grid || S.page !== 'fire' || !S.editing || S.editing.building !== bname) return;
     grid.innerHTML = list.map(firePhotoCardHtml).join('');
     $('#photoCount').textContent = `已归档 ${list.length} 张`;
     const clearBtn = $('#clearFirePhotos');
@@ -2968,6 +2972,18 @@ async function renderEditor(main, proj, buildings) {
   if (pasteFire) {
     pasteFire.onclick = async () => {
       await pasteFirePhotosFromClipboard();
+    };
+  }
+  _fireEditorPhotoRefresh = refreshPhotos;
+  const linkFireBtn = $('#linkDailyFirePhotos');
+  if (linkFireBtn) {
+    linkFireBtn.onclick = () => {
+      if (typeof window.openDailyLinkPicker === 'function') {
+        window.openDailyLinkPicker({
+          kind: 'fire', project: S.project, month: S.month, building: bname, targetLabel: bname,
+          defaultDate: ($('#dateInput') && $('#dateInput').value) || today,
+        });
+      }
     };
   }
 
@@ -3429,6 +3445,7 @@ function openTenantEditor(idx) {
       <div class="photo-dropzone" id="teDrop" tabindex="0" role="button" aria-label="点击选择本地照片"><span class="photo-drop-icon">📷</span><span class="photo-drop-main"><b>点击选择照片</b><span class="muted">（支持 JPG、PNG、BMP）</span></span></div>
       <div class="photo-upload-actions">
         <button type="button" class="btn" id="tePaste">📋 粘贴照片</button>
+        <button type="button" class="btn" id="teLinkDaily" title="从每日消防巡检已录入的照片里勾选一部分关联到本单位">🗂️ 从每日巡检选</button>
         <span class="photo-paste-hint" id="tePasteHint">${PHOTO_PASTE_HINT}</span>
       </div>
     </div>
@@ -3547,6 +3564,15 @@ function openTenantEditor(idx) {
     await pasteTenantPhotosInEditor(curIdx());
     refreshEditorPhotoDom();
   };
+  if ($('#teLinkDaily')) {
+    $('#teLinkDaily').onclick = () => {
+      if (typeof window.openDailyLinkPicker !== 'function') return;
+      window.openDailyLinkPicker({
+        kind: 'tenant', project: T.project, month: T.month, tenant: row.name, targetLabel: row.name,
+        defaultDate: ($('#teDate') && $('#teDate').value) || row.rec.日期 || '',
+      });
+    };
+  }
   $('#teCancel').onclick = async () => {
     flushTenantDraft(); // 取消不等于丢弃：已填内容先存草稿，下次打开可恢复（已上传照片已即时保存在本机）
     closeModal();
