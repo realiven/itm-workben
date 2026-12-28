@@ -59,7 +59,7 @@ fn is_strict_post_business_write(path: &str) -> bool {
         | "/api/photo/upload" | "/api/photo/delete" | "/api/photo/rotate" | "/api/photo/clear"
         | "/api/tenant/photo/upload" | "/api/tenant/photo/delete"
         | "/api/daily/photo/upload" | "/api/daily/photo/delete" | "/api/daily/photo/rotate" | "/api/daily/photo/clear"
-        | "/api/daily/link"
+        | "/api/daily/video/delete" | "/api/daily/link"
         | "/api/ledger/save" | "/api/ledger/delete" | "/api/ledger/batch" | "/api/ledger/manual/batch-add"
         | "/api/tenant/library/save" | "/api/note/library/save" | "/api/conflict/resolve"
         | "/api/restore" | "/api/trash/restore" | "/api/trash/purge"
@@ -238,6 +238,10 @@ impl AppState {
                     if let Some(sync) = &self.sync { sync.set_paused(false); }
                     return Some(Response::json(200, &ok()));
                 }
+                "/api/daily/video/begin" => return Some(Response::json(200, &self.daily_video_begin(req))),
+                "/api/daily/video/chunk" => return Some(Response::json(200, &self.daily_video_chunk(req))),
+                "/api/daily/video/status" => return Some(Response::json(200, &self.daily_video_status(req))),
+                "/api/daily/video/start" => return Some(Response::json(200, &self.daily_video_start(req))),
                 "/api/photo-batch/begin" => return Some(Response::json(200, &self.photo_batch_begin(req))),
                 "/api/photo-batch/add" => return Some(Response::json(200, &self.photo_batch_add(req))),
                 "/api/photo-batch/add-staged" => {
@@ -415,7 +419,9 @@ impl AppState {
             "/api/daily/photo/rotate" => self.daily_photo_rotate(req),
             "/api/daily/photo/clear" => self.daily_photo_clear(req),
             "/api/daily/link" => self.daily_link_start(req),
-            "/api/clipboard/prepare" => self.clipboard_prepare(),
+            "/api/daily/video/delete" => self.daily_video_delete(req),
+            "/api/daily/video/open-system" => self.daily_video_open_system(req),
+            "/api/clipboard/prepare" => self.clipboard_prepare(req),
             "/api/clipboard/cleanup" => {
                 crate::clipboard::cleanup_clipboard_batch(&self.data_dir, req.b("batch_id"));
                 ok()
@@ -498,6 +504,7 @@ impl AppState {
             | "/api/daily/link"
             // 纯查询：相似/重复提示不 reload、不 bump_rev、不触发同步推送
             | "/api/ledger/manual/similar"
+            | "/api/daily/video/open-system"
         ) {
             // 只有写入成功才重建内存视图：失败（校验不通过等）没有改动数据，省掉一次全量加载。
             if result.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -508,6 +515,7 @@ impl AppState {
                     "/api/photo/upload" | "/api/photo/delete" | "/api/photo/rotate" | "/api/photo/clear"
                     | "/api/tenant/photo/upload" | "/api/tenant/photo/delete"
                     | "/api/daily/photo/upload" | "/api/daily/photo/delete" | "/api/daily/photo/rotate" | "/api/daily/photo/clear"
+                    | "/api/daily/video/delete"
                 );
                 if photo_only {
                     self.photo_epoch.fetch_add(1, Ordering::SeqCst);
@@ -708,7 +716,7 @@ impl AppState {
         let export_kind = req.b("export_kind").to_string();
         let valid_kinds = [
             "fire-word", "tenant-word", "tenant-ledger-docx", "tenant-ledger-xlsx",
-            "ledger-xlsx", "photos", "backup",
+            "ledger-xlsx", "photos", "videos", "backup",
         ];
         if !valid_kinds.contains(&export_kind.as_str()) {
             return err("不支持的导出类型");
@@ -730,6 +738,7 @@ impl AppState {
             "tenant-ledger-xlsx" => "导出承租隐患台账 Excel",
             "ledger-xlsx" => "导出隐患台账 Excel",
             "photos" => "导出照片包",
+            "videos" => "导出每日巡检视频包",
             "backup" => "生成数据备份",
             _ => "导出",
         }
@@ -865,6 +874,10 @@ impl AppState {
                 "tenant-ledger-docx" => exports.tenant_ledger_docx(&snap, &data_dir, &project, &month, &sort, &task_str, &mut progress, &is_cancelled),
                 "tenant-ledger-xlsx" => exports.tenant_ledger_xlsx(&snap, &data_dir, &project, &month, &sort, &task_str, &mut progress, &is_cancelled),
                 "ledger-xlsx" => exports.ledger_xlsx(&snap, &data_dir, &project, Some(&ids), &task_str, &mut progress, &is_cancelled),
+                "videos" => {
+                    let scope_v = if daily_scope.is_empty() { "month".to_string() } else { daily_scope.clone() };
+                    exports.videos_daily_zip(&snap, &data_dir, &project, &scope_v, &date, &month, &task_str, &mut progress, &is_cancelled)
+                }
                 "photos" => {
                     if !daily_scope.is_empty() {
                         exports.photos_daily_zip(&snap, &data_dir, &project, &daily_scope, &date, &month, photo_kind == "daily", &task_str, &mut progress, &is_cancelled)
@@ -2575,8 +2588,9 @@ impl AppState {
         }))
     }
 
-    fn clipboard_prepare(&self) -> Value {
-        match crate::clipboard::prepare_system_clipboard(&self.data_dir) {
+    fn clipboard_prepare(&self, req: &Request) -> Value {
+        let allow_video = req.body.get("allow_video").and_then(|v| v.as_bool()).unwrap_or(false);
+        match crate::clipboard::prepare_system_clipboard_with_opts(&self.data_dir, allow_video) {
             Ok(p) => ok_data(serde_json::to_value(p).unwrap_or_else(|_| json!({}))),
             Err(e) => err(e),
         }
@@ -2838,6 +2852,23 @@ impl AppState {
                     for (fd, _) in &manual_month_counts {
                         by_date.entry(fd.to_string()).or_insert((0, 0));
                     }
+                    let local_d1 = crate::daily::daily_photo_dir(&ds, &format!("{month}-01"));
+                    if let Some(parent) = local_d1.parent().map(|p| p.to_path_buf()) {
+                        if let Ok(rd) = std::fs::read_dir(&parent) {
+                            for e in rd.flatten() {
+                                if !e.file_type().map(|t| t.is_dir()).unwrap_or(false) { continue; }
+                                let name = e.file_name().to_string_lossy().to_string();
+                                if let Some(d) = name.strip_prefix("daily-") {
+                                    if d.starts_with(month.as_str()) && valid_date(d) {
+                                        if let Ok(vrd) = std::fs::read_dir(e.path()) {
+                                            let has_vid = vrd.flatten().any(|fe| itm_sync::photosync::is_video_filename(&fe.file_name().to_string_lossy()));
+                                            if has_vid { by_date.entry(d.to_string()).or_insert((0, 0)); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let mut computed: Vec<Value> = by_date.into_iter().map(|(d, (count, local))| {
                         let hc = manual_month_counts.get(d.as_str()).copied().unwrap_or(0);
                         json!({ "date": d, "count": count, "local": local, "hazards": hc })
@@ -2852,11 +2883,38 @@ impl AppState {
                 }
             }
         };
+        let videos_json: Vec<Value> = {
+            let local_dir = crate::daily::daily_photo_dir(&ds, date);
+            let owner = crate::daily::daily_owner_name(date);
+            let proj_seg = ds.photo_project_dir_name(&ds.project_key, &ds.project_key);
+            let mut vfiles: Vec<String> = std::fs::read_dir(&local_dir).map(|rd| {
+                rd.flatten()
+                    .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+                    .map(|e| e.file_name().to_string_lossy().to_string())
+                    .filter(|n| itm_sync::photosync::is_video_filename(n))
+                    .collect()
+            }).unwrap_or_default();
+            vfiles.sort_by(|a, b| itm_view::sort::natural_cmp(a, b));
+            let pidx = crate::photo_store::PhotoIndex::load(&local_dir);
+            vfiles.into_iter().map(|name| {
+                let fp = local_dir.join(&name);
+                let hash = pidx.files.get(&name).cloned().filter(|h| !h.is_empty())
+                    .or_else(|| cache.file_hash(&blobs, &fp)).unwrap_or_default();
+                let size = std::fs::metadata(&fp).map(|m| m.len()).unwrap_or(0);
+                let rel = format!("{proj_seg}/{}/{owner}/{name}", &date[..7]);
+                json!({
+                    "kind": "video", "hash": hash, "name": name, "size": size, "rel": rel,
+                })
+            }).collect()
+        };
+        let video_count = videos_json.len();
         let meta = self.ledger_meta_json_locked(&ds);
         ok_data(json!({
             "date": date,
             "month": month,
             "items": items,
+            "videos": videos_json,
+            "videoCount": video_count,
             "counts": counts,
             "localFiles": bundle.local_file_count,
             "targetRel": target_info.map(|(r, _)| r).unwrap_or_default(),
@@ -2870,6 +2928,146 @@ impl AppState {
             },
             "元数据": meta
         }))
+    }
+
+    // ===== 每日巡检本页视频（严格只限本页 daily-YYYY-MM-DD 目录） =====
+
+    fn daily_video_begin(&self, req: &Request) -> Value {
+        let project = req.b("project");
+        if project.is_empty() || !self.ensure_project(project) { return err("项目不存在"); }
+        let date = req.b("date");
+        if !valid_date(date) { return err("日期格式不正确（应为 YYYY-MM-DD）"); }
+        let target = {
+            let ds = self.ds.lock().unwrap_or_else(|e| e.into_inner());
+            if ds.project_key.is_empty() { return err("请先选择项目"); }
+            crate::daily::daily_photo_dir(&ds, date)
+        };
+        let files_val = req.body.get("files").cloned().unwrap_or(Value::Null);
+        match crate::video_upload::create_batch(&self.data_dir, &target, project, date, &files_val) {
+            Ok(v) => ok_data(v),
+            Err(e) => err(e),
+        }
+    }
+
+    fn daily_video_chunk(&self, req: &Request) -> Value {
+        let batch_id = req.query.get("batch").map(String::as_str).unwrap_or_else(|| req.b("batch_id"));
+        let seq = req.query.get("seq").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        let offset = req.query.get("offset").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        if req.raw_body.is_empty() { return err("视频分片数据为空"); }
+        match crate::video_upload::append_chunk(&self.data_dir, batch_id, seq, offset, &req.raw_body) {
+            Ok(received) => ok_data(json!({ "received": received })),
+            Err(e) => err(e),
+        }
+    }
+
+    fn daily_video_status(&self, req: &Request) -> Value {
+        let batch_id = req.b("batch_id");
+        match crate::video_upload::batch_status(&self.data_dir, batch_id) {
+            Ok(v) => ok_data(v),
+            Err(e) => err(e),
+        }
+    }
+
+    fn daily_video_start(&self, req: &Request) -> Value {
+        let batch_id = req.b("batch_id");
+        match crate::video_upload::start_batch_task(
+            self.data_dir.clone(), self.ds.clone(), self.photo_epoch.clone(),
+            self.sync.clone(), &self.tasks, batch_id,
+        ) {
+            Ok(v) => ok_data(v),
+            Err(e) => err(e),
+        }
+    }
+
+    /// 定位并校验某个本页视频文件的严格路径（防路径穿越、绝不触碰实测/承租目录）。
+    fn resolve_daily_video_file(&self, project: &str, date: &str, filename: &str) -> Result<PathBuf, String> {
+        if project.is_empty() || !self.ensure_project(project) {
+            return Err("项目不存在".into());
+        }
+        if !valid_date(date) {
+            return Err("日期格式不正确".into());
+        }
+        let Some(name) = crate::video_upload::safe_video_name(filename) else {
+            return Err("视频文件名不合法（仅支持 MP4/MOV）".into());
+        };
+        let (dir, full) = {
+            let ds = self.ds.lock().unwrap_or_else(|e| e.into_inner());
+            let dir = crate::daily::daily_photo_dir(&ds, date);
+            let full = dir.join(&name);
+            (dir, full)
+        };
+        if !full.is_file() {
+            return Err("未找到该视频文件，可能已被删除".into());
+        }
+        let canon_dir = std::fs::canonicalize(&dir).map_err(|e| format!("定位目录失败：{e}"))?;
+        let canon_file = std::fs::canonicalize(&full).map_err(|e| format!("定位文件失败：{e}"))?;
+        if !canon_file.starts_with(&canon_dir) {
+            return Err("视频路径越界，已拒绝操作".into());
+        }
+        Ok(full)
+    }
+
+    /// 删除本页某个视频：先写删除墓碑落库，再删本地文件与索引；文件删除失败则立即撤销墓碑（不整读大视频进内存）。
+    fn daily_video_delete(&self, req: &Request) -> Value {
+        let project = req.b("project");
+        let date = req.b("date");
+        let filename = req.b("filename");
+        let full = match self.resolve_daily_video_file(project, date, filename) {
+            Ok(f) => f,
+            Err(e) => return err(e),
+        };
+        let expect_hash = req.b("expect_hash").trim().to_ascii_lowercase();
+        if !expect_hash.is_empty() {
+            let actual = itm_sync::photosync::sha256_file(&full).map(|b| itm_sync::blob::hex(&b)).unwrap_or_default();
+            if actual != expect_hash {
+                return err("视频内容已变化，已取消本次删除（防止误删新替换的文件）");
+            }
+        }
+        let (dir, name) = match (full.parent(), full.file_name()) {
+            (Some(p), Some(n)) => (p.to_path_buf(), n.to_string_lossy().to_string()),
+            _ => return err("路径解析失败"),
+        };
+        let hash = {
+            let idx_h = crate::photo_store::hashes_in(&dir).get(&name).cloned();
+            match idx_h {
+                Some(h) if !h.is_empty() => Some(h),
+                _ => itm_sync::photosync::sha256_file(&full).ok().map(|b| itm_sync::blob::hex(&b)),
+            }
+        };
+        let rel = {
+            let ds = self.ds.lock().unwrap_or_else(|e| e.into_inner());
+            dir.strip_prefix(&ds.photos_root).unwrap_or(&dir).join(&name).to_string_lossy().replace('\\', "/")
+        };
+        if let Some(h) = &hash {
+            if let Err(e) = {
+                let mut ds = self.ds.lock().unwrap_or_else(|e| e.into_inner());
+                ds.record_photo_tombstone_at(&rel, h)
+            } {
+                return err(format!("写入视频删除标记失败（未删除任何文件）：{e}"));
+            }
+            if let Err(e) = crate::photo_store::delete_photo(&dir, &name) {
+                let mut ds = self.ds.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = ds.revive_photo_if_tombstoned_at(&rel, h);
+                return err(format!("视频文件删除失败（已恢复原标记）：{e}"));
+            }
+        } else if let Err(e) = crate::photo_store::delete_photo(&dir, &name) {
+            return err(e);
+        }
+        if let Some(s) = &self.sync {
+            s.notify_local_change();
+        }
+        ok_data(json!({ "deleted": 1, "filename": name }))
+    }
+
+    fn daily_video_open_system(&self, req: &Request) -> Value {
+        let full = match self.resolve_daily_video_file(req.b("project"), req.b("date"), req.b("filename")) {
+            Ok(f) => f,
+            Err(e) => return err(e),
+        };
+        match open_file_default(&full) {
+            Ok(()) => ok_data(json!({ "opened": true })),
+            Err(e) => err(e),
+        }
     }
 
     /// 往指定日期的本页直传目录上传照片：跨「当天全部来源目录（本页+当天实测+当天月检）」按内容哈希去重。
@@ -4387,7 +4585,7 @@ fn run_blobs_gc(
                 .path()
                 .extension()
                 .and_then(|e| e.to_str())
-                .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png" | "bmp"))
+                .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png" | "bmp" | "mp4" | "mov"))
                 .unwrap_or(false);
             if is_image {
                 image_files.push(entry.path());
@@ -4429,8 +4627,8 @@ fn run_blobs_gc(
         if handle.is_cancelled() {
             return Err("已取消".to_string());
         }
-        if let Ok(bytes) = std::fs::read(path) {
-            refs.insert(itm_sync::blob::hex(&itm_core::op::sha256(&bytes)));
+        if let Ok(hb) = itm_sync::photosync::sha256_file(path) {
+            refs.insert(itm_sync::blob::hex(&hb));
         }
         done_units += 1;
         hashed_files += 1;

@@ -1012,7 +1012,8 @@ async function pastePhotosFromSystemClipboard(cfg) {
   _clipboardPasteRunning = true;
   let batchId = '';
   try {
-    const prep = await api('/api/clipboard/prepare', {});
+    const allowVideo = !!cfg.allowVideo;
+    const prep = await api('/api/clipboard/prepare', allowVideo ? { allow_video: true } : {});
     if (!prep || !prep.ok) {
       toast((prep && prep.error) ? prep.error : '读取剪贴板失败，请稍后再试', true);
       return null;
@@ -1020,13 +1021,38 @@ async function pastePhotosFromSystemClipboard(cfg) {
     const d = prep.data || {};
     batchId = String(d.batch_id || '');
     const stagedItems = Array.isArray(d.items) ? d.items : [];
+    const clipVideos = allowVideo && Array.isArray(d.videos) ? d.videos : [];
     const nonImg = Number(d.non_image_count) || 0;
     const preFailed = Array.isArray(d.pre_failed) ? d.pre_failed : [];
-    if (!stagedItems.length && !preFailed.length) {
+    if (!stagedItems.length && !clipVideos.length && !preFailed.length) {
       toast(nonImg > 0
-        ? `剪贴板里没有照片（已跳过 ${nonImg} 个非图片文件）。请先复制 JPG/PNG/BMP 图片文件或截图`
-        : '剪贴板里没有照片，请先复制照片文件或截图后再点「粘贴照片」', true);
+        ? (allowVideo
+            ? `剪贴板里没有可粘贴的照片或视频（已跳过 ${nonImg} 个其他文件）。请复制 JPG/PNG/BMP 图片或 MP4/MOV 视频`
+            : `剪贴板里没有照片（已跳过 ${nonImg} 个非图片文件）。请先复制 JPG/PNG/BMP 图片文件或截图`)
+        : (allowVideo ? '剪贴板里没有照片或视频，请先复制照片/视频文件或截图' : '剪贴板里没有照片，请先复制照片文件或截图后再点「粘贴照片」'), true);
+      if (batchId) { try { await api('/api/clipboard/cleanup', { batch_id: batchId }); } catch (_) {} batchId = ''; }
       return { saved: 0, duplicates: 0, failed: [], names: [], empty: true };
+    }
+
+    // 每日巡检混合粘贴：若识别到视频，先凭 token 让后端流式直接入库视频，再接着走下方原图片上传流程。
+    let clipVideoOut = null;
+    if (clipVideos.length && typeof window.uploadDailyClipVideos === 'function') {
+      const fb = (typeof cfg.buildBody === 'function' ? cfg.buildBody({}) : {}) || {};
+      clipVideoOut = await window.uploadDailyClipVideos(
+        clipVideos.map((v) => ({ name: v.name, size: v.size, srcToken: v.token })),
+        fb.project || S.project, fb.date || ''
+      );
+      if (!stagedItems.length) {
+        if (batchId) { try { await api('/api/clipboard/cleanup', { batch_id: batchId }); } catch (_) {} batchId = ''; }
+        const mergedOnlyV = Object.assign({ duplicates: 0, failed: [] }, clipVideoOut, {
+          saved: 0, saved_items: [], names: [], photos: [],
+          videoSaved: Number(clipVideoOut.saved) || 0,
+          videoSavedItems: Array.isArray(clipVideoOut.saved_items) ? clipVideoOut.saved_items : [],
+        });
+        mergedOnlyV.failed = (Array.isArray(mergedOnlyV.failed) ? mergedOnlyV.failed : []).concat(preFailed);
+        if (cfg.onSaved) cfg.onSaved(mergedOnlyV);
+        return mergedOnlyV;
+      }
     }
     const items = stagedItems.map((it) => ({ name: it.name, stagedBatch: batchId, stagedId: it.id }));
     const r = await uploadPhotosWithProgress(
@@ -1044,8 +1070,13 @@ async function pastePhotosFromSystemClipboard(cfg) {
       },
     );
     batchId = ''; // cleanup 已执行
-    if (cfg.onSaved) cfg.onSaved(r);
-    return r;
+    const rMerged = clipVideoOut ? Object.assign({}, r, {
+      videoSaved: Number(clipVideoOut.saved) || 0,
+      duplicates: (Number(r.duplicates) || 0) + (Number(clipVideoOut.duplicates) || 0),
+      failed: [].concat(r.failed || [], clipVideoOut.failed || []),
+    }) : r;
+    if (cfg.onSaved) cfg.onSaved(rMerged);
+    return rMerged;
   } catch (err) {
     toast(err && err.message ? err.message : '粘贴照片失败', true);
     return null;
@@ -1125,6 +1156,7 @@ document.addEventListener('paste', (e) => {
   if (confirms.length) return;
   const dlPickMask = document.getElementById('dailyLinkMask');
   if (dlPickMask && !dlPickMask.classList.contains('hidden')) return;
+  if (document.getElementById('photoLightboxMask')) return;
   const dt = e.clipboardData;
   const t = e.target;
   const isTextTarget = !!(t && (t.tagName === 'TEXTAREA' || t.isContentEditable
@@ -2306,13 +2338,24 @@ function openFireRecordView(name) {
     <div class="detail-section-title">系统与异常</div>
     <div class="detail-sys-list">${sysHtml}</div>
     ${photos.length ? `<div class="detail-section-title">现场照片</div>
-      <div class="photo-grid detail-photos">${photos.map((f) => `<div class="photo-item"><img loading="lazy" src="/thumb/${encodeURIComponent(S.project)}/${encodeURIComponent(S.month)}/${encodeURIComponent(name)}/${encodeURIComponent(f)}"></div>`).join('')}</div>` : ''}
+      <div class="photo-grid detail-photos">${photos.map((f, i) => `<div class="photo-item fv-lb-item" data-fv-lb="${i}"><img class="plb-zoomable" title="点击放大查看" loading="lazy" src="/thumb/${encodeURIComponent(S.project)}/${encodeURIComponent(S.month)}/${encodeURIComponent(name)}/${encodeURIComponent(f)}"></div>`).join('')}</div>` : ''}
     <div class="toolbar" style="margin-top:14px">
       <div class="spacer"></div>
       <button type="button" class="btn" id="fvClose">关闭</button>
       <button type="button" class="btn primary" id="fvEdit">✏️ 编辑</button>
     </div>
   </div>`);
+  $('#modalBox').querySelectorAll('[data-fv-lb]').forEach((el) => {
+    el.onclick = () => {
+      const start = Number(el.dataset.fvLb) || 0;
+      const items = photos.map((f) => ({
+        src: photoThumbSrc(`/photo/${encodeURIComponent(S.project)}/${encodeURIComponent(S.month)}/${encodeURIComponent(name)}/${encodeURIComponent(f)}`),
+        name: f,
+        caption: `楼栋：${name} · 月份：${S.month}`,
+      }));
+      openPhotoLightbox(items, start);
+    };
+  });
   $('#fvClose').onclick = closeModal;
   $('#fvEdit').onclick = () => {
     closeModal();
@@ -2447,7 +2490,7 @@ async function renderEditor(main, proj, buildings) {
   const photos = draft['_photos'] || [];
   const firePhotoCardHtml = (f) => `
           <div class="photo-item" data-photo="${esc(f)}">
-            <img src="${photoThumbSrc(`/thumb/${encodeURIComponent(S.project)}/${encodeURIComponent(S.month)}/${encodeURIComponent(bname)}/${encodeURIComponent(f)}`)}" loading="lazy">
+            <img class="plb-zoomable" title="点击放大查看" src="${photoThumbSrc(`/thumb/${encodeURIComponent(S.project)}/${encodeURIComponent(S.month)}/${encodeURIComponent(bname)}/${encodeURIComponent(f)}`)}" loading="lazy">
             <div class="cap"><span class="photo-cap-name" title="${esc(f)}">${esc(f.length > 18 ? f.slice(0, 18) + '…' : f)}</span>
               <span class="photo-cap-actions">
                 <button type="button" data-rotphoto="left" data-photo-file="${esc(f)}" title="向左旋转90°" aria-label="向左旋转90°">↺</button>
@@ -2836,6 +2879,32 @@ async function renderEditor(main, proj, buildings) {
   function bindFirePhotoCards() {
     const grid = $('#photoGrid');
     if (!grid) return;
+    grid.querySelectorAll('.photo-item[data-photo]').forEach((card) => {
+      card.onclick = (e) => {
+        if (e.target.closest('button')) return;
+        const cards = Array.from(grid.querySelectorAll('.photo-item[data-photo]'));
+        const idx = cards.indexOf(card);
+        const items = cards.map((c) => {
+          const f = c.dataset.photo;
+          const srcOf = () => photoThumbSrc(`/photo/${encodeURIComponent(S.project)}/${encodeURIComponent(S.month)}/${encodeURIComponent(bname)}/${encodeURIComponent(f)}`);
+          return {
+            src: srcOf(),
+            name: f,
+            caption: `楼栋：${bname} · 月份：${S.month}`,
+            onRotate: async (direction) => {
+              const r = await api('/api/photo/rotate', {
+                project: S.project, month: S.month, building: bname, filename: f, direction,
+              });
+              if (!r.ok) throw new Error(r.error || '旋转失败');
+              _photoCacheVersion = Date.now();
+              await refreshPhotos();
+              return srcOf();
+            },
+          };
+        });
+        if (idx >= 0) openPhotoLightbox(items, idx);
+      };
+    });
     grid.querySelectorAll('[data-delphoto]').forEach(el => {
       el.onclick = async (e) => {
         e.preventDefault();
@@ -3317,13 +3386,24 @@ function openTenantRecordView(idx) {
     <div class="detail-section-title">整改建议</div>
     <div class="detail-problem-text">${advice ? esc(advice) : '<span class="muted">—</span>'}</div>
     ${photos.length ? `<div class="detail-section-title">现场照片</div>
-      <div class="photo-grid detail-photos">${photos.map((f) => `<div class="photo-item"><img loading="lazy" src="/tthumb/${encodeURIComponent(T.project)}/${encodeURIComponent(T.month)}/${encodeURIComponent(row.name)}/${encodeURIComponent(f)}"></div>`).join('')}</div>` : ''}
+      <div class="photo-grid detail-photos">${photos.map((f, i) => `<div class="photo-item tv-lb-item" data-tv-lb="${i}"><img class="plb-zoomable" title="点击放大查看" loading="lazy" src="/tthumb/${encodeURIComponent(T.project)}/${encodeURIComponent(T.month)}/${encodeURIComponent(row.name)}/${encodeURIComponent(f)}"></div>`).join('')}</div>` : ''}
     <div class="toolbar" style="margin-top:14px">
       <div class="spacer"></div>
       <button type="button" class="btn" id="tvClose">关闭</button>
       <button type="button" class="btn primary" id="tvEdit">✏️ 编辑</button>
     </div>
   </div>`);
+  $('#modalBox').querySelectorAll('[data-tv-lb]').forEach((el) => {
+    el.onclick = () => {
+      const start = Number(el.dataset.tvLb) || 0;
+      const items = photos.map((f) => ({
+        src: photoThumbSrc(`/tphoto/${encodeURIComponent(T.project)}/${encodeURIComponent(T.month)}/${encodeURIComponent(row.name)}/${encodeURIComponent(f)}`),
+        name: f,
+        caption: `承租单位：${row.name} · 月份：${T.month}`,
+      }));
+      openPhotoLightbox(items, start);
+    };
+  });
   $('#tvClose').onclick = closeModal;
   $('#tvEdit').onclick = () => {
     closeModal();
@@ -3350,6 +3430,22 @@ function openTenantEditor(idx) {
   let adviceSource = row.adviceSource || 'auto';
   const renderBody = () => {
     const photos = row.rec._photos || [];
+    const rotateTenantPhoto = async (direction, filename) => {
+      const project = T.project;
+      const month = T.month;
+      const tenant = row.name;
+      const r = await api('/api/photo/rotate', { project, month, tenant, filename, direction });
+      if (!r.ok) { toast(r.error || '旋转失败', true); return false; }
+      _photoCacheVersion = Date.now();
+      const lr = await api(`/api/tenant/photos?project=${encodeURIComponent(project)}&month=${encodeURIComponent(month)}&tenant=${encodeURIComponent(tenant)}`);
+      if (!T || T.project !== project || T.month !== month || !T.rows[curIdx()]) return false;
+      if (lr.ok && Array.isArray(lr.data)) {
+        T.rows[curIdx()].rec._photos = lr.data;
+      }
+      if (curIdx() >= 0) updateTenantRow(curIdx());
+      if (refreshEditorPhotoDom) refreshEditorPhotoDom();
+      return true;
+    };
     $('#teProblemList').innerHTML = problems.length
       ? problems.map((p, pi) => `<span class="tag">${esc(p)} <button type="button" data-teprobd="${pi}" title="移除" aria-label="移除问题项">×</button></span>`).join('')
       : '<span class="muted">还没有登记问题项</span>';
@@ -3357,7 +3453,7 @@ function openTenantEditor(idx) {
       b.onclick = () => { problems.splice(+b.dataset.teprobd, 1); refresh(); };
     });
     $('#tePhotoWrap').innerHTML = photos.length
-      ? `<div class="photo-grid detail-photos" style="margin-top:8px">${photos.map((f) => `<div class="photo-item" data-tphoto="${esc(f)}"><img loading="lazy" src="${photoThumbSrc(`/tthumb/${encodeURIComponent(T.project)}/${encodeURIComponent(T.month)}/${encodeURIComponent(row.name)}/${encodeURIComponent(f)}`)}"><div class="cap"><span class="photo-cap-name" title="${esc(f)}">${esc(f.length > 18 ? f.slice(0, 18) + '…' : f)}</span><span class="photo-cap-actions"><button type="button" data-terotphoto="left" data-photo-file="${esc(f)}" title="向左旋转90°" aria-label="向左旋转90°">↺</button><button type="button" data-terotphoto="right" data-photo-file="${esc(f)}" title="向右旋转90°" aria-label="向右旋转90°">↻</button><button type="button" data-tedelphoto="${esc(f)}" title="删除" aria-label="删除这张照片">🗑️</button></span></div></div>`).join('')}</div>`
+      ? `<div class="photo-grid detail-photos" style="margin-top:8px">${photos.map((f) => `<div class="photo-item" data-tphoto="${esc(f)}"><img class="plb-zoomable" title="点击放大查看" loading="lazy" src="${photoThumbSrc(`/tthumb/${encodeURIComponent(T.project)}/${encodeURIComponent(T.month)}/${encodeURIComponent(row.name)}/${encodeURIComponent(f)}`)}"><div class="cap"><span class="photo-cap-name" title="${esc(f)}">${esc(f.length > 18 ? f.slice(0, 18) + '…' : f)}</span><span class="photo-cap-actions"><button type="button" data-terotphoto="left" data-photo-file="${esc(f)}" title="向左旋转90°" aria-label="向左旋转90°">↺</button><button type="button" data-terotphoto="right" data-photo-file="${esc(f)}" title="向右旋转90°" aria-label="向右旋转90°">↻</button><button type="button" data-tedelphoto="${esc(f)}" title="删除" aria-label="删除这张照片">🗑️</button></span></div></div>`).join('')}</div>`
       : '<div class="muted" style="margin-top:6px">还没有上传现场照片</div>';
     $('#tePhotoWrap').querySelectorAll('[data-tedelphoto]').forEach((b) => {
       b.onclick = (e) => {
@@ -3372,23 +3468,29 @@ function openTenantEditor(idx) {
       b.onclick = async (e) => {
         e.preventDefault(); e.stopPropagation();
         if (b.disabled) return;
-        const project = T.project;
-        const month = T.month;
-        const tenant = row.name;
-        const filename = b.dataset.photoFile || '';
-        const direction = b.dataset.terotphoto === 'left' ? 'left' : 'right';
         b.disabled = true;
-        const r = await api('/api/photo/rotate', { project, month, tenant, filename, direction });
-        if (!r.ok) { b.disabled = false; toast(r.error || '旋转失败', true); return; }
-        _photoCacheVersion = Date.now();
-        const lr = await api(`/api/tenant/photos?project=${encodeURIComponent(project)}&month=${encodeURIComponent(month)}&tenant=${encodeURIComponent(tenant)}`);
-        // 旋转/拉列表期间用户已关弹窗或切了月份：照片已在服务端转好，不再往旧弹窗 DOM 写。
-        if (!T || T.project !== project || T.month !== month || !T.rows[curIdx()]) return;
-        if (lr.ok && Array.isArray(lr.data)) {
-          T.rows[curIdx()].rec._photos = lr.data;
-        }
-        if (curIdx() >= 0) updateTenantRow(curIdx());
-        if (refreshEditorPhotoDom) refreshEditorPhotoDom();
+        await rotateTenantPhoto(b.dataset.terotphoto === 'left' ? 'left' : 'right', b.dataset.photoFile || '');
+        b.disabled = false;
+      };
+    });
+    const lbItems = Array.from($('#tePhotoWrap').querySelectorAll('.photo-item[data-tphoto]')).map((el) => {
+      const f = el.dataset.tphoto;
+      const srcOf = () => photoThumbSrc(`/tphoto/${encodeURIComponent(T.project)}/${encodeURIComponent(T.month)}/${encodeURIComponent(row.name)}/${encodeURIComponent(f)}`);
+      return {
+        src: srcOf(),
+        name: f,
+        caption: `承租单位：${row.name} · ${T.month}`,
+        onRotate: async (direction) => {
+          const ok = await rotateTenantPhoto(direction, f);
+          if (!ok) throw new Error('旋转未完成');
+          return srcOf();
+        },
+      };
+    });
+    $('#tePhotoWrap').querySelectorAll('.photo-item[data-tphoto]').forEach((el, i) => {
+      el.onclick = (e) => {
+        if (e.target.closest('button')) return;
+        openPhotoLightbox(lbItems, i);
       };
     });
     const st = $('#teStatus') ? $('#teStatus').value : status;
@@ -6469,6 +6571,8 @@ async function loadDailyData() {
   if (D.date !== wantDate || D.month !== wantMonth) return false;
   if (!ph.ok) { toast(ph.error || '读取每日巡检照片失败', true); return false; }
   D.items = Array.isArray(ph.data.items) ? ph.data.items : [];
+  D.videos = Array.isArray(ph.data.videos) ? ph.data.videos : [];
+  D.videoCount = Number(ph.data.videoCount) || D.videos.length;
   D.counts = ph.data.counts || { all: 0, local: 0, fire: 0, tenant: 0 };
   D.localFiles = Number(ph.data.localFiles) || 0;
   D.days = Array.isArray(ph.data.days) ? ph.data.days : [];
@@ -6560,7 +6664,8 @@ function dailyRefreshPhotosDom() {
   const batchSize = 30;
   const renderLimit = Math.min(allShown.length, Math.max(Number(D.photoRenderLimit) || batchSize, batchSize));
   const shown = allShown.slice(0, renderLimit);
-  if (!shown.length) {
+  const videos = dailyFilteredVideos();
+  if (!shown.length && !videos.length) {
     const emptyText = !D.loaded
       ? '正在加载照片…'
       : D.counts.all === 0
@@ -6594,6 +6699,23 @@ function dailyRefreshPhotosDom() {
           ${actionsHtml}
         </div>
       </div>`;
+    }).join('') + videos.map((v, vi) => {
+      const vname = String(v.name || '');
+      const vsizeLabel = `${String(vname.split('.').pop() || 'MP4').toUpperCase()} · ${formatVideoBytes(v.size)}`;
+      return `<div class="daily-photo-card dv-video-card" data-dv-hash="${esc(v.hash || v.name)}">
+        <div class="daily-thumb-wrap dv-thumb-wrap" data-dv-play="${vi}" title="点击播放视频">
+          <div class="dv-video-poster"><span class="dv-play-tri">▶</span><span class="dv-poster-txt">视频</span></div>
+          <img class="daily-thumb dv-cover-img" alt="${esc(vname)}" style="display:none">
+          <span class="dv-badge">视频</span>
+        </div>
+        <div class="daily-photo-foot">
+          <span class="photo-cap-name" title="${esc(vname)}">${esc(vname.length > 20 ? vname.slice(0, 20) + '…' : vname)}</span>
+          <span class="photo-cap-actions">
+            <button type="button" data-dv-del="${vi}" title="删除这个本页视频（不影响照片）" aria-label="删除这个视频">${uiIco('trash')}</button>
+          </span>
+        </div>
+        <div class="dv-video-meta">${esc(vsizeLabel)}</div>
+      </div>`;
     }).join('')}</div>`;
     if (allShown.length > renderLimit) {
       const sentinel = document.createElement('div');
@@ -6626,8 +6748,9 @@ function dailyRefreshPhotosDom() {
   const clearBtn = document.getElementById('dhClearBtn');
   if (clearBtn) {
     clearBtn.disabled = D.localFiles === 0;
-    clearBtn.title = '只清空本页上传目录中的照片；实测记录与承租月检里的照片一张都不会删';
+    clearBtn.title = '只清空本页上传的照片；本页视频和实测/月检照片都不会删';
   }
+  hydrateDailyVideoCovers(videos);
 }
 
 function dailyRefreshDaysDom() {
@@ -6655,7 +6778,7 @@ function dailyRefreshStatsDom() {
   if (!D) return;
   const summary = document.getElementById('dhInlineStat');
   if (summary) {
-    summary.textContent = `照片 ${Number(D.counts.all) || 0} 张 · 本日隐患 ${Number((D.hazardCounts && D.hazardCounts.day)) || 0} 条`;
+    summary.textContent = `照片 ${Number(D.counts.all) || 0} 张` + (Number(D.videos && D.videos.length) > 0 ? ` · 视频 ${D.videos.length} 个` : '') + ` · 本日隐患 ${Number((D.hazardCounts && D.hazardCounts.day)) || 0} 条`;
   }
   const monthSel = document.getElementById('dhMonthSel');
   if (monthSel) {
@@ -6886,8 +7009,9 @@ async function pasteDailyPhotos() {
   const dateAtStart = D.date;
   const projectAtStart = S.project;
   const r = await pastePhotosFromSystemClipboard({
-    prefix: '粘贴每日巡检照片',
+    prefix: '粘贴每日巡检照片/视频',
     endpoint: '/api/daily/photo/upload',
+    allowVideo: true,
     buildBody: (extra) => ({ project: projectAtStart, date: dateAtStart, ...extra }),
   });
   if (r) await afterDailyPhotosChanged(r, { project: projectAtStart, date: dateAtStart });
@@ -6899,16 +7023,23 @@ async function afterDailyPhotosChanged(r, ctx) {
   const undoProject = (ctx && ctx.project) || S.project;
   const undoDate = (ctx && ctx.date) || (D && D.date) || S.dailyDate;
   await reloadDailyKeep();
-  if (r.saved > 0 && !r.duplicates && !(r.failed || []).length && !r.cancelled) {
+  const photoSavedN = Number(r.saved) || 0;
+  const videoSavedN = Number(r.videoSaved) || 0;
+  // 照片撤销列表严格只含照片（saved_items 也只含照片），视频永远走独立删除按钮，绝不混进照片撤销接口。
+  if ((photoSavedN > 0 || videoSavedN > 0) && !(r.failed || []).length && !r.cancelled) {
     const addedItems = Array.isArray(r.saved_items) && r.saved_items.length
       ? r.saved_items.map((it) => ({ name: it.name, hash: it.hash || '' }))
       : (r.names || []).map((n) => ({ name: n, hash: '' }));
-    toast(`已加入 ${r.saved} 张照片`, false, {
+    const partsMsg = [];
+    if (photoSavedN > 0) partsMsg.push(`${photoSavedN} 张照片`);
+    if (videoSavedN > 0) partsMsg.push(`${videoSavedN} 个视频`);
+    const dupTip = Number(r.duplicates) > 0 ? `（另有 ${r.duplicates} 个重复已自动跳过）` : '';
+    const canUndoPhoto = photoSavedN > 0 && addedItems.length > 0;
+    toast(`已加入 ${partsMsg.join('、')}${dupTip}`, false, {
       duration: 6000,
-      actionLabel: '撤销',
-      action: async () => {
+      actionLabel: canUndoPhoto ? '撤销照片' : '',
+      action: canUndoPhoto ? async () => {
         let undone = 0;
-        // 只撤销本页直传目录中本批文件名且内容哈希一致的文件，绝不触碰实测/月检目录或其它日期目录。
         for (const it of addedItems) {
           const res = await api('/api/daily/photo/delete', {
             project: undoProject, date: undoDate, filename: it.name, expect_hash: it.hash,
@@ -6918,8 +7049,10 @@ async function afterDailyPhotosChanged(r, ctx) {
         await reloadDailyKeep();
         if (undone === addedItems.length) toast(`已撤销 ${undone} 张照片`);
         else toast(`已撤销 ${undone} 张，${addedItems.length - undone} 张未撤销（内容已变化或正被占用，未强行删除）`, true, { duration: 5000 });
-      },
+      } : undefined,
     });
+  } else if (videoSavedN > 0 && (r.failed || []).length) {
+    toast(`已加入 ${videoSavedN} 个视频，部分文件未成功（详情见左侧任务中心）`, true, { duration: 6000 });
   }
 }
 
@@ -6972,6 +7105,320 @@ async function clearDailyLocalPhotos() {
   const failed = (r.data && r.data.failed) || [];
   if (failed.length) toast(`已删除部分照片，${failed.length} 张删除失败已保留：${failed[0]}`, true, { duration: 8000 });
   else toast(`已清空本页上传的 ${Number(r.data && r.data.deleted || 0)} 个照片文件，实测/月检照片未受影响`);
+}
+
+// ==================== 全局统一媒体灯箱（支持照片放大与每日巡检视频播放，独立于 #modalBox） ====================
+let _plb = null;
+
+function stopLightboxVideo() {
+  const vid = document.getElementById('plbVideo');
+  if (vid) {
+    try { vid.pause(); } catch (_) {}
+    try { vid.removeAttribute('src'); vid.load(); } catch (_) {}
+  }
+}
+
+function openPhotoLightbox(items, startIdx, opts) {
+  if (!Array.isArray(items) || !items.length) return;
+  closePhotoLightbox();
+  const o = opts || {};
+  _plb = {
+    list: items.map((it) => (typeof it === 'string' ? { kind: 'image', src: it, name: '' } : { kind: it.kind || 'image', ...it })),
+    idx: Math.max(0, Math.min(Number(startIdx) || 0, items.length - 1)),
+    title: o.title || '查看照片',
+  };
+  const mask = document.createElement('div');
+  mask.id = 'photoLightboxMask';
+  mask.className = 'lightbox photo-lb-mask';
+  mask.setAttribute('role', 'dialog');
+  mask.setAttribute('aria-modal', 'true');
+  mask.setAttribute('aria-label', '照片或视频查看');
+  mask.innerHTML = `
+    <div class="photo-lb-card">
+      <div class="photo-lb-top">
+        <span id="plbTitle" class="photo-lb-title">查看照片</span>
+        <button type="button" class="photo-lb-x lightbox-close" id="plbX" data-close-lightbox title="关闭（Esc）" aria-label="关闭">×</button>
+      </div>
+      <div class="photo-lb-stage" id="plbStage">
+        <img id="plbImg" class="photo-lb-img" src="" alt="照片大图">
+        <video id="plbVideo" class="photo-lb-video" controls playsinline preload="metadata" style="display:none"></video>
+        <div id="plbErr" class="photo-lb-err hidden">文件加载失败，可能已被移动或删除</div>
+      </div>
+      <div id="plbMeta" class="photo-lb-meta"></div>
+      <div class="toolbar photo-lb-toolbar">
+        <button type="button" class="btn" id="plbPrev">← 上一张</button>
+        <button type="button" class="btn" id="plbNext">下一张 →</button>
+        <button type="button" class="btn" id="plbRotL">↺ 左转</button>
+        <button type="button" class="btn" id="plbRotR">↻ 右转</button>
+        <button type="button" class="btn" id="plbSysOpen" style="display:none">用系统播放器打开</button>
+        <span class="spacer"></span>
+        <button type="button" class="btn primary" id="plbClose" data-close-lightbox>关闭</button>
+      </div>
+    </div>`;
+  document.body.appendChild(mask);
+  $('#plbClose').onclick = closePhotoLightbox;
+  $('#plbX').onclick = closePhotoLightbox;
+  $('#plbPrev').onclick = () => stepPhotoLightbox(-1);
+  $('#plbNext').onclick = () => stepPhotoLightbox(1);
+  $('#plbRotL').onclick = () => rotatePhotoLightbox('left');
+  $('#plbRotR').onclick = () => rotatePhotoLightbox('right');
+  $('#plbSysOpen').onclick = async () => {
+    if (!_plb) return;
+    const cur = _plb.list[_plb.idx];
+    if (!cur) return;
+    try {
+      if (typeof cur.onOpenSystem === 'function') { await cur.onOpenSystem(); return; }
+      if (cur.openSystemPayload) {
+        const r = await api('/api/daily/video/open-system', cur.openSystemPayload);
+        if (!r || !r.ok) toast((r && r.error) || '打开系统播放器失败', true);
+      }
+    } catch (e) { toast('打开系统播放器失败：' + String((e && e.message) || e), true); }
+  };
+  const vid = $('#plbVideo');
+  vid.onerror = () => {
+    const m = $('#plbMeta');
+    if (vid.style.display !== 'none' && m) {
+      m.textContent = '内置播放器无法解码此视频编码（常见于 H.265 视频）。请点击下方「用系统播放器打开」观看完整视频。';
+    }
+  };
+  mask.onclick = (e) => {
+    if (e.target === mask || e.target.id === 'plbStage') closePhotoLightbox();
+  };
+  const img = $('#plbImg');
+  img.onerror = () => {
+    img.style.visibility = 'hidden';
+    const err = $('#plbErr');
+    if (err) err.classList.remove('hidden');
+  };
+  img.onload = () => {
+    img.style.visibility = '';
+    const err = $('#plbErr');
+    if (err) err.classList.add('hidden');
+  };
+  document.addEventListener('keydown', photoLightboxKeydown, true);
+  try { $('#plbClose').focus(); } catch (_) {}
+  renderPhotoLightbox();
+}
+
+function closePhotoLightbox() {
+  stopLightboxVideo();
+  const old = document.getElementById('photoLightboxMask');
+  if (old) old.remove();
+  document.removeEventListener('keydown', photoLightboxKeydown, true);
+  _plb = null;
+}
+
+function photoLightboxKeydown(e) {
+  if (!_plb) return;
+  if (e.key === 'ArrowLeft') { e.preventDefault(); e.stopPropagation(); stepPhotoLightbox(-1); }
+  else if (e.key === 'ArrowRight') { e.preventDefault(); e.stopPropagation(); stepPhotoLightbox(1); }
+}
+
+function stepPhotoLightbox(delta) {
+  if (!_plb || !_plb.list.length) return;
+  const n = _plb.list.length;
+  _plb.idx = (_plb.idx + delta + n) % n;
+  renderPhotoLightbox();
+}
+
+async function rotatePhotoLightbox(direction) {
+  if (!_plb) return;
+  const cur = _plb.list[_plb.idx];
+  if (!cur || cur.kind === 'video' || typeof cur.onRotate !== 'function' || cur._rotBusy) return;
+  cur._rotBusy = true;
+  const bL = $('#plbRotL');
+  const bR = $('#plbRotR');
+  if (bL) bL.disabled = true;
+  if (bR) bR.disabled = true;
+  try {
+    const newSrc = await cur.onRotate(direction);
+    if (newSrc && _plb) cur.src = newSrc;
+    if (_plb) renderPhotoLightbox();
+  } catch (e) {
+    if (!e || !e.message || e.message !== '旋转未完成') {
+      toast((e && e.message) || '旋转失败', true);
+    }
+  } finally {
+    cur._rotBusy = false;
+    if (bL) bL.disabled = false;
+    if (bR) bR.disabled = false;
+  }
+}
+
+function renderPhotoLightbox() {
+  if (!_plb) return;
+  const n = _plb.list.length;
+  if (!n) { closePhotoLightbox(); return; }
+  _plb.idx = Math.max(0, Math.min(_plb.idx, n - 1));
+  const cur = _plb.list[_plb.idx];
+  const img = $('#plbImg');
+  const vid = $('#plbVideo');
+  if (!img || !vid) return;
+  const isVideo = cur.kind === 'video' || cur.isVideo === true;
+  stopLightboxVideo();
+  const errBox = $('#plbErr');
+  if (errBox) errBox.classList.add('hidden');
+  if (isVideo) {
+    img.style.display = 'none';
+    img.removeAttribute('src');
+    vid.style.display = '';
+    if (cur.poster) vid.poster = cur.poster;
+    vid.src = cur.src;
+  } else {
+    vid.style.display = 'none';
+    img.style.display = '';
+    img.style.visibility = '';
+    if (img.getAttribute('src') !== cur.src) img.src = cur.src;
+  }
+  const t = $('#plbTitle');
+  if (t) t.textContent = `${_plb.title}（${_plb.idx + 1} / ${n}）`;
+  const m = $('#plbMeta');
+  if (m) m.textContent = isVideo
+    ? [cur.name || '', cur.caption || '点击画面播放/暂停，可拖动进度条'].filter(Boolean).join(' · ')
+    : [cur.name || '', cur.caption || ''].filter(Boolean).join(' · ');
+  const canRot = !isVideo && typeof cur.onRotate === 'function';
+  const bL = $('#plbRotL');
+  const bR = $('#plbRotR');
+  if (bL) bL.style.display = canRot ? '' : 'none';
+  if (bR) bR.style.display = canRot ? '' : 'none';
+  const sysBtn = $('#plbSysOpen');
+  if (sysBtn) sysBtn.style.display = isVideo ? '' : 'none';
+  const prev = $('#plbPrev');
+  const next = $('#plbNext');
+  if (prev) prev.disabled = n <= 1;
+  if (next) next.disabled = n <= 1;
+}
+
+// ==================== 每日巡检本页视频：展示、封面懒抓帧、灯箱播放与删除 ====================
+function dailyFilteredVideos() {
+  if (!D || !Array.isArray(D.videos)) return [];
+  const src = D.source || 'all';
+  if (src !== 'all' && src !== 'local') return []; // 视频只属于本页：来源选实测/月检时不展示
+  const kw = (D.photoSearch || '').trim();
+  return D.videos.filter((v) => !kw || textSearchMatch(String(v.name || ''), kw));
+}
+
+function dailyVideoUrl(rel) {
+  return '/video/' + String(rel || '').split('/').map(encodeURIComponent).join('/');
+}
+
+function formatVideoBytes(b) {
+  const n = Number(b) || 0;
+  if (n >= 1024 * 1024 * 1024) return (n / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
+  if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + ' MB';
+  return Math.max(1, Math.round(n / 1024)) + ' KB';
+}
+
+function openDailyVideoViewer(startIdx, posterMap) {
+  if (!D) return;
+  const vids = dailyFilteredVideos();
+  if (!vids.length) return;
+  const items = vids.map((v) => ({
+    kind: 'video',
+    src: dailyVideoUrl(v.rel),
+    name: v.name,
+    caption: `每日巡检 · ${D.date} · ${formatVideoBytes(v.size)}（仅保存在本页）`,
+    openSystemPayload: { project: D.project, date: D.date, filename: v.name },
+  }));
+  openPhotoLightbox(items, startIdx, { title: '播放巡检视频' });
+}
+
+async function deleteDailyVideoByIndex(idx) {
+  if (!D) return;
+  const vids = dailyFilteredVideos();
+  const v = vids[idx];
+  if (!v) return;
+  const ok = await askConfirm(`确定删除本页视频「${v.name}」（${formatVideoBytes(v.size)}）吗？只删每日巡检本页里的这个视频，不影响照片；另一台电脑同步时也会删除。`, { okText: '删除视频', danger: true });
+  if (!ok) return;
+  const r = await api('/api/daily/video/delete', { project: D.project, date: D.date, filename: v.name, expect_hash: v.hash || '' });
+  if (!r || !r.ok) { toast((r && r.error) || '删除视频失败', true); return; }
+  toast('视频已删除');
+  await reloadDailyKeep();
+}
+
+// 封面首帧懒抓帧：并发严格 1、按 hash 缓存上限 200 条、单张超时 4 秒、抓完立即释放离屏 video。
+const _dvCoverCache = new Map();
+const _dvCoverQueue = [];
+let _dvCoverDraining = false;
+
+function hydrateDailyVideoCovers(videos) {
+  if (!Array.isArray(videos) || !videos.length) return;
+  for (const v of videos) {
+    const key = String(v.hash || v.rel || v.name);
+    const url = dailyVideoUrl(v.rel);
+    const cached = _dvCoverCache.get(key);
+    if (cached) { applyDailyVideoCover(key, cached); continue; }
+    if (_dvCoverQueue.some((q) => q.key === key)) continue;
+    _dvCoverQueue.push({ key, url });
+  }
+  if (!_dvCoverDraining) drainDailyVideoCovers();
+}
+
+function applyDailyVideoCover(key, dataUrl) {
+  const cards = document.querySelectorAll(`.dv-video-card[data-dv-hash="${CSS.escape(key)}"]`);
+  cards.forEach((card) => {
+    const img = card.querySelector('.dv-cover-img');
+    const poster = card.querySelector('.dv-video-poster');
+    if (img) { img.src = dataUrl; img.style.display = 'block'; }
+    if (poster) poster.style.display = 'none';
+  });
+}
+
+async function drainDailyVideoCovers() {
+  if (_dvCoverDraining) return;
+  _dvCoverDraining = true;
+  try {
+    while (_dvCoverQueue.length) {
+      if (typeof S !== 'undefined' && S.page !== 'daily') { _dvCoverQueue.length = 0; break; }
+      const job = _dvCoverQueue.shift();
+      const dataUrl = await grabVideoFrameDataUrl(job.url, 4000);
+      if (dataUrl) {
+        _dvCoverCache.set(job.key, dataUrl);
+        if (_dvCoverCache.size > 200) {
+          const firstKey = _dvCoverCache.keys().next().value;
+          _dvCoverCache.delete(firstKey);
+        }
+        applyDailyVideoCover(job.key, dataUrl);
+      }
+    }
+  } finally {
+    _dvCoverDraining = false;
+  }
+}
+
+function grabVideoFrameDataUrl(url, timeoutMs) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const vid = document.createElement('video');
+    vid.muted = true;
+    vid.playsInline = true;
+    vid.preload = 'metadata';
+    const done = (val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { vid.pause(); vid.removeAttribute('src'); vid.load(); } catch (_) {}
+      resolve(val);
+    };
+    const timer = setTimeout(() => done(null), timeoutMs);
+    vid.onerror = () => done(null);
+    vid.onloadeddata = () => {
+      try { vid.currentTime = Math.min(0.4, Number(vid.duration) > 0 ? Number(vid.duration) * 0.1 : 0); } catch (_) {}
+    };
+    vid.onseeked = () => {
+      try {
+        const w = 360;
+        const ratio = vid.videoWidth && vid.videoHeight ? vid.videoHeight / vid.videoWidth : 1.3;
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = Math.max(1, Math.round(w * ratio));
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(vid, 0, 0, canvas.width, canvas.height);
+        done(canvas.toDataURL('image/jpeg', 0.8));
+      } catch (_) { done(null); }
+    };
+    vid.src = url;
+  });
 }
 
 // 大图预览：基于当前网格过滤后的可见列表，支持左右翻页；纯本页照片才显示旋转按钮。
@@ -7144,6 +7591,7 @@ function openDailyExportDialog() {
           <select class="inp" id="dexpKind">
             <option value="all">全部巡检照片（本页+实测+月检，按内容去重）</option>
             <option value="local">仅本页上传的照片</option>
+            <option value="videos">本页视频（原 MP4 视频包，不含照片和报告）</option>
           </select>
         </label>
       </div>
@@ -7151,6 +7599,9 @@ function openDailyExportDialog() {
     prepare: () => {
       const range = ($('#dexpRange') && $('#dexpRange').value) || 'day';
       const kind = ($('#dexpKind') && $('#dexpKind').value) || 'all';
+      if (kind === 'videos') {
+        return { _exportKindOverride: 'videos', month: range === 'day' ? date.slice(0, 7) : month, date, daily_scope: range, kind: 'daily' };
+      }
       return {
         month: range === 'day' ? date.slice(0, 7) : month,
         date,
@@ -7180,6 +7631,7 @@ async function renderDaily(main, renderSeq) {
     photoSearch: prevState ? prevState.photoSearch : '',
     hazardSearch: prevState ? prevState.hazardSearch : '',
     items: prevState && prevState.loaded ? prevState.items : [],
+    videos: prevState && prevState.loaded ? (prevState.videos || []) : [],
     counts: prevState && prevState.loaded ? prevState.counts : { all: 0, local: 0, fire: 0, tenant: 0 },
     localFiles: prevState && prevState.loaded ? prevState.localFiles : 0,
     days: prevState && prevState.loaded ? prevState.days : [],
@@ -7227,13 +7679,13 @@ async function renderDaily(main, renderSeq) {
         </div>
         <input type="search" class="inp daily-search-inp" id="dhPhotoSearch" placeholder="筛选文件名、楼栋/单位" value="${esc(D.photoSearch || '')}">
         <div class="daily-actions-group">
-          <button type="button" class="btn primary" id="dhPasteBtn">${uiIco('camera')}粘贴照片</button>
-          <button type="button" class="btn" id="dhPickBtn">选择照片</button>
+          <button type="button" class="btn primary" id="dhPasteBtn">${uiIco('camera')}粘贴照片/视频</button>
+          <button type="button" class="btn" id="dhPickBtn">选择照片/视频</button>
           <button type="button" class="btn" id="dhClearBtn" disabled>清空本页上传</button>
         </div>
-        <input type="file" id="dhPhotoFiles" accept=".jpg,.jpeg,.png,.bmp,image/jpeg,image/png,image/bmp" multiple hidden>
+        <input type="file" id="dhPhotoFiles" accept=".jpg,.jpeg,.png,.bmp,image/jpeg,image/png,image/bmp,.mp4,.mov,video/mp4,video/quicktime" multiple hidden>
       </div>
-      <div class="muted daily-photo-hint">粘贴（或 Ctrl+V）/点选上传到本页，自动摆正转竖版；与所选日期已有或实测/月检同内容的照片自动去重。<b>只有纯本页上传的照片可在本页旋转/删除</b>；来自实测/月检的照片请去对应页面操作。清空只清本页目录。</div>
+      <div class="muted daily-photo-hint">粘贴（或 Ctrl+V）照片 / 点选照片与 MP4/MOV 视频上传到本页；照片自动摆正转竖版并按内容去重，视频按原文件内容去重。视频仅保存在本页（不进实测/承租/报告），可点击播放。<b>清空只清本页照片，绝不动视频。</b></div>
       <div id="dhPhotoGrid">${D.loaded ? '' : '<div class="loading">正在加载照片…</div>'}</div>
     </div>
 
@@ -7324,6 +7776,10 @@ async function renderDaily(main, renderSeq) {
       deleteDailyPhotoByHash(delBtn.dataset.dhDel);
       return;
     }
+    const vdel = e.target.closest('[data-dv-del]');
+    if (vdel) { e.stopPropagation(); deleteDailyVideoByIndex(Number(vdel.dataset.dvDel) || 0); return; }
+    const vplay = e.target.closest('[data-dv-play]');
+    if (vplay) { e.stopPropagation(); openDailyVideoViewer(Number(vplay.dataset.dvPlay) || 0); return; }
     const wrap = e.target.closest('[data-dh-view]');
     if (wrap) openDailyPhotoViewer(Number(wrap.dataset.dhView) || 0);
   };
@@ -8700,7 +9156,15 @@ function syncFmtDurationMs(ms) {
 function syncEtaText(d) {
   // 未建立连接或还在连接/身份核对阶段不估剩余时间（连接耗时取决于网络，按 4% 外推纯属误导）。
   if (d && (d.connected === false || (Number(d.step) || 1) < 2)) return '估算中…';
+  const phase = (d && d.phase) || '';
+  if (d && d.indeterminate) return '对方接收中';
   const eta = Number(d && d.eta_secs) || 0;
+  // 本地核对落盘阶段如实显示核对进度/估算，不再误报「即将完成」。
+  if (phase === '照片收尾') {
+    if (Number(d.total) > 0 && Number(d.done) >= Number(d.total)) return '收尾即将完成';
+    if (eta > 0) return syncFmtDuration(eta);
+    return '正在核对落盘';
+  }
   if (eta > 0) return syncFmtDuration(eta);
   if (Number(d && d.bytes_total) > 0 && Number(d && d.bytes_done) >= Number(d && d.bytes_total)) return '即将完成';
   if ((Number(d && d.percent) || 0) >= 95) return '即将完成';
@@ -8709,7 +9173,12 @@ function syncEtaText(d) {
 
 function syncPhaseText(d) {
   const phase = (d && d.phase) || '准备中';
-  const parts = [phase];
+  if (phase === '同步照片' && d && d.indeterminate) {
+    const sentParts = [`已向对方发送 ${d.done || 0} 张`];
+    if (Number(d.bytes_done) > 0) sentParts.push(s2FmtBytes(d.bytes_done));
+    return sentParts.join(' · ');
+  }
+  const parts = [phase === '照片收尾' ? '核对落盘照片' : phase];
   if (phase === '拉取记录' || phase === '推送记录' || phase === '接收记录' || phase === '发送记录') {
     if (Number(d.total) > 0) parts.push(`${d.done || 0}/${d.total} 条`);
     else if (Number(d.done) > 0) parts.push(`已处理 ${d.done} 条`);
@@ -8718,6 +9187,8 @@ function syncPhaseText(d) {
   } else if (phase === '同步照片') {
     if (Number(d.total) > 0) parts.push(`${d.done || 0}/${d.total} 张`);
     if (Number(d.bytes_total) > 0) parts.push(`${s2FmtBytes(d.bytes_done)} / ${s2FmtBytes(d.bytes_total)}`);
+  } else if (phase === '照片收尾') {
+    if (Number(d.total) > 0) parts.push(`${d.done || 0}/${d.total} 项`);
   }
   return parts.join(' · ');
 }
@@ -9173,6 +9644,8 @@ document.addEventListener('keydown', (e) => {
   // 旧版只看 #modalMask，导致弹窗里再开确认框时按 Tab 会跑到下面的弹窗或背景页面。
   const confirms = document.querySelectorAll('.confirm-mask');
   if (confirms.length) { trapTabFocus(confirms[confirms.length - 1], e); return; }
+  const photoLbMask = document.getElementById('photoLightboxMask');
+  if (photoLbMask) { trapTabFocus(photoLbMask, e); return; }
   const progMask = $('#wbProgressMask');
   if (progMask && !progMask.classList.contains('hidden')) {
     if (progMask.querySelector('button:not([disabled])')) trapTabFocus(progMask, e);
@@ -10667,7 +11140,7 @@ function renderSyncBar(d) {
     cls += ' syncing';
     barTitle = `正在连接 ${d.peer_name || '对方电脑'}，尚未开始传输数据`;
   } else if (d.running) {
-    label = `同步中 ${d.percent || 0}% · ${d.phase || '同步中'}`;
+    label = d.indeterminate ? '同步中 · 正在向对方发送照片' : `同步中 ${d.percent || 0}% · ${d.phase || '同步中'}`;
     cls += ' syncing';
   } else if (!d.enabled) {
     label = '自动同步已关闭';
@@ -10676,6 +11149,13 @@ function renderSyncBar(d) {
     label = '同步被拒绝 · 点击查看';
     cls += ' error';
     barTitle = d.last_error || '安全校验未通过，点击查看原因';
+  } else if ((d.online_count || 0) > 0) {
+    // 实时在线状态优先于上一次会话遗留的 connect 失败标志（与「同步电脑」列表的在线状态保持一致）。
+    label = `同步 · 在线 ${d.online_count} 台`;
+    cls += ' ok';
+    barTitle = d.sync_failed && d.last_error
+      ? `当前有 ${d.online_count} 台局域网设备在线，会自动重试同步（上次连接提示：${d.last_error}）`
+      : '设备在线，点击查看同步详情';
   } else if (d.sync_failed && d.error_kind === 'connect') {
     // 对端没开机/不在同一网络/未开启同步是常见网络状态，不用刺眼红灯吓唬用户。
     label = '等待对方上线 · 点击查看';
@@ -10685,9 +11165,6 @@ function renderSyncBar(d) {
     label = '同步失败 · 点击查看';
     cls += ' error';
     barTitle = d.last_error || '上次同步未完成，点击查看详情';
-  } else if ((d.online_count || 0) > 0) {
-    label = `同步 · 已连接 ${d.online_count} 台`;
-    cls += ' ok';
   } else if ((d.peer_count || 0) > 0) {
     label = '同步 · 等待其他电脑上线';
     cls += ' wait';
@@ -10886,6 +11363,10 @@ function showSyncHud(d) {
   if (connecting) {
     syncSetText('#shTitle', '正在准备同步');
     syncSetText('#shSub', d._finding ? '正在查找附近电脑…' : '正在连接对方电脑…');
+    syncSetText('#shPct', '');
+  } else if (d.indeterminate) {
+    syncSetText('#shTitle', '正在同步照片');
+    syncSetText('#shSub', syncPhaseText(d));
     syncSetText('#shPct', '');
   } else {
     syncSetText('#shTitle', '正在同步');
@@ -11136,65 +11617,132 @@ async function probeSyncPeers() {
   } catch (e) { /* 页面关闭时忽略 */ }
 }
 
-async function loadSyncHistory() {
+let _syncHistExpanded = new Set();
+let _syncHistEverRendered = false;
+let _syncHistLastFetchMs = 0;
+
+function syncHistFmtDur(ms) {
+  const n = Number(ms) || 0;
+  if (n <= 0) return '';
+  if (n < 1000) return `${n} ms`;
+  return syncFmtDuration(n / 1000);
+}
+
+function syncHistBytes(b) {
+  const n = Number(b) || 0;
+  if (n <= 0) return '0 B';
+  return s2FmtBytes(n);
+}
+
+async function loadSyncHistory(force = true) {
+  if (!$('#sdHistory')) return;
+  const now = Date.now();
+  if (!force && now - _syncHistLastFetchMs < 1500) return;
+  _syncHistLastFetchMs = now;
   try {
     const hist = await api('/api/sync2/history');
     const box = $('#sdHistory');
     if (!box) return;
     const items = hist && hist.ok && Array.isArray(hist.data) ? hist.data.slice(0, 30) : [];
-    box.innerHTML = syncHistHtml(items, _syncStatus || {});
+    if (!_syncHistEverRendered) {
+      _syncHistEverRendered = true;
+      if (items[0]) _syncHistExpanded.add(String(items[0].id || items[0].ts || '0'));
+    }
+    const html = syncHistHtml(items, _syncStatus || {});
+    if (box.dataset.sig !== html) {
+      box.dataset.sig = html;
+      box.innerHTML = html;
+      bindSyncHistToggles(box);
+    }
   } catch (e) { /* 忽略 */ }
 }
 
+function bindSyncHistToggles(box) {
+  box.querySelectorAll('[data-hist-toggle]').forEach((btn) => {
+    btn.onclick = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const id = String(btn.dataset.histToggle || '');
+      const itemEl = btn.closest('.shx-item');
+      if (!itemEl) return;
+      const panel = itemEl.querySelector('.shx-detail');
+      const isOpen = !!(panel && !panel.hidden);
+      if (panel) panel.hidden = isOpen;
+      if (isOpen) _syncHistExpanded.delete(id); else _syncHistExpanded.add(id);
+      const count = Number(btn.dataset.histCount || 0);
+      btn.textContent = isOpen ? `展开过程明细（${count} 条）▾` : '收起过程明细 ▴';
+    };
+  });
+}
+
 function syncHistHtml(items, status = {}) {
-  if (!items.length) return '<div class="muted">还没有同步记录。</div>';
+  if (!items.length) return '<div class="muted" style="padding:6px 0">还没有同步记录。两台电脑之间传过数据、手动点过「立即同步」或发生过同步失败时，这里会列出带时间、设备、收发数量和完整过程的明细。</div>';
   const deviceList = Array.isArray(status.computers) ? status.computers : [];
-  const deviceLabel = (name) => {
-    const list = deviceList.filter((c) => (c.name || '') === name);
-    if (!list.length) return name;
-    const c = list[0];
-    const ip = c.remote || c.lan || String(c.addr || '').split(':')[0];
-    return ip ? `${name}（${ip}）` : name;
+  const peerText = (it) => {
+    const name = String(it.peer_name || it.peer || '').trim();
+    const addr = String(it.peer_addr || '').trim();
+    const host = addr ? addr.split(':')[0] : '';
+    if (name && host && host !== name) return `${name}（${host}）`;
+    return name || addr || '对方电脑';
   };
-  const groups = [];
-  for (const it of items) {
-    const key = String(it.ts || it.time || '');
-    let g = groups.find((x) => x.key === key);
-    if (!g) {
-      g = { key, time: it.time || '', kinds: [], peers: [], notes: [], items: [] };
-      groups.push(g);
-    }
-    if (it.kind && !g.kinds.includes(it.kind)) g.kinds.push(it.kind);
-    if (it.peer && !g.peers.includes(it.peer)) g.peers.push(it.peer);
-    const note = it.note || it.path || '';
-    if (note && !g.notes.includes(note)) g.notes.push(note);
-    for (const raw of (Array.isArray(it.items) ? it.items : [])) {
-      if (!raw) continue;
-      let d = String(raw);
-      for (const c of deviceList) {
-        const n = c.name || '';
-        if (!n || !d.includes(n)) continue;
-        const ip = c.remote || c.lan || String(c.addr || '').split(':')[0];
-        d = ip ? d.replace(n, `${n}（${ip}）`) : d;
-        break;
-      }
-      if (!g.items.includes(d)) g.items.push(d);
-    }
-  }
-  return groups.map((g) => {
-    const bad = g.kinds.some((k) => k === '删除' || k === '失败' || k === '冲突');
-    const pills = g.kinds.map((k) => `<span class="pill ${bad && (k === '删除' || k === '失败' || k === '冲突') ? 'pill-warn' : 'pill-muted'}">${esc(k)}</span>`).join('');
-    const detail = g.items.length
-      ? `<ul class="sync-hist-detail">${g.items.slice(0, 40).map((x) => `<li>${esc(x)}</li>`).join('')}${g.items.length > 40 ? `<li class="muted">还有 ${g.items.length - 40} 条…</li>` : ''}</ul>`
-      : '';
-    return `<div class="sync-hist-row">
-      <div class="sync-hist-pills">${pills}</div>
-      <span class="muted sync-hist-time">${esc(g.time)}</span>
-      <div class="sync-hist-main">
-        ${g.peers.map((p) => `<div class="sync-hist-peer">↔ ${esc(deviceLabel(p))}</div>`).join('')}
-        ${g.notes.map((n) => `<div>${esc(n)}</div>`).join('')}
-        ${!g.peers.length && !g.notes.length ? '<div class="muted">（记录内容为空）</div>' : ''}
-        ${detail}
+  return items.map((it, idx) => {
+    // 兼容旧字段（kind 可能为 发送/接收/发送失败/安全拒绝）
+    const kindRaw = String(it.kind || it.action || '');
+    const statusKey = it.status || (kindRaw.includes('失败') ? 'error' : (kindRaw === '安全拒绝' ? 'security' : 'ok'));
+    const statusMeta = statusKey === 'error'
+      ? { label: '同步失败', pill: 'pill-bad', box: 'shx-error' }
+      : statusKey === 'security'
+        ? { label: '安全拒绝', pill: 'pill-bad', box: 'shx-error' }
+        : statusKey === 'cancelled'
+          ? { label: '已暂停/取消', pill: 'pill-muted', box: 'shx-cancel' }
+          : { label: '同步完成', pill: 'pill-ok', box: 'shx-ok' };
+    const id = String(it.id || `${it.ts || ''}-${idx}`);
+    const isOpen = _syncHistExpanded.has(id);
+    const dirText = it.direction === 'out' ? '本机 → 对方（本机发起）' : it.direction === 'in' ? '对方 → 本机（对方发起）' : '';
+    const trig = it.user_initiated ? '手动同步' : '自动同步';
+    const st = it.stats || {};
+    const recordsIn = Number(st.records_in) || 0;
+    const recordsOut = Number(st.records_out) || 0;
+    const photosIn = Number(st.photos_in) || 0;
+    const photosOut = Number(st.photos_out) || 0;
+    const bytesIn = Number(st.bytes_in) || 0;
+    const bytesOut = Number(st.bytes_out) || 0;
+    const photosSkipped = Number(st.photos_skipped) || 0;
+    const note = String(it.note || it.detail || '').trim();
+    const errText = String(it.error || (statusKey === 'error' ? note : '')).trim();
+    const details = Array.isArray(it.details) ? it.details.filter(Boolean) : [];
+    const legacyItems = Array.isArray(it.items) ? it.items.filter(Boolean).map((x) => String(x)) : [];
+    const detailCount = details.length || legacyItems.length;
+    const timelineHtml = details.length
+      ? `<ul class="shx-timeline">${details.map((d) => `<li>${esc(String(d))}</li>`).join('')}</ul>`
+      : (legacyItems.length
+        ? `<ul class="shx-timeline">${legacyItems.map((d) => `<li>${esc(d)}</li>`).join('')}</ul>`
+        : '<div class="muted" style="font-size:12px">本次会话未产生更细的步骤日志（失败发生在连接建立前或立即结束）。</div>');
+    return `<div class="shx-item ${statusMeta.box}">
+      <div class="shx-head">
+        <span class="pill ${statusMeta.pill}">${statusMeta.label}</span>
+        ${dirText ? `<span class="shx-dir">${esc(dirText)}</span>` : ''}
+        <b class="shx-peer" title="${esc(peerText(it))}">↔ ${esc(peerText(it))}</b>
+        <span class="muted shx-trigger">${trig}</span>
+        <span class="spacer"></span>
+        <span class="shx-time">${esc(String(it.date_time || it.time || ''))}</span>
+        ${it.duration_ms ? `<span class="muted shx-dur">用时 ${syncHistFmtDur(it.duration_ms)}</span>` : ''}
+      </div>
+      ${it.stats ? `<div class="shx-stats">
+        <span class="shx-stat">记录：收 <b>${recordsIn}</b> / 发 <b>${recordsOut}</b> 条</span>
+        <span class="shx-stat">照片：收 <b>${photosIn}</b> / 发 <b>${photosOut}</b> 张</span>
+        ${(bytesIn > 0 || bytesOut > 0) ? `<span class="shx-stat">流量：↓ ${syncHistBytes(bytesIn)} / ↑ ${syncHistBytes(bytesOut)}</span>` : ''}
+        ${photosSkipped > 0 ? `<span class="shx-stat shx-skip">未同步照片 ${photosSkipped} 张</span>` : ''}
+      </div>` : ''}
+      ${note ? `<div class="shx-note">${esc(note)}</div>` : ''}
+      ${errText ? `<div class="shx-errline">原因：${esc(errText)}</div>` : ''}
+      ${it.notice && it.notice !== errText ? `<div class="shx-notice muted">提示：${esc(String(it.notice))}</div>` : ''}
+      <div class="shx-foot">
+        <button type="button" class="btn sm shx-toggle" data-hist-toggle="${esc(id)}" data-hist-count="${detailCount}">${isOpen ? '收起过程明细 ▴' : `展开过程明细（${detailCount} 条）▾`}</button>
+      </div>
+      <div class="shx-detail"${isOpen ? '' : ' hidden'}>
+        <div class="shx-kv muted">${esc([it.peer_addr ? `对端地址：${it.peer_addr}` : '', dirText ? `方向：${dirText}` : '', `触发：${trig}`].filter(Boolean).join(' ｜ '))}</div>
+        ${timelineHtml}
       </div>
     </div>`;
   }).join('');
@@ -11366,10 +11914,11 @@ function renderSyncDialog(d) {
     let bits;
     let cls = 'sync-summary';
     if (d.paused) { bits = '⏸ 已暂停'; cls += ' is-paused'; }
-    else if (d.running) { bits = `🔄 同步中 ${d.percent || 0}%`; cls += ' is-running'; }
+    else if (d.running) { bits = d.indeterminate ? '🔄 正在发送照片…' : `🔄 同步中 ${d.percent || 0}%`; cls += ' is-running'; }
     else if (!d.enabled) { bits = '未开启'; }
-    else if (d.sync_failed) { bits = '上次同步失败'; cls += ' is-bad'; }
+    else if (d.sync_failed && d.error_kind === 'security') { bits = '同步被拒绝'; cls += ' is-bad'; }
     else if ((d.online_count || 0) > 0) bits = `已连接 ${d.online_count} 台`;
+    else if (d.sync_failed) { bits = '上次同步未成功'; cls += ' is-bad'; }
     else bits = '自动同步已开启';
     if (summary.textContent !== bits) summary.textContent = bits;
     if (summary.className !== cls) summary.className = cls;
@@ -11398,9 +11947,15 @@ function renderSyncDialog(d) {
         <div class="sync-mini-meta"><span>建立加密连接中</span><span>已用 ${syncFmtDurationMs(d.elapsed_ms)}</span></div>`;
     } else if (d.running) {
       const pct = Math.max(0, Math.min(100, Number(d.percent) || 0));
-      html = `<div class="sync-mini-head"><b>正在同步数据</b><span>${esc(syncPhaseText(d))}</span></div>
-        <div class="sync-progress-track" style="margin-top:8px"><i style="width:${pct}%"></i></div>
-        <div class="sync-mini-meta"><span>${pct}%</span><span>已用 ${syncFmtDurationMs(d.elapsed_ms)}</span><span>剩余 ${syncEtaText(d)}</span></div>`;
+      if (d.indeterminate) {
+        html = `<div class="sync-mini-head"><b>正在同步数据</b><span>${esc(syncPhaseText(d))}</span></div>
+          <div class="sync-progress-track is-indet" style="margin-top:8px"><i style="width:35%"></i></div>
+          <div class="sync-mini-meta"><span>正在发送照片</span><span>已用 ${syncFmtDurationMs(d.elapsed_ms)}</span><span>${esc(syncEtaText(d))}</span></div>`;
+      } else {
+        html = `<div class="sync-mini-head"><b>正在同步数据</b><span>${esc(syncPhaseText(d))}</span></div>
+          <div class="sync-progress-track" style="margin-top:8px"><i style="width:${pct}%"></i></div>
+          <div class="sync-mini-meta"><span>${pct}%</span><span>已用 ${syncFmtDurationMs(d.elapsed_ms)}</span><span>剩余 ${syncEtaText(d)}</span></div>`;
+      }
     } else if (d.paused) {
       html = '<div class="alert info" style="margin:0">⏸ 已暂停：正在更新程序。更新完成或失败后会自动继续同步；已传完的数据不会重传。</div>';
     } else if (!d.enabled) {
@@ -11409,7 +11964,10 @@ function renderSyncDialog(d) {
       const lines = [];
       lines.push('<div class="sync-auto-line"><b>✓ 自动同步已开启</b><span class="muted">打开软件后会自动发现附近电脑、自动配对并双向同步，不需要手动操作。</span></div>');
       if (d.last_sync) {
-        lines.push(`<div class="muted">上次同步：${esc(d.last_sync_text || '刚刚')}${d.last_result ? ' · ' + esc(d.last_result) : ''}</div>`);
+        lines.push(`<div class="muted">上次同步：${esc(d.last_sync_text || '刚刚')}</div>`);
+      }
+      if (d.last_result) {
+        lines.push(`<div style="margin-top:4px">${esc(d.last_result)}</div>`);
       } else {
         lines.push('<div class="muted">还没有同步过；让另一台电脑打开工作台并连到同一个网络即可自动同步。</div>');
       }
@@ -11419,6 +11977,7 @@ function renderSyncDialog(d) {
     if (statusBox.dataset.sig !== html) { statusBox.dataset.sig = html; statusBox.innerHTML = html; }
   }
 
+  loadSyncHistory(false);
   const devBox = $('#sdDevices');
   if (devBox) {
     const html = syncDevicesHtml(d);

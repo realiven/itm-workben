@@ -29,6 +29,12 @@
         if (pr.date) out.date = pr.date;
         return out;
       }
+      case 'videos': {
+        const out = { export_kind: 'videos', project: (typeof S !== 'undefined' && S.project) || '', month: pr.month || '' };
+        out.daily_scope = pr.daily_scope || 'day';
+        if (pr.date) out.date = pr.date;
+        return out;
+      }
       case 'ledger-xlsx':
         return { export_kind: exportKind, project: (typeof S !== 'undefined' && S.project) || '', ids: Array.isArray(pr.ids) ? pr.ids : [] };
       case 'backup':
@@ -101,7 +107,9 @@
       toast('该导出未配置后台任务类型', true);
       return false;
     }
-    const body = exportBodyFor(cfg.exportKind, cfg, prepared);
+    const overrideKind = prepared && prepared._exportKindOverride ? String(prepared._exportKindOverride) : '';
+    const effectiveKind = overrideKind || cfg.exportKind;
+    const body = exportBodyFor(effectiveKind, cfg, prepared);
     const r = await api('/api/tasks/export', body);
     if (!r || !r.ok || !r.data || !r.data.task) {
       // 并发兜底：若后端提示已有导出在跑，自动切去正在跑的那个任务的进度，不让用户干瞪眼。
@@ -113,7 +121,8 @@
       toast((r && r.error) || '未能发起导出', true);
       return false;
     }
-    attachExportTaskToDialog(cfg, r.data.task);
+    const cfgUse = overrideKind === 'videos' ? Object.assign({}, cfg, { title: '导出每日巡检视频包', icon: '🎬' }) : cfg;
+    attachExportTaskToDialog(cfgUse, r.data.task);
     return true;
   };
 
@@ -301,7 +310,154 @@
 
   // 覆盖原全屏锁的 uploadPhotosWithProgress：先暂存到本机（真实字节进度），再由后端线程逐张入库。
   // 保持原参数与返回字段契约不变，原页面 afterXxxChanged 回调在结束时照旧执行收尾/撤销。
-  window.uploadPhotosWithProgress = async function (prefix, items, endpoint, buildBody, opts) {
+  function isVideoUploadItem(name, mime) {
+    return /\.(mp4|mov)$/i.test(String(name || '')) || /^video\/(mp4|quicktime)$/i.test(String(mime || ''));
+  }
+
+  function wrapVideoOnlyResult(vOut) {
+    const a = vOut || {};
+    return Object.assign(emptyUploadResult(''), a, {
+      saved: 0, saved_items: [], names: [], photos: [],
+      videoSaved: Number(a.saved) || 0,
+      videoSavedItems: Array.isArray(a.saved_items) ? a.saved_items : [],
+    });
+  }
+
+  function mergeVideoAndPhotoResults(vOut, pOut) {
+    const a = vOut || {};
+    const b = pOut || {};
+    const failed = [].concat(a.failed || [], b.failed || []);
+    const photoNames = [].concat(b.names || b.photos || []);
+    return Object.assign(emptyUploadResult(''), b, {
+      saved: Number(b.saved) || 0,
+      saved_items: Array.isArray(b.saved_items) ? b.saved_items : [],
+      names: photoNames,
+      photos: photoNames,
+      videoSaved: Number(a.saved) || 0,
+      videoSavedItems: Array.isArray(a.saved_items) ? a.saved_items : [],
+      duplicates: (Number(a.duplicates) || 0) + (Number(b.duplicates) || 0),
+      failed,
+      failed_count_total: failed.length,
+      skippedUnsupported: (Number(a.skippedUnsupported) || 0) + (Number(b.skippedUnsupported) || 0),
+      cancelled: !!(a.cancelled || b.cancelled),
+    });
+  }
+
+  // 每日巡检视频分片上传：8 MB 切片流式暂存到后端磁盘，再交后台任务中心流式去重入库。
+  async function runDailyVideoUploadFlow(videoFiles, project, date) {
+    if (!videoFiles.length) return emptyUploadResult('');
+    const out = emptyUploadResult('');
+    const bres = await api('/api/daily/video/begin', {
+      project,
+      date,
+      files: videoFiles.map((f) => ({ name: f.name || 'video.mp4', size: Number(f.size) || 0 })),
+    });
+    if (!bres || !bres.ok || !bres.data || !bres.data.batch_id) {
+      out.failed = [(bres && bres.error) || '创建视频上传批次失败'];
+      out.error = out.failed[0];
+      toast(out.failed[0], true);
+      return out;
+    }
+    const batchId = bres.data.batch_id;
+    const chunkBytes = Number(bres.data.chunk_bytes) || (8 * 1024 * 1024);
+    const toastKey = 'daily-video-upload-' + batchId;
+    let anyTransferred = false;
+
+    for (let i = 0; i < videoFiles.length; i++) {
+      const seq = i + 1;
+      const f = videoFiles[i];
+      const fsize = Number(f.size) || 0;
+      if (fsize <= 0) {
+        out.failed.push(`${f.name}：文件为空`);
+        continue;
+      }
+      let off = 0;
+      let retriesAtOffset = 0;
+      let fileOk = true;
+      while (off < fsize) {
+        const end = Math.min(off + chunkBytes, fsize);
+        const blob = f.slice(off, end);
+        const pct = Math.min(99, Math.round((off / fsize) * 100));
+        toast(`正在上传视频 ${seq}/${videoFiles.length}「${f.name}」 ${pct}%（已传 ${formatVideoBytes(off)} / ${formatVideoBytes(fsize)}）`, false, { key: toastKey, duration: 60000 });
+        const r = await xhrPostBinary(`/api/daily/video/chunk?batch=${encodeURIComponent(batchId)}&seq=${seq}&offset=${off}`, blob, null);
+        if (r && r.ok && r.data && typeof r.data.received === 'number') {
+          off = Number(r.data.received);
+          retriesAtOffset = 0;
+          anyTransferred = true;
+          continue;
+        }
+        // 失败：先查后端已落盘字节数（断点恢复），偏移有推进则继续；否则同偏移最多重试 3 次
+        retriesAtOffset += 1;
+        if (retriesAtOffset > 3) {
+          fileOk = false;
+          out.failed.push(`${f.name}：${(r && r.error) || '视频分片上传中断'}（已传部分安全保存在暂存区，可重新选择续传）`);
+          toast(`${f.name} 上传中断：${(r && r.error) || '连接失败'}`, true, { key: toastKey, duration: 6000 });
+          break;
+        }
+        await new Promise((res) => setTimeout(res, 400 * retriesAtOffset));
+        const st = await api('/api/daily/video/status', { batch_id: batchId });
+        if (st && st.ok && st.data && Array.isArray(st.data.items)) {
+          const it = st.data.items.find((x) => Number(x.seq) === seq);
+          if (it && Number(it.received) >= off) { off = Number(it.received); retriesAtOffset = 0; }
+        }
+      }
+      if (fileOk) {
+        toast(`视频 ${seq}/${videoFiles.length}「${f.name}」分片已传完`, false, { key: toastKey, duration: 30000 });
+      } else {
+        // 当前文件分片失败后先停住后续文件，避免连锁失败；已传文件仍可调 start 入库存下
+        break;
+      }
+    }
+
+    toast('视频分片已传完，正在按内容去重并入库到每日巡检本页…', false, { key: toastKey, duration: 30000 });
+    const sres = await api('/api/daily/video/start', { batch_id: batchId });
+    if (!sres || !sres.ok || !sres.data || !sres.data.task) {
+      const msg = (sres && sres.error) || '启动视频入库失败';
+      out.failed = out.failed.concat([msg]);
+      toast(msg, true, { key: toastKey, duration: 6000 });
+      return out;
+    }
+    const taskId = sres.data.task;
+    toast('视频已转入后台去重入库，切页不会中断，进度看左侧任务条', false, { duration: 3600 });
+    const finalResult = await new Promise((resolve) => {
+      const unsub = window.TaskCenter.onSettled((snap) => {
+        if (snap.task !== taskId) return;
+        unsub();
+        resolve(snap.result || {});
+      });
+      window.TaskCenter.trackTask(taskId);
+    });
+    const merged = Object.assign(out, finalResult || {});
+    if (Array.isArray(finalResult && finalResult.failed)) merged.failed = finalResult.failed;
+    return merged;
+  }
+
+  async function uploadPhotosWithProgressImpl(prefix, items, endpoint, buildBody, opts) {
+    const kindForSplit = uploadKindFromEndpoint(endpoint);
+    if (kindForSplit === 'daily') {
+      const vids = [];
+      const others = [];
+      for (const item of Array.from(items || [])) {
+        if (!item) continue;
+        const f = item.file || item;
+        const nm = item.name || (f && f.name) || '';
+        const mt = (f && f.type) || '';
+        if (isVideoUploadItem(nm, mt)) vids.push(f);
+        else others.push(item);
+      }
+      if (vids.length) {
+        const fb = (typeof buildBody === 'function' ? buildBody({}) : {}) || {};
+        const proj = fb.project || (typeof S !== 'undefined' ? S.project : '') || '';
+        const dt = fb.date || (typeof D !== 'undefined' && D ? D.date : '') || '';
+        const vOut = await runDailyVideoUploadFlow(vids, proj, dt);
+        if (!others.length) {
+          if (opts && opts.onBatchCleanup) { try { await opts.onBatchCleanup(); } catch (_) {} }
+          return wrapVideoOnlyResult(vOut);
+        }
+        const pOut = await uploadPhotosWithProgressImpl(prefix, others, endpoint, buildBody, opts);
+        return mergeVideoAndPhotoResults(vOut, pOut);
+      }
+    }
     const o = opts || {};
     const actionLabel = o.actionLabel || '上传';
     const TC = window.TaskCenter;
@@ -427,6 +583,43 @@
     }
     return out;
   };
+
+  // 剪贴板混合粘贴中的视频（源文件已在本地磁盘，凭后端签发的 token 流式直接入库，不拷双份暂存）。
+  window.uploadDailyClipVideos = async function (videoItems, project, date) {
+    const out = emptyUploadResult('');
+    if (!Array.isArray(videoItems) || !videoItems.length) return out;
+    const bres = await api('/api/daily/video/begin', {
+      project,
+      date,
+      files: videoItems.map((v) => ({ name: v.name || 'video.mp4', size: Number(v.size) || 0, src_token: v.srcToken || '' })),
+    });
+    if (!bres || !bres.ok || !bres.data || !bres.data.batch_id) {
+      out.failed = [(bres && bres.error) || '创建剪贴板视频入库批次失败'];
+      out.error = out.failed[0];
+      return out;
+    }
+    const batchId = bres.data.batch_id;
+    toast(`正在识别剪贴板里的 ${videoItems.length} 个视频，按内容去重入库到每日巡检本页…`, false, { duration: 8000 });
+    const sres = await api('/api/daily/video/start', { batch_id: batchId });
+    if (!sres || !sres.ok || !sres.data || !sres.data.task) {
+      const msg = (sres && sres.error) || '启动剪贴板视频入库失败';
+      out.failed = out.failed.concat([msg]);
+      toast(msg, true);
+      return out;
+    }
+    const taskId = sres.data.task;
+    const finalResult = await new Promise((resolve) => {
+      const unsub = window.TaskCenter.onSettled((snap) => {
+        if (snap.task !== taskId) return;
+        unsub();
+        resolve(snap.result || {});
+      });
+      window.TaskCenter.trackTask(taskId);
+    });
+    return Object.assign(out, finalResult || {});
+  };
+
+  window.uploadPhotosWithProgress = uploadPhotosWithProgressImpl;
 
   // ==================== 3. 在线更新非阻塞化（切页照跑、不锁全屏、重启保护） ====================
   let _updateBarDismissed = false;

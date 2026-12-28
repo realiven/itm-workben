@@ -33,6 +33,8 @@ pub struct Response {
     pub status: u16,
     pub content_type: String,
     pub body: Vec<u8>,
+    /// 额外自定义响应头（默认空，仅流式播放等特定响应使用，如 Content-Range / Accept-Ranges）。
+    pub extra_headers: Vec<(String, String)>,
 }
 
 impl Response {
@@ -41,6 +43,7 @@ impl Response {
             status,
             content_type: "application/json; charset=utf-8".into(),
             body: serde_json::to_vec(v).unwrap_or_default(),
+            extra_headers: Vec::new(),
         }
     }
     pub fn bytes(status: u16, content_type: &str, body: Vec<u8>) -> Self {
@@ -48,7 +51,12 @@ impl Response {
             status,
             content_type: content_type.into(),
             body,
+            extra_headers: Vec::new(),
         }
+    }
+    pub fn with_header(mut self, key: &str, value: String) -> Self {
+        self.extra_headers.push((key.to_string(), value));
+        self
     }
 }
 

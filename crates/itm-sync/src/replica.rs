@@ -43,6 +43,11 @@ pub struct SyncStats {
     pub pushed: usize,
     /// 本次新落盘的照片数量（从对端拉取或按清单补齐）。
     pub photos_pulled: usize,
+    /// 本次经网络发给对方完整照片的数量（对端从本机拉走的量）。
+    pub photos_sent: usize,
+    /// 本次经网络接收照片对象的字节数与发送照片对象的字节数。
+    pub bytes_received: u64,
+    pub bytes_sent: u64,
     /// 单张读不了/写不进照片目录而跳过的张数（提示「N 张未能同步」）。
     pub photos_skipped: usize,
     /// 单张照片失败的示例原因，供界面汇总提示。
@@ -60,6 +65,8 @@ pub struct SyncStats {
 pub struct SyncProgress {
     /// 当前阶段（"拉取操作" / "推送操作" / "同步照片"）。
     pub phase: &'static str,
+    /// 子阶段提示（仅进程内 UI 使用，不跨网络）："" 普通、"passive-send" 被动向对方发送、"active-pull" 主动拉取。
+    pub stage_hint: &'static str,
     /// 当前阶段总工作量（操作条数或照片张数；未知时为 0）。
     pub total: u64,
     /// 当前阶段已完成量。
@@ -81,6 +88,9 @@ pub type PeerIdentityGuard<'a> = dyn Fn(&str, &[u8; 32]) -> Result<(), String> +
 impl SyncStats {
     fn add_photos(&mut self, result: crate::photosync::PhotoSyncResult) {
         self.photos_pulled += result.pulled;
+        self.photos_sent += result.sent_count as usize;
+        self.bytes_received += result.net_pulled_bytes;
+        self.bytes_sent += result.sent_bytes;
         self.photos_skipped += result.skipped;
         if self.photos_notice.is_none() {
             self.photos_notice = skipped_notice(result.skipped, result.first_error.as_deref());
@@ -448,6 +458,7 @@ fn client_sync_inner(
         if let Some(cb) = progress.as_deref_mut() {
             cb(&SyncProgress {
                 phase: "拉取记录", total: pull_total, done: 0,
+                stage_hint: "",
                 bytes_total: 0, bytes_done: 0,
             });
         }
@@ -486,6 +497,7 @@ fn client_sync_inner(
             if let Some(cb) = progress.as_deref_mut() {
                 cb(&SyncProgress {
                     phase: "拉取记录", total: pull_total, done: stats.pulled as u64,
+                    stage_hint: "",
                     bytes_total: 0, bytes_done: 0,
                 });
             }
@@ -495,6 +507,7 @@ fn client_sync_inner(
         if let Some(cb) = progress.as_deref_mut() {
             cb(&SyncProgress {
                 phase: "拉取记录", total: pull_total, done: pull_total,
+                stage_hint: "",
                 bytes_total: 0, bytes_done: 0,
             });
         }
@@ -505,6 +518,7 @@ fn client_sync_inner(
         if let Some(cb) = progress.as_deref_mut() {
             cb(&SyncProgress {
                 phase: "推送记录", total: push_total, done: 0,
+                stage_hint: "",
                 bytes_total: 0, bytes_done: 0,
             });
         }
@@ -536,6 +550,7 @@ fn client_sync_inner(
             if let Some(cb) = progress.as_deref_mut() {
                 cb(&SyncProgress {
                     phase: "推送记录", total: push_total, done: stats.pushed as u64,
+                    stage_hint: "",
                     bytes_total: 0, bytes_done: 0,
                 });
             }
@@ -545,6 +560,7 @@ fn client_sync_inner(
         if let Some(cb) = progress.as_deref_mut() {
             cb(&SyncProgress {
                 phase: "推送记录", total: push_total, done: push_total,
+                stage_hint: "",
                 bytes_total: 0, bytes_done: 0,
             });
         }
@@ -564,14 +580,18 @@ fn client_sync_inner(
         let photos = match progress.as_deref_mut() {
             Some(cb) => {
                 let cb: &mut dyn FnMut(&SyncProgress) = &mut *cb;
-                crate::photosync::client_sync_photos_full(
+                crate::photosync::client_sync_photos_phased_full(
                     conn, photos_root, blobs, &tombstones, cancel,
-                    Some(&mut |done, total, bdone, btotal| cb(&SyncProgress {
-                        phase: "同步照片", total, done, bytes_total: btotal, bytes_done: bdone,
+                    Some(&mut |phase, done, total, bdone, btotal| cb(&SyncProgress {
+                        phase: if phase == "照片收尾" { "照片收尾" } else { "同步照片" },
+                        stage_hint: if phase == "照片发送" { "passive-send" } else if phase == "同步照片" { "active-pull" } else { "" },
+                        total, done,
+                        bytes_total: if phase == "照片收尾" { 0 } else { btotal },
+                        bytes_done: if phase == "照片收尾" { 0 } else { bdone },
                     })),
                 )?
             }
-            None => crate::photosync::client_sync_photos_full(
+            None => crate::photosync::client_sync_photos_phased_full(
                 conn, photos_root, blobs, &tombstones, cancel, None,
             )?,
         };
@@ -672,6 +692,7 @@ fn serve_once_inner(
     let mut srv_sent_per_hash: std::collections::BTreeMap<[u8; 32], u64> = std::collections::BTreeMap::new();
     let mut srv_sent_done_hashes = std::collections::BTreeSet::new();
     let mut srv_sent_bytes = 0u64;
+    let mut srv_photo_pull_done_signaled = false;
     loop {
         crate::photosync::check_cancel(cancel)?;
         let msg = conn.recv()?;
@@ -731,6 +752,7 @@ fn serve_once_inner(
                     if let Some(cb) = progress.as_deref_mut() {
                         cb(&SyncProgress {
                             phase: "发送记录", total: 0, done: send_done,
+                            stage_hint: "",
                             bytes_total: 0, bytes_done: 0,
                         });
                     }
@@ -763,6 +785,7 @@ fn serve_once_inner(
                     if let Some(cb) = progress.as_deref_mut() {
                         cb(&SyncProgress {
                             phase: "接收记录", total: 0, done: recv_done,
+                            stage_hint: "",
                             bytes_total: 0, bytes_done: 0,
                         });
                     }
@@ -796,6 +819,7 @@ fn serve_once_inner(
                             let wanted_bytes_sum: u64 = srv_wanted_hashes.values().sum();
                             cb(&SyncProgress {
                                 phase: "同步照片",
+                                stage_hint: "passive-send",
                                 total: srv_net_pulled_count + srv_wanted_hashes.len() as u64,
                                 done: srv_net_pulled_count + srv_sent_done_hashes.len() as u64,
                                 bytes_total: srv_net_pulled_bytes + wanted_bytes_sum,
@@ -817,10 +841,14 @@ fn serve_once_inner(
                 let photos = match progress.as_deref_mut() {
                     Some(cb) => {
                         let cb: &mut dyn FnMut(&SyncProgress) = &mut *cb;
-                        crate::photosync::serve_manifest_full(
+                        crate::photosync::serve_manifest_phased_full(
                             effective_blobs, &photos_root, conn, entries, &tombstones, cancel,
-                            Some(&mut |done, total, bdone, btotal| cb(&SyncProgress {
-                                phase: "同步照片", total, done, bytes_total: btotal, bytes_done: bdone,
+                            Some(&mut |phase, done, total, bdone, btotal| cb(&SyncProgress {
+                                phase: if phase == "照片收尾" { "照片收尾" } else { "同步照片" },
+                                stage_hint: if phase == "同步照片" { "active-pull" } else { "" },
+                                total, done,
+                                bytes_total: if phase == "照片收尾" { 0 } else { btotal },
+                                bytes_done: if phase == "照片收尾" { 0 } else { bdone },
                             })),
                         )?
                     }
@@ -832,7 +860,20 @@ fn serve_once_inner(
                 srv_net_pulled_bytes = photos.net_pulled_bytes;
                 stats.add_photos(photos);
             }
-            Message::PhotoPhaseDone => {}
+            Message::PhotoPhaseDone => {
+                // 客户端在拉完自己需要的照片后会发回 PhotoPhaseDone；收到它说明对端的照片网络拉取已结束，
+                // 立即给界面一个确定的收尾进度信号，不再干等下一条 Bye 期间卡在被动发送百分比。
+                if !srv_photo_pull_done_signaled {
+                    srv_photo_pull_done_signaled = true;
+                    if let Some(cb) = progress.as_deref_mut() {
+                        cb(&SyncProgress {
+                            phase: "照片收尾",
+                            stage_hint: "",
+                            total: 1, done: 1, bytes_total: 0, bytes_done: 0,
+                        });
+                    }
+                }
+            }
             Message::BlobDone { hash } => {
                 // 客户端拉完一整张照片的确认：补记完成张数（幂等），不重复累加字节。
                 if srv_wanted_hashes.contains_key(&hash) && srv_sent_done_hashes.insert(hash) {
@@ -840,6 +881,7 @@ fn serve_once_inner(
                         let wanted_bytes_sum: u64 = srv_wanted_hashes.values().sum();
                         cb(&SyncProgress {
                             phase: "同步照片",
+                            stage_hint: "passive-send",
                             total: srv_net_pulled_count + srv_wanted_hashes.len() as u64,
                             done: srv_net_pulled_count + srv_sent_done_hashes.len() as u64,
                             bytes_total: srv_net_pulled_bytes + wanted_bytes_sum,
@@ -855,6 +897,9 @@ fn serve_once_inner(
         }
     }
     stats.pushed = send_done as usize;
+    // 服务端在 BlobWant 分支直接发给客户端的照片不在 serve_manifest 的拉取统计内，这里统一计入发送统计。
+    stats.photos_sent += srv_sent_done_hashes.len() as usize;
+    stats.bytes_sent += srv_sent_bytes;
     Ok(stats)
 }
 /// 客户端：按块拉取一个内容寻址对象，断点续传由调用方决定从哪个块开始。
@@ -1091,6 +1136,7 @@ fn request_snapshot(
     if let Some(cb) = progress.as_deref_mut() {
         cb(&SyncProgress {
             phase: "拉取初始数据", total: 0, done: 0,
+            stage_hint: "",
             bytes_total: total_bytes, bytes_done: 0,
         });
     }
@@ -1152,6 +1198,7 @@ fn request_snapshot(
                     if let Some(cb) = progress.as_deref_mut() {
                         cb(&SyncProgress {
                             phase: "拉取初始数据", total: 0, done: 0,
+                            stage_hint: "",
                             bytes_total: total_bytes, bytes_done: received,
                         });
                     }
@@ -1215,6 +1262,7 @@ fn request_snapshot(
                         if let Some(cb) = progress.as_deref_mut() {
                             cb(&SyncProgress {
                                 phase: "拉取初始数据", total: 0, done: 0,
+                                stage_hint: "",
                                 bytes_total: total_bytes,
                                 bytes_done: db_size + files_received + received,
                             });
@@ -1361,6 +1409,7 @@ fn request_snapshot(
     if let Some(cb) = progress.as_deref_mut() {
         cb(&SyncProgress {
             phase: "拉取初始数据", total: merged as u64, done: merged as u64,
+            stage_hint: "",
             bytes_total: total_bytes, bytes_done: total_bytes,
         });
     }

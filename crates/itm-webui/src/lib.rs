@@ -12,6 +12,7 @@ pub mod export;
 pub mod sync_service;
 pub mod tasks;
 pub mod upload_batch;
+pub mod video_upload;
 pub mod update_service;
 pub mod photo_store;
 pub mod xlsx_reader;

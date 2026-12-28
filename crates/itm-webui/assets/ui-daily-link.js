@@ -629,6 +629,7 @@
     if (document.querySelector('.confirm-mask')) return;
     const tcMask = document.getElementById('taskDetailMask');
     if (tcMask && !tcMask.classList.contains('hidden')) return;
+    if (document.getElementById('photoLightboxMask')) return;
 
     if (e.key === 'Escape') {
       if (e.isComposing || e.keyCode === 229) return;

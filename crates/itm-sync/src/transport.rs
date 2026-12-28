@@ -11,7 +11,8 @@ use std::time::Duration;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const SESSION_TIMEOUT: Duration = Duration::from_secs(90);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+// 6 秒：覆盖局域网/Wi-Fi 一次 SYN 重传窗口（首次 SYN 丢失后系统在 3 秒重传），避免 3 秒整误杀端口瞬时繁忙的对端。
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 
 pub struct Connection {
     stream: TcpStream,
@@ -56,14 +57,28 @@ impl Connection {
         identity: &StaticIdentity,
         expected: Option<[u8; 16]>,
     ) -> Result<Self, String> {
-        let (mut stream, _) = listener
+        let (stream, _) = listener
             .accept()
             .map_err(|e| format!("接受连接失败：{e}"))?;
+        Self::accept_stream(stream, identity, expected)
+    }
+
+    /// 在已接受的原始 TCP 流上完成 banner 与 Noise 握手（供服务端 accept 循环把握手放到独立线程执行）。
+    /// 握手阶段读超时单独收紧为 12 秒：正常握手在局域网毫秒级完成；端口探测等「连上即断」或慢连接
+    /// 最多 12 秒自动释放线程，不再让 30 秒慢死连接长期占用服务端握手线程。`finish` 会把会话超时恢复为 90 秒。
+    pub fn accept_stream(
+        mut stream: TcpStream,
+        identity: &StaticIdentity,
+        expected: Option<[u8; 16]>,
+    ) -> Result<Self, String> {
         let remote_addr = stream
             .peer_addr()
             .map(|a| a.to_string())
             .unwrap_or_default();
         configure(&stream);
+        let hs_timeout = Duration::from_secs(12);
+        let _ = stream.set_read_timeout(Some(hs_timeout));
+        let _ = stream.set_write_timeout(Some(hs_timeout));
         exchange_banner(&mut stream)?;
         let mut hs = HandshakeState::new(identity.clone(), false);
         let m1 = read_handshake(&mut stream)?;
@@ -91,7 +106,13 @@ impl Connection {
         let mut header = [0u8; HEADER_LEN];
         self.stream
             .read_exact(&mut header)
-            .map_err(|e| format!("连接中断：{e}"))?;
+            .map_err(|e| {
+                if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) {
+                    format!("传输中断：会话接收超时（对端长时间未响应，{e}）")
+                } else {
+                    format!("连接中断：{e}")
+                }
+            })?;
         let total = SecureChannel::frame_len(&header).map_err(|e| e.to_string())?;
         let mut frame = vec![0u8; total];
         frame[..HEADER_LEN].copy_from_slice(&header);

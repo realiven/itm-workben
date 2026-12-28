@@ -27,6 +27,8 @@ pub fn check_cancel(cancel: Option<&AtomicBool>) -> Result<(), String> {
 
 /// 单张照片大小上限（与设计文档单 blob 上限一致）。
 pub const MAX_PHOTO_SIZE: u64 = 512 * 1024 * 1024;
+/// 每日巡检本页视频单文件大小上限 1 GiB。
+pub const MAX_VIDEO_SIZE: u64 = 1024 * 1024 * 1024;
 pub const MAX_PHOTO_ENTRIES: usize = 20_000;
 const MAX_PATH_LEN: usize = 400;
 
@@ -50,6 +52,38 @@ fn is_photo_name(name: &str) -> bool {
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(is_photo_ext)
+}
+
+/// 每日巡检本页视频扩展名（仅 mp4/mov）。
+pub fn is_video_filename(name: &str) -> bool {
+    if name.starts_with('.') {
+        return false;
+    }
+    let ext = Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    matches!(ext.as_str(), "mp4" | "mov")
+}
+
+/// 合法的 `daily-YYYY-MM-DD` 目录段（不含第三方依赖的纯格式与月日范围校验）。
+pub fn is_daily_owner_segment(seg: &str) -> bool {
+    let Some(d) = seg.strip_prefix("daily-") else { return false };
+    if d.len() != 10 { return false; }
+    let b = d.as_bytes();
+    if b[4] != b'-' || b[7] != b'-' || !b.iter().enumerate().all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit()) {
+        return false;
+    }
+    let month: u32 = d[5..7].parse().unwrap_or(0);
+    let day: u32 = d[8..10].parse().unwrap_or(0);
+    (1..=12).contains(&month) && (1..=31).contains(&day) && day <= match month { 2 => 29, 4 | 6 | 9 | 11 => 30, _ => 31 }
+}
+
+/// 相对 photos_root 的路径是否为「每日巡检本页视频」：恰好 4 段，形如 `<项目ID>/<YYYY-MM>/daily-YYYY-MM-DD/<视频>`。
+/// 铁壁规则：非每日巡检目录（楼栋/承租目录）下的视频绝不进入同步清单，也拒绝从对端清单落盘。
+pub fn is_daily_video_rel_path(rel: &str) -> bool {
+    if rel.contains('\\') { return false; }
+    let parts: Vec<&str> = rel.split('/').collect();
+    if parts.len() != 4 { return false; }
+    if parts.iter().any(|p| p.is_empty() || *p == "." || *p == "..") { return false; }
+    is_daily_owner_segment(parts[2]) && is_video_filename(parts[3])
 }
 
 /// 校验并对齐对端传来的相对路径，拒绝 `..`、绝对路径、隐藏目录和非法字符。
@@ -77,10 +111,20 @@ pub fn safe_rel_path(rel: &str) -> Result<PathBuf, String> {
 }
 
 fn validate_entry(entry: &PhotoEntry) -> Result<(), String> {
-    if entry.size == 0 || entry.size > MAX_PHOTO_SIZE {
-        return Err(format!("照片大小非法：{}", entry.path));
+    let name = Path::new(&entry.path).file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let vid = is_video_filename(name);
+    let limit = if vid { MAX_VIDEO_SIZE } else { MAX_PHOTO_SIZE };
+    if entry.size == 0 || entry.size > limit {
+        return Err(format!("照片/视频大小非法：{}", entry.path));
     }
     let rel = safe_rel_path(&entry.path)?;
+    let rel_str = rel.to_string_lossy().replace('\\', "/");
+    if vid {
+        if !is_daily_video_rel_path(&rel_str) {
+            return Err(format!("视频文件仅允许位于每日巡检本页目录（daily-日期）：{}", entry.path));
+        }
+        return Ok(());
+    }
     let ok = rel
         .extension()
         .and_then(|e| e.to_str())
@@ -486,13 +530,14 @@ pub fn collect_manifest(
                 if rel.len() <= MAX_PATH_LEN {
                     stack.push((item.path(), rel));
                 }
-            } else if ft.is_file() && is_photo_name(name) {
+            } else if ft.is_file() && (is_photo_name(name) || (is_video_filename(name) && is_daily_video_rel_path(&rel))) {
                 if rel.len() > MAX_PATH_LEN {
                     continue;
                 }
                 let Ok(fs_meta) = item.metadata() else { continue };
                 let fs_size = fs_meta.len();
-                if fs_size == 0 || fs_size > MAX_PHOTO_SIZE {
+                let size_limit = if is_video_filename(name) { MAX_VIDEO_SIZE } else { MAX_PHOTO_SIZE };
+                if fs_size == 0 || fs_size > size_limit {
                     continue;
                 }
                 let mtime_ns = file_mtime_ns(&fs_meta);
@@ -805,6 +850,10 @@ pub struct PhotoSyncResult {
     /// 本次本端经网络实际拉取的照片内容数（按内容哈希去重）与字节数。
     pub net_pulled_count: u64,
     pub net_pulled_bytes: u64,
+    /// 本次本端经网络实际发给对方完整照片的内容数（按哈希去重）与实际已发字节数。
+    /// 修复「把上千张照片发给对方，总结却只统计本机拉取导致报 0 张/数据已是最新」。
+    pub sent_count: u64,
+    pub sent_bytes: u64,
 }
 
 /// 服务端视角：某条客户端清单项是否必须从客户端走网络拉取字节。
@@ -865,7 +914,8 @@ pub fn serve_manifest_with_progress(
     tombstones: &PhotoTombstones,
     progress: &mut dyn FnMut(u64, u64, u64, u64),
 ) -> Result<PhotoSyncResult, String> {
-    serve_manifest_inner(blobs, photos_root, conn, client_entries, tombstones, None, Some(progress))
+    let mut wrapped = |_: &str, d: u64, t: u64, bd: u64, bt: u64| progress(d, t, bd, bt);
+    serve_manifest_inner(blobs, photos_root, conn, client_entries, tombstones, None, Some(&mut wrapped))
 }
 
 /// 完整服务端照片同步：支持取消标志 + 进度回调。
@@ -878,6 +928,25 @@ pub fn serve_manifest_full(
     cancel: Option<&AtomicBool>,
     progress: Option<&mut dyn FnMut(u64, u64, u64, u64)>,
 ) -> Result<PhotoSyncResult, String> {
+    match progress {
+        Some(cb) => {
+            let mut wrapped = |_: &str, d: u64, t: u64, bd: u64, bt: u64| cb(d, t, bd, bt);
+            serve_manifest_inner(blobs, photos_root, conn, client_entries, tombstones, cancel, Some(&mut wrapped))
+        }
+        None => serve_manifest_inner(blobs, photos_root, conn, client_entries, tombstones, cancel, None),
+    }
+}
+
+/// 带阶段名的服务端照片同步（"同步照片" 走网络 / "照片收尾" 本地核对落盘）；仅进程内回调，不跨网络传输。
+pub fn serve_manifest_phased_full(
+    blobs: Option<&BlobStore>,
+    photos_root: &Path,
+    conn: &mut Connection,
+    client_entries: Vec<PhotoEntry>,
+    tombstones: &PhotoTombstones,
+    cancel: Option<&AtomicBool>,
+    progress: Option<&mut dyn FnMut(&str, u64, u64, u64, u64)>,
+) -> Result<PhotoSyncResult, String> {
     serve_manifest_inner(blobs, photos_root, conn, client_entries, tombstones, cancel, progress)
 }
 
@@ -888,7 +957,7 @@ fn serve_manifest_inner(
     client_entries: Vec<PhotoEntry>,
     tombstones: &PhotoTombstones,
     cancel: Option<&AtomicBool>,
-    mut progress: Option<&mut dyn FnMut(u64, u64, u64, u64)>,
+    mut progress: Option<&mut dyn FnMut(&str, u64, u64, u64, u64)>,
 ) -> Result<PhotoSyncResult, String> {
     check_cancel(cancel)?;
     let mut result = PhotoSyncResult::default();
@@ -921,6 +990,8 @@ fn serve_manifest_inner(
     );
     let mut net_done_hashes = std::collections::BTreeSet::new();
     let mut net_bytes_done = 0u64;
+    // 本地补目录项先暂存，待网络差集拉取全部完成后统一核对落盘，避免阶段名在网络与本地之间来回跳。
+    let mut deferred_local: Vec<&PhotoEntry> = Vec::new();
     for entry in &client_entries {
         check_cancel(cancel)?;
         let hash_hex = blob::hex(&entry.hash);
@@ -939,9 +1010,7 @@ fn serve_manifest_inner(
         }
         // 同内容在本地其它路径已有时不重复走网络下载，但仍需补齐目标路径上的文件（BUG-022）。
         if blobs.has(&hash_hex) {
-            if materialize_blob(blobs, photos_root, entry, tombstones)? {
-                received += 1;
-            }
+            deferred_local.push(entry);
         } else {
             let base = net_bytes_done;
             let done_now = net_done_hashes.len() as u64;
@@ -949,7 +1018,7 @@ fn serve_manifest_inner(
                 let mut on_bytes = |got: u64| {
                     if need_count > 0 {
                         if let Some(cb) = progress.as_deref_mut() {
-                            cb(done_now, need_count, base + got, need_bytes_total);
+                            cb("同步照片", done_now, need_count, base + got, need_bytes_total);
                         }
                     }
                 };
@@ -963,8 +1032,20 @@ fn serve_manifest_inner(
             }
             if need_count > 0 {
                 if let Some(cb) = progress.as_deref_mut() {
-                    cb(net_done_hashes.len() as u64, need_count, net_bytes_done, need_bytes_total);
+                    cb("同步照片", net_done_hashes.len() as u64, need_count, net_bytes_done, need_bytes_total);
                 }
+            }
+        }
+    }
+    let local_total = deferred_local.len() as u64;
+    for (i, entry) in deferred_local.into_iter().enumerate() {
+        check_cancel(cancel)?;
+        if materialize_blob(blobs, photos_root, entry, tombstones)? {
+            received += 1;
+        }
+        if local_total > 0 {
+            if let Some(cb) = progress.as_deref_mut() {
+                cb("照片收尾", (i + 1) as u64, local_total, 0, 0);
             }
         }
     }
@@ -993,7 +1074,8 @@ pub fn client_sync_photos_with_progress(
     tombstones: &PhotoTombstones,
     progress: &mut dyn FnMut(u64, u64, u64, u64),
 ) -> Result<PhotoSyncResult, String> {
-    client_sync_photos_inner(conn, photos_root, blobs, tombstones, None, Some(progress))
+    let mut wrapped = |_: &str, d: u64, t: u64, bd: u64, bt: u64| progress(d, t, bd, bt);
+    client_sync_photos_inner(conn, photos_root, blobs, tombstones, None, Some(&mut wrapped))
 }
 
 /// 完整客户端照片同步：支持取消标志 + 进度回调。
@@ -1005,6 +1087,24 @@ pub fn client_sync_photos_full(
     cancel: Option<&AtomicBool>,
     progress: Option<&mut dyn FnMut(u64, u64, u64, u64)>,
 ) -> Result<PhotoSyncResult, String> {
+    match progress {
+        Some(cb) => {
+            let mut wrapped = |_: &str, d: u64, t: u64, bd: u64, bt: u64| cb(d, t, bd, bt);
+            client_sync_photos_inner(conn, photos_root, blobs, tombstones, cancel, Some(&mut wrapped))
+        }
+        None => client_sync_photos_inner(conn, photos_root, blobs, tombstones, cancel, None),
+    }
+}
+
+/// 带阶段名的客户端照片同步（"同步照片" / "照片收尾"）；仅进程内回调，不改变网络协议。
+pub fn client_sync_photos_phased_full(
+    conn: &mut Connection,
+    photos_root: &Path,
+    blobs: &BlobStore,
+    tombstones: &PhotoTombstones,
+    cancel: Option<&AtomicBool>,
+    progress: Option<&mut dyn FnMut(&str, u64, u64, u64, u64)>,
+) -> Result<PhotoSyncResult, String> {
     client_sync_photos_inner(conn, photos_root, blobs, tombstones, cancel, progress)
 }
 
@@ -1014,7 +1114,7 @@ fn client_sync_photos_inner(
     blobs: &BlobStore,
     tombstones: &PhotoTombstones,
     cancel: Option<&AtomicBool>,
-    mut progress: Option<&mut dyn FnMut(u64, u64, u64, u64)>,
+    mut progress: Option<&mut dyn FnMut(&str, u64, u64, u64, u64)>,
 ) -> Result<PhotoSyncResult, String> {
     check_cancel(cancel)?;
     let mut result = PhotoSyncResult::default();
@@ -1066,6 +1166,7 @@ fn client_sync_photos_inner(
                         if let Some(cb) = progress.as_deref_mut() {
                             let wanted_bytes_sum: u64 = wanted_hashes.values().sum();
                             cb(
+                                "照片发送",
                                 sent_done_hashes.len() as u64,
                                 wanted_hashes.len() as u64 + need_pull_count,
                                 sent_real_bytes,
@@ -1093,6 +1194,9 @@ fn client_sync_photos_inner(
     let mut received = 0usize;
     let mut pull_done_hashes = std::collections::BTreeSet::new();
     let mut pull_bytes_done = 0u64;
+    // 先集中做完所有需要走网络拉取的条目（回调「同步照片」），再统一处理本地对象库已有字节的核对落盘，
+    // 保证阶段单调推进不回跳；每个条目的 fetched 判定仍在按原顺序遍历到它时实时查 blobs.has，落盘结果与原逻辑一致。
+    let mut deferred_local: Vec<&PhotoEntry> = Vec::new();
     for entry in &remote {
         check_cancel(cancel)?;
         validate_entry(entry)?;
@@ -1104,42 +1208,55 @@ fn client_sync_photos_inner(
         if blobs.has(&hash_hex) && is_sync_alias_file(&entry.path) {
             continue;
         }
-        // 本地对象库已有同内容字节时不重复网络下载，但仍要把目标路径补齐，保证目录位置收敛。
-        let fetched = !blobs.has(&hash_hex);
-        if fetched {
-            let base = pull_bytes_done;
-            let pull_done_now = pull_done_hashes.len() as u64;
-            {
-                let mut on_bytes = |got: u64| {
-                    if grand_total_count > 0 {
-                        if let Some(cb) = progress.as_deref_mut() {
-                            cb(sent_done_final + pull_done_now, grand_total_count,
-                               sent_real_bytes_final + base + got, grand_bytes_total);
-                        }
+        // 本地对象库已有同内容字节时不重复网络下载，延后到收尾阶段统一补齐目标路径。
+        if blobs.has(&hash_hex) {
+            deferred_local.push(entry);
+            continue;
+        }
+        let base = pull_bytes_done;
+        let pull_done_now = pull_done_hashes.len() as u64;
+        {
+            let mut on_bytes = |got: u64| {
+                if grand_total_count > 0 {
+                    if let Some(cb) = progress.as_deref_mut() {
+                        cb("同步照片", sent_done_final + pull_done_now, grand_total_count,
+                           sent_real_bytes_final + base + got, grand_bytes_total);
                     }
-                };
-                fetch_blob_from_peer(blobs, conn, entry, true, cancel, Some(&mut on_bytes))?;
+                }
+            };
+            fetch_blob_from_peer(blobs, conn, entry, true, cancel, Some(&mut on_bytes))?;
+        }
+        materialize_blob(blobs, photos_root, entry, tombstones)?;
+        // 原口径：经网络拉取成功的条目计入 pulled（无论目标位置是否新写）。
+        received += 1;
+        if pull_done_hashes.insert(entry.hash) {
+            pull_bytes_done += entry.size;
+        }
+        if grand_total_count > 0 {
+            if let Some(cb) = progress.as_deref_mut() {
+                cb("同步照片", sent_done_final + pull_done_hashes.len() as u64, grand_total_count,
+                   sent_real_bytes_final + pull_bytes_done, grand_bytes_total);
             }
         }
-        let materialized = materialize_blob(blobs, photos_root, entry, tombstones)?;
-        if fetched || materialized {
+    }
+    let local_total = deferred_local.len() as u64;
+    for (i, entry) in deferred_local.into_iter().enumerate() {
+        check_cancel(cancel)?;
+        validate_entry(entry)?;
+        if materialize_blob(blobs, photos_root, entry, tombstones)? {
             received += 1;
         }
-        if fetched {
-            if pull_done_hashes.insert(entry.hash) {
-                pull_bytes_done += entry.size;
-            }
-            if grand_total_count > 0 {
-                if let Some(cb) = progress.as_deref_mut() {
-                    cb(sent_done_final + pull_done_hashes.len() as u64, grand_total_count,
-                       sent_real_bytes_final + pull_bytes_done, grand_bytes_total);
-                }
+        if local_total > 0 {
+            if let Some(cb) = progress.as_deref_mut() {
+                cb("照片收尾", (i + 1) as u64, local_total, 0, 0);
             }
         }
     }
     result.pulled = received;
     result.net_pulled_count = pull_done_hashes.len() as u64;
     result.net_pulled_bytes = pull_bytes_done;
+    result.sent_count = sent_done_final;
+    result.sent_bytes = sent_real_bytes;
     conn.send(&Message::PhotoPhaseDone)?;
     Ok(result)
 }

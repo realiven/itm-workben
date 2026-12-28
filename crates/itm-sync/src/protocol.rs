@@ -7,7 +7,8 @@
 // v6：新增 photo_tombstone（照片删除墓碑）。
 // v7：新增 library（词库整表：高频短语库 / 备注常用语库）。
 // v8：新增 hello_info（对端监听端口与电脑名，用于双向自动同步寻址）。
-pub const PROTOCOL_VERSION: u16 = 8;
+// v9：同步清单支持每日巡检本页目录下的视频文件（仅限 daily-YYYY-MM-DD 目录内 mp4/mov，独立大小上限）。
+pub const PROTOCOL_VERSION: u16 = 9;
 pub const BANNER: &[u8; 5] = b"ITM1\n";
 pub const MAX_BATCH_OPS: usize = 500;
 pub const MAX_BATCH_BYTES: usize = 1 << 20;

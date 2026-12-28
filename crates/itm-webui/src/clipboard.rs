@@ -25,6 +25,13 @@ pub struct ClipboardStagedItem {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct ClipboardVideoItem {
+    pub token: String,
+    pub name: String,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct ClipboardPrepared {
     pub batch_id: String,
     pub items: Vec<ClipboardStagedItem>,
@@ -32,6 +39,33 @@ pub struct ClipboardPrepared {
     pub non_image_count: usize,
     /// 准备阶段即失败的明细（格式「文件名：原因」，与上传失败明细一致）。
     pub pre_failed: Vec<String>,
+    /// 每日巡检混合粘贴时识别到的视频文件（只在 allow_video=true 时返回）。
+    /// 视频不复制进暂存目录，只签发有界临时 token 供后端按源文件流式读取入库。
+    pub videos: Vec<ClipboardVideoItem>,
+}
+
+fn clip_video_tokens() -> &'static std::sync::Mutex<Vec<(String, std::path::PathBuf, u64)>> {
+    static M: std::sync::OnceLock<std::sync::Mutex<Vec<(String, std::path::PathBuf, u64)>>> = std::sync::OnceLock::new();
+    M.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+const MAX_CLIP_VIDEO_TOKENS: usize = 200;
+
+fn register_clip_video_token(path: &std::path::Path, size: u64) -> String {
+    let token = format!("cv_{}", itm_store::new_entity_id());
+    let mut map = clip_video_tokens().lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= MAX_CLIP_VIDEO_TOKENS {
+        map.remove(0);
+    }
+    map.push((token.clone(), path.to_path_buf(), size));
+    token
+}
+
+/// 凭后端签发的短期 token 解析视频源路径与登记大小（前端无法伪造任意文件路径）。
+pub fn resolve_clip_video_token(token: &str) -> Option<(std::path::PathBuf, u64)> {
+    if token.is_empty() || token.len() > 80 { return None; }
+    let map = clip_video_tokens().lock().unwrap_or_else(|e| e.into_inner());
+    map.iter().find(|(t, _, _)| t == token).map(|(_, p, s)| (p.clone(), *s))
 }
 
 /// 校验批次目录名：只允许字母数字与连字符，杜绝 `..` / 路径分隔符穿越。
@@ -155,6 +189,7 @@ pub fn stage_candidates(
             items,
             non_image_count,
             pre_failed,
+            videos: Vec::new(),
         });
     }
 
@@ -163,6 +198,7 @@ pub fn stage_candidates(
         items,
         non_image_count,
         pre_failed,
+        videos: Vec::new(),
     })
 }
 
@@ -557,6 +593,33 @@ mod win_clip {
         let (bm, errs) = read_bitmap_candidates();
         stage_candidates(data_dir, bm, 0, errs)
     }
+
+    /// 每日巡检混合粘贴版：文件列表里同时识别图片与视频；无文件或纯截图时回落到原位图逻辑。
+    pub fn read_system_clipboard_to_stage_with_video(data_dir: &Path) -> Result<ClipboardPrepared, String> {
+        if has_format(CF_HDROP_U32) {
+            let paths = {
+                let _guard = open_clipboard()?;
+                read_hdrop_paths()?
+            };
+            let has_any_img = paths.iter().any(|p| {
+                p.is_file() && p.file_name().map(|n| is_image_ext_name(&n.to_string_lossy())).unwrap_or(false)
+            });
+            let has_any_vid = paths.iter().any(|p| {
+                p.is_file() && p.file_name().map(|n| crate::video_upload::safe_video_name(&n.to_string_lossy()).is_some()).unwrap_or(false)
+            });
+            if has_any_img || has_any_vid {
+                return super::stage_clip_paths_with_video(data_dir, paths);
+            }
+            let non_img = paths.len();
+            let (bm, errs) = read_bitmap_candidates();
+            if !bm.is_empty() || !errs.is_empty() {
+                return stage_candidates(data_dir, bm, non_img, errs);
+            }
+            return stage_candidates(data_dir, Vec::new(), non_img, Vec::new());
+        }
+        let (bm, errs) = read_bitmap_candidates();
+        stage_candidates(data_dir, bm, 0, errs)
+    }
 }
 
 /// 剪贴板文件路径列表（CF_HDROP）统一的过滤与暂存入口：
@@ -577,6 +640,65 @@ fn stage_clip_paths(data_dir: &Path, paths: Vec<PathBuf>) -> Result<ClipboardPre
     }
     // 文件列表里没有图片文件时，生产环境可再回退看位图；测试替身只按清单如实返回非图片计数。
     stage_candidates(data_dir, Vec::new(), non_img, Vec::new())
+}
+
+/// 带视频识别选项的文件列表过滤（仅每日巡检 allow_video=true 调用）。
+/// 图片仍暂存走原照片管线；视频只登记 token 指向源文件（不复制、不读入内存），由视频后台流式入库读取。
+fn stage_clip_paths_with_video(data_dir: &Path, paths: Vec<PathBuf>) -> Result<ClipboardPrepared, String> {
+    let mut file_cands = Vec::new();
+    let mut non_img = 0usize;
+    let mut pre_failed: Vec<String> = Vec::new();
+    let mut video_items: Vec<ClipboardVideoItem> = Vec::new();
+    for p in paths {
+        let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "未命名".into());
+        if is_image_ext_name(&name) && p.is_file() {
+            file_cands.push((name, CandidateSourceKind::FilePath(p)));
+        } else if crate::video_upload::safe_video_name(&name).is_some() && p.is_file() {
+            let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+            if size == 0 || size > itm_sync::photosync::MAX_VIDEO_SIZE {
+                pre_failed.push(format!("{name}：视频文件为空或超过单个大小上限（{} MB）", itm_sync::photosync::MAX_VIDEO_SIZE / 1024 / 1024));
+            } else if video_items.len() >= crate::video_upload::MAX_FILES_PER_BATCH {
+                pre_failed.push(format!("{name}：单次粘贴视频过多（超过 {} 个），剩余已停止", crate::video_upload::MAX_FILES_PER_BATCH));
+            } else {
+                let token = register_clip_video_token(&p, size);
+                video_items.push(ClipboardVideoItem { token, name, size });
+            }
+        } else {
+            non_img += 1;
+        }
+    }
+    if !file_cands.is_empty() {
+        let mut out = stage_candidates(data_dir, file_cands, non_img, pre_failed)?;
+        out.videos = video_items;
+        return Ok(out);
+    }
+    // 纯视频粘贴：正常成功返回 videos，图片项为空，不报错
+    Ok(ClipboardPrepared {
+        batch_id: String::new(),
+        items: Vec::new(),
+        non_image_count: non_img,
+        pre_failed,
+        videos: video_items,
+    })
+}
+
+/// 按 allow_video 参数读取系统剪贴板：默认 false 与原函数完全一致（实测/承租永远不收视频）；
+/// allow_video=true（仅每日巡检）支持图片文件与视频文件混合粘贴。
+pub fn prepare_system_clipboard_with_opts(data_dir: &Path, allow_video: bool) -> Result<ClipboardPrepared, String> {
+    if !allow_video {
+        return prepare_system_clipboard(data_dir);
+    }
+    if std::env::var("ITM_OFFSCREEN").as_deref() == Ok("1") {
+        if let Ok(list_file) = std::env::var("ITM_TEST_CLIP_FILES") {
+            let text = std::fs::read_to_string(&list_file).unwrap_or_default();
+            let paths: Vec<PathBuf> = text.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).map(PathBuf::from).collect();
+            return stage_clip_paths_with_video(data_dir, paths);
+        }
+    }
+    #[cfg(windows)]
+    { win_clip::read_system_clipboard_to_stage_with_video(data_dir) }
+    #[cfg(not(windows))]
+    { Err("当前平台不支持系统剪贴板读取".into()) }
 }
 
 /// 从系统剪贴板读取照片并暂存到 `data/tmp/clipboard/<batch>/`。
@@ -726,4 +848,45 @@ mod tests {
         assert!(empty.batch_id.is_empty());
         let _ = std::fs::remove_dir_all(&base);
     }
+    #[test]
+    fn mixed_and_pure_video_clip_paths_stage_tokens_without_copying_source() {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-tmp")
+            .join(format!("clip-video-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let data_dir = base.join("data");
+        let src_dir = base.join("source");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let img1 = src_dir.join("a.jpg");
+        std::fs::write(&img1, b"\xff\xd8\xff\xe0fakejpgbytes").unwrap();
+        let vid1 = src_dir.join("v1.mp4");
+        std::fs::write(&vid1, vec![7u8; 2048]).unwrap();
+        let vid2 = src_dir.join("v2.mov");
+        std::fs::write(&vid2, vec![9u8; 4096]).unwrap();
+        let txt = src_dir.join("note.txt");
+        std::fs::write(&txt, b"hello").unwrap();
+
+        let out = stage_clip_paths_with_video(&data_dir, vec![img1.clone(), vid1.clone(), txt.clone(), vid2.clone()]).unwrap();
+        assert_eq!(out.items.len(), 1, "混合列表里 1 张图片进图片暂存");
+        assert_eq!(out.videos.len(), 2, "混合列表里 2 个视频进视频 token 列表");
+        assert_eq!(out.non_image_count, 1, "txt 计为 1 个非媒体跳过");
+        for v in &out.videos {
+            let (p, sz) = resolve_clip_video_token(&v.token).expect("token 必须能解析");
+            assert_eq!(sz, v.size);
+            assert!(p == vid1 || p == vid2);
+        }
+        // 视频未复制进剪贴板图片暂存目录
+        let cb_dir = data_dir.join("tmp").join("clipboard").join(&out.batch_id);
+        let staged_cnt = std::fs::read_dir(&cb_dir).unwrap().count();
+        assert_eq!(staged_cnt, 1, "剪贴板暂存目录里只应有 1 张图片，不应复制视频");
+
+        // 纯视频粘贴也返回成功（不报错）
+        let pure = stage_clip_paths_with_video(&data_dir, vec![vid1.clone()]).unwrap();
+        assert_eq!(pure.videos.len(), 1);
+        assert_eq!(pure.items.len(), 0);
+        assert!(pure.batch_id.is_empty());
+
+        assert!(resolve_clip_video_token("cv_forged_never_exists").is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
 }

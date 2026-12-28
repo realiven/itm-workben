@@ -3189,6 +3189,90 @@ button:focus-visible, a:focus-visible, .nav-item:focus-visible, [role="button"]:
 }
 .daily-viewer-modal .toolbar .ui-ico { width: 15px; height: 15px; }
 
+/* 全站统一照片灯箱：z-index 10000 位于普通弹窗(9999)之上、确认框(10001)之下；全部走设计令牌 */
+.photo-lb-mask {
+  position: fixed; inset: 0; z-index: 10000;
+  background: var(--mask-strong); display: flex; align-items: center; justify-content: center;
+  padding: 20px;
+}
+.photo-lb-card {
+  width: min(980px, calc(100vw - 40px));
+  background: var(--surface); color: var(--text);
+  border: 1px solid var(--border); border-radius: var(--radius);
+  box-shadow: var(--modal-shadow, var(--shadow-sm));
+  padding: 12px 14px 14px; display: flex; flex-direction: column; gap: 8px;
+}
+.photo-lb-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.photo-lb-title { font-weight: 700; font-size: 14px; color: var(--text); }
+.photo-lb-x {
+  border: none; background: var(--surface-2); color: var(--text-2);
+  width: 28px; height: 28px; border-radius: var(--radius-sm); font-size: 18px; line-height: 1; cursor: pointer;
+}
+.photo-lb-x:hover { background: var(--nav-hover-bg); color: var(--text); }
+.photo-lb-stage {
+  background: var(--surface-2); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm);
+  min-height: 240px; max-height: 68vh; display: flex; align-items: center; justify-content: center;
+  padding: 8px; position: relative; overflow: hidden;
+}
+.photo-lb-img { max-width: 100%; max-height: 66vh; object-fit: contain; display: block; margin: 0 auto; }
+.photo-lb-err { position: absolute; color: var(--muted); font-size: 13px; }
+.photo-lb-meta { font-size: 12px; color: var(--text-2); line-height: 1.5; word-break: break-all; }
+.photo-lb-toolbar { margin-top: 2px; flex-wrap: wrap; }
+.photo-item img.plb-zoomable { cursor: zoom-in; }
+
+/* 每日巡检视频卡（全设计令牌） */
+.dv-thumb-wrap { position: relative; }
+.dv-video-poster {
+  width: 100%; height: 100%; min-height: 140px;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px;
+  background: var(--surface-2); color: var(--text-2); cursor: pointer; user-select: none;
+}
+.dv-play-tri {
+  width: 46px; height: 46px; border-radius: 50%;
+  display: flex; align-items: center; justify-content: center;
+  background: var(--primary); color: var(--on-primary); font-size: 20px; padding-left: 3px;
+}
+.dv-poster-txt { font-size: 12px; color: var(--muted); }
+.dv-badge {
+  position: absolute; top: 6px; right: 6px; z-index: 2;
+  background: var(--primary); color: var(--on-primary);
+  font-size: 11px; padding: 2px 7px; border-radius: var(--radius-sm);
+}
+.dv-video-meta { font-size: 11px; color: var(--text-3); padding: 0 2px; }
+.photo-lb-video { max-width: 100%; max-height: 66vh; margin: 0 auto; background: var(--surface-2); border-radius: var(--radius-sm); }
+
+
+/* 同步历史记录明细卡片（全令牌化，适配深浅双主题） */
+.shx-item {
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--surface); padding: 10px 12px; margin-bottom: 8px;
+  display: flex; flex-direction: column; gap: 6px;
+}
+.shx-item.shx-ok { border-left: 3px solid var(--primary); }
+.shx-item.shx-error { border-left: 3px solid var(--danger); background: var(--danger-soft); }
+.shx-item.shx-cancel { border-left: 3px solid var(--border-strong); }
+.shx-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 12px; }
+.shx-dir { color: var(--primary); font-weight: 600; }
+.shx-peer { color: var(--text); font-weight: 600; }
+.shx-trigger, .shx-time, .shx-dur { color: var(--text-3); font-size: 12px; }
+.shx-stats { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 12px; color: var(--text-2); }
+.shx-stat { background: var(--surface-2); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); padding: 2px 8px; }
+.shx-stat b { color: var(--text); }
+.shx-stat.shx-skip { color: var(--danger); border-color: var(--danger-border); background: var(--surface); }
+.shx-note { font-size: 12px; color: var(--text-2); line-height: 1.5; word-break: break-word; }
+.shx-errline { font-size: 12px; color: var(--danger); line-height: 1.5; word-break: break-word; }
+.shx-notice { font-size: 12px; color: var(--muted); line-height: 1.5; }
+.shx-foot { display: flex; justify-content: flex-end; }
+.shx-detail { border-top: 1px dashed var(--border); padding-top: 6px; margin-top: 2px; }
+.shx-kv { font-size: 11px; margin-bottom: 6px; }
+.shx-timeline {
+  list-style: none; margin: 0; padding: 6px 8px; max-height: 220px; overflow: auto;
+  background: var(--surface-2); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm);
+  font-size: 12px; color: var(--text-2); line-height: 1.65; font-variant-numeric: tabular-nums;
+}
+.shx-timeline li { word-break: break-word; }
+
+
 @media (max-width: 960px) {
   .daily-form-top { grid-template-columns: 1fr; }
   .daily-search-inp { width: 100%; }

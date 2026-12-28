@@ -650,8 +650,10 @@ fn handle_request(
         .get("content-type")
         .map(|v| v.to_str().unwrap_or("").to_ascii_lowercase())
         .unwrap_or_default();
+    let range_hdr = request.headers().get("range").map(|v| v.to_str().unwrap_or("").to_string());
     let is_binary_upload = path == "/api/restore"
-        || (path == "/api/photo-batch/add" && content_type_hdr.starts_with("application/octet-stream"));
+        || (path == "/api/photo-batch/add" && content_type_hdr.starts_with("application/octet-stream"))
+        || (path == "/api/daily/video/chunk" && content_type_hdr.starts_with("application/octet-stream"));
     let raw_body = request.into_body();
     let body: Value = if raw_body.is_empty() || is_binary_upload {
         Value::Null
@@ -673,7 +675,7 @@ fn handle_request(
     };
     let raw_for_handler = if is_binary_upload { raw_body } else { Vec::new() };
 
-    let resp = route(&method, &path, query, body, raw_for_handler, state);
+    let resp = route(&method, &path, query, body, raw_for_handler, range_hdr.as_deref(), state);
 
     // 更新确认时机：前端已成功加载首页项目数据（说明新版本的界面与 API 真正工作）后再确认，
     // 此前看门狗与回滚备份一直保留守护（修复过早 confirm_update 删回滚保护的风险）。
@@ -705,6 +707,9 @@ fn handle_request(
         .header("Content-Length", len.to_string())
         .header("X-Data-Rev", itm_view::rev().to_string())
         .header("Cache-Control", cache);
+    for (k, v) in &resp.extra_headers {
+        builder = builder.header(k.as_str(), v.as_str());
+    }
     builder.body(std::borrow::Cow::Owned(resp.body)).unwrap()
 }
 
@@ -714,11 +719,16 @@ fn route(
     query: HashMap<String, String>,
     body: Value,
     raw_body: Vec<u8>,
+    range_hdr: Option<&str>,
     state: &AppState,
 ) -> Response {
     // 静态资源
     if let Some(resp) = static_resource(path) {
         return resp;
+    }
+
+    if path.starts_with("/video/") {
+        return serve_daily_video(path, range_hdr);
     }
 
     // 照片资源：/photo/ /thumb/ /tphoto/ /tthumb/
@@ -746,6 +756,95 @@ fn route(
     }
 
     Response::bytes(404, "text/plain; charset=utf-8", b"not found".to_vec())
+}
+
+/// 每日巡检本页视频流式播放（支持 HTTP Range 分段读取，单次响应最多 8 MiB，绝不整读大视频入内存）。
+/// 路径严格限制为 /video/<项目目录>/<YYYY-MM>/daily-YYYY-MM-DD/<视频.mp4|.mov> 四段结构。
+fn serve_daily_video(path: &str, range_hdr: Option<&str>) -> Response {
+    let rel = path.strip_prefix("/video/").unwrap_or("");
+    let parts: Vec<&str> = rel.split('/').collect();
+    if parts.len() != 4 {
+        return Response::bytes(403, "text/plain; charset=utf-8", b"forbidden: only daily videos allowed".to_vec());
+    }
+    if !itm_sync::photosync::is_daily_owner_segment(parts[2]) || !itm_sync::photosync::is_video_filename(parts[3]) {
+        return Response::bytes(403, "text/plain; charset=utf-8", b"forbidden: invalid daily video".to_vec());
+    }
+    if parts.iter().any(|p| {
+        p.is_empty() || p.starts_with('.') || *p == ".." || p.contains(':') || p.contains('\\')
+            || p.ends_with('.') || p.ends_with(' ') || p.chars().any(|c| c.is_control())
+    }) {
+        return Response::bytes(403, "text/plain; charset=utf-8", b"forbidden".to_vec());
+    }
+    let root = itm_webui::bridge::data_dir().join("photos");
+    let full = parts.iter().fold(root.clone(), |acc, seg| acc.join(seg));
+    if !full.starts_with(&root) || !full.is_file() {
+        return Response::bytes(404, "text/plain; charset=utf-8", b"video not found".to_vec());
+    }
+    let file_len = match std::fs::metadata(&full).map(|m| m.len()) {
+        Ok(n) if n > 0 => n,
+        _ => return Response::bytes(404, "text/plain; charset=utf-8", b"empty video".to_vec()),
+    };
+    let ct = if parts[3].to_ascii_lowercase().ends_with(".mov") { "video/quicktime" } else { "video/mp4" };
+    const MAX_SEG: u64 = 8 * 1024 * 1024;
+
+    let mut has_range = false;
+    let (mut start, mut end) = (0u64, file_len - 1);
+    if let Some(rh) = range_hdr {
+        let s = rh.trim();
+        if let Some(spec) = s.strip_prefix("bytes=") {
+            if spec.contains(',') {
+                return Response::bytes(416, "text/plain; charset=utf-8", b"multiple ranges unsupported".to_vec())
+                    .with_header("Content-Range", format!("bytes */{file_len}"));
+            }
+            let Some((a, b)) = spec.split_once('-') else {
+                return Response::bytes(416, "text/plain; charset=utf-8", b"bad range".to_vec())
+                    .with_header("Content-Range", format!("bytes */{file_len}"));
+            };
+            match a.trim().parse::<u64>() {
+                Ok(st) if st < file_len => {
+                    start = st;
+                    end = if b.trim().is_empty() { file_len - 1 } else { b.trim().parse::<u64>().unwrap_or(file_len - 1).min(file_len - 1) };
+                    if end < start {
+                        return Response::bytes(416, "text/plain; charset=utf-8", b"bad range end".to_vec())
+                            .with_header("Content-Range", format!("bytes */{file_len}"));
+                    }
+                    has_range = true;
+                }
+                _ => {
+                    return Response::bytes(416, "text/plain; charset=utf-8", b"range out of bounds".to_vec())
+                        .with_header("Content-Range", format!("bytes */{file_len}"));
+                }
+            }
+        }
+    }
+    end = end.min(start.saturating_add(MAX_SEG - 1));
+    let want_len = (end - start + 1) as usize;
+    let read_res = (|| -> Option<Vec<u8>> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = std::fs::File::open(&full).ok()?;
+        f.seek(SeekFrom::Start(start)).ok()?;
+        let mut buf = vec![0u8; want_len];
+        let mut filled = 0usize;
+        while filled < want_len {
+            match f.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(_) => return None,
+            }
+        }
+        buf.truncate(filled);
+        Some(buf)
+    })();
+    let Some(bytes) = read_res else {
+        return Response::bytes(500, "text/plain; charset=utf-8", b"read video failed".to_vec());
+    };
+    let actual_end = if bytes.is_empty() { start } else { start + bytes.len() as u64 - 1 };
+    if !has_range && file_len <= MAX_SEG {
+        return Response::bytes(200, ct, bytes).with_header("Accept-Ranges", "bytes".to_string());
+    }
+    Response::bytes(206, ct, bytes)
+        .with_header("Accept-Ranges", "bytes".to_string())
+        .with_header("Content-Range", format!("bytes {start}-{actual_end}/{file_len}"))
 }
 
 /// 照片资源：从数据目录的 photos/ 下按路径取照片。

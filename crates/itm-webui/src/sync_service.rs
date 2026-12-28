@@ -98,6 +98,9 @@ pub struct SyncStatsSnapshot {
     pub pulled: usize,
     pub pushed: usize,
     pub photos_pulled: usize,
+    pub photos_sent: usize,
+    pub bytes_received: u64,
+    pub bytes_sent: u64,
     pub photos_skipped: usize,
     pub photos_notice: String,
     /// 当前阶段（连接对端 / 核对身份 / 拉取初始数据 / 拉取记录 / 推送记录 / 同步照片 / 完成）。
@@ -128,6 +131,10 @@ pub struct SyncStatsSnapshot {
     pub percent: f64,
     /// 界面步骤序号：1 连接、2 记录、3 照片、4 完成。
     pub step: u8,
+    /// 当前是否处于不定进度态（被动向对方发送照片，分母取决于对方实时索要，不显示假分母百分比）。
+    pub indeterminate: bool,
+    /// 当前照片子阶段标记（"" / "passive-send" / "active-pull"）。
+    pub stage_hint: String,
     /// 本次会话是否由用户手动触发（用于决定失败/完成是否弹提示）。
     pub user_initiated: bool,
     /// 本次会话是否真的收到了对端的新数据（决定是否需要刷新页面）。
@@ -160,9 +167,14 @@ impl SyncStatsSnapshot {
         self.pulled = 0;
         self.pushed = 0;
         self.photos_pulled = 0;
+        self.photos_sent = 0;
+        self.bytes_received = 0;
+        self.bytes_sent = 0;
         self.photos_skipped = 0;
         self.photos_notice.clear();
         self.percent = 2.0;
+        self.indeterminate = false;
+        self.stage_hint.clear();
         self.direction = direction.into();
         self.peer_name = peer_name.into();
         self.peer_addr = peer_addr.into();
@@ -190,11 +202,14 @@ struct SessionGuard<'a> {
 
 impl Drop for SessionGuard<'_> {
     fn drop(&mut self) {
+        let mut had_failed = false;
         if self.active {
             {
                 let mut st = self.svc.state.lock().unwrap();
+                had_failed = st.failed;
                 st.running = false;
                 st.connected = false;
+                st.indeterminate = false;
                 st.finished_ms = now_millis();
                 if st.phase.is_empty() {
                     st.phase = "完成".into();
@@ -208,9 +223,9 @@ impl Drop for SessionGuard<'_> {
             self.svc.refresh_conflicts_count();
             self.svc.sync_gate.store(false, Ordering::SeqCst);
         }
-        // 会话释放总锁后的事件驱动接力：若本地还有未经出站同步确认覆盖的新写入（无论本轮入站/出站、成败），
-        // 排一轮补推。已覆盖时内部零线程直接返回，保证空闲零开销。
-        self.svc.kick_unpushed_push_after_session();
+        // 会话释放总锁后的事件驱动接力：成功且本地还有未覆盖新写入时 150ms 内接力；
+        // 失败（超时/对端忙/网络中断）时不再 150ms 立即重连互撞，至少退避 1.5s 再补推，由有界退避序列继续接管。
+        self.svc.kick_unpushed_push_after_session(had_failed);
     }
 }
 
@@ -297,6 +312,7 @@ impl SyncService {
                 .ok()
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or_default();
+        let history_init = load_persisted_history(&root.join("sync").join("sync_history.json"));
         let svc = Arc::new(Self {
             root,
             config: Mutex::new(config),
@@ -320,7 +336,7 @@ impl SyncService {
             paused: AtomicBool::new(false),
             server_status: Mutex::new(String::new()),
             server_failure: Mutex::new(String::new()),
-            history: Mutex::new(Vec::new()),
+            history: Mutex::new(history_init),
             local_device_hex: device_hex,
             local_name: name,
             started: AtomicBool::new(false),
@@ -610,39 +626,63 @@ impl SyncService {
     }
 
     fn accept_loop(self: Arc<Self>, listener: TcpListener) {
-        let mut backoff = Duration::from_millis(200);
+        // accept 主循环只负责取出原始 TCP socket，立即交给独立线程做 banner/Noise 握手：
+        // 在线端口探测（连上即断）、扫描器或慢连接握手失败都在各自线程内独立结束，
+        // 绝不触发全局 sleep backoff（原先失败最高睡 5 秒导致真实同步连接 3 秒超时撞车循环）。
+        let mut backoff = Duration::from_millis(100);
+        let handshaking = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        const MAX_HANDSHAKING: usize = 32;
         loop {
             if !self.started.load(Ordering::SeqCst) {
                 break;
             }
-            let identity = match DeviceIdentity::load_or_create(&self.root.join("sync")) {
-                Ok(i) => i,
-                Err(e) => {
-                    *self.server_failure.lock().unwrap() = e;
-                    std::thread::sleep(Duration::from_secs(1));
-                    continue;
-                }
-            };
-            let conn = match Connection::accept(&listener, &identity.keys, None) {
-                Ok(c) => c,
+            let (stream, _) = match listener.accept() {
+                Ok(s) => s,
                 Err(_) => {
                     if !self.started.load(Ordering::SeqCst) {
                         break;
                     }
                     std::thread::sleep(backoff);
-                    backoff = (backoff * 2).min(Duration::from_secs(5));
+                    backoff = (backoff * 2).min(Duration::from_millis(1500));
                     continue;
                 }
             };
             if !self.started.load(Ordering::SeqCst) {
                 break;
             }
-            backoff = Duration::from_millis(200);
+            backoff = Duration::from_millis(100);
+            if handshaking.load(Ordering::SeqCst) >= MAX_HANDSHAKING {
+                drop(stream);
+                continue;
+            }
+            handshaking.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let svc = self.clone();
+            let hs_count = std::sync::Arc::clone(&handshaking);
             std::thread::spawn(move || {
-                if let Err(e) = svc.handle_incoming(identity, conn) {
-                    *svc.server_failure.lock().unwrap() = e.clone();
-                    svc.push_history("接收失败", &e);
+                struct HsCountGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+                impl Drop for HsCountGuard {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                let _guard = HsCountGuard(hs_count);
+                let identity = match DeviceIdentity::load_or_create(&svc.root.join("sync")) {
+                    Ok(i) => i,
+                    Err(_) => return,
+                };
+                match Connection::accept_stream(stream, &identity.keys, None) {
+                    Ok(conn) => {
+                        if !svc.started.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        if let Err(e) = svc.handle_incoming(identity, conn) {
+                            *svc.server_failure.lock().unwrap() = e.clone();
+                            svc.push_history("接收失败", &e);
+                        }
+                    }
+                    Err(_) => {
+                        // 探测空连接 / 非本软件握手 / 12 秒握手超时：静默关闭即可，不记历史、不触发退避。
+                    }
                 }
             });
         }
@@ -750,26 +790,21 @@ impl SyncService {
                     if peer_name.is_empty() { &peer_addr } else { &peer_name },
                 )?;
                 self.invalidate_peers_cache();
-                let msg = if stats.pulled == 0 && stats.photos_pulled == 0 && stats.pushed == 0 {
-                    "同步完成，数据已是最新".to_string()
-                } else if stats.pulled == 0 && stats.photos_pulled == 0 {
-                    format!("同步完成：对方拉取本机 {} 条记录（本机未收到新记录）", stats.pushed)
-                } else {
-                    format!(
-                        "同步完成：收到 {} 条，照片 {} 张；对方拉取本机 {} 条",
-                        stats.pulled, stats.photos_pulled, stats.pushed
-                    )
-                };
+                let msg: String;
                 {
                     let mut st = self.state.lock().unwrap();
                     st.pulled = stats.pulled;
                     st.pushed = stats.pushed;
                     st.photos_pulled = stats.photos_pulled;
+                    st.photos_sent = stats.photos_sent;
+                    st.bytes_received = stats.bytes_received;
+                    st.bytes_sent = stats.bytes_sent;
                     st.photos_skipped = stats.photos_skipped;
                     st.photos_notice = stats.photos_notice.clone().unwrap_or_default();
                     st.phase = "完成".into();
                     st.step = 4;
                     st.percent = 100.0;
+                    msg = session_summary_from_state(&st);
                     st.last_result = msg.clone();
                     st.last_error.clear();
                     st.failed = false;
@@ -780,8 +815,8 @@ impl SyncService {
                     }
                     let elapsed = elapsed_secs_of(st.started_ms, now_millis());
                     st.push_detail(&format!(
-                        "同步完成：收到 {} 条记录、{} 张照片，用时 {:.1} 秒",
-                        stats.pulled, stats.photos_pulled, elapsed
+                        "同步完成：本机收到记录 {} 条、照片 {} 张；发出记录 {} 条、照片 {} 张，用时 {:.1} 秒",
+                        stats.pulled, stats.photos_pulled, stats.pushed, stats.photos_sent, elapsed
                     ));
                     if let Some(notice) = &stats.photos_notice {
                         st.push_detail(notice);
@@ -876,7 +911,7 @@ impl SyncService {
                     st.phase = "完成".into();
                     st.step = 4;
                     st.percent = 100.0;
-                    st.last_result = msg.clone();
+                    st.last_result = session_summary_from_state(&st);
                     st.last_error.clear();
                     st.failed = false;
                     st.error_kind.clear();
@@ -1045,30 +1080,24 @@ impl SyncService {
         )?;
         self.invalidate_peers_cache();
         self.record_peer_addr_with_kind(&device_hex, &peer_addr, &peer_name, forced_remote);
-        let msg = if stats.pulled == 0 && stats.pushed == 0 && stats.photos_pulled == 0 {
-            "同步完成，数据已是最新".to_string()
-        } else {
-            format!(
-                "同步完成：拉取 {} / 推送 {} 条，照片 {} 张",
-                stats.pulled, stats.pushed, stats.photos_pulled
-            )
-        };
+        let msg: String;
         {
             let mut st = self.state.lock().unwrap();
             st.pulled = stats.pulled;
             st.pushed = stats.pushed;
             st.photos_pulled = stats.photos_pulled;
+            st.photos_sent = stats.photos_sent;
+            st.bytes_received = stats.bytes_received;
+            st.bytes_sent = stats.bytes_sent;
             st.photos_skipped = stats.photos_skipped;
             st.photos_notice = stats.photos_notice.clone().unwrap_or_default();
             st.peer_name = peer_name;
             st.peer_addr = peer_addr;
-            if stats.pulled == 0 && stats.pushed == 0 && stats.photos_pulled == 0 {
-                st.push_detail("没有需要同步的新数据");
+            msg = session_summary_from_state(&st);
+            if stats.pulled == 0 && stats.pushed == 0 && stats.photos_pulled == 0 && stats.photos_sent == 0 {
+                st.push_detail("双向核对完成：无增量记录与增量照片需要传输");
             } else {
-                st.push_detail(&format!(
-                    "同步结果：拉取 {} 条、推送 {} 条、照片 {} 张",
-                    stats.pulled, stats.pushed, stats.photos_pulled
-                ));
+                st.push_detail(&msg);
             }
         }
         if stats.pulled > 0 || stats.photos_pulled > 0 {
@@ -1381,12 +1410,12 @@ impl SyncService {
         self.request_unpushed_push(150, true);
     }
 
-    fn kick_unpushed_push_after_session(&self) {
+    fn kick_unpushed_push_after_session(&self, had_failed: bool) {
         if !self.has_unpushed_local_changes() {
             return;
         }
         if let Some(svc) = self.self_weak.get().and_then(|w| w.upgrade()) {
-            svc.request_unpushed_push(150, false);
+            svc.request_unpushed_push(if had_failed { 1500 } else { 150 }, false);
         }
     }
 
@@ -1734,6 +1763,15 @@ impl SyncService {
     fn push_history(&self, action: &str, detail: &str) {
         // 只对失败/错误/安全拒绝类条目做系统错误清洗与连续去重；正常同步完成或主动暂停提示保留原文。
         let is_error = action.contains("失败") || action.contains("错误") || action == "安全拒绝";
+        let status = if action == "安全拒绝" {
+            "security"
+        } else if is_error {
+            "error"
+        } else if detail.contains("已暂停") || detail.contains("已取消") {
+            "cancelled"
+        } else {
+            "ok"
+        };
         let cleaned;
         let text: &str = if is_error {
             if detail.contains("取消") || detail.contains("已暂停") || detail.contains("已停止") {
@@ -1745,23 +1783,74 @@ impl SyncService {
         } else {
             detail
         };
+        let now = now_secs();
+        // 抓当前会话统计与时间线快照（调用点均未持有 state 锁）。失败时若 st 已被后续状态覆盖，也以最近信息辅助定位。
+        let st = self.state.lock().unwrap().clone();
+        // 自动触发的纯空核对（零记录收发、零照片收发）不占历史列表，避免「已是最新」刷屏挤掉真实传输记录；
+        // 手动点「立即同步」即使无增量也如实记录一条，给用户明确反馈。
+        if (action == "发送" || action == "接收")
+            && st.pulled == 0 && st.pushed == 0 && st.photos_pulled == 0 && st.photos_sent == 0
+            && !st.user_initiated
+        {
+            return;
+        }
+        let duration_ms = if st.finished_ms >= st.started_ms && st.started_ms > 0 {
+            st.finished_ms - st.started_ms
+        } else if st.started_ms > 0 {
+            now_millis().saturating_sub(st.started_ms)
+        } else { 0 };
+        let items: Vec<String> = vec![
+            format!("收到记录 {} 条 / 发出记录 {} 条", st.pulled, st.pushed),
+            format!("收到照片 {} 张 / 发出照片 {} 张", st.photos_pulled, st.photos_sent),
+            format!("流量：下行 {} / 上行 {}", format_byte_size(st.bytes_received), format_byte_size(st.bytes_sent)),
+        ];
+        let peer_label = if !st.peer_name.is_empty() { st.peer_name.clone() } else { st.peer_addr.clone() };
+        let note_text = if !is_error && (action == "发送" || action == "接收") && st.last_result.starts_with("同步完成") {
+            st.last_result.clone()
+        } else {
+            text.to_string()
+        };
+        let entry = json!({
+            "id": format!("{}-{}", now_millis(), now % 1000),
+            "ts": now,
+            "time": format_clock(now),
+            "date_time": format_md_hms(now),
+            "kind": action,
+            "action": action,
+            "status": status,
+            "peer": peer_label,
+            "peer_name": st.peer_name,
+            "peer_addr": st.peer_addr,
+            "direction": st.direction,
+            "user_initiated": st.user_initiated,
+            "duration_ms": duration_ms,
+            "note": note_text,
+            "detail": note_text,
+            "error": if is_error { text } else { "" },
+            "notice": st.photos_notice,
+            "items": items,
+            "stats": {
+                "records_in": st.pulled, "records_out": st.pushed,
+                "photos_in": st.photos_pulled, "photos_out": st.photos_sent,
+                "bytes_in": st.bytes_received, "bytes_out": st.bytes_sent,
+                "photos_skipped": st.photos_skipped,
+            },
+            "details": st.details,
+        });
         let mut h = self.history.lock().unwrap();
         if is_error {
             if let Some(last) = h.last() {
                 let last_kind = last.get("kind").and_then(|v| v.as_str()).unwrap_or("");
                 let last_detail = last.get("detail").and_then(|v| v.as_str()).unwrap_or("");
-                if last_kind == action && last_detail == text {
+                if last_kind == action && last_detail == note_text {
                     // 连续完全相同的失败不重复入列，防止对端离线时刷屏挤爆 100 条历史上限。
                     return;
                 }
             }
         }
-        h.push(json!({
-            "ts": now_secs(), "time": format_clock(now_secs()), "kind": action,
-            "peer": "", "note": text, "items": [],
-            "action": action, "detail": text
-        }));
+        h.push(entry);
         if h.len() > 100 { h.remove(0); }
+        save_persisted_history(&self.root.join("sync").join("sync_history.json"), &h);
     }
 
     /// 前端 /api/sync2/status 的完整状态对象（纯内存读取，不做网络探测/不开数据库）。
@@ -1897,6 +1986,8 @@ impl SyncService {
             "speed_bps": speed_bps,
             "progress_percent": progress_percent,
             "percent": st.percent.round().clamp(0.0, 100.0) as u32,
+            "indeterminate": st.indeterminate,
+            "stage_hint": st.stage_hint,
             "step": st.step,
             "phase": st.phase,
             "peer_name": st.peer_name,
@@ -1909,6 +2000,9 @@ impl SyncService {
             "last_check": st.last_check_secs,
             "last_sync_text": last_sync_text,
             "last_check_text": last_check_text,
+            "photos_sent": st.photos_sent,
+            "bytes_received": st.bytes_received,
+            "bytes_sent": st.bytes_sent,
             "last_result": st.last_result,
             "last_error": st.last_error,
             "sync_failed": st.failed,
@@ -1942,7 +2036,8 @@ impl SyncService {
     }
 
     pub fn history_json(&self) -> serde_json::Value {
-        json!(self.history.lock().unwrap().clone())
+        let h = self.history.lock().unwrap();
+        json!(h.iter().rev().cloned().collect::<Vec<_>>())
     }
 
     pub fn list_peers(&self) -> Result<Vec<serde_json::Value>, String> {
@@ -2012,6 +2107,10 @@ fn apply_progress(state: &Mutex<SyncStatsSnapshot>, p: &SyncProgress) {
     if p.phase == "同步照片" && p.bytes_total == 0 && p.bytes_done == 0 && p.total == 0 {
         return;
     }
+    // 本地收尾核对项为 0 时不进入假阶段。
+    if p.phase == "照片收尾" && p.total == 0 {
+        return;
+    }
     // 记录是否有真实业务传输：拉取/推送按待传总量，接收/发送按已处理条数（空回调已在源头剔除），
     // 照片按网络字节或差集张数判断。只握手/哈希比对而无增量时 has_work 保持 false。
     let work_here = match p.phase {
@@ -2020,22 +2119,28 @@ fn apply_progress(state: &Mutex<SyncStatsSnapshot>, p: &SyncProgress) {
         // 快照/初始数据按合并条数（最终回调 done=merged）判断是否真有数据：空库互连拉空快照 merged=0 不算有工作。
         "拉取初始数据" => p.total > 0 || p.done > 0,
         "同步照片" => p.bytes_total > 0 || p.bytes_done > 0 || p.total > 0,
+        // 「照片收尾」只是本地目录核对补齐（不产生网络增量数据），不置 has_work，保证空同步静默。
+        "照片收尾" => false,
         _ => false,
     };
     if work_here {
         st.has_work = true;
     }
     let step = phase_step(p.phase);
-    if st.phase != p.phase {
+    let hint_changed = st.phase != p.phase || st.stage_hint != p.stage_hint;
+    if hint_changed {
         let prev_phase = st.phase.clone();
         st.phase = p.phase.to_string();
+        st.stage_hint = p.stage_hint.to_string();
         st.phase_started_ms = now_millis();
         st.step = step;
         match p.phase {
             "拉取记录" => st.push_detail(&format!("开始拉取记录，共 {} 条", p.total)),
             "推送记录" => st.push_detail(&format!("开始推送记录，共 {} 条", p.total)),
             "拉取初始数据" => st.push_detail("正在拉取初始数据…"),
-            "同步照片" => st.push_detail("开始同步照片…"),
+            "同步照片" if p.stage_hint == "passive-send" => st.push_detail("开始同步照片：向对方发送本机照片（由对方按需拉取）…"),
+            "同步照片" => st.push_detail("开始同步照片：从对方拉取照片…"),
+            "照片收尾" => st.push_detail(&format!("同步照片网络传输完成，开始本地目录收尾核对（{} 项）…", p.total)),
             "接收记录" => st.push_detail("正在接收对方记录…"),
             "发送记录" => st.push_detail("正在发送本机记录…"),
             _ => {}
@@ -2049,6 +2154,26 @@ fn apply_progress(state: &Mutex<SyncStatsSnapshot>, p: &SyncProgress) {
         }
     }
     st.step = st.step.max(step);
+    if p.phase == "同步照片" && p.stage_hint == "passive-send" {
+        // 被动发送：对方一张一张索要，分母不是全量待传总量——不显示 N/N 假满格，改用不定进度动画 + 已发送量展示。
+        st.indeterminate = true;
+        st.total = 0;
+        st.done = p.done;
+        st.bytes_total = 0;
+        st.bytes_done = p.bytes_done;
+        if p.done > 0 || p.bytes_done > 0 {
+            st.has_work = true;
+        }
+        // 进度条只在后台按比例缓步推进但绝不超过 88%（UI 用不定动画条不展示此百分比），把 95→99 留给收尾阶段。
+        let smooth = 50.0 + 35.0 * (p.bytes_done as f64 / (p.bytes_done as f64 + 256.0 * 1024.0 * 1024.0));
+        if !hint_changed && smooth > st.percent && st.percent < 88.0 {
+            st.percent = smooth.min(88.0);
+        } else if hint_changed {
+            st.percent = st.percent.min(85.0).max(50.0);
+        }
+        return;
+    }
+    st.indeterminate = false;
     st.total = p.total;
     st.done = p.done;
     st.bytes_total = p.bytes_total;
@@ -2063,7 +2188,7 @@ fn phase_step(phase: &str) -> u8 {
     match phase {
         "连接对端" | "核对身份" => 1,
         "拉取初始数据" | "拉取记录" | "推送记录" | "接收记录" | "发送记录" => 2,
-        "同步照片" => 3,
+        "同步照片" | "照片收尾" => 3,
         "完成" => 4,
         _ => 1,
     }
@@ -2088,6 +2213,8 @@ fn phase_percent(phase: &str, total: u64, done: u64, bytes_total: u64, bytes_don
         "接收记录" => (15.0, 15.0),
         "发送记录" => (30.0, 20.0),
         "同步照片" => (50.0, 45.0),
+        // 网络字节传完后进入本地核对落盘阶段，从 95% 平滑推进到 99%，会话成功返回后由外层置 100%。
+        "照片收尾" => (95.0, 4.0),
         "完成" => (100.0, 0.0),
         _ => (prev, 0.0),
     };
@@ -2181,11 +2308,79 @@ fn format_clock(secs: u64) -> String {
     format!("{:02}:{:02}:{:02}", t / 3600, (t % 3600) / 60, t % 60)
 }
 
+fn format_md_hms(secs: u64) -> String {
+    let local_secs = secs.saturating_add(8 * 3600);
+    let days = (local_secs / 86400) as i64;
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let _y = if m <= 2 { y + 1 } else { y };
+    format!("{:02}-{:02} {}", m, d, format_clock(secs))
+}
+
+fn format_byte_size(b: u64) -> String {
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const KB: f64 = 1024.0;
+    let v = b as f64;
+    if v >= GB { format!("{:.2} GB", v / GB) }
+    else if v >= MB { format!("{:.1} MB", v / MB) }
+    else if v >= KB { format!("{:.0} KB", v / KB) }
+    else { format!("{b} B") }
+}
+
+/// 双向收发总结文案：把「本机收到」与「本机发出」的记录数、照片数、字节量都写明白，
+/// 杜绝把照片发给对方后因为本机拉取 0 张而误报「数据已是最新」。
+fn session_summary_from_state(st: &SyncStatsSnapshot) -> String {
+    if st.pulled == 0 && st.pushed == 0 && st.photos_pulled == 0 && st.photos_sent == 0 {
+        return "同步完成，数据已是最新（双端记录与照片核对一致，本次无需传输）".to_string();
+    }
+    let mut s = format!(
+        "同步完成：本机收到记录 {} 条、照片 {} 张；发出记录 {} 条、照片 {} 张",
+        st.pulled, st.photos_pulled, st.pushed, st.photos_sent
+    );
+    if st.bytes_received > 0 || st.bytes_sent > 0 {
+        s.push_str(&format!("（下行 {} / 上行 {}）", format_byte_size(st.bytes_received), format_byte_size(st.bytes_sent)));
+    }
+    if !st.photos_notice.is_empty() {
+        s.push_str(&format!("；提示：{}", st.photos_notice));
+    }
+    s
+}
+
+fn load_persisted_history(path: &Path) -> Vec<serde_json::Value> {
+    let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
+    let Ok(mut arr) = serde_json::from_str::<Vec<serde_json::Value>>(&text) else { return Vec::new() };
+    if arr.len() > 100 {
+        arr = arr.split_off(arr.len() - 100);
+    }
+    arr
+}
+
+fn save_persisted_history(path: &Path, h: &[serde_json::Value]) {
+    let Some(parent) = path.parent() else { return };
+    if std::fs::create_dir_all(parent).is_err() { return; }
+    let Ok(bytes) = serde_json::to_vec(h) else { return };
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, &bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
 /// 把底层网络/系统错误（含 `os error NNNN`）翻译成中文人话，保留必要上下文。
 /// 失败类别：安全拒绝（换密钥/身份不符）单独标记，不与普通网络未连上混为一谈。
 fn sync_error_kind(raw: &str) -> &'static str {
     if raw.contains("密钥") || raw.contains("身份") || raw.contains("冒充") || raw.contains("信任") {
         return "security";
+    }
+    if raw.contains("会话接收超时") || raw.contains("传输中断：会话") {
+        return "";
     }
     if raw.contains("连接") || raw.contains("超时") || raw.contains("网络") || raw.contains("未开启同步")
         || raw.contains("正在同步") || raw.contains("TimedOut") || raw.contains("timed out")
@@ -2206,8 +2401,11 @@ fn friendly_sync_error(raw: &str) -> String {
     if s.contains("10061") || s.contains("ConnectionRefused") || s.contains("连接被拒绝") {
         return "对方未开机或同步未开启（连接被拒绝）".to_string();
     }
+    if s.contains("会话接收超时") || (s.contains("传输中断") && (s.contains("10060") || s.contains("timed out") || s.contains("TimedOut"))) {
+        return "传输中途超时（对方响应较慢或网络波动，已传部分已保留，会自动重试继续）".to_string();
+    }
     if s.contains("10060") || s.contains("TimedOut") || s.contains("timed out") {
-        return "连接超时，对方可能不在同一网络或未开机".to_string();
+        return "连接对方超时（对方端口繁忙或网络响应慢，正在自动重试）".to_string();
     }
     if s.contains("10054") || s.contains("ConnectionReset") {
         return "连接被对方关闭".to_string();
@@ -2334,4 +2532,66 @@ fn format_ago(secs: u64) -> String {
     else if d < 3600 { format!("{} 分钟前", d / 60) }
     else if d < 86400 { format!("{} 小时前", d / 3600) }
     else { format!("{} 天前", d / 86400) }
+}
+
+
+#[cfg(test)]
+mod progress_tail_unit_tests {
+    use super::*;
+
+    #[test]
+    fn photo_tail_phase_maps_to_95_to_99_and_step_3() {
+        assert_eq!(phase_step("照片收尾"), 3);
+        let p0 = phase_percent("照片收尾", 20, 0, 0, 0, 95.0);
+        let p10 = phase_percent("照片收尾", 20, 10, 0, 0, p0);
+        let p20 = phase_percent("照片收尾", 20, 20, 0, 0, p10);
+        assert!(p0 >= 95.0 && p0 < p10 && p10 < p20 && p20 <= 99.0, "收尾阶段进度应从95单调推进到99: {p0} {p10} {p20}");
+
+        let state = Mutex::new(SyncStatsSnapshot { running: true, percent: 95.0, phase: "同步照片".into(), has_work: true, ..Default::default() });
+        apply_progress(&state, &SyncProgress { phase: "照片收尾", stage_hint: "", total: 10, done: 5, bytes_total: 0, bytes_done: 0 });
+        let st = state.lock().unwrap();
+        assert_eq!(st.phase, "照片收尾");
+        assert_eq!(st.step, 3);
+        assert_eq!(st.done, 5);
+        assert_eq!(st.total, 10);
+        assert!(st.percent > 95.0 && st.percent <= 99.0);
+
+        // 0 项收尾假阶段忽略不进入
+        drop(st);
+        let state2 = Mutex::new(SyncStatsSnapshot { running: true, percent: 95.0, phase: "同步照片".into(), ..Default::default() });
+        apply_progress(&state2, &SyncProgress { phase: "照片收尾", stage_hint: "", total: 0, done: 0, bytes_total: 0, bytes_done: 0 });
+        assert_eq!(state2.lock().unwrap().phase, "同步照片");
+    }
+
+    #[test]
+    fn passive_send_marks_indeterminate_without_fake_total_then_active_pull_is_exact() {
+        let state = Mutex::new(SyncStatsSnapshot { running: true, percent: 52.0, phase: "核对身份".into(), step: 2, ..Default::default() });
+        // 被动发送（对方边要边传，total 动态累加）：应标记不定态、清掉假分母、进度不超过 95
+        apply_progress(&state, &SyncProgress { phase: "同步照片", stage_hint: "passive-send", total: 1754, done: 1754, bytes_total: 1024, bytes_done: 1024 });
+        {
+            let st = state.lock().unwrap();
+            assert!(st.indeterminate, "被动发送必须标记为不定进度");
+            assert_eq!(st.total, 0, "不定态不应暴露误导性的动态分母");
+            assert_eq!(st.done, 1754, "已发送张数应保留供界面展示");
+            assert!(st.percent < 90.0, "被动发送不得跳到 95% 假满格，实际 {}", st.percent);
+            assert!(st.has_work);
+        }
+        // 转主动拉取（本机拉对方清单差集，分母固定）：恢复确定进度，按固定分母推进
+        apply_progress(&state, &SyncProgress { phase: "同步照片", stage_hint: "active-pull", total: 4740, done: 2370, bytes_total: 4_740_000, bytes_done: 2_370_000 });
+        {
+            let st = state.lock().unwrap();
+            assert!(!st.indeterminate, "主动拉取阶段必须恢复确定进度");
+            assert_eq!(st.total, 4740);
+            assert_eq!(st.done, 2370);
+            assert!(st.percent >= 72.0 && st.percent <= 95.0, "主动拉取一半时进度应在 50~95 中段，实际 {}", st.percent);
+        }
+        // 超时错误翻译：会话中途超时不归类为 connect，不再误导「未开机/不在同一网络」
+        let mid = "连接中断：会话接收超时（对端长时间未响应，os error 10060 timed out）";
+        assert_eq!(sync_error_kind(mid), "");
+        assert!(friendly_sync_error(mid).contains("传输中途超时"));
+        assert!(!friendly_sync_error(mid).contains("未开机"));
+        let conn_to = "连接 192.168.1.9:7837 失败：由于连接方在一段时间后没有正确答复 (os error 10060)";
+        assert_eq!(sync_error_kind(conn_to), "connect");
+        assert!(friendly_sync_error(conn_to).contains("自动重试"));
+    }
 }

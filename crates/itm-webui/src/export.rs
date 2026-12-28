@@ -408,6 +408,135 @@ impl ExportState {
     /// 每日巡检页面专用照片包：按天汇总当天「本页上传 + 实测记录（含补测日命中）+ 承租月检」照片，
     /// 包内固定为 `<日期>/每日巡检照片|实测记录照片/<楼栋>|租赁单位检查照片/<单位>/...` 结构，
     /// 同一日期内按内容哈希去重（不同日期各自保留，不跨天吞照片）；只打包照片，不产出任何隐患表格。
+    /// 每日巡检专属「本页视频包」导出：只收每日巡检本页 `daily-YYYY-MM-DD` 目录下的 MP4/MOV 视频，
+    /// 原字节 Stored 流式写 ZIP（不转码不压缩），附 UTF-8 BOM 的 `视频清单.csv`，固定顺序与固定时间戳保证确定性。
+    pub fn videos_daily_zip(&self, ds: &Dataset, data_dir: &Path, project: &str, scope: &str, date: &str, month: &str, task: &str, progress: Progress<'_>, cancelled: &dyn Fn() -> bool) -> Value {
+        let dates: Vec<String> = match scope {
+            "day" => {
+                if !crate::adapter::valid_date(date) {
+                    return self.fail(task, "日期格式不正确（应为 YYYY-MM-DD）");
+                }
+                vec![date.to_string()]
+            }
+            "month" => {
+                if !valid_month(month) {
+                    return self.fail(task, "月份格式不正确（应为 YYYY-MM）");
+                }
+                let mut set = std::collections::BTreeSet::new();
+                if let Some(month_dir) = crate::daily::daily_photo_dir(ds, &format!("{month}-01")).parent().map(|p| p.to_path_buf()) {
+                    if let Ok(rd) = std::fs::read_dir(&month_dir) {
+                        for e in rd.flatten() {
+                            if !e.file_type().map(|t| t.is_dir()).unwrap_or(false) { continue; }
+                            let name = e.file_name().to_string_lossy().to_string();
+                            if let Some(d) = name.strip_prefix(crate::daily::DAILY_DIR_PREFIX) {
+                                if d.starts_with(month) && crate::adapter::valid_date(d) {
+                                    set.insert(d.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                set.into_iter().collect()
+            }
+            _ => return self.fail(task, "导出时间范围不正确（应为 day 或 month）"),
+        };
+
+        let mut entries: Vec<(String, PathBuf, String, String)> = Vec::new();
+        let mut seen_paths = std::collections::BTreeSet::new();
+        for d in &dates {
+            let dir = crate::daily::daily_photo_dir(ds, d);
+            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+            let mut files: Vec<String> = rd.flatten()
+                .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .filter(|n| itm_sync::photosync::is_video_filename(n))
+                .collect();
+            files.sort_by(|a, b| itm_view::sort::natural_cmp(a, b));
+            let prefix = if scope == "day" { "视频".to_string() } else { format!("{d}/视频") };
+            for name in files {
+                if name.starts_with('.') { continue; }
+                let stem = std::path::Path::new(&name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "video".into());
+                let ext = std::path::Path::new(&name).extension().map(|s| s.to_string_lossy().to_ascii_lowercase()).unwrap_or_else(|| "mp4".into());
+                let base_name = format!("{prefix}/{}.{ext}", safe_file_part(&stem));
+                let mut final_name = base_name.clone();
+                let mut n = 1usize;
+                while !seen_paths.insert(final_name.clone()) {
+                    n += 1;
+                    final_name = format!("{prefix}/{}({n}).{ext}", safe_file_part(&stem));
+                }
+                entries.push((final_name, dir.join(&name), d.clone(), name));
+            }
+        }
+        if entries.is_empty() {
+            return self.fail(task, "所选范围内没有可导出的每日巡检本页视频");
+        }
+
+        let range_label = if scope == "day" { date.to_string() } else { month.to_string() };
+        let name = Self::filename(project, "每日巡检视频包", &range_label, "zip");
+        let out = Self::outputs_dir(data_dir).join(&name);
+        if let Err(e) = ensure_parent_dir(&out) { return self.fail(task, &e); }
+        let tmp = out.with_extension("zip.tmp");
+        let _ = std::fs::remove_file(&tmp);
+        let total = entries.len();
+        progress("正在打包每日巡检视频", 0, total);
+
+        let write_res: Result<(), String> = (|| {
+            use std::io::Write as _;
+            let f = std::fs::File::create(&tmp).map_err(|e| format!("创建视频包临时文件失败：{e}"))?;
+            let mut zip = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored)
+                .last_modified_time(zip::DateTime::default());
+            let mut csv = String::from("\u{feff}日期,包内路径,原文件名,大小字节,SHA-256\r\n");
+            for (i, (zrel, src, d, orig_name)) in entries.iter().enumerate() {
+                if cancelled() {
+                    return Err("已取消".to_string());
+                }
+                let hash_arr = itm_sync::photosync::sha256_file(src).map_err(|e| format!("计算视频哈希失败：{e}"))?;
+                let hash_hex = itm_sync::blob::hex(&hash_arr);
+                let sz = std::fs::metadata(src).map(|m| m.len()).unwrap_or(0);
+                let mut inp = std::fs::File::open(src).map_err(|e| format!("打开视频失败 {}：{e}", src.display()))?;
+                zip.start_file(zrel, opts).map_err(|e| format!("写入视频包条目失败：{e}"))?;
+                let mut buf = [0u8; 256 * 1024];
+                loop {
+                    if cancelled() { return Err("已取消".to_string()); }
+                    use std::io::Read as _;
+                    let n = inp.read(&mut buf).map_err(|e| format!("读取视频失败：{e}"))?;
+                    if n == 0 { break; }
+                    zip.write_all(&buf[..n]).map_err(|e| format!("写入视频数据失败：{e}"))?;
+                }
+                csv.push_str(&format!("{},{},{},{},{}\r\n", d, csv_escape_field(zrel), csv_escape_field(orig_name), sz, hash_hex));
+                progress(&format!("正在打包视频（{} / {}）", i + 1, total), i + 1, total);
+            }
+            if !cancelled() {
+                zip.start_file("视频清单.csv", opts).map_err(|e| format!("写入视频清单失败：{e}"))?;
+                zip.write_all(csv.as_bytes()).map_err(|e| format!("写入清单内容失败：{e}"))?;
+            }
+            let fin = zip.finish().map_err(|e| format!("完成视频包写入失败：{e}"))?;
+            fin.sync_all().map_err(|e| format!("同步视频包到磁盘失败：{e}"))?;
+            Ok(())
+        })();
+
+        if cancelled() || matches!(&write_res, Err(e) if e.contains("已取消")) {
+            let _ = std::fs::remove_file(&tmp);
+            return self.finish_cancelled(task, &out);
+        }
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return self.fail(task, &e);
+        }
+        if let Err(e) = std::fs::rename(&tmp, &out) {
+            let _ = std::fs::remove_file(&tmp);
+            return self.fail(task, &format!("保存视频包失败：{e}"));
+        }
+        let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+        progress("视频包导出完成", total, total);
+        json!({ "ok": true, "data": {
+            "filename": name, "path": name, "size": size,
+            "photos": 0, "videos": total, "skipped": 0, "notice": null
+        }})
+    }
+
     pub fn photos_daily_zip(&self, ds: &Dataset, data_dir: &Path, project: &str, scope: &str, date: &str, month: &str, only_local: bool, task: &str, progress: Progress<'_>, cancelled: &dyn Fn() -> bool) -> Value {
         let (dates, range_label, empty_msg): (Vec<String>, String, &str) = match scope {
             "day" => {
@@ -1005,6 +1134,11 @@ fn is_image_magic(bytes: &[u8]) -> bool {
 }
 
 /// 带进度的打包：逐张转换为统一方向 JPEG 并写入 zip，回报 `(成功张数, 解码跳过张数, 跳过明细)`。
+
+fn csv_escape_field(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\"\""))
+}
+
 fn write_zip_progress(
     path: &Path,
     entries: &[(String, PathBuf)],
