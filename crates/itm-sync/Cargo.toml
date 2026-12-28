@@ -12,7 +12,9 @@ itm-store = { workspace = true }
 sha2 = { workspace = true }
 rusqlite = { workspace = true }
 ring = "0.17.14"
+serde_json = { workspace = true }
 ureq = { workspace = true }
+zip = { workspace = true }
 windows = { version = "0.54", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Memory", "Win32_System_Registry"] }
 
 [dev-dependencies]

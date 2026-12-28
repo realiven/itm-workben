@@ -105,58 +105,89 @@ impl BlobStore {
     }
 
     pub fn put_file(&self, source: &Path) -> Result<BlobMeta, String> {
-        // 先只读计算哈希：对象已存在时不写临时文件，避免每次同步都复制整张照片。
+        // 单遍流式：只打开源文件一次，边读边更新 Sha256 边写同一份缓冲到 tmp。
+        // 杜绝「第一遍算哈希、第二遍重新 open 复制」之间源文件被旋转/覆盖导致「哈希≠内容」坏对象。
+        let mut src = File::open(source).map_err(|e| format!("读取源文件失败：{e}"))?;
+        let initial_size = src
+            .metadata()
+            .map_err(|e| format!("读取源文件信息失败：{e}"))?
+            .len();
+        let tmp = self.tmp_path();
         let mut hasher = Sha256::new();
-        let mut size = 0u64;
-        {
-            let mut src = File::open(source).map_err(|e| format!("读取源文件失败：{e}"))?;
+        let copied = (|| -> Result<u64, String> {
+            let mut out = File::create(&tmp).map_err(|e| format!("创建临时对象失败：{e}"))?;
+            let mut copied = 0u64;
             let mut buf = vec![0u8; 256 * 1024];
             loop {
-                let n = src.read(&mut buf).map_err(|e| format!("读取源文件失败：{e}"))?;
-                if n == 0 {
-                    break;
-                }
+                let n = match src.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(format!("读取源文件失败：{e}")),
+                };
                 hasher.update(&buf[..n]);
-                size += n as u64;
+                out.write_all(&buf[..n])
+                    .map_err(|e| format!("写入临时对象失败：{e}"))?;
+                copied += n as u64;
             }
-        }
-        let hash = hex(&hasher.finalize());
-        let chunks = size.div_ceil(CHUNK_SIZE as u64) as u32;
-        let target = self.path_for(&hash);
-        if target.is_file() {
-            return Ok(BlobMeta { hash, size, chunks });
-        }
-        let tmp = self.tmp_path();
-        {
-            let mut src = File::open(source).map_err(|e| format!("读取源文件失败：{e}"))?;
-            let mut out = File::create(&tmp).map_err(|e| format!("创建临时对象失败：{e}"))?;
-            std::io::copy(&mut src, &mut out).map_err(|e| format!("复制对象失败：{e}"))?;
             out.sync_all().map_err(|e| format!("同步临时对象失败：{e}"))?;
+            Ok(copied)
+        })();
+        let copied = match copied {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
+        };
+        // 源在读取期间若被截断/并发改写导致实际读到的字节数与首尾元数据大小都对不上，拒绝入库。
+        let final_size = src.metadata().map(|m| m.len()).unwrap_or(copied);
+        if copied != initial_size && copied != final_size {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!(
+                "源文件在写入对象库期间大小发生变化（{initial_size}→{copied}），请稍后重试"
+            ));
         }
+        let size = copied;
+        let hash = hex(&hasher.finalize());
         self.finish(tmp, hash, size)
     }
 
     fn tmp_path(&self) -> PathBuf {
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.root
             .join(".tmp")
-            .join(format!("{}-{n}.tmp", std::process::id()))
+            .join(format!("{}-{n}-{seq}.tmp", std::process::id()))
     }
 
     fn finish(&self, tmp: PathBuf, hash: String, size: u64) -> Result<BlobMeta, String> {
         let chunks = size.div_ceil(CHUNK_SIZE as u64) as u32;
         let target = self.path_for(&hash);
         if target.is_file() {
-            let _ = fs::remove_file(&tmp);
-            return Ok(BlobMeta { hash, size, chunks });
+            // 目标 hash 文件已存在且大小一致：走原有去重分支不重复写，清理本次 tmp。
+            let same_size = fs::metadata(&target).map(|m| m.len()).ok() == Some(size);
+            if same_size {
+                let _ = fs::remove_file(&tmp);
+                return Ok(BlobMeta { hash, size, chunks });
+            }
+            // 同名目标大小不一致（历史遗留坏对象）：清掉后用本次已校验内容替换自愈。
+            let _ = fs::remove_file(&target);
         }
         if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("创建对象分桶失败：{e}"))?;
+            if let Err(e) = fs::create_dir_all(parent) {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("创建对象分桶失败：{e}"));
+            }
         }
-        fs::rename(&tmp, &target).map_err(|e| format!("落盘对象失败：{e}"))?;
+        if let Err(e) = fs::rename(&tmp, &target) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("落盘对象失败：{e}"));
+        }
         Ok(BlobMeta { hash, size, chunks })
     }
 

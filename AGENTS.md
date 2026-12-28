@@ -1,6 +1,6 @@
 # 联齐消防工作台 · 开发规则（v1.0.0 起）
 
-> 唯一版本：**1.0.26**。旧 1.x 代码已归档，不在本仓库演化。
+> 唯一版本：**1.0.27**。旧 1.x 代码已归档，不在本仓库演化。
 > 规则冲突时：先看本文件红线，再看 `docs/design/ITM-从零设计.md`。
 
 ## 项目身份
@@ -81,3 +81,10 @@ MinGW 的 `dlltool.exe` 在 `/d/tools/mingw/mingw64/bin`，windows 依赖编译�
 - 反馈要勤：每 1–3 个动作说一句进度；卡住/变向/收尾都要说。
 - 复杂问题直接给方案，不抛回去。
 - 版本发布后对话改名为 `itm-workben vX.Y.Z`。
+
+## 项目记忆
+
+- 项目记忆目录：`D:\Backup\Documents\agent-workspace\记忆总库\03-项目记忆\01-itm-workben-dev\目录.md`
+- 全局记忆目录：`D:\Backup\Documents\agent-workspace\记忆总库\02-全局记忆\目录.md`
+- 写入/检索规则：`D:\Backup\Documents\agent-workspace\记忆总库\01-规范\记忆规则.md`、`D:\Backup\Documents\agent-workspace\记忆总库\01-规范\写入与检索流程.md`
+- 本目录不再存放项目记忆正文；原 `.dsh/memory/` 已迁走。

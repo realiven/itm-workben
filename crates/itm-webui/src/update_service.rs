@@ -155,12 +155,22 @@ impl UpdateService {
         if self.checking.swap(true, Ordering::SeqCst) {
             return VersionCheck::Pending;
         }
+        // 若上次取消的是已结束的下载，残留的 cancel=true 不应毒化本次全新的版本检查；
+        // 仅在当前没有正在进行的更新下载时才清 cancel 标志（绝不打断正在跑的下载）。
+        let download_running = self.status.lock().unwrap_or_else(|e| e.into_inner())
+            .as_ref().map(|s| s.running).unwrap_or(false);
+        if !download_running {
+            self.cancel.store(false, Ordering::SeqCst);
+        }
         let url = self.update_url.clone();
         let cache = self.check_cache.clone();
         let last_check = self.last_check.clone();
         let checking = self.checking.clone();
+        let cancel_flag = self.cancel.clone();
         std::thread::spawn(move || {
-            let result = update::fetch_latest_version(&url, &RELEASE_PUBLIC_KEY).ok();
+            let result = update::fetch_latest_version_with_cancel(&url, &RELEASE_PUBLIC_KEY, &|| {
+                cancel_flag.load(Ordering::SeqCst)
+            }).ok();
             if let Some(v) = &result {
                 if let Ok(mut guard) = cache.lock() {
                     *guard = Some((Instant::now(), v.clone()));
@@ -334,7 +344,7 @@ impl UpdateService {
                         st.running = false;
                         st.phase = "已取消更新".into();
                         st.error.clear();
-                        st.details.push("已取消更新下载；已下载并校验的文件已保留，下次更新直接复用".into());
+                        st.details.push("已取消更新下载；已下载的部分进度已保留，下次更新自动续传".into());
                     }
                 } else {
                     self.status_fail(e);

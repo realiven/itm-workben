@@ -45,10 +45,13 @@ const IMG_H: u32 = 1_920_000;
 /// 缩略图按宽 900px 生成（200ppi 下清晰）。
 const EMBED_THUMB_WIDTH: u32 = 450;
 const EMBED_THUMB_HEIGHT: u32 = 1_200;
-/// 报告内嵌缩略图专用缓存标识：固定带 `rpt` 且以下划线收尾作清理前缀，
-/// 只清理本报告函数自己生成的 `{stem}_w900rpt_*.jpg`，绝不触碰网页端 `{stem}_w450.jpg`、
-/// `{stem}_w900.jpg` 等缩略图缓存（BUG-037 缓存互踩修复）。
-const EMBED_CACHE_SUFFIX: &str = "_w900rpt";
+/// 报告内嵌缩略图专用缓存前缀：以 `.rpt-embed-` 开头且前缀内不含 `_`，
+/// 绝不会命中 `photosync::purge_thumb_cache` / `photo_store::purge_thumb_cache` 的 `{stem}_w*` 通配，
+/// 也不与网页端 `{stem}_w450.jpg`、`{stem}_w900.jpg` 等缩略图缓存互踩。
+/// 完整缓存名为 `{EMBED_CACHE_PREFIX}{完整文件名SHA256前16hex}_{len}_{mtime}.jpg`。
+const EMBED_CACHE_PREFIX: &str = ".rpt-embed-";
+/// 旧版报告缓存后缀（仅用于顺手清理历史遗留的旧 `_w900rpt_` 缓存文件，新缓存不再使用该命名）。
+const EMBED_LEGACY_CACHE_SUFFIX: &str = "_w900rpt";
 
 // ==================== 数据模型 ====================
 
@@ -403,7 +406,7 @@ fn summary_sections(row: &SummaryRow) -> Vec<CardSection> {
     sections
 }
 
-fn summary_table(doc: &mut Doc, rows: &[SummaryRow], media: &mut Vec<(String, PathBuf)>) {
+fn summary_table(doc: &mut Doc, rows: &[SummaryRow], media: &mut Vec<MediaItem>) {
     for (i, row) in rows.iter().enumerate() {
         if i > 0 {
             card_gap(doc);
@@ -419,7 +422,7 @@ fn card_block(
     row: &SummaryRow,
     sections: &[CardSection],
     photos: Option<&Path>,
-    media: &mut Vec<(String, PathBuf)>,
+    media: &mut Vec<MediaItem>,
 ) {
     let col = TABLE_W / 12;
     let widths = [col; 12];
@@ -508,7 +511,11 @@ fn card_block(
                     if let Some(thumb) = embed_thumb(src) {
                         let rid = media.len() + 1;
                         let name = format!("image{rid}.jpeg");
-                        media.push((name, thumb.path.clone()));
+                        media.push(MediaItem {
+                            name,
+                            cache_path: thumb.path.clone(),
+                            src_path: thumb.src.clone(),
+                        });
                         doc.body.push_str(&photo_cell(photo_w, rid, &thumb));
                         continue;
                     }
@@ -625,9 +632,20 @@ fn detail_sections(
 /// 报告缩略图及其像素尺寸。
 #[derive(Clone)]
 struct Thumb {
+    /// 磁盘缓存路径（可能被外部并发清理；打包读不到时会按 `src` 当场自愈重生成）。
     path: PathBuf,
+    /// 源照片完整路径（缓存失效自愈用，保证永远不会嵌错成别的照片）。
+    src: PathBuf,
     w: u32,
     h: u32,
+}
+
+/// 待写入 docx 的媒体条目：缓存路径 + 源照片路径。
+/// 不长期驻留全部 JPEG 字节到内存，只在打包写 zip 时读一张写一张，缓存丢失时现场重生成。
+struct MediaItem {
+    name: String,
+    cache_path: PathBuf,
+    src_path: PathBuf,
 }
 
 /// 照片在占位框内按原比例放置（不裁剪）后的 EMU 尺寸。
@@ -1358,7 +1376,7 @@ fn tenant_detail_section(
     doc: &mut Doc,
     tenants: &[ReportTenant],
     options: &TenantReportOptions,
-    media: &mut Vec<(String, PathBuf)>,
+    media: &mut Vec<MediaItem>,
     progress: ReportProgress<'_>,
     cancelled: &dyn Fn() -> bool,
 ) {
@@ -1511,7 +1529,11 @@ fn tenant_detail_section(
                 let cw = grid_w * span as u32;
                 let rid = media.len() + 1;
                 let media_name = format!("timage{rid}.jpeg");
-                media.push((media_name.clone(), thumb.path.clone()));
+                media.push(MediaItem {
+                    name: media_name.clone(),
+                    cache_path: thumb.path.clone(),
+                    src_path: thumb.src.clone(),
+                });
                 let (cx, cy) = fitted_emu(thumb.w, thumb.h);
                 doc.body.push_str(&format!(
                     r#"<w:tc><w:tcPr><w:tcW w:w="{cw}" w:type="dxa"/><w:gridSpan w:val="{span}"/><w:tcMar><w:top w:w="0" w:type="dxa"/><w:left w:w="28" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/><w:right w:w="28" w:type="dxa"/></w:tcMar><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:spacing w:before="60" w:after="60"/><w:jc w:val="center"/></w:pPr>{}</w:p></w:tc>"#,
@@ -1738,11 +1760,83 @@ fn write_jpeg_atomic(bytes: &[u8], out: &Path) -> Option<()> {
     Some(())
 }
 
+/// 纯 Rust SHA-256 十六进制串（不依赖 Cargo.toml 额外 crate，跨进程/跨运行确定性一致）。
+/// 用于把完整文件名（含原扩展名）编码进缓存键，`a.jpg` 与 `a.png` 得到不同哈希与前缀。
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity((data.len() + 72) & !63);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+    for block in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (i, word) in w.iter_mut().take(16).enumerate() {
+            let b = &block[i * 4..i * 4 + 4];
+            *word = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = String::with_capacity(64);
+    for word in h {
+        out.push_str(&format!("{word:08x}"));
+    }
+    out
+}
+
 /// 报告用缩略图：保持原图比例、不裁剪，宽不超过 900px、高不超过 1200px；
 /// 先按 EXIF Orientation 摆正，横图再向左转 90° 成竖图（不裁剪）。
-/// 结果缓存在同目录 `.thumbs`，缓存名只带本函数专属 `rpt` 前缀。
+/// 结果缓存在同目录 `.thumbs`，缓存键含**完整文件名（含扩展名）SHA-256 前 16 hex** + 长度 + mtime 纳秒：
+/// - 同 stem 不同扩展名（`a.jpg`/`a.png`）缓存名与清理前缀都不同，绝不互删或串图；
+/// - `.rpt-embed-` 前缀不命中任何 `{stem}_w*` 外部清理通配；
+/// - 缓存写盘只是加速优化（失败不返回 None），打包读不到缓存时会从 `src` 当场重生成同参数 JPEG。
 fn embed_thumb(src: &Path) -> Option<Thumb> {
-    let stem = src.file_stem()?.to_string_lossy().to_string();
     let parent = src.parent()?;
     let cache_dir = parent.join(".thumbs");
     // 缓存键包含源文件大小与修改时间（纳秒）：照片被替换或旋转后不会继续嵌入旧缩略图。
@@ -1753,20 +1847,33 @@ fn embed_thumb(src: &Path) -> Option<Thumb> {
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let cache_name = format!("{stem}{EMBED_CACHE_SUFFIX}_{}_{modified}.jpg", meta.len());
+    let full_name = src.file_name()?.to_string_lossy();
+    let hash_hex = sha256_hex(full_name.as_bytes());
+    let name_hash = &hash_hex[..16];
+    let cache_name = format!("{EMBED_CACHE_PREFIX}{name_hash}_{}_{modified}.jpg", meta.len());
     let cache = cache_dir.join(&cache_name);
     if std::fs::metadata(&cache).map(|m| m.len() > 0).unwrap_or(false) {
         if let Ok((w, h)) = image::image_dimensions(&cache) {
-            return Some(Thumb { path: cache, w, h });
+            return Some(Thumb { path: cache, src: src.to_path_buf(), w, h });
         }
     }
-    // 顺手清掉本报告函数历次版本生成的缓存，避免 .thumbs 越积越多；
-    // 严格只匹配 `{stem}_w900rpt_` 前缀，绝不删网页端 `{stem}_w450.jpg` 等缓存。
+    // 只清理「同一个完整文件名（同 name_hash）」旧长度/mtime 的缓存版本；顺带清理旧版 `{stem}_w900rpt_` 遗留文件。
+    // 绝不删除其他源文件（尤其是同 stem 不同扩展名）的 `.rpt-embed-` 缓存，也绝不碰网页端 `{stem}_w450.jpg` 等缓存。
     if let Ok(entries) = std::fs::read_dir(&cache_dir) {
-        let prefix = format!("{stem}{EMBED_CACHE_SUFFIX}_");
+        let own_prefix = format!("{EMBED_CACHE_PREFIX}{name_hash}_");
+        let legacy_prefix = format!(
+            "{}{EMBED_LEGACY_CACHE_SUFFIX}_",
+            src.file_stem().map(|s| s.to_string_lossy()).unwrap_or_default()
+        );
         for entry in entries.flatten() {
+            if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                continue;
+            }
             let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with(&prefix) && name != cache_name && name.ends_with(".jpg") {
+            if name.ends_with(".jpg")
+                && name != cache_name
+                && (name.starts_with(&own_prefix) || name.starts_with(&legacy_prefix))
+            {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
@@ -1775,9 +1882,10 @@ fn embed_thumb(src: &Path) -> Option<Thumb> {
     // 未带标记的先 EXIF 摆正、横图向左转 90°；等比缩进 900×1200 不放大不裁剪。
     let (bytes, tw, th) =
         crate::display_portrait_jpeg(src, EMBED_THUMB_WIDTH * 2, EMBED_THUMB_HEIGHT, 86).ok()?;
-    write_jpeg_atomic(&bytes, &cache)?;
+    let _ = write_jpeg_atomic(&bytes, &cache);
     Some(Thumb {
         path: cache,
+        src: src.to_path_buf(),
         w: tw,
         h: th,
     })
@@ -1839,7 +1947,7 @@ fn footer_xml() -> String {
 fn write_package(
     out_path: &Path,
     doc: &Doc,
-    media: &[(String, PathBuf)],
+    media: &[MediaItem],
     header: &str,
 ) -> Result<(), String> {
     // 结构自检：每个 <w:tc> 必须至少有一个直接子 <w:p>。
@@ -1864,13 +1972,16 @@ fn write_package(
         std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{e}"))?;
     }
     let tmp_path = out_path.with_extension("docx.tmp");
-    let file = std::fs::File::create(&tmp_path).map_err(|e| format!("创建 Word 失败：{e}"))?;
-    let mut zip = zip::ZipWriter::new(file);
-    let opts = SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated)
-        .last_modified_time(zip::DateTime::default());
+    // 与 lib.rs `atomic_write` 同一收口模式：闭包内任何一步失败（含 zip 写入中断、缓存与源图都读不出、
+    // fsync 失败、目标被占用导致 rename 失败），外层统一删除 `.docx.tmp` 后返回 Err，绝不残留半截临时文件。
+    let result = (|| -> Result<(), String> {
+        let file = std::fs::File::create(&tmp_path).map_err(|e| format!("创建 Word 失败：{e}"))?;
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .last_modified_time(zip::DateTime::default());
 
-    let content_types = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        let content_types = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
 <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
 <Default Extension="xml" ContentType="application/xml"/>
@@ -1881,62 +1992,83 @@ fn write_package(
 <Override PartName="/word/header2.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/>
 <Override PartName="/word/footer1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"/>
 </Types>"#;
-    zip.start_file("[Content_Types].xml", opts).map_err(|e| e.to_string())?;
-    zip.write_all(content_types.as_bytes()).map_err(|e| e.to_string())?;
-    zip.start_file("_rels/.rels", opts).map_err(|e| e.to_string())?;
-    zip.write_all(br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        zip.start_file("[Content_Types].xml", opts).map_err(|e| e.to_string())?;
+        zip.write_all(content_types.as_bytes()).map_err(|e| e.to_string())?;
+        zip.start_file("_rels/.rels", opts).map_err(|e| e.to_string())?;
+        zip.write_all(br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#).map_err(|e| e.to_string())?;
-    zip.start_file("word/styles.xml", opts).map_err(|e| e.to_string())?;
-    zip.write_all(styles_xml().as_bytes()).map_err(|e| e.to_string())?;
-    zip.start_file("word/header1.xml", opts).map_err(|e| e.to_string())?;
-    zip.write_all(header.as_bytes()).map_err(|e| e.to_string())?;
-    zip.start_file("word/header2.xml", opts).map_err(|e| e.to_string())?;
-    zip.write_all(br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        zip.start_file("word/styles.xml", opts).map_err(|e| e.to_string())?;
+        zip.write_all(styles_xml().as_bytes()).map_err(|e| e.to_string())?;
+        zip.start_file("word/header1.xml", opts).map_err(|e| e.to_string())?;
+        zip.write_all(header.as_bytes()).map_err(|e| e.to_string())?;
+        zip.start_file("word/header2.xml", opts).map_err(|e| e.to_string())?;
+        zip.write_all(br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/></w:pPr></w:p></w:hdr>"#).map_err(|e| e.to_string())?;
-    zip.start_file("word/footer1.xml", opts).map_err(|e| e.to_string())?;
-    zip.write_all(footer_xml().as_bytes()).map_err(|e| e.to_string())?;
+        zip.start_file("word/footer1.xml", opts).map_err(|e| e.to_string())?;
+        zip.write_all(footer_xml().as_bytes()).map_err(|e| e.to_string())?;
 
-    let doc_xml = format!(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        let doc_xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body>{}<w:sectPr><w:headerReference w:type="first" r:id="rIdHeaderFirst"/><w:headerReference w:type="default" r:id="rIdHeader1"/><w:footerReference w:type="default" r:id="rIdFooter1"/><w:pgSz w:w="{PAGE_W}" w:h="{PAGE_H}"/><w:pgMar w:top="{MARGIN_TOP}" w:right="{MARGIN_RIGHT}" w:bottom="{MARGIN_BOTTOM}" w:left="{MARGIN_LEFT}" w:header="340" w:footer="340" w:gutter="0"/><w:cols w:space="425"/><w:titlePg/><w:docGrid w:linePitch="312"/></w:sectPr></w:body></w:document>"#,
-        doc.body
-    );
-    zip.start_file("word/document.xml", opts).map_err(|e| e.to_string())?;
-    zip.write_all(doc_xml.as_bytes()).map_err(|e| e.to_string())?;
+            doc.body
+        );
+        zip.start_file("word/document.xml", opts).map_err(|e| e.to_string())?;
+        zip.write_all(doc_xml.as_bytes()).map_err(|e| e.to_string())?;
 
-    let mut rels = String::from(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        let mut rels = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdHeader1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/><Relationship Id="rIdHeaderFirst" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header2.xml"/><Relationship Id="rIdFooter1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/><Relationship Id="rIdStyles" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>"#,
-    );
-    for (i, (name, _)) in media.iter().enumerate() {
-        rels.push_str(&format!(
-            r#"<Relationship Id="rIdPic{}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/{}"/>"#,
-            i + 1,
-            name
-        ));
-    }
-    rels.push_str("</Relationships>");
-    zip.start_file("word/_rels/document.xml.rels", opts).map_err(|e| e.to_string())?;
-    zip.write_all(rels.as_bytes()).map_err(|e| e.to_string())?;
+        );
+        for (i, item) in media.iter().enumerate() {
+            rels.push_str(&format!(
+                r#"<Relationship Id="rIdPic{}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/{}"/>"#,
+                i + 1,
+                item.name
+            ));
+        }
+        rels.push_str("</Relationships>");
+        zip.start_file("word/_rels/document.xml.rels", opts).map_err(|e| e.to_string())?;
+        zip.write_all(rels.as_bytes()).map_err(|e| e.to_string())?;
 
-    for (name, path) in media {
-        // 打包阶段才真正读原图：读取失败必须明确报错，不能塞 1×1 白图蒙混过关，
-        // 否则报告里会出现「有照片框却是白图」且用户无从知道哪张丢了。
-        let data = std::fs::read(path)
-            .map_err(|e| format!("读取照片失败 {}：{e}", path.display()))?;
-        zip.start_file(format!("word/media/{name}"), opts).map_err(|e| e.to_string())?;
-        zip.write_all(&data).map_err(|e| e.to_string())?;
+        for item in media {
+            // 缓存路径只是派生加速文件，可能被并发清理/外部 purge 删除或截断：
+            // 读不到或不是合法 JPEG 头时，当场从源照片用同参数重新生成嵌入 JPEG 字节并顺手补写缓存。
+            // 绝不盲信缓存路径一定在而整单失败，也绝不塞 1×1 白图或别的照片蒙混过关。
+            let cached = std::fs::read(&item.cache_path)
+                .ok()
+                .filter(|b| b.len() > 2 && b[0] == 0xFF && b[1] == 0xD8);
+            let data = match cached {
+                Some(bytes) => bytes,
+                None => {
+                    let (bytes, _, _) = crate::display_portrait_jpeg(
+                        &item.src_path,
+                        EMBED_THUMB_WIDTH * 2,
+                        EMBED_THUMB_HEIGHT,
+                        86,
+                    )
+                    .map_err(|e| format!("读取照片失败 {}：{e}", item.src_path.display()))?;
+                    let _ = write_jpeg_atomic(&bytes, &item.cache_path);
+                    bytes
+                }
+            };
+            zip.start_file(format!("word/media/{}", item.name), opts).map_err(|e| e.to_string())?;
+            zip.write_all(&data).map_err(|e| e.to_string())?;
+        }
+        zip.finish().map_err(|e| format!("完成 Word 失败：{e}"))?;
+        // 先 fsync 再改名：断电时最多留下 .docx.tmp（失败分支也会被下方清理），不会留下半个正式报告。
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&tmp_path)
+            .map_err(|e| format!("落盘失败：{e}"))?;
+        file.sync_all().map_err(|e| format!("落盘失败：{e}"))?;
+        drop(file);
+        std::fs::rename(&tmp_path, out_path).map_err(|e| format!("落盘失败：{e}"))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
     }
-    zip.finish().map_err(|e| format!("完成 Word 失败：{e}"))?;
-    // 先 fsync 再改名：断电时最多留下 .docx.tmp，不会留下半个正式报告。
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .open(&tmp_path)
-        .map_err(|e| format!("落盘失败：{e}"))?;
-    file.sync_all().map_err(|e| format!("落盘失败：{e}"))?;
-    drop(file);
-    std::fs::rename(&tmp_path, out_path).map_err(|e| format!("落盘失败：{e}"))?;
-    Ok(())
+    result
 }
 
 #[cfg(test)]
@@ -2510,7 +2642,7 @@ mod tests {
         std::fs::write(&stale, b"stale-rpt").unwrap();
 
         let t1 = embed_thumb(&src).expect("第一次生成报告缩略图");
-        assert!(t1.path.file_name().unwrap().to_string_lossy().starts_with("guard_w900rpt_"));
+        assert!(t1.path.file_name().unwrap().to_string_lossy().starts_with(EMBED_CACHE_PREFIX));
         assert!(!stale.exists(), "旧的报告 rpt 缓存应被清理");
         for p in &web_files {
             assert!(p.exists(), "网页端缓存不应被报告清理删除：{}", p.display());
@@ -2635,5 +2767,201 @@ mod tests {
         }
         let _ = std::fs::remove_file(&out);
         let _ = std::fs::remove_file(&out2);
+    }
+
+    fn unique_subdir(tag: &str) -> PathBuf {
+        let d = dir().join(format!(
+            "{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|t| t.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn avg_rgb(bytes: &[u8]) -> (f64, f64, f64) {
+        let rgb = image::load_from_memory(bytes).unwrap().to_rgb8();
+        let (mut r, mut g, mut b) = (0u64, 0u64, 0u64);
+        for p in rgb.pixels() {
+            r += u64::from(p[0]);
+            g += u64::from(p[1]);
+            b += u64::from(p[2]);
+        }
+        let n = f64::from(rgb.width()) * f64::from(rgb.height());
+        (r as f64 / n, g as f64 / n, b as f64 / n)
+    }
+
+    #[test]
+    fn sha256_hex_matches_nist_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        assert_eq!(
+            sha256_hex(
+                b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+            ),
+            "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"
+        );
+    }
+
+    #[test]
+    fn same_stem_cache_isolated_immune_to_purge_and_self_heals_on_pack() {
+        use std::io::Read;
+
+        let d = unique_subdir("same-stem-heal");
+        let src_jpg = d.join("a.jpg");
+        let src_png = d.join("a.png");
+        image::RgbImage::from_pixel(1200, 900, image::Rgb([235, 12, 18]))
+            .save(&src_jpg)
+            .unwrap();
+        image::RgbImage::from_pixel(900, 1200, image::Rgb([14, 22, 232]))
+            .save(&src_png)
+            .unwrap();
+
+        let t1 = embed_thumb(&src_jpg).expect("a.jpg 缩略图");
+        let t2 = embed_thumb(&src_png).expect("a.png 缩略图");
+        assert_ne!(t1.path, t2.path, "同 stem 不同扩展名缓存路径必须不同");
+        assert!(t1.path.is_file() && t2.path.is_file(), "后处理的照片绝不能删掉先处理照片的缓存");
+        // 再访问一次触发缓存命中，也不得互删。
+        let t1_again = embed_thumb(&src_jpg).expect("命中 a.jpg 缓存");
+        assert_eq!(t1_again.path, t1.path);
+        assert!(t1.path.is_file() && t2.path.is_file());
+
+        // 模拟 photosync / photo_store 的 purge_thumb_cache：删除 `{stem}_w*.jpg`（及 `.tmp`）。
+        for stem in ["a"] {
+            if let Ok(entries) = std::fs::read_dir(d.join(".thumbs")) {
+                for e in entries.flatten() {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    let lower = name.to_lowercase();
+                    if name.starts_with(&format!("{stem}_w")) && (lower.ends_with(".jpg") || lower.ends_with(".tmp")) {
+                        let _ = std::fs::remove_file(e.path());
+                    }
+                }
+            }
+        }
+        assert!(t1.path.is_file() && t2.path.is_file(), "报告缓存命名不得命中外部 {{stem}}_w* 清理通配");
+
+        // 模拟排版后打包前缓存被外部删除（t1 删掉、t2 写成损坏的非 JPEG 内容）：打包必须自愈且嵌对图。
+        std::fs::remove_file(&t1.path).unwrap();
+        std::fs::write(&t2.path, b"corrupted-cache-not-jpeg").unwrap();
+        let doc = Doc::new();
+        let media = vec![
+            MediaItem { name: "image1.jpeg".into(), cache_path: t1.path.clone(), src_path: src_jpg.clone() },
+            MediaItem { name: "image2.jpeg".into(), cache_path: t2.path.clone(), src_path: src_png.clone() },
+        ];
+        let out = d.join("healed.docx");
+        write_package(&out, &doc, &media, &header_xml("测试")).expect("缓存被删/损坏时打包仍应成功");
+        let expected1 = crate::display_portrait_jpeg(&src_jpg, EMBED_THUMB_WIDTH * 2, EMBED_THUMB_HEIGHT, 86).unwrap().0;
+        let expected2 = crate::display_portrait_jpeg(&src_png, EMBED_THUMB_WIDTH * 2, EMBED_THUMB_HEIGHT, 86).unwrap().0;
+        let mut z = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
+        let mut b1 = Vec::new();
+        let mut b2 = Vec::new();
+        z.by_name("word/media/image1.jpeg").unwrap().read_to_end(&mut b1).unwrap();
+        z.by_name("word/media/image2.jpeg").unwrap().read_to_end(&mut b2).unwrap();
+        assert_eq!(b1, expected1, "自愈重生成的 image1 必须与源图直接压缩字节完全一致");
+        assert_eq!(b2, expected2, "自愈重生成的 image2 必须与源图直接压缩字节完全一致");
+        drop(z);
+        let (r1, _, b1c) = avg_rgb(&b1);
+        let (r2, _, b2c) = avg_rgb(&b2);
+        assert!(r1 > 180.0 && b1c < 60.0, "第 1 张应是 a.jpg 红色调，实际均值 ({r1:.1},{b1c:.1})");
+        assert!(b2c > 180.0 && r2 < 60.0, "第 2 张应是 a.png 蓝色调，实际均值 ({r2:.1},{b2c:.1})");
+
+        // 缓存目录 `.thumbs` 被同名普通文件占住（缓存写盘必然失败）：报告导出也必须正常成功、不丢图。
+        let d2 = unique_subdir("unwritable-cache-dir");
+        std::fs::copy(&src_jpg, d2.join("a.jpg")).unwrap();
+        std::fs::copy(&src_png, d2.join("a.png")).unwrap();
+        std::fs::write(d2.join(".thumbs"), b"block thumbs dir").unwrap();
+        let out2 = d2.join("report.docx");
+        write_fire_report(&out2, &meta(), &[ReportBuilding {
+            name: "1#楼".into(),
+            date: "2026-12-20".into(),
+            date_note: String::new(),
+            systems: vec![ReportSystem { name: "消火栓系统".into(), ok: false, findings: vec!["箱门损坏".into()] }],
+            handling: "已报修".into(),
+            photo_dir: d2.clone(),
+        }])
+        .expect("缓存目录不可写时报告仍应正常导出");
+        let mut z2 = zip::ZipArchive::new(std::fs::File::open(&out2).unwrap()).unwrap();
+        let mut m1 = Vec::new();
+        let mut m2 = Vec::new();
+        z2.by_name("word/media/image1.jpeg").unwrap().read_to_end(&mut m1).unwrap();
+        z2.by_name("word/media/image2.jpeg").unwrap().read_to_end(&mut m2).unwrap();
+        assert_eq!(m1, expected1);
+        assert_eq!(m2, expected2);
+
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&d2);
+    }
+
+    #[test]
+    fn write_package_failure_leaves_no_tmp_files() {
+        use std::io::Read;
+
+        let d = unique_subdir("tmp-cleanup");
+        let src = d.join("ok.jpg");
+        image::RgbImage::from_pixel(200, 300, image::Rgb([100, 150, 50]))
+            .save(&src)
+            .unwrap();
+        let t = embed_thumb(&src).unwrap();
+        let doc = Doc::new();
+        let header = header_xml("清理测试");
+
+        // 1) zip 写到第二张媒体时源图与缓存同时缺失 -> 闭包中途 Err，已写入大量内容的 .docx.tmp 必须被清掉。
+        let media_bad = vec![
+            MediaItem { name: "image1.jpeg".into(), cache_path: t.path.clone(), src_path: src.clone() },
+            MediaItem {
+                name: "image2.jpeg".into(),
+                cache_path: d.join(".thumbs/nonexistent-cache.jpg"),
+                src_path: d.join("nonexistent-src.jpg"),
+            },
+        ];
+        let out_mid = d.join("midfail.docx");
+        assert!(write_package(&out_mid, &doc, &media_bad, &header).is_err(), "源图与缓存都读不到时必须报错");
+        assert!(!out_mid.with_extension("docx.tmp").exists(), "中途失败不得残留 .docx.tmp");
+        assert!(!out_mid.exists(), "失败时不得生成正式报告");
+
+        // 2) 目标路径预置为同名非空目录使 rename 失败 -> 返回 Err 且清理 .docx.tmp。
+        let blocked = d.join("blocked.docx");
+        std::fs::create_dir(&blocked).unwrap();
+        std::fs::write(blocked.join("keep.txt"), b"keep").unwrap();
+        assert!(write_package(&blocked, &doc, &[], &header).is_err(), "目标是目录时 rename 必须失败");
+        assert!(!d.join("blocked.docx.tmp").exists(), "rename 失败不得残留 .docx.tmp");
+        assert!(blocked.is_dir(), "预置目标目录本身不应被破坏");
+
+        // 目录下任何非目录文件都不允许带 .tmp 后缀残留。
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            let p = e.path();
+            if p.is_file() {
+                assert!(!p.extension().map(|x| x == "tmp").unwrap_or(false), "残留临时文件：{}", p.display());
+            }
+        }
+        // 顺便确认正常成功路径也不留 .tmp。
+        let ok_out = d.join("ok.docx");
+        write_package(
+            &ok_out,
+            &doc,
+            &[MediaItem { name: "image1.jpeg".into(), cache_path: t.path.clone(), src_path: src }],
+            &header,
+        )
+        .unwrap();
+        assert!(!ok_out.with_extension("docx.tmp").exists());
+        let mut z = zip::ZipArchive::new(std::fs::File::open(&ok_out).unwrap()).unwrap();
+        let mut xml = String::new();
+        z.by_name("word/document.xml").unwrap().read_to_string(&mut xml).unwrap();
+        assert!(!xml.is_empty());
+
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

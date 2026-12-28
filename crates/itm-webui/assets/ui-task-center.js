@@ -37,6 +37,39 @@
   }
   TC.api = tcApi;
 
+  // 视频任务识别：兼容新契约 kind === 'video_upload'，以及旧快照 context.media/kind 标识。
+  function isVideoTask(t) {
+    return !!(t && (t.kind === 'video_upload' || (t.context && (t.context.media === 'video' || t.context.kind === 'daily_video'))));
+  }
+  TC.isVideoTask = isVideoTask;
+
+  // 「重试失败」只算真正进入本批运行失败的数量：优先 run_failed，回退 failed_items / failed，
+  // 避免把 extra_failed 里预检就跳过、从未进批次的文件也算进重试数。
+  function runFailCount(r) {
+    const o = r || {};
+    if (Array.isArray(o.run_failed)) return o.run_failed.length;
+    if (typeof o.run_failed === 'number' && isFinite(o.run_failed)) return o.run_failed;
+    if (Array.isArray(o.failed_items)) return o.failed_items.length;
+    return Array.isArray(o.failed) ? o.failed.length : 0;
+  }
+
+  function failLineText(x) {
+    if (x && typeof x === 'object') {
+      const nm = String(x.name || '文件');
+      const rs = String(x.reason || x.error || '未成功');
+      return rs.indexOf(nm) === 0 ? rs : `${nm}：${rs}`;
+    }
+    return String(x == null ? '' : x);
+  }
+
+  function safeFallbackResult(taskId, cancelled) {
+    return {
+      task: taskId, saved: 0, names: [], photos: [], saved_items: [],
+      duplicates: 0, duplicate_names: [], failed: [], run_failed: [], failed_count_total: 0,
+      remaining_pending: 0, videoSaved: 0, videoSavedItems: [], cancelled: !!cancelled,
+    };
+  }
+
   // ---- 任务结果级别：running / cancelled / error / warn / ok ----
   TC.levelOf = function (t) {
     if (!t) return 'ok';
@@ -51,7 +84,7 @@
     if (t.cancelled === true || t.phase === '已停止') return 'cancelled';
     if (t.state === 'failed') return 'error';
     const r = t.result || {};
-    if (t.kind === 'upload') {
+    if (t.kind === 'upload' || isVideoTask(t)) {
       const f = Array.isArray(r.failed) ? r.failed.length : 0;
       const rem = Number(r.remaining_pending || 0);
       if (f > 0 || rem > 0) return 'warn';
@@ -119,6 +152,72 @@
     return false;
   }
 
+  function toTaskMap(input) {
+    if (input instanceof Map) return input;
+    const m = new Map();
+    if (!input) return m;
+    if (typeof input.forEach === 'function' && typeof input.get === 'function') {
+      input.forEach((v, k) => m.set(k, v));
+      return m;
+    }
+    try {
+      for (const item of input) {
+        if (!item) continue;
+        if (Array.isArray(item)) m.set(item[0], item[1]);
+        else if (item.task) m.set(item.task, item);
+      }
+    } catch (_) {}
+    return m;
+  }
+
+  function trimRecentDone() {
+    while (TC.recentDone.size > 12) {
+      TC.recentDone.delete(TC.recentDone.keys().next().value);
+    }
+  }
+
+  // 统一对账「上一轮在 active、这一轮已不在 active」的任务：
+  // 优先取 nextUnacked 快照通知；被 30 条未确认上限挤掉时异步查 /api/progress 兜底，绝不漏发结束通知。
+  function reconcileSettled(prevActiveMap, nextActiveMap, nextUnackedMap) {
+    const prevMap = toTaskMap(prevActiveMap);
+    const nextMap = toTaskMap(nextActiveMap);
+    const unackedMap = toTaskMap(nextUnackedMap);
+    for (const [id, prevSnap] of prevMap) {
+      if (!id || nextMap.has(id)) continue;
+      const snap = unackedMap.get(id);
+      if (snap) {
+        TC.recentDone.set(id, snap);
+        notifySettled(snap);
+        continue;
+      }
+      // 不在未确认列表：单独查一次 /api/progress（返回顶层快照 { task, running, state, result, ... }）。
+      tcApi('/api/progress?task=' + encodeURIComponent(id)).then((r) => {
+        const s = (r && (r.state || typeof r.running === 'boolean') && r.task) ? r
+          : ((r && r.data && (r.data.state || typeof r.data.running === 'boolean')) ? r.data : null);
+        if (!s || !s.task) return; // 网络抖动等未拿到快照：不贸然通知结束，交由等待方自愈轮询处理
+        if (s.running === true || s.state === 'running') {
+          // 实际仍在运行（延迟/竞态）：重新放回活跃表并确保轮询继续。
+          TC.active.set(s.task, s);
+          renderAll();
+          TC.ensurePolling();
+          return;
+        }
+        const finalSnap = Object.assign({}, s);
+        if (!finalSnap.result || typeof finalSnap.result !== 'object') {
+          finalSnap.result = safeFallbackResult(id, !!finalSnap.cancelled);
+        }
+        TC.active.delete(id);
+        TC.recentDone.set(id, finalSnap);
+        if (!finalSnap.acknowledged) TC.unacked.set(id, finalSnap);
+        trimRecentDone();
+        renderAll();
+        notifySettled(finalSnap);
+      }).catch(() => { /* 兜底查询失败不抛出，由 onSettled 等待方的自愈定时器继续 */ });
+    }
+    trimRecentDone();
+  }
+  TC.reconcileSettled = reconcileSettled;
+
   TC.ensurePolling = function () {
     if (TC._polling || !shouldPoll()) return;
     TC._polling = true;
@@ -129,7 +228,8 @@
     if (!shouldPoll() && TC.updateStatus && !TC.updateStatus.running) {
       // 无任务且无需等待更新状态变化：直接停表。
     }
-    const prevActiveIds = new Set(TC.active.keys());
+    const prevActive = new Map(TC.active);
+    const prevActiveIds = new Set(prevActive.keys());
     const reqs = [tcApi('/api/tasks/active')];
     if (TC.updateStatus && (TC.updateStatus.running || TC.updateStatus.ready_to_restart)) {
       reqs.push(tcApi('/api/update/status'));
@@ -147,24 +247,14 @@
       (Array.isArray(r.data.unacked) ? r.data.unacked : []).forEach((t) => {
         if (t && t.task) nextUnacked.set(t.task, t);
       });
-      // 找出「上一轮在跑、这一轮不在 active」的任务：刚刚结束，触发结果回调（刷新/重开页面接管的也会在此通知）。
-      for (const id of prevActiveIds) {
-        if (!nextActive.has(id)) {
-          const snap = nextUnacked.get(id);
-          if (snap) {
-            TC.recentDone.set(id, snap);
-            notifySettled(snap);
-          }
-        }
-      }
       TC.active = nextActive;
       // 合并未读：保留本地刚记录但还没重新拉到的项（后端为准）。
       TC.unacked = nextUnacked;
+      // 找出「上一轮在跑、这一轮不在 active」的任务：刚刚结束，触发结果回调（含被挤出 unacked 的兜底）。
+      reconcileSettled(prevActive, nextActive, nextUnacked);
       // 已完成已确认的也放进 recentDone 供「最近完成」查文件位置（最多保留 12 条）。
       for (const t of nextUnacked.values()) TC.recentDone.set(t.task, t);
-      while (TC.recentDone.size > 12) {
-        TC.recentDone.delete(TC.recentDone.keys().next().value);
-      }
+      trimRecentDone();
       // 上传类任务跑完后，立即同步一次「遗留未传批次」列表（有 failed/pending 的批次若还在磁盘上可继续操作）。
       const hadUpload = Array.from(prevActiveIds).some((id) => {
         // 从 recentDone 或新快照判断太绕，简单：若刚有任务结束就重查一次未完成批次（仅在任务结束时触发一次，非周期扫描）。
@@ -194,10 +284,15 @@
 
   // 立即拉一次任务状态（新任务启动后、ack 后调用，非周期）。
   TC.refreshNow = async function () {
+    const prevActive = new Map(TC.active);
     const r = await tcApi('/api/tasks/active');
     if (r && r.ok && r.data) {
-      TC.active = new Map((r.data.active || []).filter((t) => t && t.task).map((t) => [t.task, t]));
-      TC.unacked = new Map((r.data.unacked || []).filter((t) => t && t.task).map((t) => [t.task, t]));
+      const nextActive = new Map((r.data.active || []).filter((t) => t && t.task).map((t) => [t.task, t]));
+      const nextUnacked = new Map((r.data.unacked || []).filter((t) => t && t.task).map((t) => [t.task, t]));
+      TC.active = nextActive;
+      TC.unacked = nextUnacked;
+      for (const t of nextUnacked.values()) TC.recentDone.set(t.task, t);
+      reconcileSettled(prevActive, nextActive, nextUnacked);
     }
     renderAll();
     TC.ensurePolling();
@@ -230,7 +325,18 @@
 
   TC.setLocalPrep = function (key, info) {
     if (!info) TC.localPrep.delete(key);
-    else TC.localPrep.set(key, Object.assign({ key }, info));
+    else {
+      const prev = TC.localPrep.get(key);
+      const merged = Object.assign({ key }, info);
+      // 防重复点与取消按钮状态不随节流进度刷新丢失
+      if (prev) {
+        if (prev.cancelling && info.cancelling === undefined) merged.cancelling = true;
+        if (merged.cancellable === undefined) merged.cancellable = prev.cancellable;
+        if (merged.onCancel === undefined) merged.onCancel = prev.onCancel;
+        if (merged.cancelLabel === undefined) merged.cancelLabel = prev.cancelLabel;
+      }
+      TC.localPrep.set(key, merged);
+    }
     renderAll();
     TC.ensurePolling();
   };
@@ -317,6 +423,7 @@
     const unackedList = Array.from(TC.unacked.values());
     const errs = unackedList.filter((t) => TC.levelOf(t) === 'error');
     const warns = unackedList.filter((t) => TC.levelOf(t) === 'warn');
+    const stoppedRem = unackedList.filter((t) => TC.levelOf(t) === 'cancelled' && Number((t.result || {}).remaining_pending || 0) > 0);
     const upd = TC.getUpdateView();
     const runningList = Array.from(TC.active.values());
     const runningCount = runningList.length + (upd && upd.running ? 1 : 0) + TC.localPrep.size;
@@ -330,12 +437,18 @@
       bar.title = '有后台任务失败，点击查看原因、重试或去处理';
       return;
     }
-    if (warns.length > 0) {
+    if (warns.length > 0 || stoppedRem.length > 0) {
       bar.classList.remove('hidden');
       bar.classList.add('is-warn');
-      txt.textContent = warns.length === 1 ? '部分项目未传成功 · 点击处理' : `${warns.length} 项结果需要处理 · 点击处理`;
+      if (warns.length === 0 && stoppedRem.length > 0) {
+        const remSum = stoppedRem.reduce((s, t) => s + (Number((t.result || {}).remaining_pending) || 0), 0);
+        txt.textContent = `有已停止任务，剩余 ${remSum} 项可继续 · 点击处理`;
+      } else {
+        const wn = warns.length + stoppedRem.length;
+        txt.textContent = wn === 1 ? '部分项目未传成功 · 点击处理' : `${wn} 项结果需要处理 · 点击处理`;
+      }
       pctEl.textContent = '';
-      bar.title = '有部分失败或未完成的项目，点击查看与重试';
+      bar.title = '有部分失败、已停止待继续或未完成的项目，点击查看与重试';
       return;
     }
     if (TC.unfinishedBatches.length > 0 && runningCount === 0) {
@@ -399,8 +512,8 @@
     { key: 'exp-photo-p', sel: '#dataPhotoExportBtn', match: (t) => t.kind === 'export' && (t.context || {}).export_kind === 'photos' },
     { key: 'exp-backup', sel: '#dataBackupBtn', match: (t) => t.kind === 'backup' },
     { key: 'gc-clean', sel: '#dataCacheCleanBtn', match: (t) => t.kind === 'gc' },
-    { key: 'up-daily', sel: '#dhPickBtn', match: (t) => t.kind === 'upload' },
-    { key: 'up-fire', sel: '#firePhotoDrop', match: (t) => t.kind === 'upload' && (t.context || {}).upload_kind === 'fire' },
+    { key: 'up-daily', sel: '#dhPickBtn', match: (t) => isVideoTask(t) || (t.kind === 'upload' && (t.context || {}).upload_kind === 'daily') },
+    { key: 'up-fire', sel: '#firePhotoDrop', match: (t) => t.kind === 'upload' && !isVideoTask(t) && (t.context || {}).upload_kind === 'fire' },
     { key: 'plk-fire', sel: '#linkDailyFirePhotos', match: (t) => t.kind === 'photo_link' && (t.context || {}).target_kind === 'fire' },
     { key: 'plk-tenant', sel: '#teLinkDaily', match: (t) => t.kind === 'photo_link' && (t.context || {}).target_kind === 'tenant' },
   ];
@@ -446,8 +559,9 @@
       }
       chip.setAttribute('data-task-id', task.task || '');
       const pct = typeof task.percent === 'number' ? Math.round(task.percent) : null;
-      const ratio = task.kind === 'upload' && task.phase ? (String(task.phase).match(/\d+\/\d+/) || [''])[0] : '';
-      const shortLabel = task.kind === 'upload'
+      const isUp = task.kind === 'upload' || isVideoTask(task);
+      const ratio = isUp && task.phase ? (String(task.phase).match(/\d+\/\d+/) || [''])[0] : '';
+      const shortLabel = isUp
         ? `上传中${ratio ? ' ' + ratio : (pct !== null ? ' ' + pct + '%' : '')} · 查看`
         : `${String(task.label || '任务').slice(0, 10)} ${pct !== null ? pct + '%' : '…'}`;
       const html = `<span class="itc-bar"><i style="width:${pct !== null ? pct : 30}%"></i></span><span>${esc(shortLabel)}</span>`;
@@ -594,10 +708,34 @@
     return Math.floor(s / 60) + ' 分 ' + (s % 60) + ' 秒';
   }
 
+  // 视频任务详情：直接展示任务快照里的统计与文件名，绝不请求 /api/photo-batch/detail（视频批次不在照片暂存目录）。
+  function videoSnapshotDetailHtml(t) {
+    const r = (t && t.result) || {};
+    const run = t && (t.running === true || t.state === 'running');
+    const lines = [];
+    if (run) {
+      lines.push(String(t.phase || '正在后台处理视频…'));
+      if (Array.isArray(t.details) && t.details.length) lines.push(...t.details.slice(-12).map((x) => String(x)));
+    } else {
+      const vSaved = Number(r.videoSaved != null ? r.videoSaved : r.saved) || 0;
+      const dup = Number(r.duplicates) || 0;
+      const rf = Array.isArray(r.failed) ? r.failed : [];
+      const rem = Number(r.remaining_pending) || 0;
+      lines.push(`视频本批汇总：新增 ${vSaved} 个 · 重复跳过 ${dup} 个 · 未成功 ${runFailCount(r) || rf.length} 个${rem ? ` · 剩余待继续 ${rem} 个` : ''}`);
+      const vItems = Array.isArray(r.videoSavedItems) ? r.videoSavedItems : (r.videoSaved != null ? [] : (Array.isArray(r.saved_items) ? r.saved_items : []));
+      if (vItems.length) {
+        lines.push('已加入视频：' + vItems.map((it) => String((it && it.name) || it || '')).filter(Boolean).slice(0, 40).join('、'));
+      }
+      rf.slice(0, 40).forEach((f) => lines.push('✗ ' + failLineText(f)));
+      if (Array.isArray(t.details) && t.details.length) lines.push(...t.details.slice(-15).map((x) => String(x)));
+    }
+    return lines.map((s) => `<div class="${s.startsWith('✗') ? 'progress-bad' : (s.startsWith('✓') ? 'progress-ok' : '')}">${esc(s)}</div>`).join('');
+  }
+
   function snapCardHtml(t, mode, isHistory) {
     const id = t.task || t.id || '';
     const lvl = TC.levelOf(t);
-    const stCls = lvl === 'running' ? 'st-run' : (lvl === 'error' ? 'st-err' : (lvl === 'warn' ? 'st-warn' : (lvl === 'ok' ? 'st-ok' : '')));
+    const stCls = lvl === 'running' ? 'st-run' : (lvl === 'error' ? 'st-err' : (lvl === 'warn' ? 'st-warn' : (lvl === 'ok' ? 'st-ok' : (lvl === 'cancelled' ? 'st-cancel' : ''))));
     const pct = typeof t.percent === 'number' ? Math.max(0, Math.min(100, Math.round(t.percent))) : null;
     const badge = lvl === 'running' ? (pct !== null ? pct + '%' : '进行中')
       : lvl === 'error' ? '失败' : lvl === 'warn' ? '需处理' : lvl === 'cancelled' ? '已停止' : '已完成';
@@ -608,9 +746,9 @@
     let details = (mode === 'detail' || lvl === 'running') ? detailLinesHtml(t.details, mode === 'detail' ? 200 : 4) : '';
     // 失败 / 部分失败卡片：在列表里直接列出失败文件与原因（最多 6 条，更多给「详情」看全部），不让用户多找一层。
     let failBlock = '';
-    if (lvl === 'error' || lvl === 'warn') {
+    if (lvl === 'error' || lvl === 'warn' || lvl === 'cancelled') {
       const rf = (t.result && Array.isArray(t.result.failed)) ? t.result.failed : [];
-      const failLines = rf.length ? rf.map((x) => '✗ ' + String(x)) : (Array.isArray(t.details) ? t.details.filter((d) => String(d).startsWith('✗')) : []);
+      const failLines = rf.length ? rf.map((x) => '✗ ' + failLineText(x)) : (lvl !== 'cancelled' && Array.isArray(t.details) ? t.details.filter((d) => String(d).startsWith('✗')) : []);
       if (failLines.length) {
         const cap = mode === 'detail' ? 100 : 6;
         const shown = failLines.slice(0, cap).map((d) => `<div class="progress-bad">${esc(String(d))}</div>`).join('');
@@ -630,16 +768,17 @@
     } else {
       if (lvl === 'error' || lvl === 'warn' || lvl === 'cancelled') {
         // 重试类按钮按类型细分
-        if (t.kind === 'upload') {
+        if (t.kind === 'upload' || isVideoTask(t)) {
           const r = t.result || {};
-          const fcount = Array.isArray(r.failed) ? r.failed.length : 0;
+          const fcount = runFailCount(r);
           const rem = Number(r.remaining_pending || 0);
           const bctx = t.context || {};
           const bid = r.batch_id || bctx.batch_id || '';
-          if (bid && fcount > 0) actions.push(`<button type="button" class="btn sm primary" data-tc-act="upload-retry-failed" data-batch="${esc(bid)}" data-id="${esc(id)}">重试失败 ${fcount} 张</button>`);
-          if (bid && rem > 0) actions.push(`<button type="button" class="btn sm ${fcount > 0 ? '' : 'primary'}" data-tc-act="upload-resume" data-batch="${esc(bid)}" data-id="${esc(id)}">继续剩余 ${rem} 张</button>`);
+          const unit = isVideoTask(t) ? '个' : '张';
+          if (bid && fcount > 0) actions.push(`<button type="button" class="btn sm primary" data-tc-act="upload-retry-failed" data-batch="${esc(bid)}" data-id="${esc(id)}">重试失败 ${fcount} ${unit}</button>`);
+          if (bid && rem > 0) actions.push(`<button type="button" class="btn sm ${fcount > 0 ? '' : 'primary'}" data-tc-act="upload-resume" data-batch="${esc(bid)}" data-id="${esc(id)}">继续剩余 ${rem} ${unit}</button>`);
           if (bid) actions.push(`<button type="button" class="btn sm" data-tc-act="batch-discard" data-batch="${esc(bid)}" data-id="${esc(id)}">丢弃未传</button>`);
-          if (!bid && (fcount > 0 || rem > 0)) actions.push(`<button type="button" class="btn sm primary" data-tc-act="retry" data-id="${esc(id)}">重试</button>`);
+          if (!bid && !isVideoTask(t) && (fcount > 0 || rem > 0)) actions.push(`<button type="button" class="btn sm primary" data-tc-act="retry" data-id="${esc(id)}">重试</button>`);
         } else if (t.kind !== 'update') {
           actions.push(`<button type="button" class="btn sm primary" data-tc-act="retry" data-id="${esc(id)}">重试</button>`);
         }
@@ -658,7 +797,16 @@
       }
     }
 
-    const showDetailBtn = mode !== 'detail' && id && (lvl === 'running' || lvl === 'error' || lvl === 'warn' || t.kind === 'upload');
+    const showDetailBtn = mode !== 'detail' && id && (lvl === 'running' || lvl === 'error' || lvl === 'warn' || lvl === 'cancelled' || t.kind === 'upload' || isVideoTask(t));
+    const isVid = isVideoTask(t);
+    let batchBlock = '';
+    if (mode === 'detail' && id) {
+      if (t.kind === 'upload' && !isVid) {
+        batchBlock = `<div class="tc-batch-live" data-batch-live="${esc((t.context || {}).batch_id || (t.result || {}).batch_id || '')}" style="margin-top:6px;font-size:12px;color:var(--muted)"></div>`;
+      } else if (isVid) {
+        batchBlock = `<div class="tc-details">${videoSnapshotDetailHtml(t)}</div>`;
+      }
+    }
     return `<div class="tc-item ${stCls}">
       <div class="tc-item-top">
         <span class="tc-item-title">${esc(t.label || '后台任务')}</span>
@@ -667,7 +815,7 @@
       ${phaseTxt ? `<div class="tc-phase">${esc(phaseTxt)}${elapsed}</div>` : (elapsed ? `<div class="tc-phase">${esc(elapsed.slice(3))}</div>` : '')}
       ${lvl === 'running' ? `<div class="${barCls}"><i style="width:${barW}%"></i></div>` : ''}
       ${failBlock ? failBlock : (details ? `<div class="tc-details">${details}</div>` : '')}
-      ${t.kind === 'upload' && id && mode === 'detail' ? `<div class="tc-batch-live" data-batch-live="${esc((t.context || {}).batch_id || (t.result || {}).batch_id || '')}" style="margin-top:6px;font-size:12px;color:var(--muted)"></div>` : ''}
+      ${batchBlock}
       <div class="tc-actions">
         ${showDetailBtn ? `<button type="button" class="btn sm" data-tc-act="open-detail" data-id="${esc(id)}">详情</button>` : ''}
         ${actions.join('')}
@@ -690,12 +838,20 @@
     if (need.length) {
       parts.push(`<div class="tc-sec-title">需要你处理（${need.length}）</div>` + need.map((t) => snapCardHtml(t, 'list')).join(''));
     }
+    if (cancelledUnacked.length) {
+      parts.push(`<div class="tc-sec-title">已停止（${cancelledUnacked.length}）</div>` + cancelledUnacked.map((t) => snapCardHtml(t, 'list')).join(''));
+    }
     if (runningList.length || updRunning.length || prepList.length) {
       parts.push(`<div class="tc-sec-title">正在进行（${runningList.length + updRunning.length + prepList.length}）</div>`);
       parts.push(updRunning.map((t) => snapCardHtml(t, 'list')).join(''));
       parts.push(runningList.map((t) => snapCardHtml(t, 'list')).join(''));
       prepList.forEach((p) => {
-        parts.push(`<div class="tc-item st-run"><div class="tc-item-top"><span class="tc-item-title">${esc(p.label || '准备上传照片')}</span><span class="tc-item-pct">${esc(p.pctText || '准备中')}</span></div><div class="tc-phase">${esc(p.phase || '正在把照片写入本机暂存区…')}</div><div class="tc-track ${p.percent ? '' : 'is-indet'}"><i style="width:${p.percent || 35}%"></i></div></div>`);
+        const canCancel = p.cancellable === true && typeof p.onCancel === 'function';
+        const prepPhase = p.cancelling ? (p.cancelPhase || '正在停止暂存剩余文件，已传完整部分继续处理…') : (p.phase || '正在把照片写入本机暂存区…');
+        const cancelBtn = canCancel
+          ? `<div class="tc-actions"><button type="button" class="btn sm danger" data-prep-cancel="${esc(p.key)}"${p.cancelling ? ' disabled' : ''}>${p.cancelling ? '正在取消…' : esc(p.cancelLabel || '取消剩余（已传部分保留）')}</button></div>`
+          : '';
+        parts.push(`<div class="tc-item st-run"><div class="tc-item-top"><span class="tc-item-title">${esc(p.label || '准备上传照片')}</span><span class="tc-item-pct">${esc(p.cancelling ? '停止中' : (p.pctText || '准备中'))}</span></div><div class="tc-phase">${esc(prepPhase)}</div><div class="tc-track ${p.percent ? '' : 'is-indet'}"><i style="width:${p.percent || 35}%"></i></div>${cancelBtn}</div>`);
       });
     }
     if (unfinished.length) {
@@ -764,10 +920,11 @@
     // 上传详情里补充逐张状态汇总（异步查一次批次详情即可，不阻塞主渲染）
     if (isDetail) {
       const live = box.querySelector('[data-batch-live]');
-      if (live && live.getAttribute('data-batch-live')) {
+      const detailTask = findSnapById(_tcDetailId);
+      if (live && live.getAttribute('data-batch-live') && !isVideoTask(detailTask)) {
         const bid = live.getAttribute('data-batch-live');
         tcApi('/api/photo-batch/detail?batch=' + encodeURIComponent(bid)).then((r) => {
-          if (!r || !r.ok || !live.isConnected) return;
+          if (!r || !r.ok || !live.isConnected || isVideoTask(findSnapById(_tcDetailId))) return;
           const s = (r.data && r.data.summary) || {};
           live.textContent = `批次累计：共 ${s.total || 0} 张 · 已入库 ${s.saved || 0} · 重复跳过 ${s.duplicate || 0} · 待传 ${s.pending || 0} · 未成功 ${s.failed || 0}`;
         });
@@ -785,6 +942,21 @@
       if (_tcMouseDown) { _tcMouseDown = false; renderTaskCenterModal(); }
     });
     box.addEventListener('click', (e) => {
+      const prepBtn = e.target && e.target.closest ? e.target.closest('[data-prep-cancel]') : null;
+      if (prepBtn && box.contains(prepBtn)) {
+        e.preventDefault();
+        e.stopPropagation();
+        const key = prepBtn.getAttribute('data-prep-cancel');
+        const entry = TC.localPrep.get(key);
+        if (entry && !entry.cancelling && typeof entry.onCancel === 'function') {
+          entry.cancelling = true;
+          prepBtn.disabled = true;
+          prepBtn.textContent = '正在取消…';
+          try { entry.onCancel(); } catch (_) {}
+          renderTaskCenterModal();
+        }
+        return;
+      }
       const btn = e.target && e.target.closest ? e.target.closest('[data-tc-act]') : null;
       if (!btn || !box.contains(btn)) return;
       e.preventDefault();
@@ -798,6 +970,164 @@
     // askConfirm 同步插入 .confirm-mask（默认 z-index 10001），提到任务中心浮层（10050）之上确保可见可点。
     document.querySelectorAll('.confirm-mask').forEach((m) => { m.style.zIndex = '10060'; });
     return pr;
+  }
+
+  async function retryBatchTask(act, btn, id, bid, modeOverride) {
+    const mode = modeOverride || (act === 'upload-retry-failed' ? 'failed' : 'pending');
+    btn.disabled = true;
+    const snap = findSnapById(id);
+    const isVid = isVideoTask(snap);
+    const url = isVid ? '/api/video-batch/retry' : '/api/photo-batch/retry';
+    // 视频批次可能同时留有上次未传完的半片：带 allow_partial 让已传完整的待重试项先入库，未完整项继续留 pending 不卡住整批。
+    const body = isVid ? { batch_id: bid, mode, allow_partial: true } : { batch_id: bid, mode };
+    const r = await tcApi(url, body);
+    if (r && r.ok && r.data && r.data.task) {
+      if (id) await TC.ackTasks([id]);
+      TC.loadUnfinishedBatches();
+      if (_tcModalMode === 'detail' && _tcDetailId !== r.data.task) _tcDetailId = r.data.task;
+      TC.trackTask(r.data.task);
+      if (isVid) toast(mode === 'failed' ? '已开始重试未成功的视频（已入库的不会重复）' : '已继续上传剩余视频');
+      else toast(mode === 'failed' ? '已开始重试未成功的照片（自动去重，已入库的不会重复）' : '已继续上传剩余照片');
+      window.openTaskDetailInCenter(r.data.task);
+    } else {
+      btn.disabled = false;
+      toast((r && r.error) || '无法启动上传，请稍后再试', true);
+    }
+  }
+
+  // 任务上下文里的项目与当前项目不一致时：在列表内可安全切换；不在列表内只提示不乱改项目。
+  function switchTaskProjectIfNeeded(ctxProject) {
+    if (!ctxProject || typeof S === 'undefined' || S.project === ctxProject) return true;
+    const list = Array.isArray(S.projects) ? S.projects : [];
+    if (!list.includes(ctxProject)) {
+      toast(`该任务属于项目「${ctxProject}」，当前项目列表中未找到，已仅跳转到对应页面（请核对左上角项目）`, true, { duration: 6000 });
+      return false;
+    }
+    try {
+      S.project = ctxProject;
+      S.editing = null;
+      S.records = {};
+      S.tenantMonth = '';
+      S.tenantDate = '';
+      try { if (typeof T !== 'undefined') T = null; } catch (_) {}
+      try { if (typeof L !== 'undefined') L = null; } catch (_) {}
+      if (typeof saveState === 'function') saveState();
+      if (typeof updateSidebarQr === 'function') updateSidebarQr();
+      const sel = document.getElementById('projectSelect');
+      if (sel) sel.value = ctxProject;
+      return true;
+    } catch (_) { return false; }
+  }
+
+  function anyModalVisible() {
+    if (typeof document === 'undefined' || !document.getElementById) return false;
+    const mm = document.getElementById('modalMask');
+    return !!(mm && !mm.classList.contains('hidden'));
+  }
+
+  async function handleGotoTask(id) {
+    const snap = findSnapById(id);
+    if (!snap) return;
+    const ctx = snap.context || {};
+    const kind = snap.kind || '';
+    // 统一离开保护：必须在改 S、render、openTenantEditor 或 closeModal 之前；即使已在目标页也执行。
+    const leaveFn = (typeof window !== 'undefined' && typeof window.prepareRouteLeave === 'function')
+      ? window.prepareRouteLeave
+      : (typeof prepareRouteLeave === 'function' ? prepareRouteLeave : null);
+    if (leaveFn && !(await leaveFn())) return;
+    window.closeTaskCenterModal();
+
+    const projOk = switchTaskProjectIfNeeded(ctx.project);
+    const projMismatch = !projOk && ctx && ctx.project && typeof S !== 'undefined' && S.project !== ctx.project;
+
+    try {
+      if (kind === 'photo_link') {
+        const failedItems = (snap.result && Array.isArray(snap.result.failed_items)) ? snap.result.failed_items : [];
+        const wantPage = ctx.target_kind === 'tenant' ? 'tenant' : 'fire';
+        if (typeof S === 'undefined') return;
+        if (!projMismatch) {
+          if (S.page !== wantPage) {
+            if (anyModalVisible() && typeof closeModal === 'function') closeModal();
+            if (typeof go === 'function') await go(wantPage, { skipLeaveCheck: true });
+          }
+          if (S.page !== wantPage) return;
+          if (wantPage === 'tenant') {
+            if (ctx.month && S.tenantMonth !== ctx.month) {
+              S.tenantMonth = ctx.month;
+              if (typeof saveState === 'function') saveState();
+              if (typeof render === 'function') await render();
+            }
+            const idx = (typeof T !== 'undefined' && T && Array.isArray(T.rows)) ? T.rows.findIndex((r) => r.name === ctx.tenant) : -1;
+            if (idx >= 0 && typeof openTenantEditor === 'function') {
+              // 旧承租弹窗先同步替换（同一次同步执行内完成 close + open，不会闪屏，草稿已在离开保护里落盘）。
+              if (anyModalVisible() && typeof closeModal === 'function') closeModal();
+              openTenantEditor(idx);
+            } else {
+              toast('名册中暂未找到该承租单位，已回到承租月检页', true);
+              return;
+            }
+          } else {
+            if (ctx.month && (S.month !== ctx.month || !S.monthPicked)) {
+              S.month = ctx.month;
+              S.monthPicked = true;
+              S.editing = null;
+              if (typeof saveState === 'function') saveState();
+              if (typeof render === 'function') await render();
+            }
+            if (ctx.building && S.page === 'fire') {
+              if (anyModalVisible() && typeof closeModal === 'function') closeModal();
+              S.editing = { building: ctx.building, draft: (S.records || {})[ctx.building] || null, isNew: !((S.records || {})[ctx.building]) };
+              if (typeof render === 'function') await render();
+            }
+            if (!(S.editing && S.editing.building === ctx.building)) return;
+          }
+          if (typeof window._openDailyLinkAfterGoto === 'function') {
+            window._openDailyLinkAfterGoto(ctx, failedItems);
+          }
+        } else {
+          if (S.page !== wantPage && typeof go === 'function') await go(wantPage, { skipLeaveCheck: true });
+        }
+        return;
+      }
+
+      let page = 'fire';
+      if (kind === 'upload' || kind === 'video_upload' || isVideoTask(snap)) {
+        // 视频或每日来源照片统一回每日巡检页；旧视频快照缺 upload_kind 时由 isVideoTask 识别，不再误跳实测页。
+        if (isVideoTask(snap) || ctx.upload_kind === 'daily') page = 'daily';
+        else if (ctx.upload_kind === 'tenant') page = 'tenant';
+        else page = 'fire';
+      } else if (kind === 'backup' || kind === 'gc' || ctx.export_kind === 'backup') {
+        page = 'data';
+      } else {
+        const ek = ctx.export_kind || '';
+        if (ek.indexOf('tenant') === 0) page = 'tenant';
+        else if (ek === 'ledger-xlsx') page = 'ledger';
+      }
+      if (typeof S === 'undefined') return;
+      if (anyModalVisible() && typeof closeModal === 'function') closeModal();
+
+      const dtOk = page === 'daily' && typeof ctx.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(ctx.date);
+      if (!projMismatch) {
+        if (page === 'daily' && dtOk && typeof setDailyDate === 'function') {
+          setDailyDate(ctx.date);
+        } else if (page === 'fire' && ctx.month) {
+          S.month = ctx.month;
+          S.monthPicked = true;
+        } else if (page === 'tenant' && ctx.month) {
+          S.tenantMonth = ctx.month;
+        }
+      }
+      if (S.page !== page && typeof go === 'function') {
+        await go(page, { skipLeaveCheck: true });
+      } else if (S.page === page && page !== 'daily' && typeof render === 'function') {
+        await render();
+      }
+      // 已在每日页时 go 会重建 D（用 S.dailyDate）；若 D 仍是旧日期则显式切日期刷新。
+      if (page === 'daily' && !projMismatch && dtOk && S.page === 'daily'
+          && typeof D !== 'undefined' && D && D.date !== ctx.date && typeof setDailyDateAndReload === 'function') {
+        await setDailyDateAndReload(ctx.date);
+      }
+    } catch (_) {}
   }
 
   async function handleTcAction(act, btn) {
@@ -836,6 +1166,17 @@
       return;
     }
     if (act === 'retry') {
+      const snapForRetry = findSnapById(id);
+      if (isVideoTask(snapForRetry)) {
+        // 视频任务绝不走 /api/tasks/retry（后端那里按 photo-batch 处理）：改走视频批次接口。
+        const vr = snapForRetry.result || {};
+        const vbid = vr.batch_id || (snapForRetry.context || {}).batch_id || bid;
+        if (vbid) {
+          const vmode = (Number(vr.remaining_pending || 0) > 0 || vr.cancelled || snapForRetry.cancelled) ? 'pending' : 'failed';
+          await retryBatchTask('upload-resume', btn, id, vbid, vmode);
+          return;
+        }
+      }
       btn.disabled = true;
       btn.textContent = '正在重试…';
       const r = await tcApi('/api/tasks/retry', { task: id });
@@ -856,28 +1197,19 @@
       return;
     }
     if (act === 'upload-retry-failed' || act === 'upload-resume' || act === 'batch-resume-raw') {
-      const mode = act === 'upload-retry-failed' ? 'failed' : 'pending';
-      btn.disabled = true;
-      const r = await tcApi('/api/photo-batch/retry', { batch_id: bid, mode });
-      if (r && r.ok && r.data && r.data.task) {
-        if (id) await TC.ackTasks([id]);
-        TC.loadUnfinishedBatches();
-        if (_tcModalMode === 'detail' && _tcDetailId !== r.data.task) _tcDetailId = r.data.task;
-        TC.trackTask(r.data.task);
-        toast(mode === 'failed' ? '已开始重试未成功的照片（自动去重，已入库的不会重复）' : '已继续上传剩余照片');
-        window.openTaskDetailInCenter(r.data.task);
-      } else {
-        btn.disabled = false;
-        toast((r && r.error) || '无法启动上传，请稍后再试', true);
-      }
+      await retryBatchTask(act, btn, id, bid);
       return;
     }
     if (act === 'batch-discard') {
-      const ok = await tcConfirm('确定丢弃这批还没传的照片吗？\n\n只会清理本机暂存区里未传成功的临时副本，已经上传入库的照片和任何正式数据都不会受影响。', { title: '丢弃未传照片', okText: '丢弃未传部分', danger: true });
+      const dSnap = findSnapById(id);
+      const isVid = isVideoTask(dSnap);
+      const ok = await tcConfirm(
+        isVid ? '确定丢弃这批还没传完的视频暂存吗？\n\n只会清理本机暂存区里未入库的视频临时分片，已经入库的视频和照片都不会受影响。' : '确定丢弃这批还没传的照片吗？\n\n只会清理本机暂存区里未传成功的临时副本，已经上传入库的照片和任何正式数据都不会受影响。',
+        { title: isVid ? '丢弃未传视频' : '丢弃未传照片', okText: '丢弃未传部分', danger: true });
       if (!ok) return;
-      const r = await tcApi('/api/photo-batch/discard', { batch_id: bid });
+      const r = await tcApi(isVid ? '/api/video-batch/discard' : '/api/photo-batch/discard', { batch_id: bid });
       if (r && r.ok) {
-        toast('已清理未传的暂存照片，已入库的照片不受影响');
+        toast(isVid ? '已清理未传完的视频暂存，已入库的视频不受影响' : '已清理未传的暂存照片，已入库的照片不受影响');
         TC.loadUnfinishedBatches();
         TC.refreshNow();
       } else {
@@ -896,60 +1228,7 @@
       return;
     }
     if (act === 'goto') {
-      const snap = findSnapById(id);
-      const ctx = (snap && snap.context) || {};
-      const kind = (snap && snap.kind) || '';
-      if (kind === 'photo_link') {
-        const failedItems = (snap && snap.result && Array.isArray(snap.result.failed_items)) ? snap.result.failed_items : [];
-        window.closeTaskCenterModal();
-        try {
-          const wantPage = ctx.target_kind === 'tenant' ? 'tenant' : 'fire';
-          if (ctx.project && typeof S !== 'undefined' && S.project !== ctx.project) S.project = ctx.project;
-          if (typeof S !== 'undefined' && S.page !== wantPage) await go(wantPage);
-          // go() 可能被用户「离开未保存内容」确认框取消：只有确实到达目标页才继续，绝不乱弹浮层。
-          if (typeof S === 'undefined' || S.page !== wantPage) return;
-
-          if (wantPage === 'tenant') {
-            if (ctx.month && S.tenantMonth !== ctx.month) {
-              S.tenantMonth = ctx.month;
-              if (typeof render === 'function') await render();
-            }
-            const idx = (typeof T !== 'undefined' && T && Array.isArray(T.rows)) ? T.rows.findIndex((r) => r.name === ctx.tenant) : -1;
-            if (idx >= 0 && typeof openTenantEditor === 'function') {
-              openTenantEditor(idx);
-            } else {
-              toast('名册中暂未找到该承租单位，已回到承租月检页', true);
-              return;
-            }
-          } else {
-            if (ctx.month) { S.month = ctx.month; S.monthPicked = true; }
-            S.editing = null;
-            if (typeof render === 'function') await render(); // 等 S.records 拉取完成
-            if (ctx.building && S.page === 'fire' && typeof render === 'function') {
-              S.editing = { building: ctx.building, draft: (S.records || {})[ctx.building] || null, isNew: !((S.records || {})[ctx.building]) };
-              await render();
-            }
-            if (!(S.editing && S.editing.building === ctx.building)) return;
-          }
-          // 目标编辑器已就绪：重开选择器并预选上次未关联成功的照片，让用户直接接着处理。
-          if (typeof window._openDailyLinkAfterGoto === 'function') {
-            window._openDailyLinkAfterGoto(ctx, failedItems);
-          }
-        } catch (_) {}
-        return;
-      }
-      let page = 'fire';
-      if (kind === 'upload') {
-        page = ctx.upload_kind === 'daily' ? 'daily' : (ctx.upload_kind === 'tenant' ? 'tenant' : 'fire');
-      } else if (kind === 'backup' || kind === 'gc' || ctx.export_kind === 'backup') {
-        page = 'data';
-      } else {
-        const ek = ctx.export_kind || '';
-        if (ek.indexOf('tenant') === 0) page = 'tenant';
-        else if (ek === 'ledger-xlsx') page = 'ledger';
-      }
-      window.closeTaskCenterModal();
-      try { await go(page); } catch (_) {}
+      await handleGotoTask(id);
       return;
     }
     if (act === 'restart-now') {
@@ -970,4 +1249,10 @@
       return;
     }
   }
+
+  // 内部入口挂载到 TC：便于诊断与自动化测试直接驱动渲染与动作分支。
+  TC.handleTcAction = handleTcAction;
+  TC.buildListHtml = buildListHtml;
+  TC.snapCardHtml = snapCardHtml;
+  TC.ANCHOR_SPECS = ANCHOR_SPECS;
 })();

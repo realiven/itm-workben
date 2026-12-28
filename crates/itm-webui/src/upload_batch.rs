@@ -11,7 +11,7 @@
 //!   绝不会把照片传进错的地方。
 //! - 业务入库核心与原同步上传接口共用同一份函数（`store_one_standard` / `store_one_daily`），不分叉。
 
-use crate::adapter::{revive_photo, safe_photo_name};
+use crate::adapter::safe_photo_name;
 use crate::photo_store::{self, UploadPhotoOutcome};
 use crate::tasks::{TaskHandle, TaskRegistry};
 use serde_json::{json, Value};
@@ -63,19 +63,20 @@ pub(crate) fn store_one_standard(
     if bytes.is_empty() {
         return SingleUploadOutcome::Failed { reason: format!("{name}：文件内容为空") };
     }
-    match photo_store::store_photo_upload_dedup(blobs, dir, &name, bytes) {
+    // 数据库不可用（如备份恢复关库期间）直接报失败，绝不继续写文件后假装成功。
+    if ds.lock().unwrap_or_else(|e| e.into_inner()).store.is_none() {
+        return SingleUploadOutcome::Failed {
+            reason: format!("{name}：数据库暂不可用，撤销删除标记失败（未写入照片）"),
+        };
+    }
+    // 写文件前先撤墓碑成功并查库复核（钩子内只短暂借 ds，不持索引锁）；撤墓碑失败则不落盘任何文件。
+    let before_write = |hash: &str, actual: &str| -> Result<(), String> {
+        let mut d = ds.lock().unwrap_or_else(|e| e.into_inner());
+        crate::adapter::revive_photo_hash(&mut d, dir, actual, hash)
+    };
+    match photo_store::store_photo_upload_dedup_hook(blobs, dir, &name, bytes, Some(&before_write)) {
         Ok(UploadPhotoOutcome::Added(hash, actual_name)) => {
-            let rev_res = {
-                let mut d = ds.lock().unwrap_or_else(|e| e.into_inner());
-                revive_photo(&mut d, dir, &actual_name)
-            };
-            match rev_res {
-                Ok(()) => SingleUploadOutcome::Added { actual_name, hash },
-                Err(e) => {
-                    let _ = photo_store::delete_photo(dir, &actual_name);
-                    SingleUploadOutcome::Failed { reason: format!("{actual_name}：{e}") }
-                }
-            }
+            SingleUploadOutcome::Added { actual_name, hash }
         }
         Ok(UploadPhotoOutcome::Duplicate(existing_name)) => {
             SingleUploadOutcome::Duplicate { label: existing_name }
@@ -95,19 +96,18 @@ pub(crate) fn store_one_existing_bytes(
     if safe_photo_name(candidate_name).is_none() {
         return SingleUploadOutcome::Failed { reason: format!("{candidate_name}：文件名或格式不支持") };
     }
-    match photo_store::store_photo_bytes_dedup(blobs, dir, candidate_name, bytes) {
+    if ds.lock().unwrap_or_else(|e| e.into_inner()).store.is_none() {
+        return SingleUploadOutcome::Failed {
+            reason: format!("{candidate_name}：数据库暂不可用，撤销删除标记失败（未写入照片）"),
+        };
+    }
+    let before_write = |hash: &str, actual: &str| -> Result<(), String> {
+        let mut d = ds.lock().unwrap_or_else(|e| e.into_inner());
+        crate::adapter::revive_photo_hash(&mut d, dir, actual, hash)
+    };
+    match photo_store::store_photo_bytes_dedup_hook(blobs, dir, candidate_name, bytes, Some(&before_write)) {
         Ok(UploadPhotoOutcome::Added(hash, actual_name)) => {
-            let rev_res = {
-                let mut d = ds.lock().unwrap_or_else(|e| e.into_inner());
-                revive_photo(&mut d, dir, &actual_name)
-            };
-            match rev_res {
-                Ok(()) => SingleUploadOutcome::Added { actual_name, hash },
-                Err(e) => {
-                    let _ = photo_store::delete_photo(dir, &actual_name);
-                    SingleUploadOutcome::Failed { reason: format!("{actual_name}：{e}") }
-                }
-            }
+            SingleUploadOutcome::Added { actual_name, hash }
         }
         Ok(UploadPhotoOutcome::Duplicate(existing_name)) => SingleUploadOutcome::Duplicate { label: existing_name },
         Err(e) => SingleUploadOutcome::Failed { reason: format!("{candidate_name}：{e}") },
@@ -130,6 +130,11 @@ pub(crate) fn store_one_daily(
     if bytes.is_empty() {
         return SingleUploadOutcome::Failed { reason: format!("{candidate_name}：文件内容为空") };
     }
+    if ds.lock().unwrap_or_else(|e| e.into_inner()).store.is_none() {
+        return SingleUploadOutcome::Failed {
+            reason: format!("{candidate_name}：数据库暂不可用，撤销删除标记失败（未写入照片）"),
+        };
+    }
     let extra_known: BTreeMap<String, String> = {
         let d = ds.lock().unwrap_or_else(|e| e.into_inner());
         let mut cache = daily_hash_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -142,19 +147,13 @@ pub(crate) fn store_one_daily(
         }
         known
     };
-    match photo_store::store_photo_upload_dedup_extra(blobs, dir, candidate_name, bytes, &extra_known) {
+    let before_write = |hash: &str, actual: &str| -> Result<(), String> {
+        let mut d = ds.lock().unwrap_or_else(|e| e.into_inner());
+        crate::adapter::revive_photo_hash(&mut d, dir, actual, hash)
+    };
+    match photo_store::store_photo_upload_dedup_extra_hook(blobs, dir, candidate_name, bytes, &extra_known, Some(&before_write)) {
         Ok(UploadPhotoOutcome::Added(hash, actual_name)) => {
-            let rev_res = {
-                let mut d = ds.lock().unwrap_or_else(|e| e.into_inner());
-                revive_photo(&mut d, dir, &actual_name)
-            };
-            match rev_res {
-                Ok(()) => SingleUploadOutcome::Added { actual_name, hash },
-                Err(e) => {
-                    let _ = photo_store::delete_photo(dir, &actual_name);
-                    SingleUploadOutcome::Failed { reason: format!("{actual_name}：{e}") }
-                }
-            }
+            SingleUploadOutcome::Added { actual_name, hash }
         }
         Ok(UploadPhotoOutcome::Duplicate(label)) => SingleUploadOutcome::Duplicate { label },
         Err(e) => SingleUploadOutcome::Failed { reason: format!("{candidate_name}：{}", clean_photo_err(e)) },
@@ -179,22 +178,42 @@ fn meta_path(dir: &Path) -> PathBuf {
     dir.join("meta.json")
 }
 
-fn read_meta(dir: &Path) -> Result<Value, String> {
+fn lock_meta() -> std::sync::MutexGuard<'static, ()> {
+    META_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 不加锁读 meta：仅供已持有 `META_IO_LOCK` 的读-改-写临界区调用，严禁持 `META_IO_LOCK` 时再调 `read_meta`。
+fn read_meta_unlocked(dir: &Path) -> Result<Value, String> {
     let text = std::fs::read_to_string(meta_path(dir))
         .map_err(|e| format!("读取上传批次信息失败：{e}"))?;
     serde_json::from_str(&text).map_err(|_| "上传批次信息损坏，无法读取".to_string())
 }
 
-fn write_meta(dir: &Path, meta: &Value) -> Result<(), String> {
-    let _guard = META_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+fn read_meta(dir: &Path) -> Result<Value, String> {
+    let _guard = lock_meta();
+    read_meta_unlocked(dir)
+}
+
+/// 不加锁原子写 meta：仅供已持有 `META_IO_LOCK` 的临界区调用。
+fn write_meta_unlocked(dir: &Path, meta: &Value) -> Result<(), String> {
     let tmp = dir.join("meta.json.tmp");
     let bytes = serde_json::to_vec_pretty(meta).map_err(|e| e.to_string())?;
-    std::fs::write(&tmp, bytes).map_err(|e| format!("写入批次进度失败：{e}"))?;
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp).map_err(|e| format!("写入批次进度失败：{e}"))?;
+        f.write_all(&bytes).map_err(|e| format!("写入批次进度失败：{e}"))?;
+        f.sync_all().map_err(|e| format!("写入批次进度失败：{e}"))?;
+    }
     if let Err(e) = std::fs::rename(&tmp, meta_path(dir)) {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("保存批次进度失败：{e}"));
     }
     Ok(())
+}
+
+fn write_meta(dir: &Path, meta: &Value) -> Result<(), String> {
+    let _guard = lock_meta();
+    write_meta_unlocked(dir, meta)
 }
 
 fn now_ms() -> u64 {
@@ -282,7 +301,8 @@ pub fn append_item_bytes(
         return Err(format!("单张照片超过 {} MB 上限", MAX_SINGLE_BYTES / 1024 / 1024));
     }
     let bdir = batch_dir(data_dir, batch_id);
-    let mut meta = read_meta(&bdir)?;
+    let _meta_guard = lock_meta();
+    let mut meta = read_meta_unlocked(&bdir)?;
     if meta.get("started_once").and_then(|v| v.as_bool()).unwrap_or(false) {
         return Err("该批次已开始上传，不能再追加新照片；如需补传请新建上传".into());
     }
@@ -328,7 +348,10 @@ pub fn append_item_bytes(
     if let Some(arr) = meta.get_mut("items").and_then(|v| v.as_array_mut()) {
         arr.push(item);
     }
-    write_meta(&bdir, &meta)?;
+    if let Err(e) = write_meta_unlocked(&bdir, &meta) {
+        let _ = std::fs::remove_file(bdir.join(&file_name));
+        return Err(e);
+    }
     Ok(json!({ "seq": seq, "staged": seq }))
 }
 
@@ -365,58 +388,62 @@ pub fn start_batch_task(
         return Err("批次号不合法".into());
     }
     let bdir = batch_dir(data_dir, batch_id);
-    let mut meta = read_meta(&bdir)?;
 
-    // 同一时刻最多一个批量上传在跑：保护磁盘 IO 与内存预算，避免多个大批次互相抢。
-    if tasks.running_count_by_kinds(&["upload"]) > 0 {
+    // 快速友好预检（真正防 TOCTOU 的最终互斥由下方 spawn_singleton_as 在同一次 tasks map 锁内完成）。
+    // 照片与视频共用同一把入库互斥：["upload", "video_upload"]。
+    if tasks.running_count_by_kinds(&["upload", "video_upload"]) > 0 {
         return Err("已有照片上传任务正在进行，请在左侧任务区查看或等它完成后再试".into());
     }
 
-    if mode == "failed" {
-        if let Some(items) = meta.get_mut("items").and_then(|v| v.as_array_mut()) {
-            for it in items.iter_mut() {
-                if it.get("status").and_then(|s| s.as_str()) == Some("failed") {
-                    it["status"] = json!("pending");
-                    it["error"] = json!("");
+    // 整个「读 meta → 改状态 → 写回 meta」放进同一把 META_IO_LOCK；释放该锁后才调用 tasks 方法（固定锁顺序防死锁）。
+    let (prev_started_once, prev_task_id, task_id, label, kind, dir, date, project, month, building, tenant, pending_len) = {
+        let _meta_guard = lock_meta();
+        let mut meta = read_meta_unlocked(&bdir)?;
+        if mode == "failed" {
+            if let Some(items) = meta.get_mut("items").and_then(|v| v.as_array_mut()) {
+                for it in items.iter_mut() {
+                    if it.get("status").and_then(|s| s.as_str()) == Some("failed") {
+                        it["status"] = json!("pending");
+                        it["error"] = json!("");
+                    }
                 }
             }
         }
-    }
-    let pending_seqs: Vec<u64> = meta
-        .get("items")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter(|it| it.get("status").and_then(|s| s.as_str()) == Some("pending"))
-                .filter_map(|it| it.get("seq").and_then(|s| s.as_u64()))
-                .collect()
-        })
-        .unwrap_or_default();
-    if pending_seqs.is_empty() {
-        return Err("该批次没有待上传的照片".into());
-    }
+        let pending_count = meta
+            .get("items")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter(|it| it.get("status").and_then(|s| s.as_str()) == Some("pending")).count())
+            .unwrap_or(0);
+        if pending_count == 0 {
+            return Err("该批次没有待上传的照片".into());
+        }
+        let task_id = if req_task_id.trim().is_empty() {
+            itm_store::new_entity_id()
+        } else {
+            req_task_id.trim().to_string()
+        };
+        let label = meta.get("label").and_then(|v| v.as_str()).unwrap_or("上传照片").to_string();
+        let kind = meta.get("kind").and_then(|v| v.as_str()).unwrap_or("fire").to_string();
+        let dir_str = meta.get("dir").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if dir_str.is_empty() {
+            return Err("批次目标目录为空".into());
+        }
+        let date = meta.get("date").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let project = meta.get("project").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let month = meta.get("month").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let building = meta.get("building").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let tenant = meta.get("tenant").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let prev_started_once = meta.get("started_once").and_then(|v| v.as_bool()).unwrap_or(false);
+        let prev_task_id = meta.get("task_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
 
-    let task_id = if req_task_id.trim().is_empty() {
-        itm_store::new_entity_id()
-    } else {
-        req_task_id.trim().to_string()
+        meta["started_once"] = json!(true);
+        meta["task_id"] = json!(task_id.clone());
+        write_meta_unlocked(&bdir, &meta)?;
+        (
+            prev_started_once, prev_task_id, task_id, label, kind, PathBuf::from(dir_str),
+            date, project, month, building, tenant, pending_count,
+        )
     };
-    let label = meta.get("label").and_then(|v| v.as_str()).unwrap_or("上传照片").to_string();
-    let kind = meta.get("kind").and_then(|v| v.as_str()).unwrap_or("fire").to_string();
-    let dir_str = meta.get("dir").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    if dir_str.is_empty() {
-        return Err("批次目标目录为空".into());
-    }
-    let dir = PathBuf::from(&dir_str);
-    let date = meta.get("date").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let project = meta.get("project").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let month = meta.get("month").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let building = meta.get("building").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let tenant = meta.get("tenant").and_then(|v| v.as_str()).unwrap_or("").to_string();
-
-    meta["started_once"] = json!(true);
-    meta["task_id"] = json!(task_id.clone());
-    write_meta(&bdir, &meta)?;
 
     let context = json!({
         "batch_id": batch_id,
@@ -426,7 +453,7 @@ pub fn start_batch_task(
         "date": date,
         "building": building,
         "tenant": tenant,
-        "total_pending": pending_seqs.len(),
+        "total_pending": pending_len,
     });
 
     let data_dir_c = data_dir.to_path_buf();
@@ -434,7 +461,7 @@ pub fn start_batch_task(
     let bid_c = batch_id.to_string();
     let include_extra_failed = mode != "failed";
 
-    tasks.spawn_as(Some(&task_id), &label, "upload", context, move |handle| {
+    let spawn_res = tasks.spawn_singleton_as(Some(&task_id), &label, "upload", context, &["upload", "video_upload"], "已有照片上传任务正在进行，请在左侧任务区查看或等它完成后再试", move |handle| {
         let result = run_batch_worker(
             &bdir_c,
             &data_dir_c,
@@ -477,7 +504,19 @@ pub fn start_batch_task(
             }
         }
         Ok(Value::Null)
-    })?;
+    });
+    if let Err(e) = spawn_res {
+        // 原子登记失败（单例互斥/同号冲突/容量满/恢复封锁）：按我们写入的 task_id 条件回滚 meta，不覆盖其他新启动的批次。
+        let _meta_guard = lock_meta();
+        if let Ok(mut m) = read_meta_unlocked(&bdir) {
+            if m.get("task_id").and_then(|v| v.as_str()) == Some(task_id.as_str()) {
+                m["task_id"] = json!(prev_task_id);
+                m["started_once"] = json!(prev_started_once);
+                let _ = write_meta_unlocked(&bdir, &m);
+            }
+        }
+        return Err(e);
+    }
 
     Ok(json!({ "task": task_id, "batch_id": batch_id }))
 }
@@ -496,7 +535,10 @@ fn run_batch_worker(
     handle: &TaskHandle,
     include_extra_failed: bool,
 ) -> Result<Value, String> {
-    let meta = read_meta(bdir)?;
+    let meta = {
+        let _g = lock_meta();
+        read_meta_unlocked(bdir)?
+    };
     let label = meta.get("label").and_then(|v| v.as_str()).unwrap_or("上传照片").to_string();
     let items = meta.get("items").and_then(|v| v.as_array()).cloned().unwrap_or_default();
     let total_all = items.len();
@@ -550,7 +592,10 @@ fn run_batch_worker(
         }
         // 找到当前项快照
         let item_opt = {
-            let m = read_meta(bdir)?;
+            let m = {
+                let _g = lock_meta();
+                read_meta_unlocked(bdir)?
+            };
             m.get("items").and_then(|v| v.as_array()).and_then(|arr| {
                 arr.iter().find(|it| it.get("seq").and_then(|s| s.as_u64()) == Some(*seq)).cloned()
             })
@@ -596,7 +641,8 @@ fn run_batch_worker(
 
         // 更新 meta 中对应 seq 项状态并原子落盘（断电最多丢当前未写完的 1 张，重跑会被去重兜底不会重复）。
         {
-            let mut m = read_meta(bdir).unwrap_or_else(|_| meta.clone());
+            let _meta_guard = lock_meta();
+            let mut m = read_meta_unlocked(bdir).unwrap_or_else(|_| meta.clone());
             if let Some(arr) = m.get_mut("items").and_then(|v| v.as_array_mut()) {
                 if let Some(slot) = arr.iter_mut().find(|it| it.get("seq").and_then(|s| s.as_u64()) == Some(*seq)) {
                     match &outcome {
@@ -617,7 +663,7 @@ fn run_batch_worker(
                     }
                 }
             }
-            if let Err(e) = write_meta(bdir, &m) {
+            if let Err(e) = write_meta_unlocked(bdir, &m) {
                 crate::trace(&format!("批次 {batch_id} meta 写入失败（继续处理后续照片）：{e}"));
             }
         }
@@ -643,7 +689,10 @@ fn run_batch_worker(
     }
 
     // 统计整个批次当前的 pending 剩余数（未传/被取消剩下的）。
-    let final_meta = read_meta(bdir).unwrap_or_else(|_| meta.clone());
+    let final_meta = {
+        let _g = lock_meta();
+        read_meta_unlocked(bdir).unwrap_or_else(|_| meta.clone())
+    };
     let final_items = final_meta.get("items").and_then(|v| v.as_array()).cloned().unwrap_or_default();
     let remaining_pending = final_items
         .iter()
@@ -783,7 +832,24 @@ pub fn discard_batch(data_dir: &Path, tasks: &TaskRegistry, batch_id: &str) -> R
     if !tid.is_empty() && tasks.is_running(tid) {
         return Err("该批次正在上传中，请先取消任务再丢弃未传照片".into());
     }
-    let unhandled = meta
+    // 额外核对是否有同 batch_id 的运行中上传任务（防止 meta.task_id 尚未刷新时的极小窗口）。
+    let running_same = tasks.active_snapshots().into_iter().any(|t| {
+        t.state == crate::tasks::TaskState::Running
+            && t.kind == "upload"
+            && t.context.get("batch_id").and_then(|v| v.as_str()) == Some(batch_id)
+    });
+    if running_same {
+        return Err("该批次正在上传中，请先取消任务再丢弃未传照片".into());
+    }
+    // 拿 META 锁内只做文件与 meta 操作（不再调 tasks 方法）；若 task_id 已被新启动改写则拒绝。
+    let _meta_guard = lock_meta();
+    let meta_now = read_meta_unlocked(&bdir)?;
+    if meta_now.get("task_id").and_then(|v| v.as_str()).unwrap_or("")
+        != meta.get("task_id").and_then(|v| v.as_str()).unwrap_or("")
+    {
+        return Err("批次刚启动或状态已变化，请先确认任务未在运行后再丢弃".into());
+    }
+    let unhandled = meta_now
         .get("items")
         .and_then(|v| v.as_array())
         .map(|arr| arr.iter().filter(|it| matches!(it.get("status").and_then(|s| s.as_str()), Some("pending" | "failed"))).count())

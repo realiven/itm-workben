@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// 用户关闭自动同步时立即中止正在进行的同步（返回统一取消原因）。
 pub fn check_cancel(cancel: Option<&AtomicBool>) -> Result<(), String> {
@@ -86,17 +86,42 @@ pub fn is_daily_video_rel_path(rel: &str) -> bool {
     is_daily_owner_segment(parts[2]) && is_video_filename(parts[3])
 }
 
-/// 校验并对齐对端传来的相对路径，拒绝 `..`、绝对路径、隐藏目录和非法字符。
+/// Windows 保留设备名（按第一个 `.` 前的 stem 去首尾空格/点后大写匹配，含上标 ¹²³ 形式）。
+fn is_windows_reserved_segment(part: &str) -> bool {
+    let stem = part
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches([' ', '.']);
+    let upper = stem.to_ascii_uppercase();
+    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return true;
+    }
+    matches!(
+        upper.strip_prefix("COM").or_else(|| upper.strip_prefix("LPT")),
+        Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+    )
+}
+
+/// 校验并对齐对端传来的相对路径，拒绝 `..`、绝对路径、隐藏目录、非法字符、
+/// 段尾 `.`/空格与 Windows 保留设备名（含 COM¹/LPT² 等上标写法及带扩展名形式）。
 pub fn safe_rel_path(rel: &str) -> Result<PathBuf, String> {
     if rel.is_empty() || rel.len() > MAX_PATH_LEN {
         return Err("照片路径为空或过长".into());
     }
+    // 反斜杠一律拒绝（与历史行为及 is_daily_video_rel_path 一致，避免路径分隔符歧义）。
+    if rel.contains('\\') {
+        return Err(format!("照片路径非法：{rel}"));
+    }
     let mut out = PathBuf::new();
-    for part in rel.split('/') {
+    for part in rel.split(['/', '\\']) {
         if part.is_empty()
             || part == "."
             || part == ".."
             || part.starts_with('.')
+            || part.ends_with('.')
+            || part.ends_with(' ')
+            || is_windows_reserved_segment(part)
             || part.contains('\\')
             || part.contains(':')
             || part
@@ -206,7 +231,9 @@ impl LocalPhotoIndex {
         }
     }
 
-    fn save(&self, dir: &Path) -> Result<(), String> {
+    /// 不加锁的原子写盘实现：只允许在已持有 `PHOTO_INDEX_LOCK`（或由不加锁内部函数组合）时调用。
+    /// 写唯一后缀 `.tmp` → `sync_all` → `fs::rename` 原子替换；失败时保留旧索引、清理自己的 tmp 并返回 Err。
+    fn save_unlocked(&self, dir: &Path) -> Result<(), String> {
         fs::create_dir_all(dir).map_err(|e| format!("创建照片目录失败：{e}"))?;
         let mut text = String::from("{\"files\":{");
         for (i, (k, v)) in self.files.iter().enumerate() {
@@ -221,26 +248,47 @@ impl LocalPhotoIndex {
         }
         text.push_str("}}");
         let path = dir.join(PHOTO_INDEX_NAME);
-        let tmp = dir.join(format!("{PHOTO_INDEX_NAME}.tmp"));
+        static INDEX_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = INDEX_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = dir.join(format!(
+            "{PHOTO_INDEX_NAME}.{}-{nanos}-{seq}.tmp",
+            std::process::id()
+        ));
         let write_res = (|| -> Result<(), String> {
             let mut f = File::create(&tmp).map_err(|e| e.to_string())?;
             f.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
             f.sync_all().map_err(|e| e.to_string())?;
+            drop(f);
             Ok(())
         })();
         if let Err(e) = write_res {
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }
-        if fs::rename(&tmp, &path).is_err() {
-            // Windows 上目标已存在时 rename 会失败，先删旧索引再改名；索引只是缓存，失败不阻断同步。
-            if let Err(e) = fs::remove_file(&path).and_then(|_| fs::rename(&tmp, &path)) {
-                let _ = fs::remove_file(&tmp);
-                return Err(e.to_string());
-            }
+        // Windows 的 std::fs::rename（MoveFileEx REPLACE_EXISTING）本就原子替换已存在目标文件；
+        // 绝不再先 remove_file(&path)——rename 失败（如目标被占用）时保留旧索引原样并清理自己的 tmp。
+        if let Err(e) = fs::rename(&tmp, &path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("替换照片索引失败：{e}"));
         }
         Ok(())
     }
+
+    #[cfg(test)]
+    fn save(&self, dir: &Path) -> Result<(), String> {
+        let _guard = lock_photo_index();
+        self.save_unlocked(dir)
+    }
+}
+
+fn lock_photo_index() -> std::sync::MutexGuard<'static, ()> {
+    crate::PHOTO_INDEX_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn json_escape(s: &str) -> String {
@@ -408,23 +456,40 @@ fn parse_index_files(text: &str) -> std::collections::BTreeMap<String, String> {
     empty_map
 }
 
-fn index_set_hash(dir: &Path, filename: &str, hash_hex: &str) {
+/// 不加锁的内部读改写实现：调用方必须已持有 `PHOTO_INDEX_LOCK`。
+fn index_set_hash_unlocked(dir: &Path, filename: &str, hash_hex: &str) {
     let mut idx = LocalPhotoIndex::load(dir);
     idx.files.insert(filename.to_string(), hash_hex.to_string());
-    if let Err(e) = idx.save(dir) {
+    if let Err(e) = idx.save_unlocked(dir) {
         eprintln!("更新照片索引 {} 失败：{e}", dir.join(PHOTO_INDEX_NAME).display());
     }
 }
 
-fn index_remove_hash(dir: &Path, filename: &str) {
+/// 不加锁的内部读改写实现：调用方必须已持有 `PHOTO_INDEX_LOCK`。
+fn index_remove_hash_unlocked(dir: &Path, filename: &str) {
     let mut idx = LocalPhotoIndex::load(dir);
     idx.files.remove(filename);
-    if let Err(e) = idx.save(dir) {
+    if let Err(e) = idx.save_unlocked(dir) {
         eprintln!("更新照片索引 {} 失败：{e}", dir.join(PHOTO_INDEX_NAME).display());
     }
 }
 
-fn index_set_for_dest(dest: &Path, hash_hex: &str) {
+/// 带进程级锁的原子「读-改-写」设置索引项（多线程并发写同目录不丢键、不互相覆盖）。
+/// 注意：不要在已持有 `PHOTO_INDEX_LOCK` 的临界区内调用本函数。
+pub fn index_set_hash(dir: &Path, filename: &str, hash_hex: &str) {
+    let _guard = lock_photo_index();
+    index_set_hash_unlocked(dir, filename, hash_hex);
+}
+
+/// 带进程级锁的原子「读-改-写」删除索引项。
+/// 注意：不要在已持有 `PHOTO_INDEX_LOCK` 的临界区内调用本函数。
+pub fn index_remove_hash(dir: &Path, filename: &str) {
+    let _guard = lock_photo_index();
+    index_remove_hash_unlocked(dir, filename);
+}
+
+/// 按目标文件路径原子更新其所在目录的 `.photo-index.json`（内部经 `index_set_hash` 加锁一次，无重入）。
+pub fn index_set_for_dest(dest: &Path, hash_hex: &str) {
     if let (Some(parent), Some(name)) = (dest.parent(), dest.file_name().and_then(|n| n.to_str())) {
         index_set_hash(parent, name, hash_hex);
     }
@@ -489,6 +554,86 @@ fn save_hash_cache(photos_root: &Path, map: &HashCacheMap) -> Result<(), String>
     })
 }
 
+/// 判断元数据是否为符号链接或重解析点（Windows junction 的 `is_symlink()` 为 false，
+/// 必须额外检查 `FILE_ATTRIBUTE_REPARSE_POINT = 0x0400` 属性位）。
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// 检查 `target` 位于 `photos_root` 内的已存在祖先目录链均无 symlink/reparse，且真实路径不越出 `photos_root`。
+fn ensure_ancestors_safe(photos_root: &Path, target: &Path) -> Result<(), String> {
+    if target == photos_root || !target.starts_with(photos_root) {
+        return Err(format!("照片目标路径不在照片根目录内：{}", target.display()));
+    }
+    // 逐级向上（不含 photos_root 本身）检查每个已存在的中间目录：不允许是 symlink / junction / reparse。
+    let mut cur = target.parent();
+    while let Some(dir) = cur {
+        if dir == photos_root || !dir.starts_with(photos_root) {
+            break;
+        }
+        match fs::symlink_metadata(dir) {
+            Ok(md) => {
+                if is_symlink_or_reparse(&md) {
+                    return Err(format!(
+                        "照片父目录含符号链接或目录联接（reparse point），拒绝越界访问：{}",
+                        dir.display()
+                    ));
+                }
+                if !md.is_dir() {
+                    return Err(format!("照片父路径不是目录：{}", dir.display()));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("检查照片父目录失败 {}：{e}", dir.display())),
+        }
+        cur = dir.parent();
+    }
+    // 兜底真实路径核对：已存在的最近祖先 canonicalize 后必须仍位于 canonicalize(photos_root) 之下。
+    if let Ok(canon_root) = fs::canonicalize(photos_root) {
+        let mut anc = target.parent();
+        while let Some(dir) = anc {
+            if fs::symlink_metadata(dir).is_ok() {
+                let canon_dir = fs::canonicalize(dir)
+                    .map_err(|e| format!("解析照片父目录真实路径失败：{e}"))?;
+                if !canon_dir.starts_with(&canon_root) {
+                    return Err(format!(
+                        "照片目标目录真实路径越出照片根目录：{}",
+                        target.display()
+                    ));
+                }
+                break;
+            }
+            anc = dir.parent();
+        }
+    }
+    Ok(())
+}
+
+/// 落盘覆盖/物理删除前的安全检查：祖先目录链无 reparse/symlink，且目标本身不是 symlink/reparse。
+fn ensure_safe_write_target(photos_root: &Path, target: &Path) -> Result<(), String> {
+    ensure_ancestors_safe(photos_root, target)?;
+    if let Ok(md) = fs::symlink_metadata(target) {
+        if is_symlink_or_reparse(&md) {
+            return Err(format!(
+                "目标路径本身是符号链接或重解析点，拒绝覆盖/删除：{}",
+                target.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// 扫描照片目录，把原图收进对象库并生成确定性排序的清单。
 /// 命中删除墓碑的照片会被当作“已删除”处理：清掉本地文件与缩略图缓存，不再进入清单。
 ///
@@ -508,7 +653,7 @@ pub fn collect_manifest(
     // 避免每次同步都把几百 MB 旧照片重新读盘算 SHA-256（改一条文字也卡照片阶段几秒）。
     let prev_cache = load_hash_cache(photos_root);
     let mut next_cache: HashCacheMap = HashCacheMap::new();
-    // 递归遍历但不跟随目录符号链接；跳过 .thumbs/.tmp 等隐藏目录与文件。
+    // 递归遍历但不跟随目录符号链接/junction/reparse；跳过 .thumbs/.tmp 等隐藏目录与文件。
     let mut stack: Vec<(PathBuf, String)> = vec![(photos_root.to_path_buf(), String::new())];
     while let Some((dir, prefix)) = stack.pop() {
         let Ok(read) = fs::read_dir(&dir) else { continue };
@@ -520,7 +665,14 @@ pub fn collect_manifest(
             if name.starts_with('.') {
                 continue;
             }
-            let Ok(ft) = item.file_type() else { continue };
+            let path = item.path();
+            // 用 symlink_metadata 配合 reparse 属性判断：junction 的 DirEntry::file_type().is_dir() 为 true，
+            // 若只看 file_type 会递归扫进 junction 指向的外部目录。
+            let Ok(md) = fs::symlink_metadata(&path) else { continue };
+            if is_symlink_or_reparse(&md) {
+                continue;
+            }
+            let ft = md.file_type();
             let rel = if prefix.is_empty() {
                 name.to_string()
             } else {
@@ -534,13 +686,19 @@ pub fn collect_manifest(
                 if rel.len() > MAX_PATH_LEN {
                     continue;
                 }
-                let Ok(fs_meta) = item.metadata() else { continue };
-                let fs_size = fs_meta.len();
+                if let Err(e) = safe_rel_path(&rel) {
+                    if scan.first_error.is_none() {
+                        scan.first_error = Some(format!("{}：{e}", path.display()));
+                    }
+                    scan.skipped += 1;
+                    continue;
+                }
+                let fs_size = md.len();
                 let size_limit = if is_video_filename(name) { MAX_VIDEO_SIZE } else { MAX_PHOTO_SIZE };
                 if fs_size == 0 || fs_size > size_limit {
                     continue;
                 }
-                let mtime_ns = file_mtime_ns(&fs_meta);
+                let mtime_ns = file_mtime_ns(&md);
                 let cached_hit = if mtime_ns > 0 {
                     prev_cache.get(&rel).and_then(|(h, s, mt)| {
                         if *s == fs_size && *mt == mtime_ns && blobs.has(h) {
@@ -555,7 +713,7 @@ pub fn collect_manifest(
                 let (hash_hex, entry_size, hash_bytes) = match cached_hit {
                     Some(h) => match blob::unhex(&h) {
                         Ok(hb) => (h, fs_size, hb),
-                        Err(_) => match blobs.put_file(&item.path()) {
+                        Err(_) => match blobs.put_file(&path) {
                             Ok(m) => match blob::unhex(&m.hash) {
                                 Ok(hb) => (m.hash, m.size, hb),
                                 Err(e) => {
@@ -571,7 +729,7 @@ pub fn collect_manifest(
                             }
                         },
                     },
-                    None => match blobs.put_file(&item.path()) {
+                    None => match blobs.put_file(&path) {
                         Ok(meta) => match blob::unhex(&meta.hash) {
                             Ok(hb) => (meta.hash, meta.size, hb),
                             Err(e) => {
@@ -583,7 +741,7 @@ pub fn collect_manifest(
                         Err(e) => {
                             // 一张读不了不影响其它照片：跳过并计数，最后汇总提示。
                             if scan.first_error.is_none() {
-                                scan.first_error = Some(format!("{}：{e}", item.path().display()));
+                                scan.first_error = Some(format!("{}：{e}", path.display()));
                             }
                             scan.skipped += 1;
                             continue;
@@ -591,15 +749,18 @@ pub fn collect_manifest(
                     },
                 };
                 if is_tombstoned(tombstones, &rel, &hash_hex) {
-                    let path = item.path();
-                    if fs::remove_file(&path).is_ok() || !path.exists() {
-                        if let (Some(parent), Some(fname)) =
-                            (path.parent(), path.file_name().and_then(|n| n.to_str()))
-                        {
-                            index_remove_hash(parent, fname);
+                    // 墓碑物理删除前必须确认路径链无 junction/symlink 且目标本身不是链接：
+                    // 宁可拒删，也绝不顺着 junction 删到外部真实文件。
+                    if ensure_safe_write_target(photos_root, &path).is_ok() {
+                        if fs::remove_file(&path).is_ok() || !path.exists() {
+                            if let (Some(parent), Some(fname)) =
+                                (path.parent(), path.file_name().and_then(|n| n.to_str()))
+                            {
+                                index_remove_hash(parent, fname);
+                            }
+                            purge_thumb_cache(&path);
                         }
                     }
-                    purge_thumb_cache(&path);
                     continue;
                 }
                 if mtime_ns > 0 {
@@ -639,7 +800,9 @@ fn copy_atomic(src: &Path, dst: &Path, expect: &[u8; 32]) -> Result<(), String> 
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp = parent.join(format!(".{name}.{}-{nanos}.tmp", std::process::id()));
+    static COPY_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = COPY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{name}.{}-{nanos}-{seq}.tmp", std::process::id()));
     let result = (|| -> Result<(), String> {
         let mut input = File::open(src).map_err(|e| format!("读取照片对象失败：{e}"))?;
         let mut output = File::create(&tmp).map_err(|e| format!("写入照片失败：{e}"))?;
@@ -673,6 +836,44 @@ fn copy_atomic(src: &Path, dst: &Path, expect: &[u8; 32]) -> Result<(), String> 
     result
 }
 
+/// 把内容哈希不符的坏对象从对象库隔离/移除，确保后续 `blobs.has` 返回 false、能从对端重新拉取。
+fn quarantine_blob(blobs: &BlobStore, hash_hex: &str) {
+    let path = blobs.path_for(hash_hex);
+    if !path.exists() {
+        return;
+    }
+    if fs::remove_file(&path).is_ok() {
+        return;
+    }
+    // 直接删除失败（如占用）时退而改名隔离，同样让 `path_for(hash)` 不再指向该坏文件。
+    let isolated = path.with_file_name(format!("{hash_hex}.bin.corrupt"));
+    let _ = fs::remove_file(&isolated);
+    let _ = fs::rename(&path, &isolated);
+}
+
+/// 从对象库复制到照片目录；若失败原因是对象库中该 blob 本身内容哈希损坏，先隔离坏 blob 再返回 Err。
+fn copy_blob_to_dest(
+    blobs: &BlobStore,
+    photos_root: &Path,
+    hash_hex: &str,
+    dst: &Path,
+    expect: &[u8; 32],
+) -> Result<(), String> {
+    ensure_safe_write_target(photos_root, dst)?;
+    let src = blobs.path_for(hash_hex);
+    match copy_atomic(&src, dst, expect) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            // 只有确认 blob 库内对象内容与 hash 不符（或已丢失）时才清除隔离，
+            // 避免把「目标目录写不进去」误当成「对象坏」而删掉好对象。
+            if blobs.verify(hash_hex).ok() != Some(true) {
+                quarantine_blob(blobs, hash_hex);
+            }
+            Err(e)
+        }
+    }
+}
+
 /// 同名不同内容时找一个不覆盖本地照片的落盘路径；已有同内容副本则返回 None。
 fn alternate_dest(dest: &Path, hash_hex: &str, hash: &[u8; 32]) -> Result<Option<PathBuf>, String> {
     let parent = dest.parent().ok_or("照片目标路径无父目录")?;
@@ -685,7 +886,8 @@ fn alternate_dest(dest: &Path, hash_hex: &str, hash: &[u8; 32]) -> Result<Option
             format!("-sync-{}-{n}", &hash_hex[..8])
         };
         let candidate = parent.join(format!("{stem}{suffix}.{ext}"));
-        if !candidate.exists() {
+        // 用 symlink_metadata 判断存在性：悬空 symlink 也视为占用该名，不往链接上写。
+        if fs::symlink_metadata(&candidate).is_err() {
             return Ok(Some(candidate));
         }
         if sha256_file(&candidate).ok() == Some(*hash) {
@@ -730,6 +932,8 @@ pub fn materialize_blob(
     }
     let rel = safe_rel_path(&entry.path)?;
     let mut dest = photos_root.join(&rel);
+    // 落盘/覆盖前先校验父目录链无 junction/reparse、目标本身不是 symlink，拒绝写穿到 photos_root 外。
+    ensure_safe_write_target(photos_root, &dest)?;
     if dest.is_file() {
         match sha256_file(&dest) {
             Ok(h) if h == entry.hash => {
@@ -738,7 +942,7 @@ pub fn materialize_blob(
                 return Ok(false);
             }
             Ok(h) if is_tombstoned(tombstones, &entry.path, &blob::hex(&h)) => {
-                copy_atomic(&blobs.path_for(&hash_hex), &dest, &entry.hash)?;
+                copy_blob_to_dest(blobs, photos_root, &hash_hex, &dest, &entry.hash)?;
                 purge_thumb_cache(&dest);
                 index_set_for_dest(&dest, &hash_hex);
                 return Ok(true);
@@ -752,7 +956,8 @@ pub fn materialize_blob(
             None => return Ok(false),
         }
     }
-    copy_atomic(&blobs.path_for(&hash_hex), &dest, &entry.hash)?;
+    ensure_safe_write_target(photos_root, &dest)?;
+    copy_blob_to_dest(blobs, photos_root, &hash_hex, &dest, &entry.hash)?;
     purge_thumb_cache(&dest);
     index_set_for_dest(&dest, &hash_hex);
     Ok(true)
@@ -854,6 +1059,16 @@ pub struct PhotoSyncResult {
     /// 修复「把上千张照片发给对方，总结却只统计本机拉取导致报 0 张/数据已是最新」。
     pub sent_count: u64,
     pub sent_bytes: u64,
+}
+
+/// 记录单张照片本地落盘/materialize 失败：计入 `skipped` 与首条错误原因，不中止整批。
+/// 调用前提：该条目的网络分块已全部读完（或本就无需网络读取），协议帧边界保持同步；
+/// 用户取消（`check_cancel`）与网络读取/帧错误仍在各自位置用 `?` 立即中止会话。
+fn record_photo_skip(result: &mut PhotoSyncResult, entry: &PhotoEntry, err: String) {
+    result.skipped += 1;
+    if result.first_error.is_none() {
+        result.first_error = Some(format!("{}：{err}", entry.path));
+    }
 }
 
 /// 服务端视角：某条客户端清单项是否必须从客户端走网络拉取字节。
@@ -966,13 +1181,26 @@ fn serve_manifest_inner(
         conn.send(&Message::PhotoPhaseDone)?;
         return Ok(result);
     };
+    // 单条客户端清单路径非法（Windows 保留名、尾点/空格等）只跳过该条，不让一条坏路径卡死整批；
+    // 过滤后再算拉取差集与进度分母，保证网络行为与分母口径完全一致。
+    let mut valid_client_entries: Vec<PhotoEntry> = Vec::with_capacity(client_entries.len());
+    let mut invalid_client_count = 0usize;
+    let mut invalid_client_first_error: Option<String> = None;
     for entry in &client_entries {
-        validate_entry(entry)?;
+        match validate_entry(entry) {
+            Ok(()) => valid_client_entries.push(entry.clone()),
+            Err(e) => {
+                invalid_client_count += 1;
+                if invalid_client_first_error.is_none() {
+                    invalid_client_first_error = Some(format!("{}：{e}", entry.path));
+                }
+            }
+        }
     }
     check_manifest_frame(&client_entries)?;
     let scan = collect_manifest(photos_root, blobs, tombstones)?;
-    result.skipped = scan.skipped;
-    result.first_error = scan.first_error;
+    result.skipped = scan.skipped + invalid_client_count;
+    result.first_error = scan.first_error.or(invalid_client_first_error);
     let server_entries = scan.entries;
     check_manifest_frame(&server_entries)?;
     result.offered = server_entries.len();
@@ -984,7 +1212,7 @@ fn serve_manifest_inner(
     // 进度分母只统计本次真正需要经网络从客户端拉取的照片（按内容哈希去重）；
     // 本地已存在直接跳过 / 本地补目录文件的字节一律不计入「已传输字节」。
     let (need_count, need_bytes_total) = unique_hash_totals(
-        client_entries
+        valid_client_entries
             .iter()
             .filter(|e| server_entry_needs_fetch(blobs, tombstones, e, &server_entries)),
     );
@@ -992,7 +1220,7 @@ fn serve_manifest_inner(
     let mut net_bytes_done = 0u64;
     // 本地补目录项先暂存，待网络差集拉取全部完成后统一核对落盘，避免阶段名在网络与本地之间来回跳。
     let mut deferred_local: Vec<&PhotoEntry> = Vec::new();
-    for entry in &client_entries {
+    for entry in &valid_client_entries {
         check_cancel(cancel)?;
         let hash_hex = blob::hex(&entry.hash);
         if is_tombstoned(tombstones, &entry.path, &hash_hex) {
@@ -1027,8 +1255,10 @@ fn serve_manifest_inner(
             if net_done_hashes.insert(entry.hash) {
                 net_bytes_done += entry.size;
             }
-            if materialize_blob(blobs, photos_root, entry, tombstones)? {
-                received += 1;
+            match materialize_blob(blobs, photos_root, entry, tombstones) {
+                Ok(true) => received += 1,
+                Ok(false) => {}
+                Err(e) => record_photo_skip(&mut result, entry, e),
             }
             if need_count > 0 {
                 if let Some(cb) = progress.as_deref_mut() {
@@ -1040,8 +1270,10 @@ fn serve_manifest_inner(
     let local_total = deferred_local.len() as u64;
     for (i, entry) in deferred_local.into_iter().enumerate() {
         check_cancel(cancel)?;
-        if materialize_blob(blobs, photos_root, entry, tombstones)? {
-            received += 1;
+        match materialize_blob(blobs, photos_root, entry, tombstones) {
+            Ok(true) => received += 1,
+            Ok(false) => {}
+            Err(e) => record_photo_skip(&mut result, entry, e),
         }
         if local_total > 0 {
             if let Some(cb) = progress.as_deref_mut() {
@@ -1139,15 +1371,24 @@ fn client_sync_photos_inner(
         check_cancel(cancel)?;
         match conn.recv()? {
             Message::PhotoManifest { entries } => {
+                // 远端清单中单条非法路径只跳过并计入 skipped，不中止整个照片会话；
+                // 过滤后再算待拉分母，避免跳过的条目留在分母里造成进度永远不满。
+                let mut valid_remote: Vec<PhotoEntry> = Vec::with_capacity(entries.len());
                 for entry in &entries {
-                    validate_entry(entry)?;
+                    if let Err(e) = validate_entry(entry) {
+                        record_photo_skip(&mut result, entry, e);
+                    } else {
+                        valid_remote.push(entry.clone());
+                    }
                 }
                 let (nc, nb) = unique_hash_totals(
-                    entries.iter().filter(|e| client_entry_needs_fetch(blobs, tombstones, e)),
+                    valid_remote
+                        .iter()
+                        .filter(|e| client_entry_needs_fetch(blobs, tombstones, e)),
                 );
                 need_pull_count = nc;
                 need_pull_bytes_total = nb;
-                remote = entries;
+                remote = valid_remote;
             }
             Message::BlobWant { hash, chunk } => {
                 let hash_hex = blob::hex(&hash);
@@ -1199,7 +1440,6 @@ fn client_sync_photos_inner(
     let mut deferred_local: Vec<&PhotoEntry> = Vec::new();
     for entry in &remote {
         check_cancel(cancel)?;
-        validate_entry(entry)?;
         let hash_hex = blob::hex(&entry.hash);
         if is_tombstoned(tombstones, &entry.path, &hash_hex) {
             continue;
@@ -1226,11 +1466,15 @@ fn client_sync_photos_inner(
             };
             fetch_blob_from_peer(blobs, conn, entry, true, cancel, Some(&mut on_bytes))?;
         }
-        materialize_blob(blobs, photos_root, entry, tombstones)?;
-        // 原口径：经网络拉取成功的条目计入 pulled（无论目标位置是否新写）。
-        received += 1;
-        if pull_done_hashes.insert(entry.hash) {
-            pull_bytes_done += entry.size;
+        match materialize_blob(blobs, photos_root, entry, tombstones) {
+            Ok(_) => {
+                // 原口径：经网络拉取成功的条目计入 pulled（无论目标位置是否新写）。
+                received += 1;
+                if pull_done_hashes.insert(entry.hash) {
+                    pull_bytes_done += entry.size;
+                }
+            }
+            Err(e) => record_photo_skip(&mut result, entry, e),
         }
         if grand_total_count > 0 {
             if let Some(cb) = progress.as_deref_mut() {
@@ -1242,9 +1486,10 @@ fn client_sync_photos_inner(
     let local_total = deferred_local.len() as u64;
     for (i, entry) in deferred_local.into_iter().enumerate() {
         check_cancel(cancel)?;
-        validate_entry(entry)?;
-        if materialize_blob(blobs, photos_root, entry, tombstones)? {
-            received += 1;
+        match materialize_blob(blobs, photos_root, entry, tombstones) {
+            Ok(true) => received += 1,
+            Ok(false) => {}
+            Err(e) => record_photo_skip(&mut result, entry, e),
         }
         if local_total > 0 {
             if let Some(cb) = progress.as_deref_mut() {
@@ -1375,5 +1620,41 @@ mod tests {
         let expect = blob::unhex(&meta.hash).unwrap();
         assert!(copy_atomic(&blobs.path_for(&meta.hash), &dest, &expect).is_err());
         assert!(!dest.exists(), "坏对象不能落到照片目录");
+    }
+
+    /// 索引 rename 失败（预置同名目录挡住目标路径）时必须返回 Err、旧目标原样保留、自己的 tmp 被清理。
+    #[test]
+    fn photo_index_save_failure_preserves_existing_target_and_cleans_tmp() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-tmp");
+        fs::create_dir_all(&base).unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("photo-index-save-fail-")
+            .tempdir_in(base)
+            .unwrap();
+        let root = dir.path();
+        // 先正常写一份索引，验证覆盖已有索引走原子 rename。
+        let mut idx = LocalPhotoIndex::default();
+        idx.files.insert("a.jpg".into(), "hash-a".into());
+        idx.save(root).unwrap();
+        let old_bytes = fs::read(root.join(PHOTO_INDEX_NAME)).unwrap();
+        assert!(String::from_utf8_lossy(&old_bytes).contains("hash-a"));
+
+        // 预置同名目录作为「目标被占用/无法替换」的确定性场景（文件 rename 到目录上跨平台必失败）。
+        let blocked_dir = root.join("blocked");
+        fs::create_dir_all(blocked_dir.join(PHOTO_INDEX_NAME)).unwrap();
+        fs::write(blocked_dir.join(PHOTO_INDEX_NAME).join("keep.txt"), b"sentinel").unwrap();
+        assert!(idx.save(&blocked_dir).is_err(), "rename 到同名目录必须返回 Err");
+        assert_eq!(
+            fs::read(blocked_dir.join(PHOTO_INDEX_NAME).join("keep.txt")).unwrap(),
+            b"sentinel",
+            "失败时原目标目录/内容不得被删"
+        );
+        let leftovers: Vec<_> = fs::read_dir(&blocked_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "失败后不得残留索引 .tmp：{leftovers:?}");
     }
 }

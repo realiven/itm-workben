@@ -217,7 +217,19 @@ fn chunked_resume_overlap_idempotent_dedup_clear_protects_video_and_delete_tombs
     let s = ctx.post("/api/daily/video/start", json!({ "batch_id": batch_id }));
     assert_eq!(s["ok"], true, "start 失败: {s}");
     let snap = ctx.wait_task(s["data"]["task"].as_str().unwrap());
-    assert_eq!(snap["result"]["saved"].as_u64().unwrap_or(0), 2, "应入库 2 个视频: {snap}");
+    assert_eq!(snap["kind"], "video_upload", "视频上传任务 kind 应为 video_upload: {snap}");
+    assert_eq!(snap["context"]["upload_kind"], "daily");
+    assert_eq!(snap["context"]["media"], "video");
+    assert_eq!(snap["context"]["kind"], "daily_video");
+    assert_eq!(snap["context"]["project"], ctx.project);
+    assert_eq!(snap["context"]["date"], date);
+    assert_eq!(snap["context"]["month"], "2026-12");
+    assert_eq!(snap["result"]["videoSaved"].as_u64().unwrap_or(0), 2, "应入库 2 个视频（videoSaved）: {snap}");
+    assert_eq!(snap["result"]["videoSavedItems"].as_array().map(|a| a.len()).unwrap_or(0), 2);
+    assert_eq!(snap["result"]["saved"], 0, "saved 只代表照片，视频任务恒为 0: {snap}");
+    assert_eq!(snap["result"]["photos"], json!([]));
+    assert_eq!(snap["result"]["names"], json!([]));
+    assert_eq!(snap["result"]["saved_items"], json!([]));
     assert_eq!(snap["result"]["failed"].as_array().map(|a| a.len()).unwrap_or(1), 0);
 
     let ddir = ctx.local_daily_dir(date);
@@ -237,7 +249,8 @@ fn chunked_resume_overlap_idempotent_dedup_clear_protects_video_and_delete_tombs
 
     // 重复上传同内容不同文件名 → 自动按哈希去重跳过
     let r2 = ctx.upload_videos(date, &[("改名再传一遍.mp4".into(), v1.clone())], 4096);
-    assert_eq!(r2["result"]["saved"].as_u64().unwrap_or(99), 0, "同内容视频不应重复入库: {r2}");
+    assert_eq!(r2["result"]["videoSaved"].as_u64().unwrap_or(99), 0, "同内容视频不应重复入库（videoSaved=0）: {r2}");
+    assert_eq!(r2["result"]["saved"], 0, "照片 saved 恒为 0: {r2}");
     assert_eq!(r2["result"]["duplicates"].as_u64().unwrap_or(0), 1, "应记 1 条重复跳过");
 
     // 传一张真实 JPG 照片进本页，再点「清空本页上传」：必须只清照片、绝不删视频！
@@ -311,7 +324,9 @@ fn videos_export_zip_original_bytes_and_deterministic_and_reports_unaffected() {
     let va = make_payload(33, 60_000);
     let vb = make_payload(44, 45_000);
     let snap = ctx.upload_videos(date, &[("a.mp4".into(), va.clone()), ("b.mov".into(), vb.clone())], 16 * 1024);
-    assert_eq!(snap["result"]["saved"].as_u64().unwrap_or(0), 2);
+    assert_eq!(snap["result"]["videoSaved"].as_u64().unwrap_or(0), 2, "应入库 2 个视频（videoSaved）: {snap}");
+    assert_eq!(snap["result"]["saved"], 0, "照片 saved 恒为 0");
+    assert_eq!(snap["result"]["photos"], json!([]));
 
     let blobs_before = ctx.get("/api/daily/photos", &[("project", &ctx.project), ("date", date), ("month", "2026-12"), ("source", "all")]);
 

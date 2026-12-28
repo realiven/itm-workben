@@ -3869,6 +3869,8 @@ table.dh-hazard-tbl .ledger-empty { padding: 24px 14px !important; }
 .tc-item.st-err { border-left: 4px solid var(--danger-solid); background: var(--danger-soft); }
 .tc-item.st-warn { border-left: 4px solid var(--warn-bright); background: var(--warn-soft); }
 .tc-item.st-ok { border-left: 4px solid var(--ok-bright); }
+.tc-item.st-cancel { border-left-color: var(--border-strong); }
+.tc-item.st-cancel .tc-item-pct { color: var(--muted); }
 .tc-item-top { display: flex; align-items: center; gap: 8px; }
 .tc-item-title { flex: 1 1 auto; min-width: 0; font-weight: 700; font-size: 13.5px; overflow-wrap: anywhere; }
 .tc-item-pct { flex: none; font-weight: 700; font-variant-numeric: tabular-nums; font-size: 12.5px; color: var(--primary); }
@@ -4056,3 +4058,40 @@ table.dh-hazard-tbl .ledger-empty { padding: 24px 14px !important; }
 }
 .dl-foot-sum { flex: 1 1 auto; min-width: 180px; font-size: 13px; color: var(--text); font-weight: 600; }
 .dl-foot-sum small { font-weight: 400; color: var(--muted); margin-left: 6px; }
+
+/* ==================== 拖拽上传：顶部引导胶囊 + 有效落点高亮（颜色/圆角/边框/阴影全走已有设计令牌，深浅主题通用） ==================== */
+#dropGuideBanner.drop-guide-banner {
+  position: fixed; top: 16px; left: 50%; transform: translateX(-50%);
+  z-index: 12000; pointer-events: none;
+  max-width: min(760px, calc(100vw - 40px)); box-sizing: border-box;
+  padding: 12px 20px; border-radius: var(--radius);
+  border: 2px solid var(--primary); background: var(--card);
+  box-shadow: var(--modal-shadow); text-align: center; line-height: 1.5;
+  font-family: var(--font-serif);
+}
+#dropGuideBanner.drop-guide-banner.hidden { display: none !important; }
+#dropGuideBanner.drop-guide-banner .drop-guide-main { word-break: break-word; }
+#dropGuideBanner.drop-guide-banner .drop-guide-sub { margin-top: 4px; font-size: 12px; color: var(--muted); }
+#dropGuideBanner.drop-guide-banner.is-ok { border-color: var(--ok-bright); background: var(--card); }
+#dropGuideBanner.drop-guide-banner.is-ok .drop-guide-main { color: var(--ok-text); font-size: 16px; font-weight: 700; }
+#dropGuideBanner.drop-guide-banner.is-ok .drop-guide-date {
+  display: inline-block; padding: 0 6px; margin-left: 2px;
+  font-size: 20px; font-weight: 800; color: var(--ok-strong);
+  background: var(--ok-soft); border-radius: var(--radius-sm);
+}
+#dropGuideBanner.drop-guide-banner.is-warn { border-color: var(--warn-bright); background: var(--card); }
+#dropGuideBanner.drop-guide-banner.is-warn .drop-guide-main { color: var(--warn-text); font-size: 14px; font-weight: 700; }
+
+/* 有效落点高亮：不改变边框宽度避免布局抖动，只切虚线样式、令牌边框色、令牌底色与焦点环 */
+.photo-dropzone.drop-zone-over,
+.restore-drop.drop-zone-over {
+  border-style: dashed; border-color: var(--primary); background: var(--primary-soft);
+  box-shadow: var(--ring);
+}
+#dhUploadCard.drop-zone-over {
+  border-style: dashed; border-color: var(--primary); background: var(--primary-soft);
+  box-shadow: var(--ring);
+}
+#dhUploadCard.drop-zone-over .card-title,
+#dhUploadCard.drop-zone-over .daily-photo-hint { color: var(--primary); }
+.restore-drop.drop-zone-over .restore-drop-title { color: var(--primary); }

@@ -11,7 +11,10 @@ use serde::Serialize;
 use std::path::{Path, PathBuf};
 
 /// 单张图片原始字节上限（与同步单 blob 上限一致，防止误复制超大非照片文件撑爆内存）。
-const MAX_CLIP_IMAGE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_CLIP_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+/// DIB 解码总像素硬上限（2400 万像素）：RGB 缓冲最多 72 MB。
+/// 边长上限（30000）单独无法拦住 1bpp 低色深大图——像素数据很小但展开成 RGB 会暴涨到 2.7 GB。
+const MAX_DIB_PIXELS: u64 = 24_000_000;
 /// 暂存目录超过该时长视为残留，下次粘贴前自动清理。
 const STALE_BATCH_SECS: u64 = 2 * 60 * 60;
 
@@ -160,7 +163,7 @@ pub fn stage_candidates(
         }
         let seq = items.len() + 1;
         let id = format!("{seq:04}");
-        match load_candidate_bytes(&source) {
+        match load_candidate_bytes(source) {
             Ok(bytes) if !bytes.is_empty() && bytes.len() as u64 <= MAX_CLIP_IMAGE_BYTES => {
                 // 暂存文件名只用于中转，正式入库时仍会经过 safe_photo_name 与像素处理。
                 let stored_name = format!("{id}_{safe_name}");
@@ -208,19 +211,19 @@ pub enum CandidateSourceKind {
     Bytes(Vec<u8>),
 }
 
-fn load_candidate_bytes(kind: &CandidateSourceKind) -> Result<Vec<u8>, String> {
+fn load_candidate_bytes(kind: CandidateSourceKind) -> Result<Vec<u8>, String> {
     match kind {
         CandidateSourceKind::FilePath(p) => {
-            let meta = std::fs::metadata(p).map_err(|e| format!("读取文件信息失败：{e}"))?;
+            let meta = std::fs::metadata(&p).map_err(|e| format!("读取文件信息失败：{e}"))?;
             if !meta.is_file() {
                 return Err("不是文件".into());
             }
             if meta.len() > MAX_CLIP_IMAGE_BYTES {
-                return Err("文件过大（超过 512 MB）".into());
+                return Err("文件过大（超过 64 MB）".into());
             }
-            std::fs::read(p).map_err(|e| format!("读取文件失败：{e}"))
+            std::fs::read(&p).map_err(|e| format!("读取文件失败：{e}"))
         }
-        CandidateSourceKind::Bytes(b) => Ok(b.clone()),
+        CandidateSourceKind::Bytes(b) => Ok(b),
     }
 }
 
@@ -340,6 +343,12 @@ pub fn dib_to_png_bytes(dib: &[u8]) -> Result<Vec<u8>, String> {
         return Err("位图位面数异常".into());
     }
     let (w, h) = (width as u32, height.unsigned_abs());
+    let pixel_count = u64::from(w)
+        .checked_mul(u64::from(h))
+        .ok_or("位图尺寸计算溢出")?;
+    if pixel_count > MAX_DIB_PIXELS {
+        return Err("图片分辨率过大（超过 2400 万像素），请压缩后再粘贴".into());
+    }
     let top_down = height < 0;
 
     if !matches!(compression, 0 | 3) {
@@ -382,7 +391,11 @@ pub fn dib_to_png_bytes(dib: &[u8]) -> Result<Vec<u8>, String> {
         pixel_offset = palette_offset + count * 4;
     }
 
-    let stride = ((w as usize * bpp as usize + 31) / 32) * 4;
+    let stride = (w as usize)
+        .checked_mul(bpp as usize)
+        .and_then(|v| v.checked_add(31))
+        .map(|v| (v / 32) * 4)
+        .ok_or("位图行跨度溢出")?;
     let need = pixel_offset
         .checked_add(stride.checked_mul(h as usize).ok_or("位图过大")?)
         .ok_or("位图过大")?;
@@ -390,7 +403,11 @@ pub fn dib_to_png_bytes(dib: &[u8]) -> Result<Vec<u8>, String> {
         return Err("剪贴板位图数据不完整".into());
     }
 
-    let mut rgb = vec![0u8; (w as usize) * (h as usize) * 3];
+    let rgb_len = usize::try_from(pixel_count)
+        .ok()
+        .and_then(|n| n.checked_mul(3))
+        .ok_or("位图缓冲区尺寸溢出")?;
+    let mut rgb = vec![0u8; rgb_len];
     for y in 0..h as usize {
         let src_y = if top_down { y } else { h as usize - 1 - y };
         let row = &dib[pixel_offset + src_y * stride..pixel_offset + (src_y + 1) * stride];

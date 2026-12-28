@@ -215,11 +215,12 @@ fn hex_device(bytes: &[u8; 16]) -> String {
     bytes.iter().map(|b| format!("{b:02X}")).collect()
 }
 
-/// 把操作按「累计字节 ≤ MAX_BATCH_BYTES」截断成一批。
+/// 常规批次按「累计字节 ≤ MAX_BATCH_BYTES（1 MiB）」截断成一批。
 ///
 /// 原来只按 500 条截断：一条很大的备注能让整批超过帧上限（2 MB），
 /// 消息永远发不出去、同步卡死。现在按累计字节截断，调用方用返回的最后一条
-/// 的 seq 作为下次起点。单条就超限则明确报错。
+/// 的 seq 作为下次起点。单条超过 1 MiB 但仍能装进单帧负载的 Op 允许单独成批发送，
+/// 只有单条编码后超过单帧负载安全上限（`frame::MAX_PAYLOAD` 减余量）才明确报错。
 /// 操作链接不上时的统一中文提示：原底层错误（序号冲突/prev 不匹配）看不出原因，
 /// 这里统一改写成「可能恢复过旧备份」。
 fn chain_diverged(device: &[u8; 16], seq: u64) -> String {
@@ -239,20 +240,24 @@ fn friendly_apply_error(op: &Op, err: String) -> String {
 }
 
 fn batch_records(ops: &[Op]) -> Result<Vec<Vec<u8>>, String> {
+    // 单条独立成批的最大编码字节数：Message::OpsBatch/PushOps 编码后长度 = 4(count) + Σ(4 + len)，
+    // 必须严格 ≤ frame::MAX_PAYLOAD（seal 的上限），额外预留 1 KiB 余量确保绝不触帧上限。
+    const MAX_SINGLE_BATCH_BYTES: usize = crate::frame::MAX_PAYLOAD - 1024;
     let mut records = Vec::with_capacity(ops.len().min(MAX_BATCH_OPS));
     let mut bytes = 4usize; // records 的 u32 长度前缀
     for op in ops.iter().take(MAX_BATCH_OPS) {
         let record = op.encode_record();
         let cost = 4 + record.len(); // 每条的 u32 长度前缀
-        if !records.is_empty() && bytes + cost > MAX_BATCH_BYTES {
+        if records.is_empty() {
+            if 4 + cost > MAX_SINGLE_BATCH_BYTES {
+                return Err(format!(
+                    "单条操作 {} 字节超过同步单帧上限（约 {} 字节），无法传输，请精简单条内容",
+                    record.len(),
+                    MAX_SINGLE_BATCH_BYTES
+                ));
+            }
+        } else if bytes + cost > MAX_BATCH_BYTES {
             break;
-        }
-        if cost > MAX_BATCH_BYTES {
-            return Err(format!(
-                "单条操作 {} 字节超过同步批次上限 {}，无法传输",
-                record.len(),
-                MAX_BATCH_BYTES
-            ));
         }
         bytes += cost;
         records.push(record);
@@ -744,8 +749,9 @@ fn serve_once_inner(
             Message::WantOps { device, after } => {
                 crate::photosync::check_cancel(cancel)?;
                 let ops = store.ops_after(DeviceId::from_bytes(device), after, MAX_BATCH_OPS)?;
-                let count = ops.len() as u64;
                 let records = batch_records(&ops)?;
+                // 按实际打包发送的条数计进度（batch_records 可能按字节截断为更少条数）。
+                let count = records.len() as u64;
                 conn.send(&Message::OpsBatch { records })?;
                 send_done += count;
                 if count > 0 {
@@ -1029,12 +1035,18 @@ fn send_snapshot(store: &mut Store, conn: &mut Connection) -> Result<(), String>
         let mut files = Vec::new();
         let mut paths: Vec<(String, std::path::PathBuf)> = Vec::new();
         let mut total_import = 0u64;
-        if let Ok(entries) = std::fs::read_dir(&import_dir) {
-            let mut candidates: Vec<std::path::PathBuf> = entries
-                .flatten()
-                .map(|entry| entry.path())
-                .filter(|path| path.is_file())
-                .collect();
+        match std::fs::read_dir(&import_dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("读取导入目录失败：{e}")),
+            Ok(entries) => {
+            let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+            for entry in entries {
+                let entry = entry.map_err(|e| format!("读取导入目录项失败：{e}"))?;
+                let path = entry.path();
+                if path.is_file() {
+                    candidates.push(path);
+                }
+            }
             candidates.sort();
             for path in candidates {
                 let Some(name) = path
@@ -1047,16 +1059,32 @@ fn send_snapshot(store: &mut Store, conn: &mut Connection) -> Result<(), String>
                 if !safe_snapshot_name(&name) {
                     continue;
                 }
-                let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(u64::MAX);
+                let is_entities = name == "entities.ndjson";
+                // 文件大小读取 IO 失败必须显式报错，不能静默漏发基线文件。
+                let size = std::fs::metadata(&path)
+                    .map_err(|e| format!("读取导入文件信息失败 {}：{e}", path.display()))?
+                    .len();
                 if size > MAX_SNAPSHOT_FILE || total_import.saturating_add(size) > MAX_SNAPSHOT_TOTAL {
+                    if is_entities {
+                        return Err(format!(
+                            "导入基线 entities.ndjson 大小 {size} 字节超出快照预算上限，拒绝发送缺少主基线的快照"
+                        ));
+                    }
                     continue;
                 }
                 if files.len() >= MAX_SNAPSHOT_FILES {
-                    break;
-                }
-                let Ok(sha256) = sha256_file_stream(&path) else {
+                    if is_entities {
+                        return Err(
+                            "快照文件数量超预算，主基线 entities.ndjson 未能纳入，拒绝发送不完整快照"
+                                .into(),
+                        );
+                    }
+                    // 非必需文件跳过数量超预算项，但继续扫描确保若后面遇到 entities.ndjson 仍会显式报错。
                     continue;
-                };
+                }
+                // 哈希读取失败（如文件被占用/读取错误）立即返回 Err，绝不漏发。
+                let sha256 = sha256_file_stream(&path)
+                    .map_err(|e| format!("读取导入文件哈希失败 {}：{e}", path.display()))?;
                 total_import += size;
                 files.push(SnapshotFile {
                     name: name.clone(),
@@ -1064,6 +1092,12 @@ fn send_snapshot(store: &mut Store, conn: &mut Connection) -> Result<(), String>
                     sha256,
                 });
                 paths.push((name, path));
+            }
+            if !files.iter().any(|f| f.name == "entities.ndjson")
+                && import_dir.join("entities.ndjson").is_file()
+            {
+                return Err("导入基线 entities.ndjson 未能纳入快照，拒绝发送不完整快照".into());
+            }
             }
         }
         conn.send(&Message::SnapshotMeta {
@@ -1149,12 +1183,16 @@ fn request_snapshot(
         return Err("快照导入文件数量过多，拒绝拉取".into());
     }
     let mut total_import = 0u64;
+    let mut seen_names = std::collections::BTreeSet::new();
     for expected in &files {
         if !safe_snapshot_name(&expected.name) {
             return Err(format!(
                 "快照文件名非法（只允许 ndjson/json，不得含 : 或 Windows 保留设备名）：{}",
                 expected.name
             ));
+        }
+        if !seen_names.insert(&expected.name) {
+            return Err(format!("快照包含重复文件名：{}", expected.name));
         }
         if expected.size > MAX_SNAPSHOT_FILE {
             return Err(format!("快照导入文件过大：{}", expected.name));
@@ -1403,6 +1441,31 @@ fn request_snapshot(
         }
     }
     let _ = std::fs::remove_file(&snap);
+    // 写 .snapshot-applied 前做最终落位核对：meta 声明的所有文件都必须已成功落位且字节数与声明一致；
+    // 若包含主基线 entities.ndjson，额外核对其内容哈希（按原字节数 + 哈希双重确认，兼容对端本身为 0 字节的空基线）。
+    if staged.len() != files.len() {
+        return Err("快照落位文件数与清单不一致，拒绝写入快照完成标记".into());
+    }
+    for expected in &files {
+        let dest = import_dir.join(&expected.name);
+        let landed_len = std::fs::metadata(&dest)
+            .map_err(|e| format!("核对快照落位文件失败 {}：{e}", expected.name))?
+            .len();
+        if landed_len != expected.size {
+            return Err(format!(
+                "快照文件 {} 落位字节数 {landed_len} 与声明 {} 不一致，拒绝写入快照完成标记",
+                expected.name, expected.size
+            ));
+        }
+        if expected.name == "entities.ndjson" {
+            let landed_sha = sha256_file_stream(&dest)?;
+            if landed_sha != expected.sha256 {
+                return Err(
+                    "导入基线 entities.ndjson 落位哈希与快照声明不一致，拒绝写入快照完成标记".into(),
+                );
+            }
+        }
+    }
     // 快照数据已合并进本地库且导入文件落位完成：写入落位标记（点开头、非 ndjson/json，不会被当基线发送）。
     std::fs::write(import_dir.join(".snapshot-applied"), b"1")
         .map_err(|e| format!("写入快照落位标记失败：{e}"))?;
@@ -1455,22 +1518,48 @@ mod tests {
         assert_eq!(records.len(), 2, "每条约 360KB，1MB 上限约放 2 条");
     }
 
-    #[test]
-    fn single_oversized_op_is_reported_clearly() {
+    fn big_op(seq: u64, text_len: usize) -> Op {
         let mut fields = BTreeMap::new();
-        fields.insert("remark".into(), Value::text(&"x".repeat(MAX_BATCH_BYTES + 100)));
-        let op = Op::new(
+        fields.insert("remark".into(), Value::text(&"x".repeat(text_len)));
+        Op::new(
             DeviceId::from_bytes([2u8; 16]),
-            1,
-            Hlc::new(1, 0),
+            seq,
+            Hlc::new(seq, 0),
             Deps::new(),
             EntityKind::TenantVisit,
-            EntityId::derive("t", &["big"]),
+            EntityId::derive("t", &[&seq.to_string()]),
             fields,
             ZERO_HASH,
-        );
+        )
+    }
+
+    #[test]
+    fn single_oversized_op_is_reported_clearly() {
+        // 只有超过单帧负载安全上限（接近 MAX_PAYLOAD ≈ 2 MiB）才报错；1 MiB~1.8 MiB 单条允许独立成批。
+        let op = big_op(1, crate::frame::MAX_PAYLOAD);
         let err = batch_records(&[op]).unwrap_err();
         assert!(err.contains("单条操作"), "{err}");
+    }
+
+    #[test]
+    fn single_op_between_batch_and_frame_limit_forms_own_batch() {
+        let big = big_op(1, 1_400_000); // 约 1.4 MB：> MAX_BATCH_BYTES(1 MiB)，< 单帧上限与 1.8 MB 存储上限
+        let small = big_op(2, 100);
+        let big_record_len = big.encode_record().len();
+        // 大条在前：第一条单独成批。
+        let r1 = batch_records(&[big.clone(), small.clone()]).unwrap();
+        assert_eq!(r1.len(), 1, "1.4 MiB 单条应独立成批");
+        let msg = Message::PushOps { records: r1 };
+        assert!(msg.encode().len() <= crate::frame::MAX_PAYLOAD, "编码后负载绝不能超单帧上限");
+        // 小条在前：首批只装得下小条（连同大条会超 1 MiB 常规批上限），大条留给下一批独立成批。
+        let r_first = batch_records(&[small.clone(), big.clone()]).unwrap();
+        assert_eq!(r_first.len(), 1, "首批应截断在大条之前，不把小条与大条混在一批超 1 MiB");
+        assert!(r_first[0].len() < 1_000);
+        // 下一轮以小条 seq 之后继续取，大条成为批首后独立成批发送。
+        let r_second = batch_records(&[big]).unwrap();
+        assert_eq!(r_second.len(), 1, "大条在下一批作为首条时独立成批");
+        assert_eq!(r_second[0].len(), big_record_len);
+        assert!(big_record_len < itm_store::MAX_OP_RECORD_BYTES);
     }
 
     #[test]

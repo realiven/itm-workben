@@ -14,3 +14,7 @@ pub mod replica;
 pub mod transport;
 pub mod update;
 pub mod x25519;
+
+/// 跨 `itm-sync`（同步落盘索引）与 `itm-webui`（上传/删除/旋转索引）共享的进程级 `.photo-index.json` 写锁。
+/// 只用于保护「读-改-写索引」临界区，不保护大文件网络传输；锁顺序必须在 `ds`/`request_lock` 之后。
+pub static PHOTO_INDEX_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

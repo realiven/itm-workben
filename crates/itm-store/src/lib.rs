@@ -43,6 +43,11 @@ pub struct LogHead {
 
 pub const SCHEMA_VERSION: i64 = 22;
 
+/// 单条本地写入操作日志（`op_log.record`）的最大字节数（约 1.8 MB）。
+/// 必须严格小于 `itm-sync` 单帧最大负载 `frame::MAX_PAYLOAD`（2 MiB 减 14 字节帧头与 16 字节 AEAD tag，
+/// 约 2.097 MB），保证任何合法落库的本地 Op 都能单条装进一帧经 `itm-sync` 发送，不会卡死同步队列。
+pub const MAX_OP_RECORD_BYTES: usize = 1_800_000;
+
 /// 字段级冲突收件箱条目（由 op_log 重建，本地派生，不参与同步）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConflictRow {
@@ -725,6 +730,13 @@ fn write_op_in_tx_with_heads(
     op.sig = Some(sig);
     let op_hash = op.hash();
     let record = op.encode_record();
+    if record.len() > MAX_OP_RECORD_BYTES {
+        // 在插入 op_log / 更新链头 / 提交事务前直接返回 Err：调用方事务随之回滚，
+        // 不写半条日志、不更新投影、不占 seq，下一条正常写入仍沿用原链头 seq+1。
+        return Err(
+            "单条修改内容过大（超过约 1.8MB 上限），请拆分为多条操作或精简内容后再保存".to_string(),
+        );
+    }
     let hlc_value = format!("{}:{}", hlc.ms, hlc.counter).into_bytes();
     tx.execute(
         "INSERT INTO op_log(device_id, seq, op_hash, entity_id, kind, record, received_at)
@@ -3644,9 +3656,15 @@ impl Store {
         // 字段里带完整有序列表。这样词库会随操作日志同步到已配对设备。
         // 必须显式写 reset="0"：字段级合并会保留旧值，若之前做过「恢复内置」，残留的 reset=1
         // 会让后续正常保存也被当成恢复内置，重启后新词条消失。
+        // 词库整表编码进单个 "items" 字段，写入前先估算编码体积：预留其它字段与 Op 头/签名余量
+        // （2 KB）后仍超 MAX_OP_RECORD_BYTES 时，提前给出词库专属可读提示。
+        let encoded_items = encode_library_items(items);
+        if encoded_items.len().saturating_add(2048) > MAX_OP_RECORD_BYTES {
+            return Err("词库内容过大，请分批减少词条或缩短建议文字（单条修改上限约 1.8MB）".into());
+        }
         let mut fields = fields_of(&[
             ("kind", kind),
-            ("items", &encode_library_items(items)),
+            ("items", &encoded_items),
             ("reset", "0"),
         ]);
         // 用户主动清空时写墓碑：投影重建保留一行 `is_empty = 1` 标记「已清空」，

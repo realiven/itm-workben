@@ -12,6 +12,8 @@ use std::io::Read;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1252,10 +1254,15 @@ pub fn candidate_sources(base_url: &str) -> Vec<UpdateSource> {
 }
 
 fn build_agent(proxy: Option<&str>, read_secs: u64) -> Result<ureq::Agent, String> {
+    build_agent_redirects(proxy, read_secs, 5)
+}
+
+fn build_agent_redirects(proxy: Option<&str>, read_secs: u64, redirects: u32) -> Result<ureq::Agent, String> {
     let mut builder = ureq::AgentBuilder::new()
         // 显式关闭环境变量代理：直连与镜像绝不因残留 HTTPS_PROXY 被悄悄导到死端口；
         // 只有显式传入 proxy 的「环境/系统代理」候选源才走代理。
         .try_proxy_from_env(false)
+        .redirects(redirects)
         .timeout_connect(Duration::from_secs(4))
         .timeout_read(Duration::from_secs(read_secs))
         .timeout_write(Duration::from_secs(read_secs));
@@ -1266,122 +1273,21 @@ fn build_agent(proxy: Option<&str>, read_secs: u64) -> Result<ureq::Agent, Strin
     Ok(builder.build())
 }
 
-struct FetchedManifest {
-    manifest: UpdateManifest,
-    signature: [u8; 64],
-    /// 下载到的清单原始字节（签名覆盖的就是它，落盘时必须原样保存）。
-    manifest_bytes: Vec<u8>,
-}
-
-/// 从单个更新源拉取清单与签名并验签。
-fn fetch_manifest_from(source: &UpdateSource, public: &[u8; 32]) -> Result<FetchedManifest, String> {
-    let agent = build_agent(source.proxy.as_deref(), 15)?;
-    let base = normalize_base(&source.url);
-    // 清单与签名并行拉取：GitHub release 每次请求都有 302 跳转握手延迟（约 2~3 秒），并行把两次握手重叠成一次。
-    let agent2 = agent.clone();
-    let sig_url = format!("{base}/{SIGNATURE_FILE}");
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(http_get_bytes(&agent2, &sig_url, 4096));
-    });
-    let manifest_bytes = http_get_bytes(&agent, &format!("{base}/{MANIFEST_FILE}"), 1024 * 1024)?;
-    let manifest = UpdateManifest::parse(&manifest_bytes)?;
-    validate_version(&manifest.version)?;
-    let sig_bytes = rx
-        .recv_timeout(Duration::from_secs(20))
-        .map_err(|_| "读取更新签名超时".to_string())??;
-    let sig_text = std::str::from_utf8(&sig_bytes).map_err(|_| "更新签名不是 UTF-8".to_string())?;
-    let sig = parse_signature(sig_text)?;
-    // 签名针对清单文件的原始字节（发布脚本签的就是文件字节），不重新排序。
-    verify_bytes(&manifest_bytes, &sig, public)?;
-    Ok(FetchedManifest {
-        manifest,
-        signature: sig,
-        manifest_bytes,
-    })
-}
-
-/// 并行竞速拉取签名清单并验签：所有候选源同时请求，**第一个验签通过**的立即胜出返回。
-/// 慢源/不可达源不再阻塞整体查询（不像旧串行循环那样先死等直连和代理超时几十秒）。
-/// 单候选源（如本机回环测试源）直接同步调用，保证请求次数确定。
-fn fetch_manifest_race(sources: &[UpdateSource], public: &[u8; 32]) -> Result<(usize, FetchedManifest), String> {
-    if sources.is_empty() {
-        return Err("没有可用的更新源".into());
-    }
-    if sources.len() == 1 {
-        return fetch_manifest_from(&sources[0], public)
-            .map(|f| (0, f))
-            .map_err(|e| format!("无法获取线上版本（{}：{e}）", sources[0].label));
-    }
-    let (tx, rx) = mpsc::channel();
-    for (idx, src) in sources.iter().enumerate() {
-        let tx = tx.clone();
-        let src = src.clone();
-        let pub_arr = *public;
-        std::thread::spawn(move || {
-            let res = fetch_manifest_from(&src, &pub_arr)
-                .map(|f| (idx, f))
-                .map_err(|e| format!("{}：{e}", src.label));
-            let _ = tx.send(res);
-        });
-    }
-    drop(tx);
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let mut errors = Vec::new();
-    loop {
-        let now = Instant::now();
-        if now >= deadline {
-            break;
-        }
-        match rx.recv_timeout(deadline.saturating_duration_since(now)) {
-            Ok(Ok(ok)) => return Ok(ok),
-            Ok(Err(e)) => errors.push(e),
-            Err(_) => break,
-        }
-    }
-    if errors.is_empty() {
-        errors.push("查询更新版本超时".into());
-    }
-    Err(format!("无法获取线上版本（{}）", errors.join("；")))
-}
-
-/// 只查询线上最新版本号（拉签名清单并验签，不下载更新包）。
-/// 并行尝试所有候选更新源（直连 / 可达代理 / 镜像），返回第一个验签通过的版本号。
-pub fn fetch_latest_version(base_url: &str, public: &[u8; 32]) -> Result<String, String> {
-    validate_update_url(base_url)?;
-    let sources = candidate_sources(base_url);
-    let (_idx, fetched) = fetch_manifest_race(&sources, public)?;
-    Ok(fetched.manifest.version)
-}
-
-fn fmt_bytes(n: u64) -> String {
-    if n >= 1024 * 1024 {
-        format!("{:.1} MB", n as f64 / 1_048_576.0)
-    } else if n >= 1024 {
-        format!("{:.1} KB", n as f64 / 1024.0)
-    } else {
-        format!("{n} B")
-    }
-}
-
-fn http_error(url: &str, err: ureq::Error) -> String {
-    match err {
-        ureq::Error::Status(code, _) => format!("更新服务器返回 HTTP {code}（{url}）"),
-        ureq::Error::Transport(t) => format!("无法连接更新服务器：{t}"),
-    }
-}
-
-fn http_get_bytes(agent: &ureq::Agent, url: &str, limit: u64) -> Result<Vec<u8>, String> {
-    http_get_bytes_checked(agent, url, limit, &|| false)
-}
-
-/// 带取消检查的流式读取：每读一块前后检查取消标志，一旦取消立即 drop reader 断开 TCP 连接返回。
-/// 解决慢速网络下卡在清单拉取阶段点「取消下载」几十秒无反应的最坏情况。
-fn http_get_bytes_checked(agent: &ureq::Agent, url: &str, limit: u64, cancelled: &dyn Fn() -> bool) -> Result<Vec<u8>, String> {
+fn http_get_bytes_checked(
+    agent: &ureq::Agent,
+    url: &str,
+    limit: u64,
+    headers: &[(&str, &str)],
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<u8>, String> {
     if cancelled() {
         return Err("更新下载已取消".into());
     }
-    let resp = agent.get(url).call().map_err(|e| http_error(url, e))?;
+    let mut req = agent.get(url);
+    for (k, v) in headers {
+        req = req.set(k, v);
+    }
+    let resp = req.call().map_err(|e| http_error(url, e))?;
     if let Some(len) = resp
         .header("Content-Length")
         .and_then(|s| s.parse::<u64>().ok())
@@ -1413,24 +1319,436 @@ fn http_get_bytes_checked(agent: &ureq::Agent, url: &str, limit: u64, cancelled:
     Ok(buf)
 }
 
-/// 可取消的单源清单拉取：串行拉 manifest 与 sig（取消后不遗留游离拉取线程/孤儿连接），每步与每次读块都检查取消。
-fn fetch_manifest_from_cancel(
-    source: &UpdateSource,
+struct FetchedManifest {
+    manifest: UpdateManifest,
+    signature: [u8; 64],
+    /// 下载到的清单原始字节（签名覆盖的就是它，落盘时必须原样保存）。
+    manifest_bytes: Vec<u8>,
+}
+
+fn fmt_bytes(n: u64) -> String {
+    if n >= 1024 * 1024 {
+        format!("{:.1} MB", n as f64 / 1_048_576.0)
+    } else if n >= 1024 {
+        format!("{:.1} KB", n as f64 / 1024.0)
+    } else {
+        format!("{n} B")
+    }
+}
+
+fn http_error(url: &str, err: ureq::Error) -> String {
+    match err {
+        ureq::Error::Status(code, _) => format!("更新服务器返回 HTTP {code}（{url}）"),
+        ureq::Error::Transport(t) => format!("无法连接更新服务器：{t}"),
+    }
+}
+
+// ==================== 多协议更新源规划（GitHub 官方 API→CDN / Gitee / 代理 / 镜像） ====================
+
+/// 可选的内置 Gitee 国内镜像仓库根地址（例如 `https://gitee.com/<owner>/<repo>`）。
+/// 默认为空（未建 Gitee 仓库前不请求不存在的地址）；建好后填入常量即可让所有用户默认启用。
+/// 任何时候都可用环境变量 `ITM_GITEE_URL` 指定 Gitee 仓库根地址（或把 `ITM_UPDATE_URL` 直接设为 Gitee 仓库地址）。
+pub const DEFAULT_GITEE_REPO_URL: &str = "";
+
+/// 规划层额外兜底的公共镜像（排在 GitHub 官方 API 直连、Gitee、用户代理之后，仅作最后备选）。
+const PLAN_MIRRORS: [(&str, &str); 2] = [
+    ("gh-proxy", "https://gh-proxy.com/"),
+    ("gh-proxy.org", "https://gh-proxy.org/"),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SourceFlavor {
+    /// 普通目录地址：`{url}/{rel_path}`（自建源、本地回环测试、GitHub latest 地址与镜像前缀）。
+    Plain,
+    /// GitHub 官方 API→CDN：经 `api.github.com` 资产接口 302 直达 `release-assets.githubusercontent.com`，
+    /// 绕开直连常被阻断/超时的 `github.com` 主域名；支持 206 Range 并发分段与断点续传。
+    GitHubApi,
+    /// Gitee 发行版附件：按 `tag` 拼接 `/releases/download/{tag}/{file}` 直链（不支持 `latest/download` 路由，
+    /// 且附件 CDN 忽略 Range 返回 200 全量流——因此走整包流式下载，不强行分段）。
+    Gitee,
+}
+
+#[derive(Clone, Debug)]
+struct PlannedSource {
+    label: String,
+    url: String,
+    proxy: Option<String>,
+    flavor: SourceFlavor,
+}
+
+impl PlannedSource {
+    fn is_loopback(&self) -> bool {
+        self.flavor == SourceFlavor::Plain && loopback_host(&self.url)
+    }
+}
+
+fn parse_host_repo(url: &str, host_marker: &str) -> Option<(String, String)> {
+    let idx = url.find(host_marker)?;
+    let rest = &url[idx + host_marker.len()..];
+    let mut segs = rest.split('/').filter(|s| !s.is_empty());
+    let owner = segs.next()?.to_string();
+    let repo_raw = segs.next()?.to_string();
+    let repo = repo_raw.strip_suffix(".git").unwrap_or(&repo_raw).to_string();
+    if owner.is_empty()
+        || repo.is_empty()
+        || !owner.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        || !repo.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return None;
+    }
+    Some((owner, repo))
+}
+
+fn parse_github_repo(url: &str) -> Option<(String, String)> {
+    parse_host_repo(url, "github.com/")
+}
+
+fn parse_gitee_repo(url: &str) -> Option<(String, String)> {
+    parse_host_repo(url, "gitee.com/")
+}
+
+fn urlencode_seg(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.' | b'~') {
+            out.push(*b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn gitee_repo_url(base_url: &str) -> Option<String> {
+    if let Some((owner, repo)) = parse_gitee_repo(base_url) {
+        return Some(format!("https://gitee.com/{owner}/{repo}"));
+    }
+    if let Ok(v) = std::env::var("ITM_GITEE_URL") {
+        let t = normalize_base(&v);
+        if !t.is_empty() && validate_update_url(&t).is_ok() {
+            if let Some((owner, repo)) = parse_gitee_repo(&t) {
+                return Some(format!("https://gitee.com/{owner}/{repo}"));
+            }
+        }
+    }
+    let t = normalize_base(DEFAULT_GITEE_REPO_URL);
+    if !t.is_empty() && validate_update_url(&t).is_ok() {
+        if let Some((owner, repo)) = parse_gitee_repo(&t) {
+            return Some(format!("https://gitee.com/{owner}/{repo}"));
+        }
+    }
+    None
+}
+
+/// 内部下载源规划：保持公开 `candidate_sources` 返回结构不变（兼容外部调用与既有测试），
+/// 实际下载/查版本走本规划——优先国内可达的 GitHub 官方 API→CDN 与 Gitee，再用户代理与网页/镜像兜底。
+fn plan_sources(base_url: &str) -> Vec<PlannedSource> {
+    let base = normalize_base(base_url);
+    if base.starts_with("http://") && loopback_host(&base) {
+        return vec![PlannedSource {
+            label: "本机测试源".into(),
+            url: base,
+            proxy: None,
+            flavor: SourceFlavor::Plain,
+        }];
+    }
+    // 用户直接把 ITM_UPDATE_URL 指向 Gitee 仓库时，只走 Gitee 通道。
+    if let Some((owner, repo)) = parse_gitee_repo(&base) {
+        return vec![PlannedSource {
+            label: "Gitee 国内镜像".into(),
+            url: format!("https://gitee.com/{owner}/{repo}"),
+            proxy: None,
+            flavor: SourceFlavor::Gitee,
+        }];
+    }
+    let mut out: Vec<PlannedSource> = Vec::new();
+    if parse_github_repo(&base).is_some() {
+        out.push(PlannedSource {
+            label: "GitHub 官方直连".into(),
+            url: base.clone(),
+            proxy: None,
+            flavor: SourceFlavor::GitHubApi,
+        });
+    }
+    if let Some(g) = gitee_repo_url(&base) {
+        out.push(PlannedSource {
+            label: "Gitee 国内镜像".into(),
+            url: g,
+            proxy: None,
+            flavor: SourceFlavor::Gitee,
+        });
+    }
+    let mut proxies: Vec<(String, String)> = Vec::new();
+    if let Some(p) = env_proxy() {
+        proxies.push(("环境代理".to_string(), p));
+    }
+    if let Some(p) = system_proxy() {
+        if !proxies.iter().any(|(_, existing)| existing == &p) {
+            proxies.push(("系统代理".to_string(), p));
+        }
+    }
+    for (label, proxy) in proxies {
+        if !proxy_tcp_reachable(&proxy) {
+            continue;
+        }
+        out.push(PlannedSource {
+            label,
+            url: base.clone(),
+            proxy: Some(proxy),
+            flavor: SourceFlavor::Plain,
+        });
+    }
+    out.push(PlannedSource {
+        label: if base.contains("github.com/") { "GitHub 网页直连" } else { "更新源直连" }.into(),
+        url: base.clone(),
+        proxy: None,
+        flavor: SourceFlavor::Plain,
+    });
+    if base.contains("github.com/") {
+        for (name, prefix) in PLAN_MIRRORS {
+            out.push(PlannedSource {
+                label: format!("镜像 {name}"),
+                url: format!("{prefix}{base}"),
+                proxy: None,
+                flavor: SourceFlavor::Plain,
+            });
+        }
+    }
+    out
+}
+
+#[derive(Clone)]
+struct MetaAsset {
+    api_url: String,
+    size: Option<u64>,
+}
+
+struct SourceMeta {
+    tag: String,
+    assets_by_name: std::collections::HashMap<String, MetaAsset>,
+}
+
+#[derive(Default)]
+struct SourceMetaCache {
+    releases: Mutex<std::collections::HashMap<String, Result<Arc<SourceMeta>, String>>>,
+    /// GitHub asset API URL → 已解析出的 CDN 签名直链（每个文件整个更新过程只解析一次，不重复消耗 API 配额）。
+    cdn_urls: Mutex<std::collections::HashMap<String, String>>,
+}
+
+fn meta_cache_key(src: &PlannedSource) -> String {
+    format!("{:?}|{}|{:?}", src.flavor, src.url, src.proxy)
+}
+
+fn meta_for(src: &PlannedSource, cache: &SourceMetaCache, cancel: &Arc<AtomicBool>) -> Result<Arc<SourceMeta>, String> {
+    let key = meta_cache_key(src);
+    if let Ok(guard) = cache.releases.lock() {
+        if let Some(hit) = guard.get(&key) {
+            return hit.clone();
+        }
+    }
+    let computed = compute_source_meta(src, cancel);
+    if let Ok(mut guard) = cache.releases.lock() {
+        guard.insert(key, computed.clone());
+    }
+    computed
+}
+
+fn compute_source_meta(src: &PlannedSource, cancel: &Arc<AtomicBool>) -> Result<Arc<SourceMeta>, String> {
+    let is_stop = || cancel.load(Ordering::SeqCst);
+    match src.flavor {
+        SourceFlavor::GitHubApi => {
+            let (owner, repo) = parse_github_repo(&src.url).ok_or_else(|| "非 GitHub 仓库地址".to_string())?;
+            let api = format!("https://api.github.com/repos/{owner}/{repo}/releases/latest");
+            let agent = build_agent(src.proxy.as_deref(), 10)?;
+            let bytes = http_get_bytes_checked(
+                &agent,
+                &api,
+                2 * 1024 * 1024,
+                &[("User-Agent", "itm-workben-updater"), ("Accept", "application/vnd.github+json")],
+                &is_stop,
+            )?;
+            let v: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| format!("解析 GitHub 版本信息失败：{e}"))?;
+            let tag = v.get("tag_name").and_then(|t| t.as_str()).unwrap_or("").to_string();
+            if tag.is_empty() {
+                return Err("GitHub 最新发行版缺少 tag_name".into());
+            }
+            let mut assets_by_name = std::collections::HashMap::new();
+            if let Some(arr) = v.get("assets").and_then(|a| a.as_array()) {
+                for a in arr {
+                    let Some(name) = a.get("name").and_then(|x| x.as_str()) else { continue };
+                    let Some(u) = a.get("url").and_then(|x| x.as_str()) else { continue };
+                    let size = a.get("size").and_then(|x| x.as_u64());
+                    assets_by_name.insert(name.to_string(), MetaAsset { api_url: u.to_string(), size });
+                }
+            }
+            Ok(Arc::new(SourceMeta { tag, assets_by_name }))
+        }
+        SourceFlavor::Gitee => {
+            let (owner, repo) = parse_gitee_repo(&src.url).ok_or_else(|| "非 Gitee 仓库地址".to_string())?;
+            let agent = build_agent(src.proxy.as_deref(), 10)?;
+            let api = format!("https://gitee.com/api/v5/repos/{owner}/{repo}/releases/latest");
+            let api_res = http_get_bytes_checked(
+                &agent,
+                &api,
+                2 * 1024 * 1024,
+                &[("User-Agent", "itm-workben-updater")],
+                &is_stop,
+            );
+            if let Ok(bytes) = api_res {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    if let Some(tag) = v.get("tag_name").and_then(|t| t.as_str()).filter(|s| !s.is_empty()) {
+                        let mut assets_by_name = std::collections::HashMap::new();
+                        if let Some(arr) = v.get("assets").and_then(|a| a.as_array()) {
+                            for a in arr {
+                                let Some(name) = a.get("name").and_then(|x| x.as_str()) else { continue };
+                                let u = a.get("browser_download_url").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                let size = a.get("size").and_then(|x| x.as_u64());
+                                assets_by_name.insert(name.to_string(), MetaAsset { api_url: u, size });
+                            }
+                        }
+                        return Ok(Arc::new(SourceMeta { tag: tag.to_string(), assets_by_name }));
+                    }
+                }
+            }
+            if is_stop() {
+                return Err("更新下载已取消".into());
+            }
+            // API 限流（匿名共享出口可能 403）兜底：跟随 `/releases/latest` 网页 302 跳转，从最终地址 `/tag/<tag>` 取 tag。
+            // Gitee 网页跳转不占用 API 配额，实测国内直连约 0.5~1 秒。
+            let page = format!("https://gitee.com/{owner}/{repo}/releases/latest");
+            let resp = agent
+                .get(&page)
+                .set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) itm-workben-updater")
+                .call()
+                .map_err(|e| format!("Gitee 查询最新发行版失败：{}", http_error(&page, e)))?;
+            let final_url = resp.get_url().to_string();
+            drop(resp);
+            let tag = final_url
+                .split("/tag/")
+                .nth(1)
+                .map(|s| s.split(['?', '#']).next().unwrap_or("").trim_matches('/').to_string())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("无法从 Gitee 跳转地址解析最新版本号：{final_url}"))?;
+            Ok(Arc::new(SourceMeta { tag, assets_by_name: std::collections::HashMap::new() }))
+        }
+        SourceFlavor::Plain => Err("普通目录源无需元数据".into()),
+    }
+}
+
+/// 解析某更新源上指定文件的直接下载 URL、额外请求头与已知大小（可选）。
+fn resolve_asset_url(
+    src: &PlannedSource,
+    rel_path: &str,
+    cache: &SourceMetaCache,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(String, Vec<(String, String)>, Option<u64>), String> {
+    match src.flavor {
+        SourceFlavor::Plain => {
+            let base = normalize_base(&src.url);
+            Ok((
+                format!("{base}/{}", rel_path.trim_start_matches('/')),
+                Vec::new(),
+                None,
+            ))
+        }
+        SourceFlavor::GitHubApi => {
+            let meta = meta_for(src, cache, cancel)?;
+            let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+            let asset = meta
+                .assets_by_name
+                .get(rel_path)
+                .or_else(|| meta.assets_by_name.get(name))
+                .ok_or_else(|| format!("该线路未发布文件 {name}"))?;
+            if let Ok(guard) = cache.cdn_urls.lock() {
+                if let Some(u) = guard.get(&asset.api_url) {
+                    return Ok((u.clone(), Vec::new(), asset.size));
+                }
+            }
+            let agent = build_agent_redirects(src.proxy.as_deref(), 10, 0)?;
+            let resolved: Option<String> = match agent
+                .get(&asset.api_url)
+                .set("Accept", "application/octet-stream")
+                .set("User-Agent", "itm-workben-updater")
+                .call()
+            {
+                Ok(resp) if (300..400).contains(&resp.status()) => resp
+                    .header("Location")
+                    .map(|s| s.trim().to_string())
+                    .filter(|loc| loc.starts_with("https://")),
+                _ => None,
+            };
+            if let Some(loc) = resolved {
+                if let Ok(mut guard) = cache.cdn_urls.lock() {
+                    guard.insert(asset.api_url.clone(), loc.clone());
+                }
+                Ok((loc, Vec::new(), asset.size))
+            } else {
+                // 直跳解析失败时退化为跟随重定向 + Accept 头（ureq 跨域跳转保留 Accept 头，最终 CDN 也不校验该头）。
+                Ok((
+                    asset.api_url.clone(),
+                    vec![("Accept".to_string(), "application/octet-stream".to_string())],
+                    asset.size,
+                ))
+            }
+        }
+        SourceFlavor::Gitee => {
+            let (owner, repo) = parse_gitee_repo(&src.url).ok_or_else(|| "非 Gitee 仓库地址".to_string())?;
+            let meta = meta_for(src, cache, cancel)?;
+            let size = meta.assets_by_name.get(rel_path).and_then(|a| a.size);
+            let url = format!(
+                "https://gitee.com/{owner}/{repo}/releases/download/{}/{}",
+                urlencode_seg(&meta.tag),
+                urlencode_seg(rel_path.rsplit('/').next().unwrap_or(rel_path))
+            );
+            Ok((url, Vec::new(), size))
+        }
+    }
+}
+
+/// 从单个 `PlannedSource` 拉取清单与签名并验签；所有读取循环都实时检查 `cancel`/`done`。
+fn fetch_manifest_from_plan(
+    source: &PlannedSource,
     public: &[u8; 32],
-    cancelled: &(dyn Fn() -> bool + Sync),
+    meta_cache: &SourceMetaCache,
+    cancel: &Arc<AtomicBool>,
+    done: &Arc<AtomicBool>,
 ) -> Result<FetchedManifest, String> {
-    if cancelled() {
+    let is_stop = || cancel.load(Ordering::SeqCst) || done.load(Ordering::SeqCst);
+    if is_stop() {
         return Err("更新下载已取消".into());
     }
-    let agent = build_agent(source.proxy.as_deref(), 15)?;
-    let base = normalize_base(&source.url);
-    let manifest_bytes = http_get_bytes_checked(&agent, &format!("{base}/{MANIFEST_FILE}"), 1024 * 1024, &|| cancelled())?;
-    if cancelled() {
+    let (m_url, m_hdrs, _) = resolve_asset_url(source, MANIFEST_FILE, meta_cache, cancel)?;
+    if is_stop() {
         return Err("更新下载已取消".into());
     }
+    let (s_url, s_hdrs, _) = resolve_asset_url(source, SIGNATURE_FILE, meta_cache, cancel)?;
+
+    // manifest 与 sig 并发拉取，两者都带取消检查：一方失败或用户取消时另一方立即断流退出，不留孤儿线程。
+    let pair_res: Result<(Result<Vec<u8>, String>, Result<Vec<u8>, String>), String> = std::thread::scope(|s| {
+        let agent_sig = build_agent(source.proxy.as_deref(), 12)?;
+        let s_url_ref = &s_url;
+        let s_hdrs_ref = &s_hdrs;
+        let is_stop_sig = &is_stop;
+        let sig_handle = s.spawn(move || -> Result<Vec<u8>, String> {
+            let m_refs: Vec<(&str, &str)> = s_hdrs_ref.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            http_get_bytes_checked(&agent_sig, s_url_ref, 4096, &m_refs, is_stop_sig)
+        });
+        let m_res = (|| -> Result<Vec<u8>, String> {
+            let agent_m = build_agent(source.proxy.as_deref(), 12)?;
+            let m_refs: Vec<(&str, &str)> = m_hdrs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            http_get_bytes_checked(&agent_m, &m_url, 1024 * 1024, &m_refs, &is_stop)
+        })();
+        let s_res = sig_handle.join().unwrap_or_else(|_| Err("读取更新签名线程异常".into()));
+        Ok((m_res, s_res))
+    });
+    let (m_res, s_res) = pair_res?;
+    if cancel.load(Ordering::SeqCst) {
+        return Err("更新下载已取消".into());
+    }
+    let manifest_bytes = m_res?;
     let manifest = UpdateManifest::parse(&manifest_bytes)?;
     validate_version(&manifest.version)?;
-    let sig_bytes = http_get_bytes_checked(&agent, &format!("{base}/{SIGNATURE_FILE}"), 4096, &|| cancelled())?;
+    let sig_bytes = s_res?;
     let sig_text = std::str::from_utf8(&sig_bytes).map_err(|_| "更新签名不是 UTF-8".to_string())?;
     let sig = parse_signature(sig_text)?;
     verify_bytes(&manifest_bytes, &sig, public)?;
@@ -1441,69 +1759,113 @@ fn fetch_manifest_from_cancel(
     })
 }
 
-/// 可取消的清单竞速：多源并发时主循环用 200ms 小时间片等待并检查取消，取消立即返回（子线程发送失败即自行退出）；
-/// 单源直接走流式可取消读取，取消信号毫秒级断开连接。
-fn fetch_manifest_race_cancel(
-    sources: &[UpdateSource],
+/// 可取消的多源清单竞速：第一个验签通过的源立即胜出并置 `done` 通知其余线路断开连接，
+/// 所有线程都在 `thread::scope` 内汇合（无游离孤儿线程），取消信号在毫秒级~百毫秒内生效。
+fn fetch_manifest_race_plan(
+    sources: &[PlannedSource],
     public: &[u8; 32],
-    cancelled: &(dyn Fn() -> bool + Sync),
+    meta_cache: &Arc<SourceMetaCache>,
+    cancel: &Arc<AtomicBool>,
 ) -> Result<(usize, FetchedManifest), String> {
-    if cancelled() {
-        return Err("更新下载已取消".into());
-    }
     if sources.is_empty() {
         return Err("没有可用的更新源".into());
     }
-    if sources.len() == 1 {
-        return fetch_manifest_from_cancel(&sources[0], public, cancelled)
-            .map(|f| (0, f))
-            .map_err(|e| {
-                if cancelled() { "更新下载已取消".to_string() } else { format!("无法获取线上版本（{}：{e}）", sources[0].label) }
-            });
-    }
-    let (tx, rx) = mpsc::channel();
-    for (idx, src) in sources.iter().enumerate() {
-        let tx = tx.clone();
-        let src = src.clone();
-        let pub_arr = *public;
-        std::thread::spawn(move || {
-            let res = fetch_manifest_from(&src, &pub_arr)
-                .map(|f| (idx, f))
-                .map_err(|e| format!("{}：{e}", src.label));
-            let _ = tx.send(res);
-        });
-    }
-    drop(tx);
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let mut errors = Vec::new();
-    loop {
-        if cancelled() {
-            return Err("更新下载已取消".into());
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            break;
-        }
-        let slice = (deadline.saturating_duration_since(now)).min(Duration::from_millis(200));
-        match rx.recv_timeout(slice) {
-            Ok(Ok(ok)) => {
-                if cancelled() {
-                    return Err("更新下载已取消".into());
-                }
-                return Ok(ok);
-            }
-            Ok(Err(e)) => errors.push(e),
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-        }
-    }
-    if cancelled() {
+    if cancel.load(Ordering::SeqCst) {
         return Err("更新下载已取消".into());
     }
-    if errors.is_empty() {
-        errors.push("查询更新版本超时".into());
+    if sources.len() == 1 {
+        let done = Arc::new(AtomicBool::new(false));
+        return fetch_manifest_from_plan(&sources[0], public, meta_cache, cancel, &done)
+            .map(|f| (0, f))
+            .map_err(|e| {
+                if cancel.load(Ordering::SeqCst) {
+                    "更新下载已取消".to_string()
+                } else {
+                    format!("无法获取线上版本（{}：{e}）", sources[0].label)
+                }
+            });
     }
-    Err(format!("无法获取线上版本（{}）", errors.join("；")))
+    let done = Arc::new(AtomicBool::new(false));
+    std::thread::scope(|s| {
+        let (tx, rx) = mpsc::channel();
+        for (idx, src) in sources.iter().enumerate() {
+            let tx = tx.clone();
+            let done_c = done.clone();
+            s.spawn(move || {
+                let res = fetch_manifest_from_plan(src, public, meta_cache, cancel, &done_c)
+                    .map(|f| (idx, f))
+                    .map_err(|e| format!("{}：{e}", src.label));
+                let _ = tx.send(res);
+            });
+        }
+        drop(tx);
+        let deadline = Instant::now() + Duration::from_secs(25);
+        let mut errors = Vec::new();
+        let result = loop {
+            if cancel.load(Ordering::SeqCst) {
+                break Err("更新下载已取消".to_string());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                errors.push("查询更新版本超时".into());
+                break Err(format!("无法获取线上版本（{}）", errors.join("；")));
+            }
+            let slice = (deadline.saturating_duration_since(now)).min(Duration::from_millis(150));
+            match rx.recv_timeout(slice) {
+                Ok(Ok(ok)) => break Ok(ok),
+                Ok(Err(e)) => {
+                    errors.push(e);
+                    // 若全部源都已明确失败（发送端全部 drop 且 channel 空），recv_timeout 会立即 Disconnected。
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    if errors.is_empty() {
+                        errors.push("所有更新线路均无响应".into());
+                    }
+                    break Err(format!("无法获取线上版本（{}）", errors.join("；")));
+                }
+            }
+        };
+        done.store(true, Ordering::SeqCst);
+        result
+    })
+}
+
+/// 只查询线上最新版本号（拉签名清单并验签，不下载更新包）。
+pub fn fetch_latest_version(base_url: &str, public: &[u8; 32]) -> Result<String, String> {
+    fetch_latest_version_with_cancel(base_url, public, &|| false)
+}
+
+/// 带外部取消检查的查版本：走多协议源规划（GitHub 官方 API 直连 + 可选 Gitee + 代理/镜像）。
+pub fn fetch_latest_version_with_cancel(
+    base_url: &str,
+    public: &[u8; 32],
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<String, String> {
+    validate_update_url(base_url)?;
+    let sources = plan_sources(base_url);
+    let cancel = Arc::new(AtomicBool::new(false));
+    // 用短时桥接轮询外部取消闭包：所有 scoped 拉取线程只读 Arc<AtomicBool>，取消时全部立即断开连接。
+    let stop_bridge = Arc::new(AtomicBool::new(false));
+    let bridge_res = std::thread::scope(|s| {
+        let cancel_b = cancel.clone();
+        let stop_b = stop_bridge.clone();
+        s.spawn(move || {
+            while !stop_b.load(Ordering::SeqCst) {
+                if cancelled() {
+                    cancel_b.store(true, Ordering::SeqCst);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        });
+        let meta_cache = Arc::new(SourceMetaCache::default());
+        let res = fetch_manifest_race_plan(&sources, public, &meta_cache, &cancel);
+        stop_bridge.store(true, Ordering::SeqCst);
+        res
+    });
+    let (_idx, fetched) = bridge_res?;
+    Ok(fetched.manifest.version)
 }
 
 /// 从单个更新源用 ureq 下载到指定的 `part` 临时文件路径（不 rename；由外层校验大小与 SHA-256 后改名）。
@@ -1614,236 +1976,1302 @@ fn quiet_command(program: &Path) -> Command {
     cmd
 }
 
-/// 用 curl 下载单文件到 part 路径，看门循环每 120ms 回报当前已落盘字节数并检查取消/总超时。
-/// 使用 curl 自带的 --speed-limit 32768 --speed-time 8 低速熔断（连续 8 秒低于 32KB/s 自动断开）。
-fn curl_download_once(
+// ==================== curl 单流/分段下载与便携压缩包快路径 ====================
+
+#[derive(Clone, Copy, Debug)]
+struct CurlStreamOpts {
+    expected_size: Option<u64>,
+    can_resume: bool,
+    max_time_secs: u64,
+    speed_limit: u64,
+    speed_time: u64,
+}
+
+fn child_http_code(child: &mut std::process::Child) -> String {
+    let mut out = String::new();
+    if let Some(mut so) = child.stdout.take() {
+        let _ = so.read_to_string(&mut out);
+    }
+    out.trim().to_string()
+}
+
+/// 单流 curl 下载到 `part`（供 zip 单流回退与清单散文件使用）：
+/// - `can_resume=true` 且本地 `part` 已有字节时加 `-C -` 断点续传；遇退出码 33 或 HTTP 416（服务端不支持断点）
+///   删 `part` 并在同一源立即重试一次不带 `-C -` 的全量下载。
+/// - `can_resume=false` 开始时删旧 `part` 从头下。
+/// - 网络中断/超时/低速熔断一律保留 `can_resume` 的 `.part` 供下一源或下次重开续传；只有完整下完但大小不符
+///   （或调用方校验 SHA-256 不符时）才删 `.part`。HTTP 4xx/5xx 带 `-f` 不会把错误页写进 `part`。
+fn curl_download_stream(
     curl: &Path,
-    src: &UpdateSource,
-    rel_path: &str,
+    url: &str,
+    proxy: Option<&str>,
+    headers: &[(String, String)],
     part: &Path,
-    size: u64,
-    cancelled: &dyn Fn() -> bool,
+    opts: &CurlStreamOpts,
+    stop: &(dyn Fn() -> bool + Sync),
     mut report: impl FnMut(u64),
 ) -> Result<(), String> {
-    let url = format!("{}/{}", normalize_base(&src.url), rel_path.trim_start_matches('/'));
-    let mut cmd = quiet_command(curl);
-    cmd.arg("-q") // 作为第一个参数：不读取用户 ~/.curlrc，防止外部配置偷偷注入代理
-        .arg("-fSL")
-        .arg("--connect-timeout").arg("8")
-        .arg("--max-time").arg("180")
-        .arg("--speed-limit").arg("32768")
-        .arg("--speed-time").arg("8");
-    if let Some(p) = src.proxy.as_deref() {
-        cmd.arg("--proxy").arg(p);
-    } else {
-        // 直连与公共镜像显式忽略环境变量残留代理
-        cmd.arg("--noproxy").arg("*");
+    if let Some(parent) = part.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建下载目录失败：{e}"))?;
     }
-    cmd.arg("-o").arg(part).arg(&url);
-    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    let mut child = cmd.spawn().map_err(|e| format!("启动下载器失败：{e}"))?;
-    let started = Instant::now();
+    if !opts.can_resume {
+        let _ = fs::remove_file(part);
+    }
+    let size_cap = opts
+        .expected_size
+        .map(|s| s.saturating_add(1024 * 1024))
+        .unwrap_or(512 * 1024 * 1024)
+        .min(1024 * 1024 * 1024);
+    let mut tried_fresh = false;
+    let mut stalled_retries = 0u32;
     loop {
-        if cancelled() {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = fs::remove_file(part);
+        if stop() {
             return Err("更新下载已取消".into());
         }
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let got = fs::metadata(part).map(|m| m.len()).unwrap_or(0);
-                if status.success() && got == size {
-                    report(got);
-                    return Ok(());
-                }
+        let have = if opts.can_resume {
+            fs::metadata(part).map(|m| m.len()).unwrap_or(0)
+        } else {
+            0
+        };
+        if let Some(sz) = opts.expected_size {
+            if have > sz {
+                // 本地残留比期望还大：不带着错误字节续传，清掉重下。
                 let _ = fs::remove_file(part);
-                return Err(format!(
-                    "下载未完整完成（curl 退出码 {}，{} / {} 字节）",
-                    status.code().unwrap_or(-1),
-                    got,
-                    size
-                ));
             }
-            Ok(None) => {
-                if started.elapsed() > Duration::from_secs(195) {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = fs::remove_file(part);
-                    return Err("下载超时（超过 180 秒未完成），切换下载源".into());
-                }
-                let cur = fs::metadata(part).map(|m| m.len()).unwrap_or(0);
-                report(cur);
-                std::thread::sleep(Duration::from_millis(120));
-            }
-            Err(e) => {
+        }
+        let have = if opts.can_resume {
+            fs::metadata(part).map(|m| m.len()).unwrap_or(0)
+        } else {
+            0
+        };
+        let use_resume = opts.can_resume && have > 0;
+        report(have);
+
+        let mut cmd = quiet_command(curl);
+        cmd.arg("-q") // 首参禁用 ~/.curlrc，防外部配置注入代理
+            .arg("-f")
+            .arg("-sS")
+            .arg("-L")
+            .arg("--connect-timeout").arg("5")
+            .arg("--max-time").arg(opts.max_time_secs.to_string())
+            .arg("--speed-limit").arg(opts.speed_limit.to_string())
+            .arg("--speed-time").arg(opts.speed_time.to_string());
+        if let Some(p) = proxy {
+            cmd.arg("--proxy").arg(p);
+        } else {
+            cmd.arg("--noproxy").arg("*");
+        }
+        for (k, v) in headers {
+            cmd.arg("-H").arg(format!("{k}: {v}"));
+        }
+        if use_resume {
+            cmd.arg("-C").arg("-");
+        }
+        cmd.arg("-o").arg(part)
+            .arg("-w").arg("%{http_code}")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = cmd.spawn().map_err(|e| format!("启动下载器失败：{e}"))?;
+        let started = Instant::now();
+        let hard_deadline = Duration::from_secs(opts.max_time_secs.saturating_add(15));
+        let outcome: Result<(std::process::ExitStatus, String), String> = loop {
+            if stop() {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = fs::remove_file(part);
-                return Err(format!("下载进程异常：{e}"));
+                if !opts.can_resume {
+                    let _ = fs::remove_file(part);
+                }
+                return Err("更新下载已取消".into());
             }
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    let code = child_http_code(&mut child);
+                    break Ok((status, code));
+                }
+                Ok(None) => {
+                    let cur = fs::metadata(part).map(|m| m.len()).unwrap_or(0);
+                    report(cur);
+                    if cur > size_cap {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = fs::remove_file(part);
+                        break Err("下载文件超过大小安全上限".to_string());
+                    }
+                    if started.elapsed() > hard_deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        if !opts.can_resume {
+                            let _ = fs::remove_file(part);
+                        }
+                        break Err("下载超时（超过最大时限），切换下载源".to_string());
+                    }
+                    std::thread::sleep(Duration::from_millis(120));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(format!("下载进程异常：{e}"));
+                }
+            }
+        };
+
+        if stop() {
+            if !opts.can_resume {
+                let _ = fs::remove_file(part);
+            }
+            return Err("更新下载已取消".into());
+        }
+        let (status, code) = outcome?;
+        let exit_code = status.code().unwrap_or(-1);
+        let http_ok = code.starts_with('2');
+        if status.success() && http_ok {
+            let got = fs::metadata(part).map(|m| m.len()).unwrap_or(0);
+            if got > size_cap {
+                let _ = fs::remove_file(part);
+                return Err("下载文件超过大小安全上限".into());
+            }
+            if let Some(sz) = opts.expected_size {
+                if got != sz {
+                    // 已完整结束但大小不符：清掉坏字节避免下次续传累积。
+                    let _ = fs::remove_file(part);
+                    return Err(format!("文件大小不符（期望 {sz}，实际 {got}）"));
+                }
+            }
+            report(got);
+            return Ok(());
+        }
+
+        // 服务端不支持断点续传（curl 33 或 HTTP 416）：删 part 在同一源重试一次全量下载。
+        if opts.can_resume && !tried_fresh && (exit_code == 33 || code == "416") {
+            tried_fresh = true;
+            let _ = fs::remove_file(part);
+            continue;
+        }
+
+        if code.starts_with('4') || code.starts_with('5') || exit_code == 22 {
+            // HTTP 错误：`-f` 保证错误页未写入 part；已有部分仍是有效字节（can_resume 时保留）。
+            if !opts.can_resume {
+                let _ = fs::remove_file(part);
+            }
+            return Err(format!("更新服务器返回 HTTP {code}（curl 退出码 {exit_code}）"));
+        }
+        // 网络中断/超时/低速熔断：保留 can_resume 的 part 供下一源或下次重开续传。
+        if !opts.can_resume {
+            let _ = fs::remove_file(part);
+        }
+        let got = fs::metadata(part).map(|m| m.len()).unwrap_or(0);
+        // 瞬时网络错误（部分传输中断 18、超时 28、空回复 52、发送失败 55、接收重置 56）按断点续传自动重试，
+        // 连续零进展最多重试 2 次（一旦有新增字节立即清零计数，既兜得住偶发掉线又不会死循环）。
+        let is_transient_net = matches!(exit_code, 18 | 28 | 52 | 55 | 56);
+        if is_transient_net && !stop() {
+            if got > have {
+                stalled_retries = 0;
+            } else {
+                stalled_retries += 1;
+            }
+            if stalled_retries <= 2 {
+                std::thread::sleep(Duration::from_millis(250 * u64::from(stalled_retries)));
+                if stop() {
+                    return Err("更新下载已取消".into());
+                }
+                continue;
+            }
+        }
+        let reason = if exit_code == 28 { "下载超时或速度过慢" } else { "网络传输中断" };
+        return Err(format!("{reason}（curl 退出码 {exit_code}，HTTP {code}，已保留 {got} 字节）"));
+    }
+}
+
+#[derive(Debug)]
+enum ChunkFail {
+    Cancelled,
+    RangeUnsupported,
+    Failed(String),
+}
+
+fn chunk_bounds(size: u64) -> Vec<(u64, u64)> {
+    let mib = 1024 * 1024;
+    let n = (size.saturating_add(mib - 1) / mib).clamp(1, 6);
+    let n = n.min(size.max(1));
+    let mut out = Vec::with_capacity(n as usize);
+    for i in 0..n {
+        let start = size.saturating_mul(i) / n;
+        let end = if i + 1 == n { size - 1 } else { size.saturating_mul(i + 1) / n - 1 };
+        out.push((start, end));
+    }
+    out
+}
+
+fn append_chunk_file(seg_tmp: &Path, seg_file: &Path, max_bytes: u64) -> Result<u64, String> {
+    let mut input = fs::File::open(seg_tmp).map_err(|e| format!("读取分段临时文件失败：{e}"))?;
+    let mut output = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(seg_file)
+        .map_err(|e| format!("打开分段缓存文件失败：{e}"))?;
+    let mut limited = std::io::Read::by_ref(&mut input).take(max_bytes);
+    let copied = std::io::copy(&mut limited, &mut output)
+        .map_err(|e| format!("写入分段缓存失败：{e}"))?;
+    output.sync_all().map_err(|e| format!("同步分段缓存失败：{e}"))?;
+    Ok(copied)
+}
+
+/// 最多 6 段并发 HTTP Range 下载（每段独立 `c{i}` 文件，支持断点与跨重开续传），全部完成后流式拼成 `dest`。
+fn download_chunked_range(
+    curl: &Path,
+    url: &str,
+    proxy: Option<&str>,
+    headers: &[(String, String)],
+    size: u64,
+    chunks_dir: &Path,
+    dest: &Path,
+    stop: &(dyn Fn() -> bool + Sync),
+    mut report: impl FnMut(u64),
+) -> Result<(), ChunkFail> {
+    if size == 0 {
+        if let Some(parent) = dest.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        fs::write(dest, b"").map_err(|e| ChunkFail::Failed(format!("写入空文件失败：{e}")))?;
+        return Ok(());
+    }
+    fs::create_dir_all(chunks_dir).map_err(|e| ChunkFail::Failed(format!("创建分段目录失败：{e}")))?;
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| ChunkFail::Failed(format!("创建目标目录失败：{e}")))?;
+    }
+    let ranges = chunk_bounds(size);
+    let n = ranges.len();
+    let seg_paths: Vec<PathBuf> = (0..n).map(|i| chunks_dir.join(format!("c{i}"))).collect();
+    let mut seg_done: Vec<AtomicU64> = Vec::with_capacity(n);
+    for i in 0..n {
+        let (s, e) = ranges[i];
+        let len_i = e - s + 1;
+        let mut cur = fs::metadata(&seg_paths[i]).map(|m| m.len()).unwrap_or(0);
+        if cur > len_i {
+            let _ = fs::remove_file(&seg_paths[i]);
+            cur = 0;
+        }
+        seg_done.push(AtomicU64::new(cur));
+    }
+
+    struct DecOnDrop<'a>(&'a AtomicU64);
+    impl Drop for DecOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    let local_abort = AtomicBool::new(false);
+    let unsupported = AtomicBool::new(false);
+    let remaining = AtomicU64::new(n as u64);
+    let slots: Vec<Mutex<Option<Result<(), ChunkFail>>>> = (0..n).map(|_| Mutex::new(None)).collect();
+
+    std::thread::scope(|s| {
+        for i in 0..n {
+            let slot = &slots[i];
+            let seg_path = &seg_paths[i];
+            let seg_counter = &seg_done[i];
+            let ranges_ref = &ranges;
+            let stop_ext = stop;
+            let local_abort_ref = &local_abort;
+            let unsupported_ref = &unsupported;
+            let remaining_ref = &remaining;
+            s.spawn(move || {
+                let _dec = DecOnDrop(remaining_ref);
+                let res = (|| -> Result<(), ChunkFail> {
+                    let (start_i, end_i) = ranges_ref[i];
+                    let len_i = end_i - start_i + 1;
+                    let seg_tmp = chunks_dir.join(format!(".c{i}.seg-{}", std::process::id()));
+                    let is_stop = || stop_ext() || local_abort_ref.load(Ordering::SeqCst);
+                    let mut consecutive_fails = 0u32;
+                    loop {
+                        if is_stop() {
+                            let _ = fs::remove_file(&seg_tmp);
+                            if stop_ext() {
+                                return Err(ChunkFail::Cancelled);
+                            }
+                            if unsupported_ref.load(Ordering::SeqCst) {
+                                return Err(ChunkFail::RangeUnsupported);
+                            }
+                            return Err(ChunkFail::Failed("分段下载已被其它失败分段中止".into()));
+                        }
+                        let mut cur = fs::metadata(seg_path).map(|m| m.len()).unwrap_or(0);
+                        if cur > len_i {
+                            let _ = fs::remove_file(seg_path);
+                            cur = 0;
+                        }
+                        if cur == len_i {
+                            seg_counter.store(len_i, Ordering::Relaxed);
+                            return Ok(());
+                        }
+                        seg_counter.store(cur, Ordering::Relaxed);
+                        let _ = fs::remove_file(&seg_tmp);
+
+                        let mut cmd = quiet_command(curl);
+                        cmd.arg("-q")
+                            .arg("-sS")
+                            .arg("-L")
+                            .arg("--connect-timeout").arg("5")
+                            .arg("--max-time").arg("40")
+                            .arg("--speed-limit").arg("32768")
+                            .arg("--speed-time").arg("6");
+                        if let Some(p) = proxy {
+                            cmd.arg("--proxy").arg(p);
+                        } else {
+                            cmd.arg("--noproxy").arg("*");
+                        }
+                        for (k, v) in headers {
+                            cmd.arg("-H").arg(format!("{k}: {v}"));
+                        }
+                        cmd.arg("-r")
+                            .arg(format!("{}-{}", start_i + cur, end_i))
+                            .arg("-o").arg(&seg_tmp)
+                            .arg("-w").arg("%{http_code}")
+                            .arg(url)
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::piped())
+                            .stderr(Stdio::null());
+                        let mut child = match cmd.spawn() {
+                            Ok(c) => c,
+                            Err(e) => {
+                                consecutive_fails += 1;
+                                if consecutive_fails >= 4 {
+                                    local_abort_ref.store(true, Ordering::SeqCst);
+                                    return Err(ChunkFail::Failed(format!("启动下载器失败：{e}")));
+                                }
+                                continue;
+                            }
+                        };
+                        let exited = loop {
+                            if is_stop() {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                break None;
+                            }
+                            match child.try_wait() {
+                                Ok(Some(status)) => break Some(status),
+                                Ok(None) => {
+                                    std::thread::sleep(Duration::from_millis(110));
+                                }
+                                Err(e) => {
+                                    let _ = child.kill();
+                                    let _ = child.wait();
+                                    consecutive_fails += 1;
+                                    if consecutive_fails >= 4 {
+                                        local_abort_ref.store(true, Ordering::SeqCst);
+                                        return Err(ChunkFail::Failed(format!("下载进程异常：{e}")));
+                                    }
+                                    break None;
+                                }
+                            }
+                        };
+                        let Some(status) = exited else {
+                            let _ = child_http_code(&mut child);
+                            let _ = fs::remove_file(&seg_tmp);
+                            if stop_ext() {
+                                return Err(ChunkFail::Cancelled);
+                            }
+                            if is_stop() {
+                                if unsupported_ref.load(Ordering::SeqCst) {
+                                    return Err(ChunkFail::RangeUnsupported);
+                                }
+                                return Err(ChunkFail::Failed("分段下载已中止".into()));
+                            }
+                            continue;
+                        };
+                        let code = child_http_code(&mut child);
+                        if is_stop() {
+                            let _ = fs::remove_file(&seg_tmp);
+                            if stop_ext() {
+                                return Err(ChunkFail::Cancelled);
+                            }
+                            return Err(ChunkFail::Failed("分段下载已中止".into()));
+                        }
+                        let seg_len = fs::metadata(&seg_tmp).map(|m| m.len()).unwrap_or(0);
+                        if status.success() && code == "206" {
+                            if seg_len == 0 || cur.saturating_add(seg_len) > len_i {
+                                let _ = fs::remove_file(&seg_tmp);
+                                let _ = fs::remove_file(seg_path);
+                                seg_counter.store(0, Ordering::Relaxed);
+                                consecutive_fails += 1;
+                                if consecutive_fails >= 4 {
+                                    local_abort_ref.store(true, Ordering::SeqCst);
+                                    return Err(ChunkFail::Failed("分段数据长度异常，已重置分段".into()));
+                                }
+                                continue;
+                            }
+                            let appended = append_chunk_file(&seg_tmp, seg_path, len_i - cur)
+                                .map_err(ChunkFail::Failed)?;
+                            let _ = fs::remove_file(&seg_tmp);
+                            let new_len = fs::metadata(seg_path).map(|m| m.len()).unwrap_or(0).min(len_i);
+                            seg_counter.store(new_len, Ordering::Relaxed);
+                            if appended == 0 {
+                                consecutive_fails += 1;
+                                if consecutive_fails >= 4 {
+                                    local_abort_ref.store(true, Ordering::SeqCst);
+                                    return Err(ChunkFail::Failed("分段追加无进展".into()));
+                                }
+                            } else {
+                                consecutive_fails = 0;
+                            }
+                            continue;
+                        }
+                        if code == "200" {
+                            if cur == 0 && seg_len == len_i {
+                                let _ = fs::remove_file(seg_path);
+                                if fs::rename(&seg_tmp, seg_path).is_err() {
+                                    let _ = fs::copy(&seg_tmp, seg_path);
+                                    let _ = fs::remove_file(&seg_tmp);
+                                }
+                                seg_counter.store(len_i, Ordering::Relaxed);
+                                continue;
+                            }
+                            if seg_len == size && size != len_i {
+                                // 明确忽略 Range 返回整文件全量流：标记该源分段不可用，交给外层回退单流。
+                                let _ = fs::remove_file(&seg_tmp);
+                                unsupported_ref.store(true, Ordering::SeqCst);
+                                local_abort_ref.store(true, Ordering::SeqCst);
+                                return Err(ChunkFail::RangeUnsupported);
+                            }
+                            let _ = fs::remove_file(&seg_tmp);
+                            consecutive_fails += 1;
+                            if consecutive_fails >= 4 {
+                                local_abort_ref.store(true, Ordering::SeqCst);
+                                return Err(ChunkFail::Failed(format!("分段 Range 请求返回 HTTP 200 且长度不符（{seg_len}）")));
+                            }
+                            continue;
+                        }
+
+                        let _ = fs::remove_file(&seg_tmp);
+                        if code == "416" {
+                            if cur > 0 {
+                                // 本地断点越界：清掉该段重来一次。
+                                let _ = fs::remove_file(seg_path);
+                                seg_counter.store(0, Ordering::Relaxed);
+                            }
+                            consecutive_fails += 1;
+                            if consecutive_fails >= 4 || cur == 0 {
+                                local_abort_ref.store(true, Ordering::SeqCst);
+                                return Err(ChunkFail::Failed("分段请求返回 HTTP 416".into()));
+                            }
+                            continue;
+                        }
+                        consecutive_fails += 1;
+                        if consecutive_fails >= 4 {
+                            local_abort_ref.store(true, Ordering::SeqCst);
+                            return Err(ChunkFail::Failed(format!(
+                                "分段 Range 下载失败（curl 退出码 {}，HTTP {}）",
+                                status.code().unwrap_or(-1),
+                                code
+                            )));
+                        }
+                    }
+                })();
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(res);
+                }
+            });
+        }
+
+        let mut last_reported = u64::MAX;
+        while remaining.load(Ordering::SeqCst) > 0 {
+            let done_sum: u64 = seg_done.iter().map(|a| a.load(Ordering::Relaxed)).sum();
+            if done_sum != last_reported {
+                report(done_sum.min(size));
+                last_reported = done_sum;
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        report(size.min(seg_done.iter().map(|a| a.load(Ordering::Relaxed)).sum::<u64>()));
+    });
+
+    if stop() {
+        return Err(ChunkFail::Cancelled);
+    }
+    let mut results = Vec::with_capacity(n);
+    for slot in &slots {
+        results.push(slot.lock().unwrap_or_else(|e| e.into_inner()).take());
+    }
+    for r in &results {
+        if matches!(r, Some(Err(ChunkFail::RangeUnsupported))) {
+            return Err(ChunkFail::RangeUnsupported);
+        }
+    }
+    for r in results {
+        match r {
+            Some(Ok(())) => {}
+            Some(Err(ChunkFail::Cancelled)) => return Err(ChunkFail::Cancelled),
+            Some(Err(ChunkFail::Failed(msg))) => return Err(ChunkFail::Failed(msg)),
+            Some(Err(ChunkFail::RangeUnsupported)) => return Err(ChunkFail::RangeUnsupported),
+            None => return Err(ChunkFail::Failed("分段线程异常退出".into())),
+        }
+    }
+    for i in 0..n {
+        let (s, e) = ranges[i];
+        let len_i = e - s + 1;
+        let got = fs::metadata(&seg_paths[i]).map(|m| m.len()).unwrap_or(0);
+        if got != len_i {
+            return Err(ChunkFail::Failed(format!("分段 {i} 长度不完整（{got}/{len_i}）")));
+        }
+    }
+
+    // 按顺序流式拼接（io::copy + sync_all）到临时文件后原子替换 dest。
+    let dest_name = dest
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "bundle.zip".to_string());
+    let asm_tmp = dest.with_file_name(format!("{dest_name}.assembling"));
+    let _ = fs::remove_file(&asm_tmp);
+    let assemble_res = (|| -> Result<(), String> {
+        let mut out = fs::File::create(&asm_tmp).map_err(|e| format!("创建合并临时文件失败：{e}"))?;
+        let mut total = 0u64;
+        for p in &seg_paths {
+            let mut input = fs::File::open(p).map_err(|e| format!("打开分段文件失败：{e}"))?;
+            let copied = std::io::copy(&mut input, &mut out).map_err(|e| format!("流式拼接分段失败：{e}"))?;
+            total += copied;
+        }
+        if total != size {
+            return Err(format!("合并后字节数不符（期望 {size}，实际 {total}）"));
+        }
+        out.sync_all().map_err(|e| format!("同步合并文件失败：{e}"))?;
+        drop(out);
+        if dest.exists() {
+            let _ = fs::remove_file(dest);
+        }
+        fs::rename(&asm_tmp, dest).map_err(|e| format!("保存合并文件失败：{e}"))
+    })();
+    match assemble_res {
+        Ok(()) => {
+            report(size);
+            Ok(())
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&asm_tmp);
+            Err(ChunkFail::Failed(e))
         }
     }
 }
 
-/// 用 64KB Range 并行测速给候选源排序（最多 7 秒），返回按实测速度从高到低排列的全部源索引。
-fn speed_order_sources(curl: Option<&Path>, sources: &[UpdateSource], sample_rel: &str) -> Vec<usize> {
-    let n = sources.len();
-    let Some(curl) = curl else {
-        return (0..n).collect();
-    };
-    // 本机回环测试源或单源无需测速，避免多余请求干扰测试服务器。
-    if n <= 1 || sources.iter().all(|s| loopback_host(&s.url)) {
-        return (0..n).collect();
+/// 满足压缩 zip 快路径条件时返回 zip 资产名 `<exe_stem>-portable-<version>.zip`，否则 None。
+fn zip_bundle_name(manifest: &UpdateManifest) -> Option<String> {
+    if manifest.files.is_empty() {
+        return None;
     }
-    let (tx, rx) = mpsc::channel();
-    for (idx, src) in sources.iter().enumerate() {
-        let tx = tx.clone();
-        let curl = curl.to_path_buf();
-        let src = src.clone();
-        let url = format!("{}/{}", normalize_base(&src.url), sample_rel.trim_start_matches('/'));
-        std::thread::spawn(move || {
-            let mut cmd = quiet_command(&curl);
-            cmd.arg("-q")
-                .arg("-sSL")
-                .arg("-o")
-                .arg(if cfg!(windows) { "NUL" } else { "/dev/null" })
-                .arg("-r")
-                .arg("0-65535")
-                .arg("--connect-timeout")
-                .arg("4")
-                .arg("--max-time")
-                .arg("6");
-            if let Some(p) = src.proxy.as_deref() {
-                cmd.arg("--proxy").arg(p);
-            } else {
-                cmd.arg("--noproxy").arg("*");
-            }
-            cmd.arg("-w")
-                .arg("%{http_code} %{speed_download} %{size_download}")
-                .arg(&url);
-            cmd.stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped());
-            let speed = match cmd.output() {
-                Ok(out) if out.status.success() => {
-                    let s = String::from_utf8_lossy(&out.stdout);
-                    let mut it = s.split_whitespace();
-                    let code = it.next().unwrap_or("").to_string();
-                    let spd = it.next().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
-                    let sz = it.next().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
-                    if (code.starts_with('2')) && sz > 0.0 { spd } else { 0.0 }
-                }
-                _ => 0.0,
-            };
-            let _ = tx.send((idx, speed));
-        });
-    }
-    drop(tx);
-    let deadline = Instant::now() + Duration::from_secs(7);
-    let mut speeds: std::collections::HashMap<usize, f64> = std::collections::HashMap::new();
-    loop {
-        let now = Instant::now();
-        if now >= deadline {
-            break;
+    let mut total = 0u64;
+    let mut best_exe: Option<(&str, u64)> = None;
+    for f in &manifest.files {
+        if f.path.is_empty() || f.path.contains('/') || f.path.contains('\\') {
+            return None;
         }
-        match rx.recv_timeout(deadline.saturating_duration_since(now)) {
-            Ok((idx, spd)) => {
-                speeds.insert(idx, spd);
-                if speeds.len() == n {
+        total = total.saturating_add(f.size);
+        if f.path.to_ascii_lowercase().ends_with(".exe") {
+            let better = match best_exe {
+                None => true,
+                Some((name, sz)) => {
+                    let new_main = f.path.eq_ignore_ascii_case("itm-workben.exe");
+                    let cur_main = name.eq_ignore_ascii_case("itm-workben.exe");
+                    (new_main && !cur_main) || (new_main == cur_main && f.size > sz)
+                }
+            };
+            if better {
+                best_exe = Some((f.path.as_str(), f.size));
+            }
+        }
+    }
+    if total < 4 * 1024 * 1024 {
+        return None;
+    }
+    let (exe_name, _) = best_exe?;
+    let stem = exe_name.strip_suffix(".exe").or_else(|| exe_name.strip_suffix(".EXE")).unwrap_or(exe_name);
+    if stem.is_empty() {
+        return None;
+    }
+    Some(format!("{stem}-portable-{}.zip", manifest.version))
+}
+
+/// 安全解压 zip：只按 `manifest.files` 声明路径提取，先落 `dest_dir/.unzip-tmp` 逐个核对大小与 SHA-256，
+/// 全部通过后再原子移入 `dest_dir`——忽略 zip 内 `使用说明.txt` 等额外文件，`../evil.txt` 永不落盘，
+/// 坏包绝不覆盖已下好的散文件。
+fn extract_zip_bundle(zip_path: &Path, manifest: &UpdateManifest, dest_dir: &Path) -> Result<(), String> {
+    use std::io::Write as _;
+    let file = fs::File::open(zip_path).map_err(|e| format!("打开压缩包失败：{e}"))?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("读取压缩包目录失败：{e}"))?;
+    fs::create_dir_all(dest_dir).map_err(|e| format!("创建解压目录失败：{e}"))?;
+    let tmp_root = dest_dir.join(".unzip-tmp");
+    let _ = fs::remove_dir_all(&tmp_root);
+    fs::create_dir_all(&tmp_root).map_err(|e| format!("创建解压临时目录失败：{e}"))?;
+
+    let result = (|| -> Result<(), String> {
+        for item in &manifest.files {
+            check_safe_path(&item.path)?;
+            let out_tmp = tmp_root.join(&item.path);
+            {
+                let entry = archive
+                    .by_name(&item.path)
+                    .map_err(|e| format!("压缩包内缺少清单文件 {}：{e}", item.path))?;
+                if entry.is_dir() {
+                    return Err(format!("压缩包条目是目录而非文件：{}", item.path));
+                }
+                if entry.size() != item.size {
+                    return Err(format!(
+                        "压缩包内文件大小不符：{}（期望 {}，实际 {}）",
+                        item.path,
+                        item.size,
+                        entry.size()
+                    ));
+                }
+                if let Some(parent) = out_tmp.parent() {
+                    fs::create_dir_all(parent).map_err(|e| format!("创建解压子目录失败：{e}"))?;
+                }
+                let mut out = fs::File::create(&out_tmp).map_err(|e| format!("创建解压文件失败：{e}"))?;
+                let mut hasher = Sha256::new();
+                let mut written = 0u64;
+                let mut buf = [0u8; 64 * 1024];
+                {
+                    let mut reader = entry.take(item.size.saturating_add(1));
+                    loop {
+                        let n = reader.read(&mut buf).map_err(|e| format!("解压读取失败：{e}"))?;
+                        if n == 0 {
+                            break;
+                        }
+                        written += n as u64;
+                        if written > item.size {
+                            return Err(format!("压缩包内文件超出声明大小：{}", item.path));
+                        }
+                        hasher.update(&buf[..n]);
+                        out.write_all(&buf[..n]).map_err(|e| format!("写入解压文件失败：{e}"))?;
+                    }
+                }
+                out.sync_all().map_err(|e| format!("同步解压文件失败：{e}"))?;
+                drop(out);
+                let digest: [u8; 32] = hasher.finalize().into();
+                if written != item.size || digest != item.sha256 {
+                    let _ = fs::remove_file(&out_tmp);
+                    return Err(format!("压缩包内文件内容哈希不符：{}", item.path));
+                }
+            }
+        }
+        // 全部核对通过后才覆盖进 dest_dir。
+        for item in &manifest.files {
+            let src = tmp_root.join(&item.path);
+            let dst = dest_dir.join(&item.path);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("创建目标子目录失败：{e}"))?;
+            }
+            if dst.exists() {
+                fs::remove_file(&dst).map_err(|e| format!("替换旧文件失败 {}：{e}", item.path))?;
+            }
+            fs::rename(&src, &dst).map_err(|e| format!("移入解压文件失败 {}：{e}", item.path))?;
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&tmp_root);
+    result
+}
+
+fn staged_part_path(stage_dir: &Path, rel_path: &str) -> PathBuf {
+    stage_dir.join(format!("{}.part", rel_path.replace(['/', '\\'], "_")))
+}
+
+fn collect_loose_reuse(
+    stage_dir: &Path,
+    manifest: &UpdateManifest,
+) -> Result<(u64, Vec<UpdateFile>), String> {
+    let mut done_bytes = 0u64;
+    let mut todo = Vec::new();
+    for file in &manifest.files {
+        check_safe_path(&file.path)?;
+        let target = stage_dir.join(&file.path);
+        let mut reused = false;
+        if target.is_file() {
+            if let Ok(meta) = fs::metadata(&target) {
+                if meta.len() == file.size {
+                    if let Ok(actual) = sha256_file(&target) {
+                        reused = actual == file.sha256;
+                    }
+                }
+            }
+        }
+        if reused {
+            done_bytes = done_bytes.saturating_add(file.size);
+        } else {
+            todo.push(file.clone());
+        }
+    }
+    Ok((done_bytes, todo))
+}
+
+/// 写清单与签名 → `load_package` 权威总校验 → 清理暂存目录内所有下载临时文件 → 原子改名为 `final_dir`。
+fn commit_stage_dir(
+    stage_dir: &Path,
+    final_dir: &Path,
+    manifest: &UpdateManifest,
+    manifest_bytes: &[u8],
+    sig: &[u8; 64],
+    public: &[u8; 32],
+) -> Result<(), String> {
+    write_atomic(&stage_dir.join(MANIFEST_FILE), manifest_bytes)?;
+    write_atomic(
+        &stage_dir.join(SIGNATURE_FILE),
+        format!("{}\n", encode_signature(sig)).as_bytes(),
+    )?;
+    load_package(stage_dir, public)?;
+
+    let _ = fs::remove_dir_all(stage_dir.join(".bundle"));
+    let _ = fs::remove_dir_all(stage_dir.join(".unzip-tmp"));
+    let declared: std::collections::HashSet<&str> = manifest.files.iter().map(|f| f.path.as_str()).collect();
+    if let Ok(entries) = fs::read_dir(stage_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.ends_with(".part") && !declared.contains(name.as_str()) {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+    if final_dir.exists() {
+        fs::remove_dir_all(final_dir).map_err(|e| format!("清理旧下载目录失败：{e}"))?;
+    }
+    fs::rename(stage_dir, final_dir).map_err(|e| format!("保存更新包目录失败：{e}"))
+}
+
+/// 回环测试源分支：保持原有语义与请求次数完全不变——串行 ureq `download_file_ureq` 写 `.part`，
+/// 跳过已验签文件，下完写原始 `manifest.txt` 与 `manifest.sig` 后 `load_package` 再原子改名 `online-<ver>`。
+fn download_loopback_files(
+    stage_dir: &Path,
+    final_dir: &Path,
+    src: &PlannedSource,
+    manifest: &UpdateManifest,
+    manifest_bytes: &[u8],
+    sig: &[u8; 64],
+    public: &[u8; 32],
+    cancel: &Arc<AtomicBool>,
+    progress: &(dyn Fn(&str, u8, Option<String>) + Sync),
+) -> Result<(), String> {
+    let total_bytes: u64 = manifest.files.iter().map(|f| f.size).sum();
+    let (mut done_bytes, todo) = collect_loose_reuse(stage_dir, manifest)?;
+    for file in &manifest.files {
+        if !todo.iter().any(|t| t.path == file.path) {
+            progress(
+                &format!("已就绪 {} / {}", fmt_bytes(done_bytes.min(total_bytes)), fmt_bytes(total_bytes)),
+                14,
+                Some(format!("↷ {} 已下载且校验通过，直接复用", file.path)),
+            );
+        }
+    }
+    let ureq_src = UpdateSource {
+        label: src.label.clone(),
+        url: src.url.clone(),
+        proxy: src.proxy.clone(),
+    };
+    let shared: std::sync::Mutex<(u64, u8)> = std::sync::Mutex::new((done_bytes, 12));
+    let is_stop = || cancel.load(Ordering::SeqCst);
+
+    for file in &todo {
+        if is_stop() {
+            return Err("更新下载已取消".into());
+        }
+        let target = stage_dir.join(&file.path);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("创建下载子目录失败：{e}"))?;
+        }
+        let part = staged_part_path(stage_dir, &file.path);
+        let _ = fs::remove_file(&part);
+        let mut last_phase_ms = Instant::now() - Duration::from_secs(2);
+        let mut last_bytes = 0u64;
+        let mut last_tick = Instant::now();
+        let mut on_part_bytes = |cur: u64| {
+            let now = Instant::now();
+            if now.saturating_duration_since(last_phase_ms) < Duration::from_millis(300) && cur < file.size {
+                return;
+            }
+            let dt = now.saturating_duration_since(last_tick).as_secs_f64().max(0.05);
+            let rate = if cur >= last_bytes && now > last_tick { (cur - last_bytes) as f64 / dt } else { 0.0 };
+            last_bytes = cur;
+            last_tick = now;
+            last_phase_ms = now;
+            let speed_txt = if rate > 1024.0 { format!(" · {}", fmt_bytes(rate as u64) + "/s") } else { String::new() };
+            let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+            let overall = (g.0 + cur).min(total_bytes);
+            let mut pct = if total_bytes > 0 { (10 + overall * 78 / total_bytes.max(1)) as u8 } else { 80 };
+            pct = pct.clamp(14, 85).max(g.1.min(85));
+            g.1 = g.1.max(pct);
+            let pct_out = g.1;
+            drop(g);
+            progress(
+                &format!("正在下载 {}（{} / {}{}）", file.path, fmt_bytes(cur), fmt_bytes(file.size), speed_txt),
+                pct_out,
+                None,
+            );
+        };
+
+        download_file_ureq(&ureq_src, &file.path, &part, file.size, &is_stop, &mut on_part_bytes).map_err(|e| {
+            let _ = fs::remove_file(&part);
+            if is_stop() || e.contains("已取消") { "更新下载已取消".to_string() } else { e }
+        })?;
+        if is_stop() {
+            let _ = fs::remove_file(&part);
+            return Err("更新下载已取消".into());
+        }
+        let got_len = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+        if got_len != file.size {
+            let _ = fs::remove_file(&part);
+            return Err(format!("文件大小不符：{}（期望 {}，实际 {got_len}）", file.path, file.size));
+        }
+        match sha256_file(&part) {
+            Ok(actual) if actual == file.sha256 => {}
+            Ok(_) => {
+                let _ = fs::remove_file(&part);
+                return Err(format!("文件内容哈希不符：{}", file.path));
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&part);
+                return Err(e);
+            }
+        }
+        if target.exists() {
+            let _ = fs::remove_file(&target);
+        }
+        fs::rename(&part, &target).map_err(|e| format!("保存文件失败：{e}"))?;
+        done_bytes = done_bytes.saturating_add(file.size);
+        {
+            let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+            g.0 = done_bytes;
+        }
+        let pct = if total_bytes > 0 { (10 + (done_bytes * 78 / total_bytes.max(1))) as u8 } else { 80 };
+        progress(
+            &format!("已下载 {}", file.path),
+            pct.clamp(14, 85),
+            Some(format!("✓ {} 下载完成并校验通过", file.path)),
+        );
+    }
+    commit_stage_dir(stage_dir, final_dir, manifest, manifest_bytes, sig, public)
+}
+
+/// 非回环 zip 快路径：按 `plan_sources` 顺序逐个源尝试便携 zip；任一源完整下载、解压并权威校验通过
+/// 即写入 `final_dir` 并返回 `Ok(true)`；所有源 zip 均失败返回 `Ok(false)`（交由散文件回退）。
+fn try_zip_bundle_sources(
+    curl: &Path,
+    zip_name: &str,
+    sources: &[PlannedSource],
+    manifest: &UpdateManifest,
+    manifest_bytes: &[u8],
+    sig: &[u8; 64],
+    public: &[u8; 32],
+    stage_dir: &Path,
+    final_dir: &Path,
+    meta_cache: &Arc<SourceMetaCache>,
+    cancel: &Arc<AtomicBool>,
+    emit_dl: &(dyn Fn(u64, String) + Sync),
+) -> Result<bool, String> {
+    let bundle_dir = stage_dir.join(".bundle");
+    let bundle_zip = bundle_dir.join("bundle.zip");
+    let chunks_dir = bundle_dir.join("chunks");
+    let size_marker = bundle_dir.join("chunks.size");
+    fs::create_dir_all(&bundle_dir).map_err(|e| format!("创建压缩包暂存目录失败：{e}"))?;
+
+    for src in sources {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("更新下载已取消".into());
+        }
+        let (url, headers, known_size) = match resolve_asset_url(src, zip_name, meta_cache, cancel) {
+            Ok(v) => v,
+            Err(e) => {
+                if cancel.load(Ordering::SeqCst) {
+                    return Err("更新下载已取消".into());
+                }
+                let _ = e;
+                continue;
+            }
+        };
+        emit_dl(
+            20,
+            format!("正在尝试从{}下载便携压缩包 {}", src.label, zip_name),
+        );
+
+        let mut zip_ready = false;
+        let can_chunk = src.flavor == SourceFlavor::GitHubApi
+            && known_size.map(|s| s >= 4 * 1024 * 1024).unwrap_or(false);
+        if can_chunk {
+            let sz = known_size.unwrap_or(0);
+            let recorded = fs::read_to_string(&size_marker).unwrap_or_default();
+            if recorded.trim() != sz.to_string() {
+                let _ = fs::remove_dir_all(&chunks_dir);
+                fs::create_dir_all(&chunks_dir).map_err(|e| format!("创建分段目录失败：{e}"))?;
+                let _ = fs::write(&size_marker, sz.to_string().as_bytes());
+            } else {
+                let _ = fs::create_dir_all(&chunks_dir);
+            }
+            let stop_c = || cancel.load(Ordering::SeqCst);
+            let label_c = src.label.clone();
+            let mut last_p = Instant::now() - Duration::from_secs(1);
+            let chunk_res = download_chunked_range(
+                curl,
+                &url,
+                src.proxy.as_deref(),
+                &headers,
+                sz,
+                &chunks_dir,
+                &bundle_zip,
+                &stop_c,
+                |bytes_done: u64| {
+                    let now = Instant::now();
+                    if bytes_done < sz && now.saturating_duration_since(last_p) < Duration::from_millis(250) {
+                        return;
+                    }
+                    last_p = now;
+                    let permille = if sz > 0 { bytes_done.min(sz) * 900 / sz } else { 0 };
+                    emit_dl(
+                        permille,
+                        format!(
+                            "{} 分段并发下载便携压缩包（{} / {}）",
+                            label_c,
+                            fmt_bytes(bytes_done.min(sz)),
+                            fmt_bytes(sz)
+                        ),
+                    );
+                },
+            );
+            match chunk_res {
+                Ok(()) => zip_ready = true,
+                Err(ChunkFail::Cancelled) if cancel.load(Ordering::SeqCst) => {
+                    return Err("更新下载已取消".into());
+                }
+                Err(ChunkFail::RangeUnsupported) | Err(ChunkFail::Cancelled) | Err(ChunkFail::Failed(_)) => {
+                    // 分段不可用或分段失败：保留 c{i} 与已完成散文件，尝试同源单流或下一源。
+                }
+            }
+        }
+
+        if !zip_ready {
+            if cancel.load(Ordering::SeqCst) {
+                return Err("更新下载已取消".into());
+            }
+            let can_resume = src.flavor != SourceFlavor::Gitee;
+            let is_gitee = src.flavor == SourceFlavor::Gitee;
+            let opts = CurlStreamOpts {
+                expected_size: known_size,
+                can_resume,
+                max_time_secs: 180,
+                speed_limit: if is_gitee { 131072 } else { 65536 },
+                speed_time: if is_gitee { 6 } else { 8 },
+            };
+            let stop_s = || cancel.load(Ordering::SeqCst);
+            let denom = known_size.unwrap_or(8 * 1024 * 1024).max(1);
+            let label_s = src.label.clone();
+            let mut last_p = Instant::now() - Duration::from_secs(1);
+            let single_res = curl_download_stream(
+                curl,
+                &url,
+                src.proxy.as_deref(),
+                &headers,
+                &bundle_zip,
+                &opts,
+                &stop_s,
+                |cur: u64| {
+                    let now = Instant::now();
+                    if now.saturating_duration_since(last_p) < Duration::from_millis(250) {
+                        return;
+                    }
+                    last_p = now;
+                    let permille = cur.saturating_mul(900) / denom;
+                    emit_dl(
+                        permille.min(900),
+                        format!(
+                            "{} 单流下载便携压缩包（{}）",
+                            label_s,
+                            fmt_bytes(cur)
+                        ),
+                    );
+                },
+            );
+            match single_res {
+                Ok(()) => zip_ready = true,
+                Err(_) if cancel.load(Ordering::SeqCst) => {
+                    return Err("更新下载已取消".into());
+                }
+                Err(_) => continue,
+            }
+        }
+
+        if !zip_ready {
+            continue;
+        }
+        emit_dl(920, format!("{} 便携压缩包下载完成，正在安全解压并核对哈希…", src.label));
+        match extract_zip_bundle(&bundle_zip, manifest, stage_dir) {
+            Ok(()) => match commit_stage_dir(stage_dir, final_dir, manifest, manifest_bytes, sig, public) {
+                Ok(()) => {
+                    emit_dl(1000, "便携压缩包解压与全量签名校验通过".into());
+                    return Ok(true);
+                }
+                Err(_) => {
+                    // 理论上 extract 已核对每个清单文件 SHA-256，这里兜底继续换源/回退散文件。
+                    continue;
+                }
+            },
+            Err(_) => {
+                // 压缩包或分段内容不可信：清掉 .bundle（含 bundle.zip 与 c{i}），防止坏字节被下次续传复用。
+                let _ = fs::remove_dir_all(&bundle_dir);
+                let _ = fs::create_dir_all(&bundle_dir);
+                continue;
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn download_one_loose_non_loopback(
+    file: &UpdateFile,
+    curl: &Path,
+    sources: &[PlannedSource],
+    stage_dir: &Path,
+    meta_cache: &Arc<SourceMetaCache>,
+    cancel: &Arc<AtomicBool>,
+    abort_all: &Arc<AtomicBool>,
+    on_part: &mut dyn FnMut(u64),
+) -> Result<(), String> {
+    let target = stage_dir.join(&file.path);
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建下载子目录失败：{e}"))?;
+    }
+    let part = staged_part_path(stage_dir, &file.path);
+    let mut last_err = String::from("无可用线路");
+    for src in sources {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("更新下载已取消".into());
+        }
+        if abort_all.load(Ordering::SeqCst) {
+            return Err("其它更新文件下载失败，已停止剩余下载".into());
+        }
+        let (url, hdrs, _) = match resolve_asset_url(src, &file.path, meta_cache, cancel) {
+            Ok(v) => v,
+            Err(e) => {
+                if cancel.load(Ordering::SeqCst) {
+                    return Err("更新下载已取消".into());
+                }
+                last_err = format!("{}：{e}", src.label);
+                continue;
+            }
+        };
+        let is_gitee = src.flavor == SourceFlavor::Gitee;
+        let opts = CurlStreamOpts {
+            expected_size: Some(file.size),
+            can_resume: !is_gitee,
+            max_time_secs: 180,
+            speed_limit: if is_gitee { 131072 } else { 65536 },
+            speed_time: if is_gitee { 6 } else { 8 },
+        };
+        let stop_s = || cancel.load(Ordering::SeqCst) || abort_all.load(Ordering::SeqCst);
+        match curl_download_stream(curl, &url, src.proxy.as_deref(), &hdrs, &part, &opts, &stop_s, &mut *on_part) {
+            Ok(()) => {
+                if cancel.load(Ordering::SeqCst) {
+                    return Err("更新下载已取消".into());
+                }
+                let got_len = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+                if got_len != file.size {
+                    let _ = fs::remove_file(&part);
+                    last_err = format!("{}：文件大小不符（期望 {}，实际 {got_len}）", src.label, file.size);
+                    continue;
+                }
+                match sha256_file(&part) {
+                    Ok(actual) if actual == file.sha256 => {
+                        if target.exists() {
+                            let _ = fs::remove_file(&target);
+                        }
+                        match fs::rename(&part, &target) {
+                            Ok(()) => return Ok(()),
+                            Err(e) => {
+                                last_err = format!("{}：保存文件失败：{e}", src.label);
+                                let _ = fs::remove_file(&part);
+                            }
+                        }
+                    }
+                    Ok(_) => {
+                        // 完整下完但哈希不符：删 part 换源，避免坏字节续传累积。
+                        last_err = format!("{}：文件内容哈希不符", src.label);
+                        let _ = fs::remove_file(&part);
+                    }
+                    Err(e) => {
+                        last_err = format!("{}：读取文件校验失败：{e}", src.label);
+                        let _ = fs::remove_file(&part);
+                    }
+                }
+            }
+            Err(e) => {
+                if cancel.load(Ordering::SeqCst) {
+                    return Err("更新下载已取消".into());
+                }
+                if abort_all.load(Ordering::SeqCst) {
+                    return Err("其它更新文件下载失败，已停止剩余下载".into());
+                }
+                last_err = format!("{}：{e}", src.label);
+            }
+        }
+    }
+    abort_all.store(true, Ordering::SeqCst);
+    Err(format!("下载更新文件失败 {}（最后原因：{last_err}）", file.path))
+}
+
+/// 散文件回退（非回环）：复用 `stage_dir` 已验签文件，其余最多 3 路并发按源顺序单流可续传 curl 下载。
+fn download_loose_files_non_loopback(
+    curl: &Path,
+    sources: &[PlannedSource],
+    stage_dir: &Path,
+    manifest: &UpdateManifest,
+    total_bytes: u64,
+    meta_cache: &Arc<SourceMetaCache>,
+    cancel: &Arc<AtomicBool>,
+    abort_all: &Arc<AtomicBool>,
+    emit_dl: &(dyn Fn(u64, String) + Sync),
+) -> Result<(), String> {
+    let (done_bytes, todo) = collect_loose_reuse(stage_dir, manifest)?;
+    emit_dl(
+        done_bytes.saturating_mul(950) / total_bytes.max(1),
+        format!("分文件模式：已复用 {} 个已校验文件，待下载 {} 个文件", manifest.files.len() - todo.len(), todo.len()),
+    );
+    if todo.is_empty() {
+        return Ok(());
+    }
+
+    let committed = AtomicU64::new(done_bytes);
+    let inflight: std::sync::Mutex<std::collections::HashMap<String, u64>> =
+        std::sync::Mutex::new(std::collections::HashMap::new());
+    let next_idx = AtomicU64::new(0);
+    let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let workers = todo.len().min(3);
+
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| loop {
+                if cancel.load(Ordering::SeqCst) || abort_all.load(Ordering::SeqCst) {
                     break;
                 }
-            }
-            Err(_) => break,
+                let idx = next_idx.fetch_add(1, Ordering::SeqCst) as usize;
+                if idx >= todo.len() {
+                    break;
+                }
+                let file = &todo[idx];
+                let mut last_emit = Instant::now() - Duration::from_secs(1);
+                let mut on_part = |cur: u64| {
+                    if let Ok(mut map) = inflight.lock() {
+                        map.insert(file.path.clone(), cur.min(file.size));
+                    }
+                    let now = Instant::now();
+                    if cur < file.size && now.saturating_duration_since(last_emit) < Duration::from_millis(250) {
+                        return;
+                    }
+                    last_emit = now;
+                    let inflight_sum: u64 = inflight
+                        .lock()
+                        .map(|m| m.values().sum())
+                        .unwrap_or(0);
+                    let overall = (committed.load(Ordering::Relaxed) + inflight_sum).min(total_bytes);
+                    let permille = overall.saturating_mul(1000) / total_bytes.max(1);
+                    emit_dl(
+                        permille,
+                        format!(
+                            "正在下载 {}（{} / {}）",
+                            file.path,
+                            fmt_bytes(cur.min(file.size)),
+                            fmt_bytes(file.size)
+                        ),
+                    );
+                };
+                match download_one_loose_non_loopback(
+                    file, curl, sources, stage_dir, meta_cache, cancel, abort_all, &mut on_part,
+                ) {
+                    Ok(()) => {
+                        if let Ok(mut map) = inflight.lock() {
+                            map.remove(&file.path);
+                        }
+                        committed.fetch_add(file.size, Ordering::SeqCst);
+                        let now_done = committed.load(Ordering::Relaxed).min(total_bytes);
+                        emit_dl(
+                            now_done.saturating_mul(1000) / total_bytes.max(1),
+                            format!("✓ {} 已下载并校验通过（累计 {} / {}）", file.path, fmt_bytes(now_done), fmt_bytes(total_bytes)),
+                        );
+                    }
+                    Err(e) => {
+                        if let Ok(mut g) = first_err.lock() {
+                            if g.is_none() && !e.starts_with("其它更新文件下载失败") {
+                                *g = Some(e);
+                            }
+                        }
+                        abort_all.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                }
+            });
         }
-    }
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|a, b| {
-        let sa = speeds.get(a).copied().unwrap_or(0.0);
-        let sb = speeds.get(b).copied().unwrap_or(0.0);
-        sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(b))
     });
-    order
-}
 
-/// 从 `base_url`（目录 URL）下载 `manifest.txt` 与 `manifest.sig`，验证签名；
-/// 若版本比 `current_version` 新，则下载全部文件并校验大小与 SHA-256，
-/// 完整校验通过后放入 `updates/online-<version>/` 供本地安装流程使用。
-pub fn download_update(
-    root: &Path,
-    base_url: &str,
-    public: &[u8; 32],
-    current_version: &str,
-) -> Result<Option<DownloadedUpdate>, String> {
-    download_update_with_progress(root, base_url, public, current_version, &mut |_, _, _| {})
-}
-
-/// 与 `download_update` 相同，但带进度回调（阶段、百分比 0–100、可选明细）。
-/// 查版本并行竞速；下载前 64KB 测速选最快源；curl 低速自动熔断换源；已下好文件与完整包直接复用。
-pub fn download_update_with_progress<F>(
-    root: &Path,
-    base_url: &str,
-    public: &[u8; 32],
-    current_version: &str,
-    progress: &mut F,
-) -> Result<Option<DownloadedUpdate>, String>
-where
-    F: FnMut(&str, u8, Option<String>) + Send,
-{
-    download_update_with_cancel(root, base_url, public, current_version, &|| false, progress)
-}
-
-/// 带外部取消检查的完整下载流程：`cancelled()` 返回 true 时立刻中止下载并清理未完成临时文件。
-pub fn download_update_with_cancel<F>(
-    root: &Path,
-    base_url: &str,
-    public: &[u8; 32],
-    current_version: &str,
-    cancelled: &(dyn Fn() -> bool + Sync),
-    progress: &mut F,
-) -> Result<Option<DownloadedUpdate>, String>
-where
-    F: FnMut(&str, u8, Option<String>) + Send,
-{
-    validate_update_url(base_url)?;
-    if cancelled() {
+    if cancel.load(Ordering::SeqCst) {
         return Err("更新下载已取消".into());
     }
-    let sources = candidate_sources(base_url);
-    progress("正在查询线上版本", 4, Some("正在并行连接更新源，使用最快响应的线路…".into()));
-    let (primary_idx, fetched) = fetch_manifest_race_cancel(&sources, public, cancelled)?;
-    if cancelled() {
+    if let Some(err) = first_err.into_inner().unwrap_or(None) {
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn run_download_inner(
+    root: &Path,
+    base_url: &str,
+    public: &[u8; 32],
+    current_version: &str,
+    sources: &[PlannedSource],
+    meta_cache: &Arc<SourceMetaCache>,
+    cancel: &Arc<AtomicBool>,
+    progress: &(dyn Fn(&str, u8, Option<String>) + Sync),
+) -> Result<Option<DownloadedUpdate>, String> {
+    if sources.is_empty() {
+        return Err("没有可用的更新源".into());
+    }
+    progress("正在查询线上版本", 4, Some("正在连接 GitHub 官方 API 等更新源，自动选择最快可达线路…".into()));
+    let (primary_idx, fetched) = fetch_manifest_race_plan(sources, public, meta_cache, cancel)?;
+    if cancel.load(Ordering::SeqCst) {
         return Err("更新下载已取消".into());
     }
     let manifest = fetched.manifest;
     let sig = fetched.signature;
     let manifest_bytes = fetched.manifest_bytes;
+    let primary_label = sources.get(primary_idx).map(|s| s.label.as_str()).unwrap_or("更新源");
     progress(
         "已获取线上版本",
         10,
-        Some(format!("当前 v{current_version}，线上 v{}（最快线路：{}）", manifest.version, sources[primary_idx].label)),
+        Some(format!("当前 v{current_version}，线上 v{}（最快线路：{primary_label}）", manifest.version)),
     );
     if !version_newer(&manifest.version, current_version) {
-        progress(
-            "已是最新版本",
-            100,
-            Some(format!("✓ 当前已是最新版本 v{current_version}")),
-        );
+        progress("已是最新版本", 100, Some(format!("✓ 当前已是最新版本 v{current_version}")));
         return Ok(None);
     }
 
     let updates_dir = updates_root(root);
     fs::create_dir_all(&updates_dir).map_err(|e| format!("创建 updates 目录失败：{e}"))?;
-    // 清理旧版本遗留的 .download-<版本>-<随机数> 残目录（只删本程序旧的临时下载前缀目录）。
+    // 清理旧 `.download-*` 残目录，并把非本次版本的 `.partial-*` 清掉（同版本 `.partial` 保留供跨重启续传）。
     if let Ok(entries) = fs::read_dir(&updates_dir) {
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
-            if name.starts_with(".download-") && e.path().is_dir() {
+            if !e.path().is_dir() {
+                continue;
+            }
+            let stale_partial = name
+                .strip_prefix(".partial-")
+                .map(|v| v != manifest.version.as_str())
+                .unwrap_or(false);
+            if name.starts_with(".download-") || stale_partial {
                 let _ = fs::remove_dir_all(e.path());
             }
         }
     }
     let final_dir = updates_dir.join(format!("{ONLINE_DIR_PREFIX}{}", manifest.version));
 
-    // 1) 整包缓存命中：本地已有该版本完整包，重新验证签名和全部文件 SHA-256 通过即直接复用，零重复下载。
+    // 整包缓存命中：本地已有该版本完整包且验签/哈希全通过则零文件下载直接复用。
     if final_dir.is_dir() {
         if let Ok(m) = load_package(&final_dir, public) {
             if m.version == manifest.version {
@@ -1859,221 +3287,77 @@ where
             }
         }
     }
-    // 下载先写入按版本固定的暂存目录 .partial-<version>：已校验通过的文件跨重启保留复用；
-    // 只有全部文件+清单验签通过后才一次性原子改名为正式目录 online-<version>，杜绝半成品被误安装。
+
     let stage_dir = updates_dir.join(format!(".partial-{}", manifest.version));
     fs::create_dir_all(&stage_dir).map_err(|e| format!("创建下载暂存目录失败：{e}"))?;
 
+    let is_loopback_source = loopback_host(base_url) && sources.iter().all(|s| s.is_loopback());
+    if is_loopback_source {
+        download_loopback_files(
+            &stage_dir, &final_dir, &sources[0], &manifest, &manifest_bytes, &sig, public, cancel, progress,
+        )?;
+        if cancel.load(Ordering::SeqCst) {
+            return Err("更新下载已取消".into());
+        }
+        progress(
+            "下载完成",
+            88,
+            Some(format!("✓ 新版本 v{} 已下载并全部校验通过", manifest.version)),
+        );
+        return Ok(Some(DownloadedUpdate {
+            version: manifest.version,
+            pkg_dir: final_dir,
+        }));
+    }
+
     let total_bytes: u64 = manifest.files.iter().map(|f| f.size).sum();
-    let sample_rel = manifest.files.iter()
-        .max_by_key(|f| f.size)
-        .map(|f| f.path.as_str())
-        .unwrap_or(MANIFEST_FILE);
-
-    let curl = find_system_curl();
-    let is_loopback_source = loopback_host(&sources[primary_idx].url);
-    // 2) 下载前并行测速排序（64KB Range，最多 7 秒），选真实下载最快的线路，而不是盲信谁先回了清单。
-    let order = if is_loopback_source {
-        vec![primary_idx]
-    } else {
-        progress("正在测速选择最快线路", 11, Some("正在对直连与各加速镜像做 64KB 下载测速…".into()));
-        speed_order_sources(curl.as_deref(), &sources, sample_rel)
-    };
-    if cancelled() {
-        return Err("更新下载已取消".into());
-    }
-
-    // 3) 单文件级复用：先把已下好且哈希通过的文件挑出来复用，剩余文件进入待下清单。
-    let mut done_bytes = 0u64;
-    let mut todo: Vec<UpdateFile> = Vec::new();
-    for file in &manifest.files {
-        check_safe_path(&file.path)?;
-        let target = stage_dir.join(&file.path);
-        let mut reused = false;
-        if target.is_file() {
-            if let Ok(actual) = sha256_file(&target) {
-                if actual == file.sha256 && fs::metadata(&target).map(|m| m.len()).unwrap_or(0) == file.size {
-                    reused = true;
-                }
+    let last_dl_pct = std::sync::Mutex::new(10u8);
+    let emit_dl = |permille: u64, detail: String| {
+        let target = (10 + permille.min(1000) * 75 / 1000) as u8;
+        let pct = {
+            let mut g = last_dl_pct.lock().unwrap_or_else(|e| e.into_inner());
+            if target > *g {
+                *g = target;
             }
-        }
-        if reused {
-            done_bytes += file.size;
-            progress(
-                &format!("已就绪 {} / {}", fmt_bytes(done_bytes.min(total_bytes)), fmt_bytes(total_bytes)),
-                14,
-                Some(format!("↷ {} 已下载且校验通过，直接复用", file.path)),
-            );
-        } else {
-            todo.push(file.clone());
-        }
-    }
-
-    // 共享单调递增进度状态：(已提交完成字节, 在途各文件已下字节, 已显示最大百分比)。
-    type SharedState = std::sync::Mutex<(u64, std::collections::HashMap<String, u64>, u8)>;
-    let shared: SharedState = std::sync::Mutex::new((done_bytes, std::collections::HashMap::new(), 12));
-    let progress_mtx = std::sync::Mutex::new(&mut *progress);
-    let emit_progress = |phase: String, detail: Option<String>| {
-        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
-        let overall = (guard.0 + guard.1.values().sum::<u64>()).min(total_bytes);
-        let mut pct = if total_bytes > 0 { (10 + (overall * 78 / total_bytes)) as u8 } else { 80 };
-        pct = pct.clamp(guard.2.min(85), 85);
-        guard.2 = guard.2.max(pct);
-        let pct_out = guard.2;
-        drop(guard);
-        if let Ok(mut p) = progress_mtx.lock() {
-            (*p)(&phase, pct_out, detail);
-        }
+            *g
+        };
+        progress("正在下载更新包", pct, Some(detail));
     };
 
-    // 单个文件下载任务（含按测速排序换源、curl/ureq 下载、大小与 SHA-256 校验后落盘）。
-    let run_one_file = |file: &UpdateFile| -> Result<(), String> {
-        let target = stage_dir.join(&file.path);
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("创建下载子目录失败：{e}"))?;
-        }
-        let mut last_err = String::new();
-        let file_started = Instant::now();
-        for (oi, &idx) in order.iter().enumerate() {
-            let src = &sources[idx];
-            if cancelled() {
+    let curl = find_system_curl().ok_or_else(|| "未找到系统下载器 curl.exe".to_string())?;
+
+    if let Some(zip_name) = zip_bundle_name(&manifest) {
+        if try_zip_bundle_sources(
+            &curl, &zip_name, sources, &manifest, &manifest_bytes, &sig, public,
+            &stage_dir, &final_dir, meta_cache, cancel, &emit_dl,
+        )? {
+            if cancel.load(Ordering::SeqCst) {
                 return Err("更新下载已取消".into());
             }
-            if oi > 0 {
-                emit_progress(
-                    format!("正在切换下载线路（{}）", file.path),
-                    Some(format!("{} 线路不可用或过慢，{} 改用 {}", file.path, sources[order[oi - 1]].label, src.label)),
-                );
-            } else if !is_loopback_source {
-                emit_progress(
-                    format!("正在下载 {}", file.path),
-                    Some(format!("选用实测最快线路：{}（同时下载 {} 等文件）", src.label, file.path)),
-                );
-            }
-            let mut last_phase_ms = Instant::now() - Duration::from_secs(2);
-            let mut last_bytes = 0u64;
-            let mut last_tick = Instant::now();
-            let mut on_part_bytes = |cur: u64| {
-                let now = Instant::now();
-                if now.saturating_duration_since(last_phase_ms) < Duration::from_millis(300) && cur < file.size {
-                    return;
-                }
-                let dt = now.saturating_duration_since(last_tick).as_secs_f64().max(0.05);
-                let rate = if cur >= last_bytes && now > last_tick { (cur - last_bytes) as f64 / dt } else { 0.0 };
-                last_bytes = cur;
-                last_tick = now;
-                last_phase_ms = now;
-                {
-                    let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
-                    g.1.insert(file.path.clone(), cur);
-                }
-                let speed_txt = if rate > 1024.0 { format!(" · {}", fmt_bytes(rate as u64) + "/s") } else { String::new() };
-                emit_progress(
-                    format!("正在下载 {}（{} / {}{}）", file.path, fmt_bytes(cur), fmt_bytes(file.size), speed_txt),
-                    None,
-                );
-            };
-
-            let part = stage_dir.join(format!("{}.part", file.path.replace('/', "_")));
-            let _ = fs::remove_file(&part);
-            let use_curl = !is_loopback_source && curl.is_some();
-            let download_res = if use_curl {
-                let curl_path = curl.as_deref().expect("use_curl 已确认 curl 存在");
-                curl_download_once(curl_path, src, &file.path, &part, file.size, cancelled, &mut on_part_bytes)
-            } else {
-                download_file_ureq(src, &file.path, &part, file.size, cancelled, &mut on_part_bytes)
-            };
-
-            match download_res {
-                Ok(()) => {
-                    if cancelled() {
-                        let _ = fs::remove_file(&part);
-                        return Err("更新下载已取消".into());
-                    }
-                    let got_len = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
-                    if got_len != file.size {
-                        last_err = format!("{}：文件大小不符（期望 {}，实际 {}）", src.label, file.size, got_len);
-                        let _ = fs::remove_file(&part);
-                        continue;
-                    }
-                    match sha256_file(&part) {
-                        Ok(actual) if actual == file.sha256 => {
-                            if target.exists() {
-                                let _ = fs::remove_file(&target);
-                            }
-                            if let Err(e) = fs::rename(&part, &target) {
-                                last_err = format!("{}：保存文件失败：{e}", src.label);
-                                let _ = fs::remove_file(&part);
-                                continue;
-                            }
-                            {
-                                let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
-                                g.1.remove(&file.path);
-                                g.0 += file.size;
-                            }
-                            let secs = file_started.elapsed().as_secs_f64().max(0.01);
-                            emit_progress(
-                                format!("已下载 {}", file.path),
-                                Some(format!(
-                                    "✓ {} 下载完成并校验通过（用时 {:.1} 秒，平均 {}）",
-                                    file.path,
-                                    secs,
-                                    fmt_bytes((file.size as f64 / secs) as u64) + "/s"
-                                )),
-                            );
-                            return Ok(());
-                        }
-                        Ok(actual) => {
-                            last_err = format!("{}：文件内容哈希不符（实际 {}）", src.label, hex(&actual));
-                            let _ = fs::remove_file(&part);
-                        }
-                        Err(e) => {
-                            last_err = format!("{}：读取文件校验失败：{e}", src.label);
-                            let _ = fs::remove_file(&part);
-                        }
-                    }
-                }
-                Err(e) if e.contains("已取消") => {
-                    let _ = fs::remove_file(&part);
-                    return Err("更新下载已取消".into());
-                }
-                Err(e) => {
-                    last_err = format!("{}：{e}", src.label);
-                    let _ = fs::remove_file(&part);
-                }
-            }
+            progress(
+                "下载完成",
+                88,
+                Some(format!("✓ 新版本 v{} 已下载并全部校验通过", manifest.version)),
+            );
+            return Ok(Some(DownloadedUpdate {
+                version: manifest.version,
+                pkg_dir: final_dir,
+            }));
         }
-        Err(format!("下载更新文件失败 {}（{last_err}）", file.path))
-    };
-
-    if is_loopback_source {
-        // 本机回环测试源顺序下载，保证测试服务器请求次数确定。
-        for file in &todo {
-            run_one_file(file)?;
+        if cancel.load(Ordering::SeqCst) {
+            return Err("更新下载已取消".into());
         }
-    } else {
-        // 真实网络源：最多 3 个文件并发下载，把每个小文件 2~3 秒的跳转握手延迟重叠起来，大幅提速。
-        for batch in todo.chunks(3) {
-            let results: Vec<Result<(), String>> = std::thread::scope(|s| {
-                let handles: Vec<_> = batch.iter().map(|f| s.spawn(|| run_one_file(f))).collect();
-                handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("下载线程异常退出".into()))).collect()
-            });
-            for r in results {
-                r?;
-            }
-        }
+        emit_dl(0, "便携压缩包通道未成功，自动切换为分文件续传下载（不影响更新）…".into());
     }
-    write_atomic(&stage_dir.join(MANIFEST_FILE), &manifest_bytes)?;
-    write_atomic(
-        &stage_dir.join(SIGNATURE_FILE),
-        format!("{}\n", encode_signature(&sig)).as_bytes(),
+
+    let abort_all = Arc::new(AtomicBool::new(false));
+    download_loose_files_non_loopback(
+        &curl, sources, &stage_dir, &manifest, total_bytes, meta_cache, cancel, &abort_all, &emit_dl,
     )?;
-    // 最终整包权威校验（签名 + 全部文件哈希），通过后一次性原子改名为正式包目录。
-    load_package(&stage_dir, public)?;
-    if final_dir.exists() {
-        fs::remove_dir_all(&final_dir).map_err(|e| format!("清理旧下载目录失败：{e}"))?;
+    if cancel.load(Ordering::SeqCst) {
+        return Err("更新下载已取消".into());
     }
-    fs::rename(&stage_dir, &final_dir).map_err(|e| format!("保存更新包目录失败：{e}"))?;
+    commit_stage_dir(&stage_dir, &final_dir, &manifest, &manifest_bytes, &sig, public)?;
     progress(
         "下载完成",
         88,
@@ -2083,6 +3367,85 @@ where
         version: manifest.version,
         pkg_dir: final_dir,
     }))
+}
+
+/// 从 `base_url`（目录 URL）下载 `manifest.txt` 与 `manifest.sig`，验证签名；
+/// 若版本比 `current_version` 新，则下载更新包并校验签名/大小/SHA-256，
+/// 完整校验通过后放入 `updates/online-<version>/` 供本地安装流程使用。
+pub fn download_update(
+    root: &Path,
+    base_url: &str,
+    public: &[u8; 32],
+    current_version: &str,
+) -> Result<Option<DownloadedUpdate>, String> {
+    download_update_with_progress(root, base_url, public, current_version, &mut |_, _, _| {})
+}
+
+/// 与 `download_update` 相同，但带进度回调（阶段、百分比 0–100、可选明细）。
+pub fn download_update_with_progress<F>(
+    root: &Path,
+    base_url: &str,
+    public: &[u8; 32],
+    current_version: &str,
+    progress: &mut F,
+) -> Result<Option<DownloadedUpdate>, String>
+where
+    F: FnMut(&str, u8, Option<String>) + Send,
+{
+    download_update_with_cancel(root, base_url, public, current_version, &|| false, progress)
+}
+
+/// 带外部取消检查的完整下载流程：内部统一用 `Arc<AtomicBool>` 桥接外部 `cancelled()`（40ms 轮询），
+/// 所有拉取/下载/分段线程都在 `thread::scope` 内汇合退出，不留孤儿线程。
+pub fn download_update_with_cancel<F>(
+    root: &Path,
+    base_url: &str,
+    public: &[u8; 32],
+    current_version: &str,
+    cancelled: &(dyn Fn() -> bool + Sync),
+    progress: &mut F,
+) -> Result<Option<DownloadedUpdate>, String>
+where
+    F: FnMut(&str, u8, Option<String>) + Send,
+{
+    validate_update_url(base_url)?;
+    if cancelled() {
+        return Err("更新下载已取消".into());
+    }
+    let sources = plan_sources(base_url);
+    let meta_cache = Arc::new(SourceMetaCache::default());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let stop_bridge = Arc::new(AtomicBool::new(false));
+    let progress_slot = std::sync::Mutex::new(&mut *progress);
+    let emit = |phase: &str, pct: u8, detail: Option<String>| {
+        if let Ok(mut g) = progress_slot.lock() {
+            (*g)(phase, pct, detail);
+        }
+    };
+
+    let result = std::thread::scope(|s| {
+        let cancel_b = cancel.clone();
+        let stop_b = stop_bridge.clone();
+        s.spawn(move || {
+            while !stop_b.load(Ordering::SeqCst) {
+                if cancelled() {
+                    cancel_b.store(true, Ordering::SeqCst);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        });
+        let inner = run_download_inner(
+            root, base_url, public, current_version, &sources, &meta_cache, &cancel, &emit,
+        );
+        stop_bridge.store(true, Ordering::SeqCst);
+        inner
+    });
+
+    if cancel.load(Ordering::SeqCst) || cancelled() {
+        return Err("更新下载已取消".into());
+    }
+    result
 }
 
 #[cfg(test)]
@@ -3100,5 +4463,639 @@ mod tests {
         let _ = std::net::TcpStream::connect(("127.0.0.1", port));
         let _ = srv.join();
         assert!(closed.load(Ordering::SeqCst), "取消后应主动断开下载 TCP 连接");
+    }
+
+    fn pseudo_random_bytes(n: usize, seed: u64) -> Vec<u8> {
+        let mut x = seed ^ 0x9E37_79B9_7F4A_7C15;
+        let mut out = vec![0u8; n];
+        for b in &mut out {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = (x >> 24) as u8;
+        }
+        out
+    }
+
+    fn read_http_head(stream: &mut std::net::TcpStream) -> Option<(String, Option<String>)> {
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while buf.len() < 32_768 {
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+            }
+        }
+        let text = String::from_utf8_lossy(&buf);
+        // 只把带合法 HTTP 请求行的连接当作真实请求：并行测试的裸 TCP connect/端口复用空连接（0 字节即断开）忽略。
+        let first_line = text.lines().next().unwrap_or("");
+        let mut parts = first_line.split_whitespace();
+        let method = parts.next().unwrap_or("");
+        let target = parts.next().unwrap_or("");
+        if method.is_empty() || target.is_empty() || parts.next().unwrap_or("").is_empty() {
+            return None;
+        }
+        let path = target.to_string();
+        let mut range = None;
+        for line in text.lines().skip(1) {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("range") {
+                    range = Some(v.trim().to_string());
+                }
+            }
+        }
+        Some((path, range))
+    }
+
+    fn write_range_response(stream: &mut std::net::TcpStream, body: &[u8], range: Option<&str>) {
+        use std::io::Write as _;
+        stream.set_write_timeout(Some(Duration::from_secs(15))).ok();
+        let mut status = "200 OK";
+        let mut extra = String::new();
+        let slice: &[u8] = if let Some(spec) = range.and_then(|r| r.strip_prefix("bytes=")) {
+            let mut parts = spec.splitn(2, '-');
+            let start: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(u64::MAX);
+            let end_opt: Option<u64> = parts
+                .next()
+                .and_then(|s| if s.is_empty() { None } else { s.parse().ok() });
+            if start >= body.len() as u64 {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                return;
+            }
+            let end = end_opt
+                .map(|e| e.min(body.len() as u64 - 1))
+                .unwrap_or(body.len() as u64 - 1);
+            status = "206 Partial Content";
+            extra = format!("Content-Range: bytes {start}-{end}/{}\r\n", body.len());
+            &body[start as usize..=end as usize]
+        } else {
+            body
+        };
+        let head = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\n{extra}Connection: close\r\n\r\n",
+            slice.len()
+        );
+        if stream.write_all(head.as_bytes()).is_err() {
+            return;
+        }
+        let _ = stream.write_all(slice);
+        let _ = stream.flush();
+    }
+
+    struct TestHttpServer {
+        base_url: String,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for TestHttpServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn spawn_range_server(body: Vec<u8>) -> (TestHttpServer, Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = stop.clone();
+        let reqs: Arc<std::sync::Mutex<Vec<(String, Option<String>)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reqs_srv = reqs.clone();
+        let handle = std::thread::spawn(move || {
+            let mut workers = Vec::new();
+            while !stop_srv.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        if stop_srv.load(Ordering::SeqCst) {
+                            drop(stream);
+                            break;
+                        }
+                        let body_c = body.clone();
+                        let reqs_c = reqs_srv.clone();
+                        let stop_c = stop_srv.clone();
+                        workers.push(std::thread::spawn(move || {
+                            let Some((path, range)) = read_http_head(&mut stream) else {
+                                return;
+                            };
+                            reqs_c.lock().unwrap().push((path, range.clone()));
+                            if !stop_c.load(Ordering::SeqCst) {
+                                write_range_response(&mut stream, &body_c, range.as_deref());
+                            }
+                        }));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+        (TestHttpServer { base_url: format!("http://{addr}"), stop, handle: Some(handle) }, reqs)
+    }
+
+    #[test]
+    fn planned_sources_for_github_puts_api_first_and_loopback_single() {
+        // 与修改环境代理变量的测试共用同一把锁，避免并发探测对方布置的假代理监听端口。
+        let _guard = ENV_PROXY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let plan = plan_sources("https://github.com/realiven/itm-workben/releases/latest/download");
+        assert!(!plan.is_empty());
+        assert_eq!(plan[0].flavor, SourceFlavor::GitHubApi, "GitHub 源必须首选官方 API→CDN 通道: {plan:?}");
+        assert!(plan[0].proxy.is_none(), "首选 GitHub API 直连源不应默认套代理");
+
+        let lp = plan_sources("http://127.0.0.1:18080/releases");
+        assert_eq!(lp.len(), 1, "回环测试源只能规划 1 个源");
+        assert_eq!(lp[0].flavor, SourceFlavor::Plain);
+        assert!(lp[0].is_loopback());
+    }
+
+    #[test]
+    fn manifest_format_has_no_unknown_lines_for_old_clients() {
+        let m = manifest();
+        let enc = m.encode();
+        let text = std::str::from_utf8(&enc).unwrap();
+        let lines: Vec<&str> = text.lines().filter(|l| !l.is_empty()).collect();
+        assert_eq!(lines.len(), 3 + m.files.len(), "只允许 3 行头 + N 行 file: {lines:?}");
+        assert_eq!(lines[0], "ITMUPDATE1");
+        assert!(lines[1].starts_with("version "));
+        assert!(lines[2].starts_with("channel "));
+        for line in &lines[3..] {
+            assert!(line.starts_with("file "), "旧版解析器只认 version/channel/file 行: {line}");
+            assert_eq!(line.splitn(4, ' ').count(), 4);
+        }
+        assert_eq!(UpdateManifest::parse(&enc).unwrap(), m);
+    }
+
+    #[test]
+    fn zip_bundle_name_requires_flat_exe_and_min_size() {
+        let big = vec![b'x'; 4 * 1024 * 1024 + 10];
+        let flat_manifest = UpdateManifest::new("1.0.26", "stable", vec![
+            UpdateFile { path: "itm-workben.exe".into(), size: big.len() as u64, sha256: Sha256::digest(&big).into() },
+            UpdateFile { path: "WebView2Loader.dll".into(), size: 100, sha256: [1u8; 32] },
+        ]);
+        assert_eq!(zip_bundle_name(&flat_manifest).as_deref(), Some("itm-workben-portable-1.0.26.zip"));
+
+        let small_manifest = UpdateManifest::new("1.0.26", "stable", vec![
+            UpdateFile { path: "itm-workben.exe".into(), size: 1024, sha256: [1u8; 32] },
+        ]);
+        assert!(zip_bundle_name(&small_manifest).is_none(), "小于 4MiB 不走 zip 快路径");
+
+        let nested_manifest = UpdateManifest::new("1.0.26", "stable", vec![
+            UpdateFile { path: "bin/itm-workben.exe".into(), size: big.len() as u64, sha256: [1u8; 32] },
+        ]);
+        assert!(zip_bundle_name(&nested_manifest).is_none(), "非平铺文件名不走 zip 快路径");
+    }
+
+    #[test]
+    fn resumable_download_keeps_part_on_cancel_or_timeout() {
+        use std::io::Write as _;
+        let data = pseudo_random_bytes(4 * 1024 * 1024, 42);
+        let expected_sha: [u8; 32] = Sha256::digest(&data).into();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let phase = Arc::new(AtomicU64::new(0));
+        let ranges_seen: Arc<std::sync::Mutex<Vec<Option<String>>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let stop_srv_c = stop_srv.clone();
+        let phase_c = phase.clone();
+        let ranges_c = ranges_seen.clone();
+        let body_srv = data.clone();
+        let server_handle = std::thread::spawn(move || {
+            while !stop_srv_c.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        if stop_srv_c.load(Ordering::SeqCst) {
+                            drop(stream);
+                            break;
+                        }
+                        // 单 accept 线程内联处理：本测试同一时刻最多 1 个客户端请求，不在 accept 循环里 per-conn spawn，
+                        // 避免并行压测时 OS 线程创建失败 panic 杀掉监听器导致内核已握手连接被 RST（curl 56/HTTP 000）。
+                        stream.set_write_timeout(Some(Duration::from_secs(3))).ok();
+                        let Some((_p, range)) = read_http_head(&mut stream) else {
+                            let _ = stream.shutdown(std::net::Shutdown::Write);
+                            continue;
+                        };
+                        ranges_c.lock().unwrap().push(range.clone());
+                        if phase_c.load(Ordering::SeqCst) == 0 {
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body_srv.len()
+                            );
+                            if stream.write_all(head.as_bytes()).is_err() {
+                                continue;
+                            }
+                            let first = 64 * 1024;
+                            if stream.write_all(&body_srv[..first]).is_err() || stream.flush().is_err() {
+                                continue;
+                            }
+                            let mut pos = first;
+                            while pos < body_srv.len()
+                                && !stop_srv_c.load(Ordering::SeqCst)
+                                && phase_c.load(Ordering::SeqCst) == 0
+                            {
+                                let next = (pos + 16 * 1024).min(body_srv.len());
+                                if stream.write_all(&body_srv[pos..next]).is_err() {
+                                    break;
+                                }
+                                let _ = stream.flush();
+                                pos = next;
+                                std::thread::sleep(Duration::from_millis(25));
+                            }
+                        } else {
+                            write_range_response(&mut stream, &body_srv, range.as_deref());
+                            let _ = stream.shutdown(std::net::Shutdown::Write);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let dir = tmp();
+        let part = dir.path().join("resume.bin.part");
+        let curl = find_system_curl().expect("本机应有系统 curl");
+        let url = format!("http://{addr}/big.bin");
+
+        let stop_client = Arc::new(AtomicBool::new(false));
+        let stop_watch = stop_client.clone();
+        let part_watch = part.clone();
+        let watcher = std::thread::spawn(move || {
+            let t0 = Instant::now();
+            while t0.elapsed() < Duration::from_secs(10) {
+                let len = fs::metadata(&part_watch).map(|m| m.len()).unwrap_or(0);
+                if len >= 64 * 1024 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            stop_watch.store(true, Ordering::SeqCst);
+        });
+        let stop_c = stop_client.clone();
+        let opts1 = CurlStreamOpts {
+            expected_size: Some(data.len() as u64),
+            can_resume: true,
+            max_time_secs: 30,
+            speed_limit: 65536,
+            speed_time: 8,
+        };
+        let r1 = curl_download_stream(&curl, &url, None, &[], &part, &opts1, &|| stop_c.load(Ordering::SeqCst), |_| {});
+        watcher.join().unwrap();
+        assert!(r1.is_err(), "第 1 轮取消应返回 Err");
+        assert!(part.is_file(), "取消后 can_resume=true 的 .part 必须保留");
+        let part_len = fs::metadata(&part).unwrap().len();
+        assert!(part_len >= 64 * 1024 && part_len < data.len() as u64, "断点大小应介于 64KiB 与全长之间: {part_len}");
+
+        phase.store(1, Ordering::SeqCst);
+        let opts2 = CurlStreamOpts {
+            expected_size: Some(data.len() as u64),
+            can_resume: true,
+            max_time_secs: 30,
+            speed_limit: 65536,
+            speed_time: 8,
+        };
+        let r2 = curl_download_stream(&curl, &url, None, &[], &part, &opts2, &|| false, |_| {});
+        assert!(r2.is_ok(), "第 2 轮断点续传应成功: {r2:?}");
+        let final_bytes = fs::read(&part).unwrap();
+        assert_eq!(final_bytes.len(), data.len());
+        assert_eq!(final_bytes, data, "续传后完整字节必须与原始一致（含第 1 轮已下前缀）");
+        let final_sha: [u8; 32] = Sha256::digest(&final_bytes).into();
+        assert_eq!(final_sha, expected_sha, "续传后 SHA-256 必须一致");
+
+        let seen = ranges_seen.lock().unwrap().clone();
+        assert!(seen.len() >= 2, "服务器应收到至少 2 次请求: {seen:?}");
+        assert_eq!(seen[0], None, "第 1 轮 part 为空不应发 Range 头");
+        let expected_range = format!("bytes={part_len}-");
+        assert!(
+            seen[1..].iter().any(|r| r.as_deref() == Some(expected_range.as_str())),
+            "第 2 轮必须携带 Range: {expected_range}（实际收到 {seen:?}）"
+        );
+
+        stop_srv.store(true, Ordering::SeqCst);
+        server_handle.join().unwrap();
+    }
+
+    #[test]
+    fn curl_stream_transient_partial_cut_auto_resumes_with_range() {
+        use std::io::Write as _;
+        let body = pseudo_random_bytes(2 * 1024 * 1024, 91);
+        let cut_at: usize = 256 * 1024;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_c = stop_srv.clone();
+        let first_cut_done = Arc::new(AtomicBool::new(false));
+        let first_c = first_cut_done.clone();
+        let body_c = body.clone();
+        let ranges: Arc<std::sync::Mutex<Vec<Option<String>>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ranges_c = ranges.clone();
+        let h = std::thread::spawn(move || {
+            while !stop_c.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
+                        if let Some((_p, range)) = read_http_head(&mut stream) {
+                            ranges_c.lock().unwrap().push(range.clone());
+                            if !first_c.swap(true, Ordering::SeqCst) && range.is_none() {
+                                // 第一刀：声明全长但只写 256KB 就正常关闭 TCP（触发 curl 18 部分文件传输，留下真实断点字节）。
+                                let head = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    body_c.len()
+                                );
+                                let _ = stream.write_all(head.as_bytes());
+                                let _ = stream.write_all(&body_c[..cut_at]);
+                                let _ = stream.flush();
+                                let _ = stream.shutdown(std::net::Shutdown::Write);
+                            } else {
+                                write_range_response(&mut stream, &body_c, range.as_deref());
+                                let _ = stream.shutdown(std::net::Shutdown::Write);
+                            }
+                        } else {
+                            let _ = stream.shutdown(std::net::Shutdown::Write);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let dir = tmp();
+        let part = dir.path().join("partial-cut.part");
+        let curl = find_system_curl().expect("本机应有系统 curl");
+        let url = format!("http://{addr}/file.bin");
+        let opts = CurlStreamOpts {
+            expected_size: Some(body.len() as u64),
+            can_resume: true,
+            max_time_secs: 20,
+            speed_limit: 32768,
+            speed_time: 5,
+        };
+        let r = curl_download_stream(&curl, &url, None, &[], &part, &opts, &|| false, |_| {});
+        stop_srv.store(true, Ordering::SeqCst);
+        h.join().unwrap();
+        assert!(r.is_ok(), "单次传输中途被切断后，下载器内部应按断点自动重试成功: {r:?}");
+        assert_eq!(fs::read(&part).unwrap(), body, "续传后完整字节必须与原始一致");
+        let seen = ranges.lock().unwrap().clone();
+        assert_eq!(seen.first().cloned().flatten(), None, "首刀不带 Range: {seen:?}");
+        assert!(
+            seen.iter().any(|r| r.as_deref() == Some(format!("bytes={cut_at}-").as_str())),
+            "重试必须从已落盘的 {cut_at} 字节处断点续传（实际 Range 序列: {seen:?}）"
+        );
+    }
+
+    #[test]
+    fn curl_stream_zero_progress_stall_stops_after_bounded_retries() {
+        use std::io::Write as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_c = stop_srv.clone();
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count_c = count.clone();
+        let h = std::thread::spawn(move || {
+            while !stop_c.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
+                        if read_http_head(&mut stream).is_some() {
+                            count_c.fetch_add(1, Ordering::SeqCst);
+                            // 每次声明很大 Content-Length 但一个字节都不发就断开：连续零进展，必须在 2 次重试后止损退出。
+                            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4194304\r\nConnection: close\r\n\r\n");
+                            let _ = stream.flush();
+                            let _ = stream.shutdown(std::net::Shutdown::Write);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let dir = tmp();
+        let part = dir.path().join("stall.part");
+        let curl = find_system_curl().expect("本机应有系统 curl");
+        let url = format!("http://{addr}/stall.bin");
+        let opts = CurlStreamOpts {
+            expected_size: Some(4 * 1024 * 1024),
+            can_resume: true,
+            max_time_secs: 10,
+            speed_limit: 32768,
+            speed_time: 5,
+        };
+        let t0 = Instant::now();
+        let r = curl_download_stream(&curl, &url, None, &[], &part, &opts, &|| false, |_| {});
+        let elapsed = t0.elapsed();
+        stop_srv.store(true, Ordering::SeqCst);
+        h.join().unwrap();
+        assert!(r.is_err(), "连续零进展必须返回 Err 交上层换源: {r:?}");
+        let reqs = count.load(Ordering::SeqCst);
+        assert_eq!(reqs, 3, "首次尝试 + 最多 2 次零进展重试 = 恰好 3 次请求后停止，实际 {reqs} 次");
+        assert!(elapsed < Duration::from_secs(20), "零进展止损应在几秒内完成，实际 {elapsed:?}");
+    }
+
+    #[test]
+    fn parallel_chunk_assembly_and_resume_with_range_server() {
+        let size: usize = 6 * 1024 * 1024 + 4321;
+        let data = pseudo_random_bytes(size, 7);
+        let size_u64 = size as u64;
+        let ranges = chunk_bounds(size_u64);
+        assert_eq!(ranges.len(), 6, "≥5MiB 应切出 5~6 段，6MiB+ 应切满 6 段: {ranges:?}");
+
+        let (srv, reqs) = spawn_range_server(data.clone());
+        let url = format!("{}/itm-workben-portable-9.9.9.zip", srv.base_url);
+        let dir = tmp();
+        let chunks_dir = dir.path().join("chunks");
+        let dest = dir.path().join("assembled.bin");
+        let curl = find_system_curl().expect("本机应有系统 curl");
+
+        let r1 = download_chunked_range(
+            &curl, &url, None, &[], size_u64, &chunks_dir, &dest, &|| false, |_| {},
+        );
+        assert!(r1.is_ok(), "第 1 轮分段下载失败: {:?}", r1.err());
+        assert_eq!(fs::read(&dest).unwrap(), data, "第 1 轮组装字节必须与原始完全一致");
+
+        let k = 2usize;
+        let (s_k, e_k) = ranges[k];
+        let len_k = e_k - s_k + 1;
+        let half = len_k / 2;
+        assert!(half > 0);
+        let seg_k_path = chunks_dir.join(format!("c{k}"));
+        fs::write(&seg_k_path, &data[s_k as usize..(s_k + half) as usize]).unwrap();
+        assert_eq!(fs::metadata(&seg_k_path).unwrap().len(), half);
+        let _ = fs::remove_file(&dest);
+        reqs.lock().unwrap().clear();
+
+        let r2 = download_chunked_range(
+            &curl, &url, None, &[], size_u64, &chunks_dir, &dest, &|| false, |_| {},
+        );
+        assert!(r2.is_ok(), "第 2 轮断点续传组装失败: {:?}", r2.err());
+        assert_eq!(fs::read(&dest).unwrap(), data, "续传组装后字节必须与原始完全一致");
+
+        let round2_reqs: Vec<(String, Option<String>)> = reqs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(p, _)| p == "/itm-workben-portable-9.9.9.zip")
+            .cloned()
+            .collect();
+        assert_eq!(
+            round2_reqs.len(),
+            1,
+            "已完成的其它段不应重新请求，只有 c{k} 应发 1 次断点请求: {round2_reqs:?}"
+        );
+        let expected_range = format!("bytes={}-{}", s_k + half, e_k);
+        assert_eq!(
+            round2_reqs[0].1.as_deref(),
+            Some(expected_range.as_str()),
+            "Range 起点必须精确等于该段已下偏移 start+cur"
+        );
+
+        let leftover_seg_tmp: Vec<_> = fs::read_dir(&chunks_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.contains(".seg-"))
+            .collect();
+        assert!(leftover_seg_tmp.is_empty(), "不应残留分段临时文件: {leftover_seg_tmp:?}");
+    }
+
+    fn write_zip_entries(path: &Path, entries: &[(&str, &[u8])]) {
+        use std::io::Write as _;
+        let f = fs::File::create(path).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        for (name, bytes) in entries {
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file(*name, opts).unwrap();
+            zw.write_all(bytes).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+
+    #[test]
+    fn zip_bundle_extracts_only_manifest_files_and_verifies_sha() {
+        let exe_bytes = pseudo_random_bytes(8192, 11);
+        let dll_bytes = b"webview2-loader-dll-bytes".to_vec();
+        let ico_bytes = b"icon-bytes".to_vec();
+        let readme_bytes = b"read me - extra file".to_vec();
+        let evil_bytes = b"you have been pwned".to_vec();
+
+        let m = UpdateManifest::new("1.0.26", "stable", vec![
+            UpdateFile { path: "itm-workben.exe".into(), size: exe_bytes.len() as u64, sha256: Sha256::digest(&exe_bytes).into() },
+            UpdateFile { path: "WebView2Loader.dll".into(), size: dll_bytes.len() as u64, sha256: Sha256::digest(&dll_bytes).into() },
+            UpdateFile { path: "itm-workben.ico".into(), size: ico_bytes.len() as u64, sha256: Sha256::digest(&ico_bytes).into() },
+        ]);
+
+        let dir = tmp();
+        let zip_path = dir.path().join("good.zip");
+        write_zip_entries(&zip_path, &[
+            ("itm-workben.exe", &exe_bytes),
+            ("WebView2Loader.dll", &dll_bytes),
+            ("itm-workben.ico", &ico_bytes),
+            ("使用说明.txt", &readme_bytes),
+            ("../evil.txt", &evil_bytes),
+        ]);
+
+        {
+            let f = fs::File::open(&zip_path).unwrap();
+            let mut za = zip::ZipArchive::new(f).unwrap();
+            let names: Vec<String> = (0..za.len())
+                .map(|i| za.by_index(i).unwrap().name().to_string())
+                .collect();
+            assert!(names.iter().any(|n| n == "../evil.txt"), "夹具 zip 应包含 ../evil.txt: {names:?}");
+            assert!(names.iter().any(|n| n == "使用说明.txt"), "夹具 zip 应包含 使用说明.txt: {names:?}");
+        }
+
+        let out_dir = dir.path().join("out");
+        extract_zip_bundle(&zip_path, &m, &out_dir).expect("正确压缩包应解压成功");
+        assert_eq!(fs::read(out_dir.join("itm-workben.exe")).unwrap(), exe_bytes);
+        assert_eq!(fs::read(out_dir.join("WebView2Loader.dll")).unwrap(), dll_bytes);
+        assert_eq!(fs::read(out_dir.join("itm-workben.ico")).unwrap(), ico_bytes);
+        assert!(!out_dir.join("使用说明.txt").exists(), "非清单内额外文件不得提取");
+        assert!(!out_dir.join("../evil.txt").exists(), "路径穿越条目不得落盘");
+        assert!(!dir.path().join("evil.txt").exists(), "目录外也不得有 evil.txt");
+        assert!(!out_dir.join(".unzip-tmp").exists(), "解压临时目录应清理");
+
+        let mut bad_dll = dll_bytes.clone();
+        bad_dll[0] ^= 0xFF;
+        let bad_zip = dir.path().join("bad.zip");
+        write_zip_entries(&bad_zip, &[
+            ("itm-workben.exe", &exe_bytes),
+            ("WebView2Loader.dll", &bad_dll),
+            ("itm-workben.ico", &ico_bytes),
+        ]);
+        let out_bad = dir.path().join("out_bad");
+        fs::create_dir_all(&out_bad).unwrap();
+        fs::write(out_bad.join("itm-workben.exe"), b"OLD-KEEP-ME").unwrap();
+        let err = extract_zip_bundle(&bad_zip, &m, &out_bad).expect_err("篡改 zip 必须校验失败");
+        assert!(err.contains("哈希不符"), "错误应说明哈希不符: {err}");
+        assert_eq!(
+            fs::read(out_bad.join("itm-workben.exe")).unwrap(),
+            b"OLD-KEEP-ME",
+            "坏 zip 不得覆盖目标目录里已有的文件"
+        );
+        assert!(!out_bad.join("WebView2Loader.dll").exists());
+        assert!(!out_bad.join("itm-workben.ico").exists(), "未全部核对通过前不得移入任何清单文件");
+        assert!(!out_bad.join(".unzip-tmp").exists());
+    }
+
+    /// 真实网络下载（手动跑）：走默认 GitHub latest 地址，经官方 API→CDN 与便携 zip 快路径下载最新版。
+    #[test]
+    #[ignore = "需要真实网络"]
+    fn real_github_api_cdn_zip_download_works() {
+        let dir = tmp();
+        let root = dir.path().join("app");
+        fs::create_dir_all(&root).unwrap();
+        let base_url = "https://github.com/realiven/itm-workben/releases/latest/download";
+        let t0 = Instant::now();
+        let downloaded = download_update(&root, base_url, &RELEASE_PUBLIC_KEY, "0.9.0")
+            .expect("真实 GitHub 下载应成功")
+            .expect("应发现比 0.9.0 新的版本");
+        let elapsed = t0.elapsed();
+        println!("真实 GitHub API→CDN 下载总耗时: {:.2} 秒（版本 v{}）", elapsed.as_secs_f64(), downloaded.version);
+
+        let m = load_package(&downloaded.pkg_dir, &RELEASE_PUBLIC_KEY)
+            .expect("load_package 验签与全部文件哈希必须通过");
+        assert_eq!(m.version, downloaded.version);
+        let exe = downloaded.pkg_dir.join("itm-workben.exe");
+        assert!(exe.is_file(), "itm-workben.exe 必须存在");
+        let exe_len = fs::metadata(&exe).unwrap().len();
+        assert!(
+            (14_000_000..=15_500_000).contains(&exe_len),
+            "itm-workben.exe 大小应约 14.65 MB，实际 {exe_len}"
+        );
+        assert!(!downloaded.pkg_dir.join(".bundle").exists(), "成功后 .bundle 临时目录应已清理");
+        assert!(
+            !updates_root(&root).join(format!(".partial-{}", downloaded.version)).exists(),
+            "成功后 .partial 暂存目录应已原子改名为 online 目录"
+        );
+        assert!(elapsed < Duration::from_secs(180), "下载耗时异常过久: {elapsed:?}");
     }
 }

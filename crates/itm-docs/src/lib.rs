@@ -704,6 +704,36 @@ mod tests {
         assert!(!tmp.exists(), "成功后不应残留 .tmp");
         let _ = std::fs::remove_file(&path);
     }
+
+    #[test]
+    fn natural_cmp_is_strict_total_order_and_preserves_numeric_order() {
+        use std::cmp::Ordering;
+        let cases = [
+            "", "0", "00", "000", "01", "1", "1.jpg", "01.jpg", "001.jpg", "2.jpg", "10.jpg",
+            "1a", "01a", "1b", "01b", "a0", "a00", "a-1", "a", "a1", "a01", "IMG_2.jpg", "IMG_02.png",
+        ];
+        for &a in &cases {
+            assert_eq!(natural_cmp(a, a), Ordering::Equal);
+            for &b in &cases {
+                if a != b {
+                    assert_ne!(natural_cmp(a, b), Ordering::Equal, "不同字符串不得判 Equal: {a:?} vs {b:?}");
+                    assert_eq!(natural_cmp(a, b), natural_cmp(b, a).reverse(), "反对称性: {a:?} vs {b:?}");
+                }
+            }
+        }
+        let mut sorted: Vec<&str> = cases.to_vec();
+        sorted.sort_by(|a, b| natural_cmp(a, b));
+        for i in 0..sorted.len() {
+            for j in (i + 1)..sorted.len() {
+                assert_eq!(natural_cmp(sorted[i], sorted[j]), Ordering::Less, "传递性: {:?} < {:?}", sorted[i], sorted[j]);
+            }
+        }
+        let mut nums = vec!["10.jpg", "2.jpg", "1.jpg"];
+        nums.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(nums, vec!["1.jpg", "2.jpg", "10.jpg"], "常规自然排序顺序必须保持不变");
+        assert_eq!(natural_cmp("01.jpg", "1.jpg"), Ordering::Less);
+        assert_eq!(natural_cmp("IMG_2.jpg", "IMG_02.png"), Ordering::Less);
+    }
 }
 
 // ==================== 旧版业务导出模板（实测记录 / 承租月检查 / 台账） ====================
@@ -1265,10 +1295,11 @@ fn write_tenant_ledger_xlsx_impl(
                 for chunk in list.chunks(3) {
                     let mut imgs = Vec::new();
                     let mut max_h = 0.0f64;
-                    for (bytes, _, _) in chunk.iter() {
-                        let probe = rust_xlsxwriter::Image::new_from_buffer(bytes).map_err(|e| e.to_string())?;
-                        let iw = probe.width().max(1.0);
-                        let ih = probe.height().max(1.0);
+                    for (bytes, w, h) in chunk.iter() {
+                        // 压缩时已返回编码后 JPEG 的精确像素宽高（与 JPEG SOF / Image 探测结果一致），
+                        // 直接复用，避免仅为读尺寸调用 Image::new_from_buffer 把整张 JPEG 再深拷一份。
+                        let iw = f64::from(*w).max(1.0);
+                        let ih = f64::from(*h).max(1.0);
                         let s = (PHOTO_MAX_PX / iw).min(PHOTO_MAX_PX / ih).min(1.0);
                         let w_px = iw * s;
                         let h_px = ih * s;
@@ -1483,7 +1514,7 @@ fn build_tenant_ledger_document_full(
     title: &str,
     subtitle: &str,
     rows: &[TenantLedgerRow],
-    thumbs: &std::collections::BTreeMap<String, Vec<(String, Vec<u8>, u32, u32)>>,
+    thumbs: &mut std::collections::BTreeMap<String, Vec<(String, Vec<u8>, u32, u32)>>,
 ) -> (String, Vec<(String, Vec<u8>)>) {
     use std::collections::BTreeMap;
     // 字号对齐旧版 ledger_docgen.rs：标题三号(32)、副标题/表头小四(24)、表体五号(21)，全文仿宋。
@@ -1519,7 +1550,7 @@ fn build_tenant_ledger_document_full(
         }
         let keep_next = thumbs.get(tenant).map(|l| !l.is_empty()).unwrap_or(false);
         body.push_str(&fs_paragraph_indent(&line, 24, 4 * 240, keep_next));
-        if let Some(list) = thumbs.get(tenant) {
+        if let Some(list) = thumbs.get_mut(tenant) {
             body.push_str(&ledger_photo_table(list, &mut media));
         }
     }
@@ -1543,7 +1574,7 @@ fn fs_paragraph_indent(text: &str, size: u32, indent: u32, keep_next: bool) -> S
 }
 
 /// 照片表：无边框，每行 3 张，末行 2 张并排靠左。
-fn ledger_photo_table(list: &[(String, Vec<u8>, u32, u32)], media: &mut Vec<(String, Vec<u8>)>) -> String {
+fn ledger_photo_table(list: &mut [(String, Vec<u8>, u32, u32)], media: &mut Vec<(String, Vec<u8>)>) -> String {
     const PER_ROW: usize = 3;
     const CONTENT_W: u32 = 14570; // 横版 A4 内容宽度（twips，约）
     let mut out = String::new();
@@ -1555,11 +1586,13 @@ fn ledger_photo_table(list: &[(String, Vec<u8>, u32, u32)], media: &mut Vec<(Str
     let base = CONTENT_W / PER_ROW as u32;
     for _ in 0..PER_ROW { out.push_str(&format!(r#"<w:gridCol w:w="{base}"/>"#)); }
     out.push_str("</w:tblGrid>");
-    for chunk in list.chunks(PER_ROW) {
+    for chunk in list.chunks_mut(PER_ROW) {
         out.push_str("<w:tr>");
-        for (_, bytes, iw, ih) in chunk {
+        for (_, bytes, iw, ih) in chunk.iter_mut() {
             let rid = media.len() + 1;
-            media.push((format!("limage{rid}.jpeg"), bytes.clone()));
+            // 所有权转移（mem::take）而非 bytes.clone()：JPEG 缓冲在 thumbs 与 media 之间只保留一份，
+            // XML 片段与 media 条目顺序/命名完全不变，保证 docx 输出字节一致。
+            media.push((format!("limage{rid}.jpeg"), std::mem::take(bytes)));
             // 最大 2380000 EMU（约 6.2cm），等比。
             let cap = 2_380_000f64;
             let (cw, ch) = (*iw as f64 * 9525.0, *ih as f64 * 9525.0);
@@ -1681,7 +1714,9 @@ pub fn write_tenant_ledger_docx_cancel(
     }
     if cancelled() { return Err("导出已取消".into()); }
     progress("正在生成台账文档", total, total);
-    let (document_xml, media) = build_tenant_ledger_document_full(title, subtitle, rows, &thumbs);
+    let (document_xml, media) = build_tenant_ledger_document_full(title, subtitle, rows, &mut thumbs);
+    // thumbs 中的 JPEG 字节已全部移入 media，立即释放剩余元数据外壳，打包阶段只驻留一份图片字节。
+    drop(thumbs);
     let content_types = content_types_with_jpeg();
     let doc_rels = doc_rels_with_images(media.len());
     if cancelled() { return Err("导出已取消".into()); }
@@ -1735,6 +1770,9 @@ fn collect_ledger_thumbs_with_progress(
         if name.starts_with('.') { return None; }
         Some(name)
     }).collect();
+    // read_dir 顺序由文件系统决定、跨目录创建顺序不稳定：先按字典序预排，再用严格全序自然序排序，
+    // 保证 1.jpg / 01.jpg 等自然键并列的文件名也有唯一确定顺序（导出 zip 逐字节可复现）。
+    names.sort();
     names.sort_by(|a, b| natural_cmp(a, b));
     for (i, name) in names.iter().enumerate() {
         // 每张照片都报：一家几十张照片时，进度才会持续往前走而不是一跳一大格。
@@ -1780,7 +1818,9 @@ fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
         };
         if ord != std::cmp::Ordering::Equal { return ord; }
     }
-    sa.len().cmp(&sb.len())
+    // 数字段去前导零后相等（如 01.jpg 与 1.jpg、0 与 00）时用原串字典序决胜：
+    // 对任意 a != b 绝不返回 Equal，构成严格全序，消除 sort_by 并列元素的不确定性。
+    sa.len().cmp(&sb.len()).then_with(|| a.cmp(b))
 }
 
 fn content_types_with_jpeg() -> String {

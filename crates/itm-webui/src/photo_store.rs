@@ -6,15 +6,29 @@
 //!   同名不同内容自动加序号不覆盖旧照片，失败如实返回 Err。
 //! - `replace_photo_bytes`：手动旋转等场景覆盖指定文件名像素并刷新索引与缩略图缓存。
 //! - 展示/导出层通过 JPEG 内的 `ITM_PORTRAIT_V1` 标记识别「已处理像素」不再二次自动旋转（手动旋转不被扭回）。
+//!
+//! 并发与一致性纪律：
+//! - 所有对 `.photo-index.json` 的「读 → 改 BTreeMap → 写回」临界区统一持有 `itm_sync::PHOTO_INDEX_LOCK`，
+//!   锁内只允许调用 `PhotoIndex::load` / `save_unlocked` / `write_file_atomic`（它们均不再加该锁，严禁同锁重入）。
+//! - 锁顺序固定为 `request_lock` → `ds` → `PHOTO_INDEX_LOCK`：任何 `before_write`（撤墓碑）钩子都在不持有索引锁时执行，
+//!   钩子内部只短暂借 `ds` 操作数据库；绝不在持有 `PHOTO_INDEX_LOCK` 时去抢 `ds`。
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const INDEX_NAME: &str = ".photo-index.json";
 /// 与 itm-docs 中约定的 JPEG COM 标记内容一致（标识像素已处理为正立方向）。
 pub const PROCESSED_TAG: &[u8] = b"ITM_PORTRAIT_V1";
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn lock_photo_index() -> std::sync::MutexGuard<'static, ()> {
+    itm_sync::PHOTO_INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PhotoIndex {
@@ -31,6 +45,9 @@ static PHOTO_INDEX_CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections:
 
 fn index_sig(path: &Path) -> Option<(u128, u64)> {
     let m = std::fs::metadata(path).ok()?;
+    if !m.is_file() {
+        return None;
+    }
     let len = m.len();
     let ns = m.modified().ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
@@ -43,9 +60,9 @@ impl PhotoIndex {
     /// 共享 Arc 版本：命中缓存只递增引用计数，不克隆整个目录的 BTreeMap 索引（大目录月速览读取提速显著）。
     pub fn load_arc(dir: &Path) -> std::sync::Arc<PhotoIndex> {
         let path = dir.join(INDEX_NAME);
-        let sig = index_sig(&path);
+        let sig_before = index_sig(&path);
         let cache = PHOTO_INDEX_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-        if let Some((ns, len)) = sig {
+        if let Some((ns, len)) = sig_before {
             if let Ok(g) = cache.lock() {
                 if let Some((cns, clen, idx)) = g.get(&path) {
                     if *cns == ns && *clen == len {
@@ -59,12 +76,16 @@ impl PhotoIndex {
             .and_then(|s| serde_json::from_str::<PhotoIndex>(&s).ok())
             .unwrap_or_default();
         let arc = std::sync::Arc::new(loaded);
-        if let Some((ns, len)) = sig {
-            if let Ok(mut g) = cache.lock() {
-                if g.len() >= PHOTO_INDEX_CACHE_LIMIT {
-                    g.clear();
+        // 回填缓存前复查文件签名与读前一致：若读取期间索引已被原子替换，本次结果不入缓存，避免「新内容配旧签名」。
+        let sig_after = index_sig(&path);
+        if sig_before.is_some() && sig_before == sig_after {
+            if let Some((ns, len)) = sig_after {
+                if let Ok(mut g) = cache.lock() {
+                    if g.len() >= PHOTO_INDEX_CACHE_LIMIT {
+                        g.clear();
+                    }
+                    g.insert(path, (ns, len, arc.clone()));
                 }
-                g.insert(path, (ns, len, arc.clone()));
             }
         }
         arc
@@ -75,12 +96,33 @@ impl PhotoIndex {
     }
 
     pub fn save(&self, dir: &Path) -> Result<(), String> {
+        let _guard = lock_photo_index();
+        self.save_unlocked(dir)
+    }
+
+    /// 不加锁的索引落盘：仅供已持有 `PHOTO_INDEX_LOCK` 的临界区调用，严禁未持锁直接调用。
+    /// 临时文件固定为 `.photo-index.json.tmp` 并由 `PHOTO_INDEX_LOCK` 串行化（跨 `itm-sync` 与本 crate 同一约定），
+    /// 写完 `sync_all` 再 rename；失败清理临时文件（绝不删除目标索引路径本身）。
+    pub fn save_unlocked(&self, dir: &Path) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let path = dir.join(INDEX_NAME);
         let tmp = dir.join(format!("{INDEX_NAME}.tmp"));
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+        let write_res = (|| -> Result<(), String> {
+            let mut f = File::create(&tmp).map_err(|e| e.to_string())?;
+            f.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+            f.sync_all().map_err(|e| e.to_string())?;
+            drop(f);
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
         if let Some(cache) = PHOTO_INDEX_CACHE.get() {
             if let Ok(mut g) = cache.lock() {
                 g.remove(&path);
@@ -90,19 +132,18 @@ impl PhotoIndex {
     }
 }
 
-/// 原子写文件：同目录临时文件 → flush/sync_all → rename 覆盖目标。
+/// 原子写文件：同目录唯一隐藏临时文件 → write_all + sync_all → rename 覆盖目标。
 fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let tmp = path.with_extension(format!(
-        "{}.upload.tmp",
-        path.extension().and_then(|e| e.to_str()).unwrap_or("jpg")
-    ));
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let fname = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "photo".into());
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{fname}.{}.{seq}.upload.tmp", std::process::id()));
     let write_res = (|| -> Result<(), String> {
-        let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        let mut f = File::create(&tmp).map_err(|e| e.to_string())?;
         f.write_all(bytes).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
+        drop(f);
         Ok(())
     })();
     if let Err(e) = write_res {
@@ -139,10 +180,16 @@ pub fn purge_thumb_cache(dir: &Path, filename: &str) {
 /// 底层原样写入内容寻址库 + 目录文件 + 索引（保持原签名供内容寻址测试与兼容路径使用）。
 pub fn store_photo(blobs: &itm_sync::blob::BlobStore, dir: &Path, filename: &str, bytes: &[u8]) -> Result<String, String> {
     let meta = blobs.put_bytes(bytes)?;
-    write_file_atomic(&dir.join(filename), bytes)?;
-    let mut idx = PhotoIndex::load(dir);
-    idx.files.insert(filename.to_string(), meta.hash.clone());
-    idx.save(dir)?;
+    {
+        let _guard = lock_photo_index();
+        write_file_atomic(&dir.join(filename), bytes)?;
+        let mut idx = PhotoIndex::load(dir);
+        idx.files.insert(filename.to_string(), meta.hash.clone());
+        if let Err(e) = idx.save_unlocked(dir) {
+            let _ = std::fs::remove_file(dir.join(filename));
+            return Err(e);
+        }
+    }
     purge_thumb_cache(dir, filename);
     Ok(meta.hash)
 }
@@ -158,21 +205,21 @@ pub fn store_photo_upload(
     if raw_bytes.is_empty() {
         return Err("照片文件为空".into());
     }
-    // 录入像素处理：内部含解码与尺寸校验（非有效图片会在此返回 Err），输出标准 JPEG 并带已处理标记。
     let processed = itm_docs::process_photo_pixels_jpeg(raw_bytes, 95)
         .map_err(|e| format!("照片处理失败：{e}"))?;
     let meta = blobs.put_bytes(&processed)?;
-    write_processed_named(blobs, dir, filename, &processed, &meta.hash)
+    {
+        let _guard = lock_photo_index();
+        let (actual, reused) = allocate_processed_name(dir, filename, &meta.hash)?;
+        commit_processed_locked(dir, &actual, &processed, &meta.hash, reused)?;
+        drop(_guard);
+        purge_thumb_cache(dir, &actual);
+        Ok((meta.hash.clone(), actual, reused))
+    }
 }
 
-fn write_processed_named(
-    _blobs: &itm_sync::blob::BlobStore,
-    dir: &Path,
-    filename: &str,
-    processed: &[u8],
-    hash: &str,
-) -> Result<(String, String, bool), String> {
-    // 处理后统一为 JPEG 像素，落盘后缀统一规范为 .jpg（保持文件后缀与内容格式一致）。
+/// 在 `PHOTO_INDEX_LOCK` 内规划标准 JPEG 落盘文件名（纯规划，不写文件）。
+fn allocate_processed_name(dir: &Path, filename: &str, hash: &str) -> Result<(String, bool), String> {
     let stem = Path::new(filename)
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
@@ -200,20 +247,27 @@ fn write_processed_named(
             reused_existing = reuse;
         }
     }
+    Ok((actual, reused_existing))
+}
 
-    if let Err(e) = write_file_atomic(&dir.join(&actual), processed) {
-        return Err(e);
-    }
+/// 在已持有 `PHOTO_INDEX_LOCK` 时落盘文件并更新索引；索引失败回滚本次新建的文件。
+fn commit_processed_locked(
+    dir: &Path,
+    actual: &str,
+    processed: &[u8],
+    hash: &str,
+    reused_existing: bool,
+) -> Result<(), String> {
+    write_file_atomic(&dir.join(actual), processed)?;
     let mut idx = PhotoIndex::load(dir);
-    idx.files.insert(actual.clone(), hash.to_string());
-    if let Err(e) = idx.save(dir) {
+    idx.files.insert(actual.to_string(), hash.to_string());
+    if let Err(e) = idx.save_unlocked(dir) {
         if !reused_existing {
-            let _ = std::fs::remove_file(dir.join(&actual));
+            let _ = std::fs::remove_file(dir.join(actual));
         }
         return Err(format!("照片索引保存失败：{e}"));
     }
-    purge_thumb_cache(dir, &actual);
-    Ok((hash.to_string(), actual, reused_existing))
+    Ok(())
 }
 
 /// D01 磁盘兜底：备份恢复后 `.photo-index.json` 可能不存在或漏项，此时索引查不到已落盘照片。
@@ -252,6 +306,40 @@ pub enum UploadPhotoOutcome {
     Duplicate(String),
 }
 
+/// 通用「去重 + 写前钩子 + 原子落盘+索引」流程：
+/// 1. 像素处理与算哈希、查重均先完成，未命中重复才分配目标文件名；
+/// 2. 写目标文件前（不持索引锁）调用 `before_write(hash, actual_name)`（例如撤销旧删除墓碑并查库复核）；
+///    钩子失败直接返回 Err —— 目标文件从未写出、索引从未改动，天然零残留、无需补偿；
+/// 3. 随后持 `PHOTO_INDEX_LOCK` 复查文件名仍可用并写文件+索引（若并发被占则重新分配并重新跑钩子）。
+fn store_processed_hooked(
+    dir: &Path,
+    filename: &str,
+    processed: &[u8],
+    hash: &str,
+    before_write: Option<&dyn Fn(&str, &str) -> Result<(), String>>,
+) -> Result<UploadPhotoOutcome, String> {
+    for _ in 0..16 {
+        let (cand, reused_existing) = {
+            let _guard = lock_photo_index();
+            allocate_processed_name(dir, filename, hash)?
+        };
+        if let Some(hook) = before_write {
+            hook(hash, &cand)?;
+        }
+        {
+            let _guard = lock_photo_index();
+            // 复查：若并发期间该名已被其它内容占用，则下一轮重新取名并撤对应新名字的墓碑。
+            if dir.join(&cand).exists() && idx_hash(dir, &cand).as_deref() != Some(hash) {
+                continue;
+            }
+            commit_processed_locked(dir, &cand, processed, hash, reused_existing)?;
+        }
+        purge_thumb_cache(dir, &cand);
+        return Ok(UploadPhotoOutcome::Added(hash.to_string(), cand));
+    }
+    Err("同名照片并发分配冲突，请重试".into())
+}
+
 /// 录入上传（按内容去重版）：同一目录内只要已有同内容哈希（且文件仍在）的照片，
 /// 无论本次文件名是否相同都直接跳过、不新增目录副本；不同内容仍按原名或加序号保存。
 pub fn store_photo_upload_dedup(
@@ -259,6 +347,16 @@ pub fn store_photo_upload_dedup(
     dir: &Path,
     filename: &str,
     raw_bytes: &[u8],
+) -> Result<UploadPhotoOutcome, String> {
+    store_photo_upload_dedup_hook(blobs, dir, filename, raw_bytes, None)
+}
+
+pub(crate) fn store_photo_upload_dedup_hook(
+    blobs: &itm_sync::blob::BlobStore,
+    dir: &Path,
+    filename: &str,
+    raw_bytes: &[u8],
+    before_write: Option<&dyn Fn(&str, &str) -> Result<(), String>>,
 ) -> Result<UploadPhotoOutcome, String> {
     if raw_bytes.is_empty() {
         return Err("照片文件为空".into());
@@ -275,8 +373,7 @@ pub fn store_photo_upload_dedup(
     if let Some(existing_name) = find_unindexed_disk_photo(blobs, dir, &meta.hash, &idx) {
         return Ok(UploadPhotoOutcome::Duplicate(existing_name));
     }
-    let (_h, actual, _reused) = write_processed_named(blobs, dir, filename, &processed, &meta.hash)?;
-    Ok(UploadPhotoOutcome::Added(meta.hash, actual))
+    store_processed_hooked(dir, filename, &processed, &meta.hash, before_write)
 }
 
 /// 录入上传（跨来源去重版）：先查本目录索引，再查调用方提供的额外已存在哈希表
@@ -288,6 +385,17 @@ pub fn store_photo_upload_dedup_extra(
     filename: &str,
     raw_bytes: &[u8],
     extra_known: &BTreeMap<String, String>,
+) -> Result<UploadPhotoOutcome, String> {
+    store_photo_upload_dedup_extra_hook(blobs, dir, filename, raw_bytes, extra_known, None)
+}
+
+pub(crate) fn store_photo_upload_dedup_extra_hook(
+    blobs: &itm_sync::blob::BlobStore,
+    dir: &Path,
+    filename: &str,
+    raw_bytes: &[u8],
+    extra_known: &BTreeMap<String, String>,
+    before_write: Option<&dyn Fn(&str, &str) -> Result<(), String>>,
 ) -> Result<UploadPhotoOutcome, String> {
     if raw_bytes.is_empty() {
         return Err("照片文件为空".into());
@@ -307,34 +415,10 @@ pub fn store_photo_upload_dedup_extra(
     if let Some(where_label) = extra_known.get(&meta.hash) {
         return Ok(UploadPhotoOutcome::Duplicate(where_label.clone()));
     }
-    let (_h, actual, _reused) = write_processed_named(blobs, dir, filename, &processed, &meta.hash)?;
-    Ok(UploadPhotoOutcome::Added(meta.hash, actual))
+    store_processed_hooked(dir, filename, &processed, &meta.hash, before_write)
 }
 
-/// 跨目录关联专用（从每日巡检把已在库的照片关联到实测/承租目录）：
-/// 直接按源文件原字节写入，绝不重新编码像素（重编码会改变哈希，导致每日巡检按哈希汇总时把同一张照片裂成两张卡）。
-/// 保留源文件扩展名（兼容外部同步/导入进来的 PNG/BMP），同目录按内容哈希去重，同名不同内容自动加序号不覆盖。
-pub fn store_photo_bytes_dedup(
-    blobs: &itm_sync::blob::BlobStore,
-    dir: &Path,
-    filename: &str,
-    raw_bytes: &[u8],
-) -> Result<UploadPhotoOutcome, String> {
-    if raw_bytes.is_empty() {
-        return Err("照片文件为空".into());
-    }
-    let meta = blobs.put_bytes(raw_bytes)?;
-    let hash = meta.hash.as_str();
-    let idx = PhotoIndex::load(dir);
-    for (existing_name, existing_hash) in &idx.files {
-        if existing_hash == hash && dir.join(existing_name).is_file() {
-            return Ok(UploadPhotoOutcome::Duplicate(existing_name.clone()));
-        }
-    }
-    if let Some(existing_name) = find_unindexed_disk_photo(blobs, dir, hash, &idx) {
-        return Ok(UploadPhotoOutcome::Duplicate(existing_name));
-    }
-
+fn allocate_raw_name(dir: &Path, filename: &str, hash: &str) -> Result<(String, bool), String> {
     let stem = Path::new(filename)
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
@@ -351,27 +435,86 @@ pub fn store_photo_bytes_dedup(
         for n in 2..=9999u32 {
             let cand = format!("{stem} ({n}).{ext}");
             if !dir.join(&cand).exists() {
-                found = Some(cand);
+                found = Some((cand, true));
                 break;
             }
             if idx_hash(dir, &cand).as_deref() == Some(hash) {
-                return Ok(UploadPhotoOutcome::Duplicate(cand));
+                return Ok((cand, false));
             }
         }
-        actual = found.ok_or("同名照片过多，无法分配文件名")?;
+        let (c, is_new) = found.ok_or("同名照片过多，无法分配文件名")?;
+        actual = c;
+        return Ok((actual, is_new));
+    }
+    Ok((actual, true))
+}
+
+/// 跨目录关联专用（从每日巡检把已在库的照片关联到实测/承租目录）：
+/// 直接按源文件原字节写入，绝不重新编码像素（重编码会改变哈希，导致每日巡检按哈希汇总时把同一张照片裂成两张卡）。
+/// 保留源文件扩展名（兼容外部同步/导入进来的 PNG/BMP），同目录按内容哈希去重，同名不同内容自动加序号不覆盖。
+pub fn store_photo_bytes_dedup(
+    blobs: &itm_sync::blob::BlobStore,
+    dir: &Path,
+    filename: &str,
+    raw_bytes: &[u8],
+) -> Result<UploadPhotoOutcome, String> {
+    store_photo_bytes_dedup_hook(blobs, dir, filename, raw_bytes, None)
+}
+
+pub(crate) fn store_photo_bytes_dedup_hook(
+    blobs: &itm_sync::blob::BlobStore,
+    dir: &Path,
+    filename: &str,
+    raw_bytes: &[u8],
+    before_write: Option<&dyn Fn(&str, &str) -> Result<(), String>>,
+) -> Result<UploadPhotoOutcome, String> {
+    if raw_bytes.is_empty() {
+        return Err("照片文件为空".into());
+    }
+    let meta = blobs.put_bytes(raw_bytes)?;
+    let hash = meta.hash.as_str();
+    let idx = PhotoIndex::load(dir);
+    for (existing_name, existing_hash) in &idx.files {
+        if existing_hash == hash && dir.join(existing_name).is_file() {
+            return Ok(UploadPhotoOutcome::Duplicate(existing_name.clone()));
+        }
+    }
+    if let Some(existing_name) = find_unindexed_disk_photo(blobs, dir, hash, &idx) {
+        return Ok(UploadPhotoOutcome::Duplicate(existing_name));
     }
 
-    if let Err(e) = write_file_atomic(&dir.join(&actual), raw_bytes) {
-        return Err(e);
+    for _ in 0..16 {
+        let (cand, is_new_file) = {
+            let _guard = lock_photo_index();
+            allocate_raw_name(dir, filename, hash)?
+        };
+        if let Some(hook) = before_write {
+            hook(hash, &cand)?;
+        }
+        {
+            let _guard = lock_photo_index();
+            if dir.join(&cand).exists() && idx_hash(dir, &cand).as_deref() != Some(hash) {
+                continue;
+            }
+            let effective_new = !dir.join(&cand).exists();
+            if !effective_new && !is_new_file {
+                drop(_guard);
+                return Ok(UploadPhotoOutcome::Duplicate(cand));
+            }
+            write_file_atomic(&dir.join(&cand), raw_bytes)?;
+            let mut idx_w = PhotoIndex::load(dir);
+            idx_w.files.insert(cand.clone(), hash.to_string());
+            if let Err(e) = idx_w.save_unlocked(dir) {
+                if effective_new {
+                    let _ = std::fs::remove_file(dir.join(&cand));
+                }
+                return Err(format!("照片索引保存失败：{e}"));
+            }
+        }
+        purge_thumb_cache(dir, &cand);
+        return Ok(UploadPhotoOutcome::Added(hash.to_string(), cand));
     }
-    let mut idx = PhotoIndex::load(dir);
-    idx.files.insert(actual.clone(), hash.to_string());
-    if let Err(e) = idx.save(dir) {
-        let _ = std::fs::remove_file(dir.join(&actual));
-        return Err(format!("照片索引保存失败：{e}"));
-    }
-    purge_thumb_cache(dir, &actual);
-    Ok(UploadPhotoOutcome::Added(hash.to_string(), actual))
+    Err("同名照片并发分配冲突，请重试".into())
 }
 
 /// 覆盖指定文件名的新像素（用于手动旋转后写回，不换文件名）：刷新 blobs、原子写盘、索引与缩略图缓存。
@@ -382,30 +525,30 @@ pub fn replace_photo_bytes(
     new_jpeg_bytes: &[u8],
 ) -> Result<String, String> {
     let target = dir.join(filename);
+    // 直接读磁盘当前像素做回滚备份，避免 `read_photo` 优先读旧 blob 导致回滚回错版本。
     let old_bytes = std::fs::read(&target).ok();
-    let mut old_idx = PhotoIndex::load(dir);
-    let old_index_hash = old_idx.files.get(filename).cloned();
     let meta = blobs.put_bytes(new_jpeg_bytes)?;
-    write_file_atomic(&target, new_jpeg_bytes)?;
-    let mut idx = PhotoIndex::load(dir);
-    idx.files.insert(filename.to_string(), meta.hash.clone());
-    if let Err(e) = idx.save(dir) {
-        // C12b 回滚补偿：索引保存失败时把磁盘像素与索引退回旧状态，杜绝「像素已换、索引仍旧」三方撕裂。
-        match &old_bytes {
-            Some(ob) => {
-                let _ = write_file_atomic(&target, ob);
+    {
+        let _guard = lock_photo_index();
+        write_file_atomic(&target, new_jpeg_bytes)?;
+        let old_idx = PhotoIndex::load(dir);
+        let mut idx = old_idx.clone();
+        idx.files.insert(filename.to_string(), meta.hash.clone());
+        if let Err(e) = idx.save_unlocked(dir) {
+            // C12b 回滚补偿：索引保存失败时把磁盘像素与索引退回旧状态，杜绝「像素已换、索引仍旧」三方撕裂。
+            match &old_bytes {
+                Some(ob) => {
+                    let _ = write_file_atomic(&target, ob);
+                }
+                None => {
+                    let _ = std::fs::remove_file(&target);
+                }
             }
-            None => {
-                let _ = std::fs::remove_file(&target);
-            }
+            let _ = old_idx.save_unlocked(dir);
+            drop(_guard);
+            purge_thumb_cache(dir, filename);
+            return Err(format!("照片索引保存失败，已恢复原照片与索引：{e}"));
         }
-        match old_index_hash {
-            Some(h) => { old_idx.files.insert(filename.to_string(), h); }
-            None => { old_idx.files.remove(filename); }
-        }
-        let _ = old_idx.save(dir);
-        purge_thumb_cache(dir, filename);
-        return Err(format!("照片索引保存失败，已恢复原照片与索引：{e}"));
     }
     purge_thumb_cache(dir, filename);
     Ok(meta.hash)
@@ -414,14 +557,17 @@ pub fn replace_photo_bytes(
 /// 本地删除/旋转中途失败后的文件与索引恢复：按内存备份的原字节与旧索引哈希写回并落盘。
 pub fn restore_photo_local(dir: &Path, filename: &str, bytes: &[u8], index_hash: &str) -> Result<(), String> {
     let target = dir.join(filename);
-    write_file_atomic(&target, bytes)?;
-    let mut idx = PhotoIndex::load(dir);
-    if index_hash.is_empty() {
-        idx.files.remove(filename);
-    } else {
-        idx.files.insert(filename.to_string(), index_hash.to_string());
+    {
+        let _guard = lock_photo_index();
+        write_file_atomic(&target, bytes)?;
+        let mut idx = PhotoIndex::load(dir);
+        if index_hash.is_empty() {
+            idx.files.remove(filename);
+        } else {
+            idx.files.insert(filename.to_string(), index_hash.to_string());
+        }
+        idx.save_unlocked(dir)?;
     }
-    idx.save(dir)?;
     purge_thumb_cache(dir, filename);
     Ok(())
 }
@@ -459,19 +605,31 @@ pub fn read_photo(blobs: &itm_sync::blob::BlobStore, dir: &Path, filename: &str)
     std::fs::read(dir.join(filename)).ok()
 }
 
-/// 删除照片：移除文件名文件、索引项与缩略图缓存；blob 保留（避免误删共享内容）。
+/// 删除照片：先保存移除该项后的新索引（失败则文件未动直接返回 Err），再删物理文件；
+/// 若物理删除返回非 NotFound 错误，立即写回旧索引恢复原状态并返回 Err —— 任何失败时点文件与索引一致。
+/// 全程在 `PHOTO_INDEX_LOCK` 内串行（调用方若已持 `ds` 锁，锁顺序为 `ds` → `PHOTO_INDEX_LOCK`）。
 pub fn delete_photo(dir: &Path, filename: &str) -> Result<(), String> {
     let path = dir.join(filename);
-    if let Err(e) = std::fs::remove_file(&path) {
-        // C10：文件被占用等删除失败必须如实返回 Err（不删索引、不清缓存），绝不吞错报成功。
-        if e.kind() != std::io::ErrorKind::NotFound {
-            return Err(format!("照片文件删除失败（可能正被其它程序占用）：{e}"));
+    {
+        let _guard = lock_photo_index();
+        let old_idx = PhotoIndex::load(dir);
+        let mut new_idx = old_idx.clone();
+        new_idx.files.remove(filename);
+        new_idx
+            .save_unlocked(dir)
+            .map_err(|e| format!("照片索引保存失败（未删除照片文件）：{e}"))?;
+
+        if let Err(e) = std::fs::remove_file(&path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                let rollback = old_idx.save_unlocked(dir);
+                return match rollback {
+                    Ok(()) => Err(format!("照片文件删除失败（可能正被其它程序占用，已恢复原索引）：{e}")),
+                    Err(rbe) => Err(format!("照片文件删除失败（可能正被其它程序占用）：{e}；恢复原索引亦失败：{rbe}")),
+                };
+            }
         }
     }
     purge_thumb_cache(dir, filename);
-    let mut idx = PhotoIndex::load(dir);
-    idx.files.remove(filename);
-    idx.save(dir)?;
     remove_index_if_empty(dir);
     Ok(())
 }
@@ -481,10 +639,17 @@ pub fn hashes_in(dir: &Path) -> BTreeMap<String, String> {
     PhotoIndex::load(dir).files
 }
 
-/// 清理空索引（目录照片全删后）。
+/// 清理空索引（目录照片全删后）。内部自行加 `PHOTO_INDEX_LOCK` 并复查仍为空，绝不与外层持锁重入。
 pub fn remove_index_if_empty(dir: &Path) {
+    let _guard = lock_photo_index();
     let idx = PhotoIndex::load(dir);
     if idx.files.is_empty() {
-        let _ = std::fs::remove_file(dir.join(INDEX_NAME));
+        let path = dir.join(INDEX_NAME);
+        let _ = std::fs::remove_file(&path);
+        if let Some(cache) = PHOTO_INDEX_CACHE.get() {
+            if let Ok(mut g) = cache.lock() {
+                g.remove(&path);
+            }
+        }
     }
 }

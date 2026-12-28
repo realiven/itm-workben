@@ -1011,6 +1011,7 @@ async function pastePhotosFromSystemClipboard(cfg) {
   }
   _clipboardPasteRunning = true;
   let batchId = '';
+  let keepClipboardBatch = false;
   try {
     const allowVideo = !!cfg.allowVideo;
     const prep = await api('/api/clipboard/prepare', allowVideo ? { allow_video: true } : {});
@@ -1044,12 +1045,22 @@ async function pastePhotosFromSystemClipboard(cfg) {
       );
       if (!stagedItems.length) {
         if (batchId) { try { await api('/api/clipboard/cleanup', { batch_id: batchId }); } catch (_) {} batchId = ''; }
+        const seenV = new Set();
+        const mergedFailedV = [].concat(clipVideoOut.failed || [], preFailed).map((x) => formatUploadFailText(x)).filter((s) => {
+          if (!s || seenV.has(s)) return false;
+          seenV.add(s);
+          return true;
+        });
         const mergedOnlyV = Object.assign({ duplicates: 0, failed: [] }, clipVideoOut, {
           saved: 0, saved_items: [], names: [], photos: [],
-          videoSaved: Number(clipVideoOut.saved) || 0,
-          videoSavedItems: Array.isArray(clipVideoOut.saved_items) ? clipVideoOut.saved_items : [],
+          videoSaved: Number(clipVideoOut.videoSaved != null ? clipVideoOut.videoSaved : clipVideoOut.saved) || 0,
+          videoSavedItems: Array.isArray(clipVideoOut.videoSavedItems) ? clipVideoOut.videoSavedItems : [],
+          duplicates: Number(clipVideoOut.duplicates) || 0,
+          nonImageSkipped: nonImg,
+          skippedUnsupported: nonImg,
         });
-        mergedOnlyV.failed = (Array.isArray(mergedOnlyV.failed) ? mergedOnlyV.failed : []).concat(preFailed);
+        mergedOnlyV.failed = mergedFailedV;
+        mergedOnlyV.failed_count_total = mergedFailedV.length;
         if (cfg.onSaved) cfg.onSaved(mergedOnlyV);
         return mergedOnlyV;
       }
@@ -1064,17 +1075,35 @@ async function pastePhotosFromSystemClipboard(cfg) {
         actionLabel: '粘贴',
         extraFailed: preFailed,
         nonImageSkip: nonImg,
-        onBatchCleanup: async () => {
+        onBatchCleanup: async (info) => {
+          if (!batchId) return;
+          // add-staged 未成功的剪贴板暂存文件尚未拷入批次目录，整批 cleanup 会把它们一并删掉；
+          // 成功项后端已逐个删除，因此只有失败暂存或明确需保留时跳过整批清理。
+          const failedIds = info && Array.isArray(info.failedStagedIds) ? info.failedStagedIds : [];
+          if ((info && info.keepClipboardBatch) || failedIds.length > 0) { keepClipboardBatch = true; return; }
           if (batchId) await api('/api/clipboard/cleanup', { batch_id: batchId });
+          batchId = '';
         },
       },
     );
-    batchId = ''; // cleanup 已执行
-    const rMerged = clipVideoOut ? Object.assign({}, r, {
-      videoSaved: Number(clipVideoOut.saved) || 0,
-      duplicates: (Number(r.duplicates) || 0) + (Number(clipVideoOut.duplicates) || 0),
-      failed: [].concat(r.failed || [], clipVideoOut.failed || []),
-    }) : r;
+    // cleanup 已在 onBatchCleanup 按结果处理（失败暂存保留时 batchId 保持非空由 keepClipboardBatch 保护）
+    let rMerged = r;
+    if (clipVideoOut && r) {
+      const seenM = new Set();
+      const mFailed = [].concat(r.failed || [], clipVideoOut.failed || []).map((x) => formatUploadFailText(x)).filter((s) => {
+        if (!s || seenM.has(s)) return false;
+        seenM.add(s);
+        return true;
+      });
+      rMerged = Object.assign({}, r, {
+        videoSaved: Number(clipVideoOut.videoSaved != null ? clipVideoOut.videoSaved : clipVideoOut.saved) || 0,
+        videoSavedItems: Array.isArray(clipVideoOut.videoSavedItems) ? clipVideoOut.videoSavedItems : [],
+        duplicates: (Number(r.duplicates) || 0) + (Number(clipVideoOut.duplicates) || 0),
+        failed: mFailed,
+        failed_count_total: mFailed.length,
+        cancelled: !!(r.cancelled || clipVideoOut.cancelled),
+      });
+    }
     if (cfg.onSaved) cfg.onSaved(rMerged);
     return rMerged;
   } catch (err) {
@@ -1082,7 +1111,7 @@ async function pastePhotosFromSystemClipboard(cfg) {
     return null;
   } finally {
     _clipboardPasteRunning = false;
-    if (batchId) {
+    if (batchId && !keepClipboardBatch) {
       try { await api('/api/clipboard/cleanup', { batch_id: batchId }); } catch (_) {}
     }
   }
@@ -1127,17 +1156,113 @@ function clearDraftKey(key) {
   try { localStorage.removeItem(key); } catch (_) { /* 忽略 */ }
 }
 
-// 全局阻止把文件拖进窗口后触发浏览器默认「打开文件 / 弹新窗口看图片」行为。
-// 唯一保留拖拽的入口是「备份与恢复」的 zip 恢复区（#dataRestoreDrop 自行处理 drop）。
-document.addEventListener('dragover', (e) => {
-  if (e.target && e.target.closest && e.target.closest('#dataRestoreDrop')) return;
-  e.preventDefault();
-});
-document.addEventListener('drop', (e) => {
-  if (e.target && e.target.closest && e.target.closest('#dataRestoreDrop')) return;
-  e.preventDefault();
-  e.stopPropagation();
-}, true);
+// ---- 上传结果汇总提示与「撤销本次照片」共享工具（实测/承租/每日三页共用同一口径）----
+function formatUploadFailText(x) {
+  if (x && typeof x === 'object') {
+    const nm = String(x.name || '文件');
+    const rs = String(x.reason || x.error || '未成功');
+    return rs.indexOf(nm + '：') === 0 ? rs : `${nm}：${rs}`;
+  }
+  return String(x == null ? '' : x).trim();
+}
+
+// 撤销项严格只取照片 saved_items（含 name/hash）；saved_items 为空才回退 names，hash 留空。
+function photoUndoItemsFromResult(r) {
+  if (!r) return [];
+  if (Array.isArray(r.saved_items) && r.saved_items.length) {
+    return r.saved_items.map((it) => {
+      if (it && typeof it === 'object') return { name: String(it.name || ''), hash: it.hash ? String(it.hash) : '' };
+      return { name: String(it || ''), hash: '' };
+    }).filter((it) => !!it.name);
+  }
+  const names = Array.isArray(r.names) && r.names.length ? r.names : (Array.isArray(r.photos) ? r.photos : []);
+  return names.map((n) => ({ name: String((n && n.name) || n || ''), hash: '' })).filter((it) => !!it.name);
+}
+
+// 逐张带 expect_hash 删除并核对返回值，统计 undone；绝不谎报成功，也不误删同名新图。
+async function runUndoPhotosWithHash(items, endpoint, makeBaseBody, isDaily, onAfterUndo) {
+  const list = (Array.isArray(items) ? items : []).filter((it) => it && it.name);
+  if (!list.length) return;
+  let undone = 0;
+  for (const it of list) {
+    try {
+      const body = Object.assign({}, makeBaseBody(it), { filename: it.name, expect_hash: it.hash || '' });
+      const res = await api(endpoint, body);
+      const ok = isDaily
+        ? !!(res && res.ok !== false && ((res.data && Number(res.data.deleted || 0) > 0 && !(res.data.failed || []).length) || (res.deleted !== undefined && Number(res.deleted) > 0)))
+        : !!(res && res.ok !== false && (res.deleted === undefined || Number(res.deleted) > 0));
+      if (ok) undone += 1;
+    } catch (_) { /* 单张异常继续处理其余，最后如实汇报数量 */ }
+  }
+  if (onAfterUndo) { try { await onAfterUndo(undone); } catch (_) {} }
+  const notDel = list.length - undone;
+  if (notDel <= 0) toast(`已撤销本次上传的 ${undone} 张照片`, false, { duration: 5000 });
+  else toast(`已撤销 ${undone} 张，${notDel} 张因内容已修改或被占用未删除`, true, { duration: 6500 });
+}
+
+function showUploadFailReasonsDialog(failList) {
+  const lines = (failList || []).map((s) => '· ' + s);
+  const pr = askConfirm(lines.length ? lines.join('\n') : '暂无明细', { title: '未成功与跳过原因明细', okText: '知道了' });
+  // askConfirm 独立于 #modalMask（.confirm-mask），不会顶掉承租/实测编辑弹窗；只留一个「知道了」按钮。
+  try {
+    const masks = document.querySelectorAll('.confirm-mask');
+    const m = masks[masks.length - 1];
+    if (m && m.querySelector) {
+      const noBtn = m.querySelector('[data-no]');
+      if (noBtn && noBtn.style) noBtn.style.display = 'none';
+    }
+  } catch (_) {}
+  return pr;
+}
+
+// 只要本次有任何处理发生就弹一条清晰汇总 toast（绝不因 skippedUnsupported/failed 非零而吞掉），
+// 列出前 3 条具体文件名与原因 + 「查看原因」看全部；有成功照片即可撤销（不动视频）。
+function notifyUploadResultSummary(r, undoSpec) {
+  if (!r) return;
+  const photoSavedN = Number(r.saved) || 0;
+  const videoSavedN = Number(r.videoSaved) || 0;
+  const dupCount = Number(r.duplicates) || 0;
+  const failList = (Array.isArray(r.failed) ? r.failed : []).map(formatUploadFailText).filter(Boolean);
+  const failCount = Math.max(failList.length, Number(r.failed_count_total) || 0);
+  const nonImgSkip = Number(r.nonImageSkipped) || 0;
+  if (photoSavedN + videoSavedN + dupCount + failCount + nonImgSkip === 0 && !r.cancelled) return;
+
+  const addParts = [];
+  if (photoSavedN > 0) addParts.push(`${photoSavedN} 张照片`);
+  if (videoSavedN > 0) addParts.push(`${videoSavedN} 个视频`);
+  let headline = addParts.length ? `已加入 ${addParts.join('、')}` : '本次未新增照片或视频';
+  const notes = [];
+  if (dupCount > 0) notes.push(`重复跳过 ${dupCount} 个`);
+  if (failCount > 0) notes.push(`未成功或已跳过 ${failCount} 个`);
+  if (nonImgSkip > 0) notes.push(`另跳过 ${nonImgSkip} 个不支持文件`);
+  if (r.cancelled) notes.push('已取消剩余，已传部分保留');
+  if (notes.length) headline += `（${notes.join('，')}）`;
+  let text = headline;
+  if (failList.length) {
+    const preview = failList.slice(0, 3).map((s) => (s.length > 46 ? s.slice(0, 46) + '…' : s));
+    text += '；原因：' + preview.join('；') + (failCount > preview.length ? ' 等（点「查看原因」看全部）' : '');
+  }
+
+  const addedItems = photoUndoItemsFromResult(r);
+  const canUndo = !!(undoSpec && photoSavedN > 0 && addedItems.length > 0);
+  const actions = [];
+  if (canUndo) {
+    actions.push({
+      label: videoSavedN > 0 ? '撤销照片（不动视频）' : '撤销',
+      primary: true,
+      onClick: () => runUndoPhotosWithHash(addedItems, undoSpec.endpoint, undoSpec.makeBaseBody, !!undoSpec.isDaily, undoSpec.onAfterUndo),
+    });
+  }
+  if (failList.length || failCount > 0) {
+    actions.push({ label: '查看原因', onClick: () => showUploadFailReasonsDialog(failList) });
+  }
+  const opts = { duration: failCount > 0 ? 12000 : 6500 };
+  if (actions.length) opts.actions = actions;
+  toast(text, photoSavedN + videoSavedN === 0 && failCount > 0, opts);
+}
+
+// 全局拖拽上传总闸门与落点状态机：统一集中在文件后部「全局拖拽上传状态机」区块注册实现。
+// 所有 dragenter/dragover/drop 一律 preventDefault，绝不漏给浏览器默认打开文件/导航行为。
 
 // 下载链接的提示。内嵌窗口没有浏览器的下载栏，点完文件会静默存到
 // 程序目录下的 downloads 文件夹，不提示的话用户会以为没反应、反复点。
@@ -1168,7 +1293,22 @@ document.addEventListener('paste', (e) => {
   const modalOpen = !!(mask && !mask.classList.contains('hidden'));
   const fb = photoPasteFallback;
   if (!fb || (fb.isActive && !fb.isActive())) return;
-  if (modalOpen && fb.kind !== 'tenant') return;
+  const fbKind = (fb && fb.target && fb.target.kind);
+  if (modalOpen && fbKind !== 'tenant') return;
+  if (fbKind === 'tenant') {
+    // 防穿透：当前可见 #modalBox 里装的必须就是这个承租编辑器实例，且上方没有任务中心/进度浮层遮挡。
+    const box = document.getElementById('modalBox');
+    const rootEl = box && box.querySelector ? box.querySelector('#teEditorRoot') : null;
+    if (!box || !rootEl || (box.contains && !box.contains(rootEl))) return;
+    if (fb.target.editorInstance != null) {
+      const instAttr = rootEl.getAttribute ? rootEl.getAttribute('data-editor-instance') : (rootEl.dataset && rootEl.dataset.editorInstance);
+      if (String(instAttr || '') !== String(fb.target.editorInstance)) return;
+    }
+    const tcMask = document.getElementById('taskDetailMask');
+    if (tcMask && !tcMask.classList.contains('hidden')) return;
+    const progMask = document.getElementById('wbProgressMask');
+    if (progMask && !progMask.classList.contains('hidden')) return;
+  }
   const hasFiles = !!(dt && (
     (dt.files && dt.files.length > 0)
     || Array.from(dt.types || []).includes('Files')
@@ -1669,10 +1809,44 @@ function syncGlobalDirty() {
 setInterval(syncGlobalDirty, 2000);
 setTimeout(syncGlobalDirty, 0); // 等 T 等后置声明完成后再跑，避免初始化顺序问题
 
-async function go(page) {
-  if (S.page === 'tenant' && !(await confirmTenantLeave('离开或刷新承租页会丢失未保存的检查数据，确定继续？'))) return;
-  if (S.page === 'fire' && S.editing && S.editorDirty
-    && !(await askConfirm('楼栋实测还没保存，离开会丢弃已添加的异常项，确定继续？', { okText: '离开', danger: true }))) return;
+// 统一离开保护（路由切换、任务中心「去对应页面」、切换项目共用）：
+// 1) 先把防抖草稿落盘（内部清 timer）；2) 再做真实口径的脏检查确认，返回 true 允许离开 / false 用户取消。
+let _routeLeaveConfirming = false;
+async function prepareRouteLeave(opts) {
+  const o = opts || {};
+  try { if (_activeDraftFlush) _activeDraftFlush(); } catch (_) { /* 草稿落盘异常不阻断导航确认 */ }
+  if (_routeLeaveConfirming) return false;
+  _routeLeaveConfirming = true;
+  try {
+    const verb = o.verb || '离开';
+    if (S.page === 'tenant' && T && T.dirty) {
+      const tMsg = verb === '切换项目' ? '切换项目会丢失未保存的检查数据，确定继续？' : '离开或刷新承租页会丢失未保存的检查数据，确定继续？';
+      if (!(await confirmTenantLeave(tMsg))) return false;
+    }
+    if (S.page === 'fire' && S.editing && S.editorDirty) {
+      const ok = await askConfirm(`楼栋实测还没保存，${verb}前会把未保存内容保留为本机草稿（下次进入可恢复），已上传照片保留。确定${verb}？`, { okText: verb });
+      if (!ok) return false;
+    }
+    return true;
+  } finally {
+    _routeLeaveConfirming = false;
+  }
+}
+window.prepareRouteLeave = prepareRouteLeave;
+
+async function go(page, opts) {
+  const skipCheck = !!(opts && opts.skipLeaveCheck);
+  if (!skipCheck) {
+    if (!(await prepareRouteLeave())) return false;
+  } else {
+    try { if (_activeDraftFlush) _activeDraftFlush(); } catch (_) {}
+  }
+  // 离开当前页时关闭悬浮灯箱并停止视频播放，避免灯箱盖在新页面上继续发声。
+  if (document.getElementById('photoLightboxMask') && typeof closePhotoLightbox === 'function') closePhotoLightbox();
+  if (page !== 'daily' && typeof invalidateDailyVideoCovers === 'function') invalidateDailyVideoCovers();
+  // 编辑弹窗若开着（草稿已在上面落盘），随路由一起关闭，不残留在新页面上。
+  const mm = document.getElementById('modalMask');
+  if (mm && !mm.classList.contains('hidden') && typeof closeModal === 'function') closeModal();
   if (page !== 'tenant') T = null;
   // 保留每日巡检内存 D 供切回时立即呈现（切回后后台立即拉最新覆盖）；切项目时 renderDaily 自会按 project 重置。
   if (page !== 'daily') { _ledgerMetaOverride = null; }
@@ -1682,8 +1856,10 @@ async function go(page) {
   S.pendingTenant = null;
   S.page = page;
   S.editing = null;
+  S.editorDirty = false;
   saveState();
   render();
+  return true;
 }
 
 // 每个页面/子视图记住滚动位置：编辑保存或返回时回到原来的地方，不跳回页顶。
@@ -2543,9 +2719,9 @@ async function renderEditor(main, proj, buildings) {
     <div class="card">
       <div class="photo-uploader">
         <input type="file" id="photoFiles" multiple accept=".jpg,.jpeg,.png,.bmp" class="photo-file-input">
-        <div class="photo-dropzone" id="firePhotoDrop" tabindex="0" role="button" aria-label="点击选择本地照片">
+        <div class="photo-dropzone" id="firePhotoDrop" tabindex="0" role="button" aria-label="点击选择照片，或把照片拖到这里（仅支持 JPG、PNG、BMP 照片）">
           <span class="photo-drop-icon">📷</span>
-          <span class="photo-drop-main"><b>点击选择照片</b><span class="muted">（支持 JPG、PNG、BMP）</span></span>
+          <span class="photo-drop-main"><b>点击选择照片，或把照片拖到这里</b><span class="muted">（支持 JPG、PNG、BMP；视频请去「每日消防巡检」）</span></span>
         </div>
         <div class="photo-upload-actions">
           <button type="button" class="btn" id="pasteFirePhotos">📋 粘贴照片</button>
@@ -2587,12 +2763,18 @@ async function renderEditor(main, proj, buildings) {
   const fireDraftKey = `${DRAFT_PREFIX}fire::${S.project}::${S.month}::${bname}`;
   let extraDatesLive = [...extraDates];
   let fireDraftTimer = null;
-  const snapshotFireDraft = () => ({
-    date: ($('#dateInput') || {}).value || '',
-    extraDates: extraDatesLive.slice(),
-    systems: state.map((s) => ({ 名称: s.名称, 异常: s.异常.map((a) => ({ ...a })) })),
-    descs: state.map((s) => s._desc || ''),
-  });
+  // 闭包记住最近已知日期：关弹窗/切楼栋 DOM 移除后 flush 也绝不回退成 '' 覆盖好草稿。
+  let lastDraftDate = ($('#dateInput') && $('#dateInput').value) || today || '';
+  const fireEditorOwnsDom = () => !!(S.page === 'fire' && S.editing && S.editing.building === bname && $('#dateInput'));
+  const snapshotFireDraft = () => {
+    const dateEl = fireEditorOwnsDom() ? $('#dateInput') : null;
+    return {
+      date: (dateEl && dateEl.value) || lastDraftDate || '',
+      extraDates: extraDatesLive.slice(),
+      systems: state.map((s) => ({ 名称: s.名称, 异常: s.异常.map((a) => ({ ...a })) })),
+      descs: state.map((s) => s._desc || ''),
+    };
+  };
   // 刚打开时的「已保存基线」快照：草稿只有跟它不一样才算真正的未保存改动。
   const baselineSnap = snapshotFireDraft();
   const sameFireSnap = (a, b) => {
@@ -2611,6 +2793,8 @@ async function renderEditor(main, proj, buildings) {
     return JSON.stringify(norm(a)) === JSON.stringify(norm(b));
   };
   const flushFireDraft = () => {
+    clearTimeout(fireDraftTimer);
+    fireDraftTimer = null;
     // 防误弹：内容与已保存记录一致（含用户改回原样、仅点取消/切页触发的自动 flush）时
     // 主动清掉残留草稿，绝不往 localStorage 写「伪草稿」。
     if (sameFireSnap(snapshotFireDraft(), baselineSnap)) {
@@ -2938,10 +3122,14 @@ async function renderEditor(main, proj, buildings) {
   }
 
   async function refreshPhotos() {
-    const resp = await api(`/api/photos?project=${encodeURIComponent(S.project)}&month=${encodeURIComponent(S.month)}&building=${encodeURIComponent(bname)}`);
+    const wantProject = S.project;
+    const wantMonth = S.month;
+    const resp = await api(`/api/photos?project=${encodeURIComponent(wantProject)}&month=${encodeURIComponent(wantMonth)}&building=${encodeURIComponent(bname)}`);
     const list = (resp && resp.ok && Array.isArray(resp.data)) ? resp.data : [];
     const grid = $('#photoGrid');
-    if (!grid || S.page !== 'fire' || !S.editing || S.editing.building !== bname) return;
+    // 上传途中允许切项目/切月份/换楼栋：响应回来时上下文必须仍是发起刷新时的同一栋同一月同一项目
+    if (!grid || S.page !== 'fire' || !S.editing || S.editing.building !== bname
+      || S.project !== wantProject || S.month !== wantMonth) return;
     grid.innerHTML = list.map(firePhotoCardHtml).join('');
     $('#photoCount').textContent = `已归档 ${list.length} 张`;
     const clearBtn = $('#clearFirePhotos');
@@ -2971,24 +3159,20 @@ async function renderEditor(main, proj, buildings) {
   }
 
   async function afterFirePhotosChanged(r, project, month) {
-    if (!r || !r.saved) return;
+    if (!r) return;
     _photoCacheVersion = Date.now();
     // 后台化后允许上传途中切走：只在仍停留在原楼栋同一月份时重绘当前照片墙，绝不把旧楼栋照片刷进新页面。
-    if (S.page === 'fire' && S.month === month && S.editing && S.editing.building === bname) refreshPhotos();
-    // 传错了楼栋/选错了图片，能一键撤回，不用逐张点垃圾桶。
-    const names = (r.names || []).slice();
-    if (names.length && !(r.failed && r.failed.length) && !r.duplicates && !r.skippedUnsupported && !r.cancelled) {
-      toast(`已新增 ${r.saved} 张照片`, false, {
-        actionLabel: '撤销',
-        action: async () => {
-          for (const fn of names) {
-            await api('/api/photo/delete', { project, month, building: bname, filename: fn });
-          }
-          if (S.page === 'fire' && S.month === month && S.editing && S.editing.building === bname) refreshPhotos();
-          toast('已撤销本次上传的照片');
-        },
-      });
-    }
+    const stillHere = () => S.project === project && S.page === 'fire' && S.month === month && S.editing && S.editing.building === bname;
+    if (stillHere()) refreshPhotos();
+    // 只要有成功照片就能撤销（即使同时有部分失败/重复跳过），带 expect_hash 防误删同名新图，不影响表单草稿。
+    notifyUploadResultSummary(r, {
+      endpoint: '/api/photo/delete',
+      isDaily: false,
+      makeBaseBody: () => ({ project, month, building: bname }),
+      onAfterUndo: async () => {
+        if (stillHere()) await refreshPhotos();
+      },
+    });
   }
 
   async function uploadFirePhotos(files) {
@@ -3088,15 +3272,22 @@ async function renderEditor(main, proj, buildings) {
   }
   renderExtraDates();
   const dateInputEl = $('#dateInput');
-  if (dateInputEl) dateInputEl.onchange = () => {
-    const mainD = dateInputEl.value || '';
-    const beforeLen = extraDatesLive.length;
-    for (let k = extraDatesLive.length - 1; k >= 0; k--) {
-      if (extraDatesLive[k] === mainD) extraDatesLive.splice(k, 1);
-    }
-    if (extraDatesLive.length !== beforeLen) renderExtraDates();
-    markFireDirty();
-  };
+  if (dateInputEl) {
+    lastDraftDate = dateInputEl.value || lastDraftDate || today || '';
+    const syncLastDraftDate = () => { if (dateInputEl.value) lastDraftDate = dateInputEl.value; };
+    dateInputEl.addEventListener('input', syncLastDraftDate);
+    dateInputEl.addEventListener('change', syncLastDraftDate);
+    dateInputEl.onchange = () => {
+      const mainD = dateInputEl.value || '';
+      syncLastDraftDate();
+      const beforeLen = extraDatesLive.length;
+      for (let k = extraDatesLive.length - 1; k >= 0; k--) {
+        if (extraDatesLive[k] === mainD) extraDatesLive.splice(k, 1);
+      }
+      if (extraDatesLive.length !== beforeLen) renderExtraDates();
+      markFireDirty();
+    };
+  }
 
   // 保存
   $('#saveBtn').onclick = async () => {
@@ -3165,9 +3356,9 @@ async function renderEditor(main, proj, buildings) {
           toast(`已保存「${bname}」，但基础信息同步失败：${syncErr}`, true);
         }
         S.editorDirty = false;
-        clearDraftKey(fireDraftKey);
         clearTimeout(fireDraftTimer);
         _activeDraftFlush = null;
+        clearDraftKey(fireDraftKey);
         S.editing = null;
         // 从台账「去实测记录修改」跳过来的：保存后回到台账原位置。
         if (await returnToLedgerIfNeeded()) return;
@@ -3187,6 +3378,7 @@ async function renderEditor(main, proj, buildings) {
     if (!(await leaveEditor('这次录入还没保存，返回后会保留为草稿（下次进这个楼栋可恢复）；已经上传的照片会保留。确定返回？'))) return;
     flushFireDraft();
     S.editing = null;
+    S.editorDirty = false;
     if (await returnToLedgerIfNeeded()) return;
     render();
     toast('已返回，未保存的录入已存为草稿');
@@ -3268,6 +3460,7 @@ async function renderEditor(main, proj, buildings) {
 
 // ==================== 承租单位月检查 ====================
 let T = null;
+let tenantEditorInstanceSeq = 0; // 每次 openTenantEditor 自增，防止旧闭包把新弹窗当成本户重绘（串户）
 
 const TENANT_SORT_OPTIONS = [
   ['base', '基础信息顺序'],
@@ -3420,6 +3613,21 @@ function openTenantEditor(idx) {
   const teOwnerProject = T.project;
   const teOwnerMonth = T.month;
   const teOwnerName = row.name;
+  const editorInstance = ++tenantEditorInstanceSeq;
+  const isCurrentEditorModal = () => {
+    const rootEl = document.getElementById('teEditorRoot');
+    const maskEl = document.getElementById('modalMask');
+    if (!rootEl || !maskEl || maskEl.classList.contains('hidden')) return false;
+    const box = document.getElementById('modalBox');
+    if (box && box.contains && !box.contains(rootEl)) return false;
+    const attr = (key, name) => (rootEl.dataset && rootEl.dataset[key] !== undefined)
+      ? rootEl.dataset[key]
+      : (rootEl.getAttribute ? rootEl.getAttribute(name) : null);
+    return String(attr('editorInstance', 'data-editor-instance') || '') === String(editorInstance)
+      && String(attr('ownerProject', 'data-owner-project') || '') === String(teOwnerProject || '')
+      && String(attr('ownerMonth', 'data-owner-month') || '') === String(teOwnerMonth || '')
+      && String(attr('ownerTenant', 'data-owner-tenant') || '') === String(teOwnerName || '');
+  };
   const curIdx = () => {
     if (!T || T.project !== teOwnerProject || T.month !== teOwnerMonth) return -1;
     return T.rows.findIndex((r) => r.name === teOwnerName);
@@ -3428,39 +3636,36 @@ function openTenantEditor(idx) {
   const problems = (row.rec.问题项 || []).slice();
   let advice = String(row.rec.整改建议 || '');
   let adviceSource = row.adviceSource || 'auto';
-  const renderBody = () => {
+  const rotateTenantPhoto = async (direction, filename) => {
+    const project = teOwnerProject;
+    const month = teOwnerMonth;
+    const tenant = row.name;
+    const r = await api('/api/photo/rotate', { project, month, tenant, filename, direction });
+    if (!r.ok) { toast(r.error || '旋转失败', true); return false; }
+    _photoCacheVersion = Date.now();
+    const lr = await api(`/api/tenant/photos?project=${encodeURIComponent(project)}&month=${encodeURIComponent(month)}&tenant=${encodeURIComponent(tenant)}`);
+    if (!T || T.project !== project || T.month !== month || !T.rows[curIdx()]) return false;
+    if (lr.ok && Array.isArray(lr.data)) {
+      T.rows[curIdx()].rec._photos = lr.data;
+    }
+    if (curIdx() >= 0) updateTenantRow(curIdx());
+    if (refreshEditorPhotoDom) refreshEditorPhotoDom();
+    return true;
+  };
+  // 只重绘 #tePhotoWrap 照片网格（含删除/旋转/灯箱绑定），绝不触碰 #teProblemList 与任何表单输入！
+  // 这样异步上传完成、旋转、撤销照片刷新照片墙时，不会用闭包 problems 覆盖用户刚加/刚删但还没保存的标签。
+  const renderPhotoWallOnly = () => {
     const photos = row.rec._photos || [];
-    const rotateTenantPhoto = async (direction, filename) => {
-      const project = T.project;
-      const month = T.month;
-      const tenant = row.name;
-      const r = await api('/api/photo/rotate', { project, month, tenant, filename, direction });
-      if (!r.ok) { toast(r.error || '旋转失败', true); return false; }
-      _photoCacheVersion = Date.now();
-      const lr = await api(`/api/tenant/photos?project=${encodeURIComponent(project)}&month=${encodeURIComponent(month)}&tenant=${encodeURIComponent(tenant)}`);
-      if (!T || T.project !== project || T.month !== month || !T.rows[curIdx()]) return false;
-      if (lr.ok && Array.isArray(lr.data)) {
-        T.rows[curIdx()].rec._photos = lr.data;
-      }
-      if (curIdx() >= 0) updateTenantRow(curIdx());
-      if (refreshEditorPhotoDom) refreshEditorPhotoDom();
-      return true;
-    };
-    $('#teProblemList').innerHTML = problems.length
-      ? problems.map((p, pi) => `<span class="tag">${esc(p)} <button type="button" data-teprobd="${pi}" title="移除" aria-label="移除问题项">×</button></span>`).join('')
-      : '<span class="muted">还没有登记问题项</span>';
-    $('#teProblemList').querySelectorAll('[data-teprobd]').forEach((b) => {
-      b.onclick = () => { problems.splice(+b.dataset.teprobd, 1); refresh(); };
-    });
+    if (!isCurrentEditorModal()) return;
     $('#tePhotoWrap').innerHTML = photos.length
-      ? `<div class="photo-grid detail-photos" style="margin-top:8px">${photos.map((f) => `<div class="photo-item" data-tphoto="${esc(f)}"><img class="plb-zoomable" title="点击放大查看" loading="lazy" src="${photoThumbSrc(`/tthumb/${encodeURIComponent(T.project)}/${encodeURIComponent(T.month)}/${encodeURIComponent(row.name)}/${encodeURIComponent(f)}`)}"><div class="cap"><span class="photo-cap-name" title="${esc(f)}">${esc(f.length > 18 ? f.slice(0, 18) + '…' : f)}</span><span class="photo-cap-actions"><button type="button" data-terotphoto="left" data-photo-file="${esc(f)}" title="向左旋转90°" aria-label="向左旋转90°">↺</button><button type="button" data-terotphoto="right" data-photo-file="${esc(f)}" title="向右旋转90°" aria-label="向右旋转90°">↻</button><button type="button" data-tedelphoto="${esc(f)}" title="删除" aria-label="删除这张照片">🗑️</button></span></div></div>`).join('')}</div>`
+      ? `<div class="photo-grid detail-photos" style="margin-top:8px">${photos.map((f) => `<div class="photo-item" data-tphoto="${esc(f)}"><img class="plb-zoomable" title="点击放大查看" loading="lazy" src="${photoThumbSrc(`/tthumb/${encodeURIComponent(teOwnerProject)}/${encodeURIComponent(teOwnerMonth)}/${encodeURIComponent(row.name)}/${encodeURIComponent(f)}`)}"><div class="cap"><span class="photo-cap-name" title="${esc(f)}">${esc(f.length > 18 ? f.slice(0, 18) + '…' : f)}</span><span class="photo-cap-actions"><button type="button" data-terotphoto="left" data-photo-file="${esc(f)}" title="向左旋转90°" aria-label="向左旋转90°">↺</button><button type="button" data-terotphoto="right" data-photo-file="${esc(f)}" title="向右旋转90°" aria-label="向右旋转90°">↻</button><button type="button" data-tedelphoto="${esc(f)}" title="删除" aria-label="删除这张照片">🗑️</button></span></div></div>`).join('')}</div>`
       : '<div class="muted" style="margin-top:6px">还没有上传现场照片</div>';
     $('#tePhotoWrap').querySelectorAll('[data-tedelphoto]').forEach((b) => {
       b.onclick = (e) => {
         e.preventDefault(); e.stopPropagation();
         editTenantDeletePhoto(curIdx(), b.dataset.tedelphoto, () => {
           if (!T || !T.rows[curIdx()] || !$('#tePhotoWrap')) return;
-          renderBody();
+          renderPhotoWallOnly();
         });
       };
     });
@@ -3475,11 +3680,11 @@ function openTenantEditor(idx) {
     });
     const lbItems = Array.from($('#tePhotoWrap').querySelectorAll('.photo-item[data-tphoto]')).map((el) => {
       const f = el.dataset.tphoto;
-      const srcOf = () => photoThumbSrc(`/tphoto/${encodeURIComponent(T.project)}/${encodeURIComponent(T.month)}/${encodeURIComponent(row.name)}/${encodeURIComponent(f)}`);
+      const srcOf = () => photoThumbSrc(`/tphoto/${encodeURIComponent(teOwnerProject)}/${encodeURIComponent(teOwnerMonth)}/${encodeURIComponent(row.name)}/${encodeURIComponent(f)}`);
       return {
         src: srcOf(),
         name: f,
-        caption: `承租单位：${row.name} · ${T.month}`,
+        caption: `承租单位：${row.name} · ${teOwnerMonth}`,
         onRotate: async (direction) => {
           const ok = await rotateTenantPhoto(direction, f);
           if (!ok) throw new Error('旋转未完成');
@@ -3493,6 +3698,16 @@ function openTenantEditor(idx) {
         openPhotoLightbox(lbItems, i);
       };
     });
+  };
+  const renderBody = () => {
+    if (!isCurrentEditorModal()) return;
+    $('#teProblemList').innerHTML = problems.length
+      ? problems.map((p, pi) => `<span class="tag">${esc(p)} <button type="button" data-teprobd="${pi}" title="移除" aria-label="移除问题项">×</button></span>`).join('')
+      : '<span class="muted">还没有登记问题项</span>';
+    $('#teProblemList').querySelectorAll('[data-teprobd]').forEach((b) => {
+      b.onclick = () => { problems.splice(+b.dataset.teprobd, 1); refresh(); };
+    });
+    renderPhotoWallOnly();
     const st = $('#teStatus') ? $('#teStatus').value : status;
     $('#teAbnBox').hidden = st !== '异常';
   };
@@ -3501,20 +3716,33 @@ function openTenantEditor(idx) {
   // 本户自动草稿：关了弹窗/切了月份也不丢，下次打开同一户询问是否恢复。
   const teDraftKey = `${DRAFT_PREFIX}tenant::${T.project}::${T.month}::${row.name}`;
   let teDraftTimer = null;
-  const snapshotTenantDraft = () => ({
-    date: ($('#teDate') || {}).value || '',
-    status: ($('#teStatus') || {}).value || status,
-    problems: problems.slice(),
-    advice: $('#teAdvice') ? $('#teAdvice').value : advice,
-    adviceSource: adviceSource || '',
-  });
-  const flushTenantDraft = () => saveDraftJson(teDraftKey, snapshotTenantDraft());
+  let lastTeDate = row.rec.日期 || defaultDateForMonth(T.month) || '';
+  let lastTeStatus = status;
+  const snapshotTenantDraft = () => {
+    // 只在本闭包仍拥有当前可见弹窗时读弹窗 DOM；否则用闭包最近已知值，绝不读成别户的值或空串。
+    const own = isCurrentEditorModal();
+    const dEl = own ? $('#teDate') : null;
+    const sEl = own ? $('#teStatus') : null;
+    const aEl = own ? $('#teAdvice') : null;
+    return {
+      date: (dEl && dEl.value) || lastTeDate || '',
+      status: (sEl && sEl.value) || lastTeStatus || status,
+      problems: problems.slice(),
+      advice: aEl ? aEl.value : advice,
+      adviceSource: adviceSource || '',
+    };
+  };
+  const flushTenantDraft = () => {
+    clearTimeout(teDraftTimer);
+    teDraftTimer = null;
+    saveDraftJson(teDraftKey, snapshotTenantDraft());
+  };
   const markTenantDraft = () => {
     clearTimeout(teDraftTimer);
     teDraftTimer = setTimeout(flushTenantDraft, 500);
   };
 
-  showModal(`<div class="detail-view" id="teEditorRoot" data-te-idx="${idx}">
+  showModal(`<div class="detail-view" id="teEditorRoot" data-te-idx="${idx}" data-owner-project="${esc(teOwnerProject)}" data-owner-month="${esc(teOwnerMonth)}" data-owner-tenant="${esc(teOwnerName)}" data-editor-instance="${editorInstance}">
     <div class="detail-head">
       <div><h3>检查：${esc(row.name)}</h3><div class="muted">${esc(T.month)}</div></div>
     </div>
@@ -3544,7 +3772,7 @@ function openTenantEditor(idx) {
     <label class="field" style="margin-top:12px">现场照片</label>
     <div class="photo-uploader">
       <input type="file" multiple accept=".jpg,.jpeg,.png,.bmp" id="teUpload" class="photo-file-input">
-      <div class="photo-dropzone" id="teDrop" tabindex="0" role="button" aria-label="点击选择本地照片"><span class="photo-drop-icon">📷</span><span class="photo-drop-main"><b>点击选择照片</b><span class="muted">（支持 JPG、PNG、BMP）</span></span></div>
+      <div class="photo-dropzone" id="teDrop" tabindex="0" role="button" aria-label="点击选择照片，或把照片拖到这里（仅支持 JPG、PNG、BMP 照片）"><span class="photo-drop-icon">📷</span><span class="photo-drop-main"><b>点击选择照片，或把照片拖到这里</b><span class="muted">（支持 JPG、PNG、BMP；视频请去「每日消防巡检」）</span></span></div>
       <div class="photo-upload-actions">
         <button type="button" class="btn" id="tePaste">📋 粘贴照片</button>
         <button type="button" class="btn" id="teLinkDaily" title="从每日消防巡检已录入的照片里勾选一部分关联到本单位">🗂️ 从每日巡检选</button>
@@ -3561,6 +3789,7 @@ function openTenantEditor(idx) {
   if ($('#teAdvice')) $('#teAdvice').value = advice || (status === '异常' ? tenantAdviceFor(problems) : '');
   $('#teStatus').onchange = async () => {
     const v = $('#teStatus').value;
+    lastTeStatus = v;
     // 从"异常"切走会清空已登记的问题项，误点损失很大，先确认再清。
     if (v !== '异常' && problems.length) {
       const ok = await askConfirm(
@@ -3573,7 +3802,23 @@ function openTenantEditor(idx) {
     else { if (!advice) advice = tenantAdviceFor(problems); if ($('#teAdvice')) $('#teAdvice').value = advice; renderBody(); }
     markTenantDraft();
   };
-  if ($('#teDate')) $('#teDate').oninput = markTenantDraft;
+  const teDateInputEl = $('#teDate');
+  if (teDateInputEl) {
+    if (teDateInputEl.value) lastTeDate = teDateInputEl.value;
+    const onTeDateEdit = (e) => {
+      const v = (e && e.target) ? e.target.value : teDateInputEl.value;
+      if (v) lastTeDate = v;
+      markTenantDraft();
+    };
+    teDateInputEl.oninput = onTeDateEdit;
+    teDateInputEl.onchange = onTeDateEdit;
+  }
+  const teStatusInputEl = $('#teStatus');
+  if (teStatusInputEl && teStatusInputEl.addEventListener) {
+    const syncTeStatus = () => { if (teStatusInputEl.value) lastTeStatus = teStatusInputEl.value; };
+    teStatusInputEl.addEventListener('change', syncTeStatus);
+    teStatusInputEl.addEventListener('input', syncTeStatus);
+  }
   // 问题项联想：词库按原文或拼音首字母实时过滤，点选即登记，减少手打和错别字。
   const hideProblemSuggest = () => {
     const box = $('#teProblemSuggest');
@@ -3645,11 +3890,8 @@ function openTenantEditor(idx) {
   };
   $('#teRegen').onclick = () => { advice = tenantAdviceFor(problems); adviceSource = 'auto'; $('#teAdvice').value = advice; markTenantDraft(); };
   $('#teAdvice').oninput = () => { advice = $('#teAdvice').value; adviceSource = 'manual'; markTenantDraft(); };
-  const isCurrentEditorModal = () => {
-    const rootEl = document.getElementById('teEditorRoot');
-    return !!(rootEl && rootEl.dataset.teIdx === String(idx) && $('#modalMask') && !$('#modalMask').classList.contains('hidden'));
-  };
-  const refreshEditorPhotoDom = () => { if (isCurrentEditorModal()) renderBody(); };
+  // 只刷新照片网格：上传/粘贴/撤销/选照片完成后重画 #tePhotoWrap，绝不动 #teProblemList 未保存标签与输入框
+  const refreshEditorPhotoDom = () => { if (isCurrentEditorModal()) renderPhotoWallOnly(); };
   _tenantEditorPhotoRefresh = refreshEditorPhotoDom;
   $('#teUpload').onchange = async () => {
     const files = Array.from($('#teUpload').files || []);
@@ -3692,8 +3934,9 @@ function openTenantEditor(idx) {
     try {
       const okSaved = await saveSingleTenantRecord(curIdx(), payload);
       if (!okSaved) return;
-      clearDraftKey(teDraftKey);
       clearTimeout(teDraftTimer);
+      _activeDraftFlush = null; // 先摘落盘钩子再清草稿，防 closeModal 自动 flush 把已保存草稿写回
+      clearDraftKey(teDraftKey);
       closeModal();
       toast(`已保存「${row.name}」的检查记录（已写入本机）`);
     } finally {
@@ -3703,12 +3946,12 @@ function openTenantEditor(idx) {
   };
 
   // Ctrl+V 直接落到本户（等价于点「粘贴照片」按钮）。
-  setPhotoPasteFallback({ kind: 'tenant', idx },
+  setPhotoPasteFallback({ kind: 'tenant', idx, editorInstance },
     async () => {
       await pasteTenantPhotosInEditor(curIdx());
       refreshEditorPhotoDom();
     },
-    () => !$('#modalMask').classList.contains('hidden') && !!$('#teSave'));
+    () => isCurrentEditorModal() && !!$('#teSave'));
   _activeDraftFlush = flushTenantDraft;
 
   // 打开弹窗时现读一次本户照片目录（若之前已传过照片但检查记录尚未落库，也能原样显示）。
@@ -3839,11 +4082,17 @@ async function pasteTenantPhotosInEditor(idx) {
     endpoint: '/api/tenant/photo/upload',
     buildBody: (extra) => ({ project, month, tenant: name, ...extra }),
   });
-  if (!r || !T || T.project !== project || T.month !== month) return r;
-  await syncTenantEditorPhotosFromDisk(T.rows.findIndex((x) => x.name === name));
-  const cur = T.rows.find((x) => x.name === name);
-  if (cur) updateTenantRow(T.rows.indexOf(cur));
-  _photoCacheVersion = Date.now();
+  if (!r || r.empty) return r;
+  if (T && T.project === project && T.month === month) {
+    const curI = T.rows.findIndex((x) => x.name === name);
+    if (curI >= 0) await syncTenantEditorPhotosFromDisk(curI);
+    if (T && T.project === project && T.month === month) {
+      const cur = T.rows.find((x) => x.name === name);
+      if (cur) updateTenantRow(T.rows.indexOf(cur));
+    }
+    _photoCacheVersion = Date.now();
+  }
+  showTenantUploadSummaryAndUndo(r, project, month, name);
   return r;
 }
 
@@ -4322,6 +4571,27 @@ async function uploadTenantPhotos(rowIdx, input) {
   await uploadTenantPhotoFiles(rowIdx, files);
 }
 
+function showTenantUploadSummaryAndUndo(r, project, month, name) {
+  if (!r) return;
+  notifyUploadResultSummary(r, {
+    endpoint: '/api/tenant/photo/delete',
+    isDaily: false,
+    makeBaseBody: () => ({ project, month, tenant: name }),
+    onAfterUndo: async () => {
+      if (T && T.project === project && T.month === month) {
+        const idxNow = T.rows.findIndex((x) => x.name === name);
+        if (idxNow >= 0) {
+          await syncTenantEditorPhotosFromDisk(idxNow);
+          if (T && T.project === project && T.month === month) updateTenantRow(idxNow);
+        }
+        _photoCacheVersion = Date.now();
+      }
+      // _tenantEditorPhotoRefresh 内部已带本实例 isCurrentEditorModal 校验，不会重绘到别户弹窗上
+      if (typeof _tenantEditorPhotoRefresh === 'function' && _tenantEditorPhotoRefresh) _tenantEditorPhotoRefresh();
+    },
+  });
+}
+
 async function uploadTenantPhotoFiles(rowIdx, files) {
   const row = T && T.rows[rowIdx];
   if (!row || !files || !Array.from(files).length) return null;
@@ -4335,37 +4605,17 @@ async function uploadTenantPhotoFiles(rowIdx, files) {
     (extra) => ({ project, month, tenant: name, ...extra }),
     { actionLabel: '上传' },
   );
-  // 上传期间如果切了月份/项目，不要拿旧数据覆盖新页面
-  if (!T || T.project !== project || T.month !== month || !r) return r;
-  if (r.saved > 0) {
+  // 上传期间如果切了月份/项目，不要拿旧数据覆盖新页面；但汇总与撤销提示照常给出（闭包固定上传时项目/月份/户名）。
+  if (!r) return r;
+  if (T && T.project === project && T.month === month && (Number(r.saved) || 0) > 0) {
     _photoCacheVersion = Date.now();
     const curIdx = T.rows.findIndex((x) => x.name === name);
-    const current = T.rows[curIdx];
-    if (!current) return r;
-    await syncTenantEditorPhotosFromDisk(curIdx);
-    updateTenantRow(curIdx);
-    // 全新增且无失败/跳过时提供一键撤销（撤销删照片同样即时生效，不污染记录已存状态）。
-    const names = (r.names || []).slice();
-    if (names.length && !(r.failed && r.failed.length) && !r.duplicates && !r.skippedUnsupported && !r.cancelled) {
-      toast(`已新增 ${r.saved} 张照片`, false, {
-        actionLabel: '撤销',
-        action: async () => {
-          for (const fn of names) {
-            await api('/api/tenant/photo/delete', { project, month, tenant: name, filename: fn });
-          }
-          const cur = T && T.rows.find((x) => x.name === name);
-          if (cur && T.project === project && T.month === month) {
-            const lr = await api(`/api/tenant/photos?project=${encodeURIComponent(project)}&month=${encodeURIComponent(month)}&tenant=${encodeURIComponent(name)}`);
-            cur.rec._photos = lr.ok && Array.isArray(lr.data) ? lr.data : (cur.rec._photos || []);
-            _photoCacheVersion = Date.now();
-            updateTenantRow(T.rows.indexOf(cur));
-          }
-          if (_tenantEditorPhotoRefresh) _tenantEditorPhotoRefresh();
-          toast('已撤销本次上传的照片');
-        },
-      });
+    if (curIdx >= 0 && T.rows[curIdx]) {
+      await syncTenantEditorPhotosFromDisk(curIdx);
+      updateTenantRow(curIdx);
     }
   }
+  showTenantUploadSummaryAndUndo(r, project, month, name);
   return r;
 }
 
@@ -6967,6 +7217,7 @@ async function reloadDailyKeep() {
 }
 
 function setDailyDateAndReload(nextDate) {
+  if (typeof invalidateDailyVideoCovers === 'function') invalidateDailyVideoCovers();
   if (!D) return Promise.resolve();
   setDailyDate(nextDate);
   D.date = nextDate;
@@ -7022,38 +7273,17 @@ async function afterDailyPhotosChanged(r, ctx) {
   // A03：闭包固定「上传那一刻」的项目、日期与文件哈希快照，跨日/切项目后点撤销绝不会按新日期或文件名误删。
   const undoProject = (ctx && ctx.project) || S.project;
   const undoDate = (ctx && ctx.date) || (D && D.date) || S.dailyDate;
+  if (r.empty && !(r.failed && r.failed.length)) return;
   await reloadDailyKeep();
-  const photoSavedN = Number(r.saved) || 0;
-  const videoSavedN = Number(r.videoSaved) || 0;
-  // 照片撤销列表严格只含照片（saved_items 也只含照片），视频永远走独立删除按钮，绝不混进照片撤销接口。
-  if ((photoSavedN > 0 || videoSavedN > 0) && !(r.failed || []).length && !r.cancelled) {
-    const addedItems = Array.isArray(r.saved_items) && r.saved_items.length
-      ? r.saved_items.map((it) => ({ name: it.name, hash: it.hash || '' }))
-      : (r.names || []).map((n) => ({ name: n, hash: '' }));
-    const partsMsg = [];
-    if (photoSavedN > 0) partsMsg.push(`${photoSavedN} 张照片`);
-    if (videoSavedN > 0) partsMsg.push(`${videoSavedN} 个视频`);
-    const dupTip = Number(r.duplicates) > 0 ? `（另有 ${r.duplicates} 个重复已自动跳过）` : '';
-    const canUndoPhoto = photoSavedN > 0 && addedItems.length > 0;
-    toast(`已加入 ${partsMsg.join('、')}${dupTip}`, false, {
-      duration: 6000,
-      actionLabel: canUndoPhoto ? '撤销照片' : '',
-      action: canUndoPhoto ? async () => {
-        let undone = 0;
-        for (const it of addedItems) {
-          const res = await api('/api/daily/photo/delete', {
-            project: undoProject, date: undoDate, filename: it.name, expect_hash: it.hash,
-          });
-          if (res.ok && res.data && Number(res.data.deleted || 0) > 0 && !(res.data.failed || []).length) undone += 1;
-        }
-        await reloadDailyKeep();
-        if (undone === addedItems.length) toast(`已撤销 ${undone} 张照片`);
-        else toast(`已撤销 ${undone} 张，${addedItems.length - undone} 张未撤销（内容已变化或正被占用，未强行删除）`, true, { duration: 5000 });
-      } : undefined,
-    });
-  } else if (videoSavedN > 0 && (r.failed || []).length) {
-    toast(`已加入 ${videoSavedN} 个视频，部分文件未成功（详情见左侧任务中心）`, true, { duration: 6000 });
-  }
+  // 只要成功新增照片就能撤销照片（带 expect_hash，不动视频）；部分成功+部分失败、只成功视频等所有情况都统一给汇总 toast。
+  notifyUploadResultSummary(r, {
+    endpoint: '/api/daily/photo/delete',
+    isDaily: true,
+    makeBaseBody: () => ({ project: undoProject, date: undoDate }),
+    onAfterUndo: async () => {
+      if (D && S.page === 'daily') await reloadDailyKeep();
+    },
+  });
 }
 
 async function rotateDailyPhotoByHash(hash, direction, isFromViewer) {
@@ -7109,6 +7339,7 @@ async function clearDailyLocalPhotos() {
 
 // ==================== 全局统一媒体灯箱（支持照片放大与每日巡检视频播放，独立于 #modalBox） ====================
 let _plb = null;
+let _plbPrevFocus = null;
 
 function stopLightboxVideo() {
   const vid = document.getElementById('plbVideo');
@@ -7121,6 +7352,7 @@ function stopLightboxVideo() {
 function openPhotoLightbox(items, startIdx, opts) {
   if (!Array.isArray(items) || !items.length) return;
   closePhotoLightbox();
+  _plbPrevFocus = (typeof document !== 'undefined' && document.activeElement) ? document.activeElement : null;
   const o = opts || {};
   _plb = {
     list: items.map((it) => (typeof it === 'string' ? { kind: 'image', src: it, name: '' } : { kind: it.kind || 'image', ...it })),
@@ -7205,19 +7437,40 @@ function closePhotoLightbox() {
   const old = document.getElementById('photoLightboxMask');
   if (old) old.remove();
   document.removeEventListener('keydown', photoLightboxKeydown, true);
+  const wasOpen = !!_plb || !!old;
   _plb = null;
+  const prevFocus = _plbPrevFocus;
+  _plbPrevFocus = null;
+  if (wasOpen && prevFocus && prevFocus.isConnected !== false && typeof prevFocus.focus === 'function') {
+    try { prevFocus.focus(); } catch (_) {}
+  }
 }
 
 function photoLightboxKeydown(e) {
   if (!_plb) return;
-  if (e.key === 'ArrowLeft') { e.preventDefault(); e.stopPropagation(); stepPhotoLightbox(-1); }
-  else if (e.key === 'ArrowRight') { e.preventDefault(); e.stopPropagation(); stepPhotoLightbox(1); }
+  if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+  const cur = _plb.list[_plb.idx];
+  const vid = document.getElementById('plbVideo');
+  const isVidItem = !!(cur && (cur.kind === 'video' || cur.isVideo === true));
+  if (isVidItem && vid) {
+    // 焦点在 <video>（或事件目标就是视频元素）上：不拦截左右键，让原生 controls 左右键快退/快进正常工作。
+    const t = e.target;
+    const ae = document.activeElement;
+    const tInVideo = !!(t && (t === vid || t.tagName === 'VIDEO' || (t.closest && t.closest('video') === vid)));
+    const aeInVideo = !!(ae && (ae === vid || ae.tagName === 'VIDEO' || (ae.closest && ae.closest('video') === vid)));
+    if (tInVideo || aeInVideo) return;
+  }
+  e.preventDefault();
+  e.stopPropagation();
+  stepPhotoLightbox(e.key === 'ArrowLeft' ? -1 : 1);
 }
 
 function stepPhotoLightbox(delta) {
   if (!_plb || !_plb.list.length) return;
   const n = _plb.list.length;
-  _plb.idx = (_plb.idx + delta + n) % n;
+  const nextIdx = (_plb.idx + delta + n) % n;
+  if (nextIdx === _plb.idx) return; // 只有 1 项时原地取模仍同下标：不重绘，避免视频重头播放
+  _plb.idx = nextIdx;
   renderPhotoLightbox();
 }
 
@@ -7338,18 +7591,41 @@ async function deleteDailyVideoByIndex(idx) {
 
 // 封面首帧懒抓帧：并发严格 1、按 hash 缓存上限 200 条、单张超时 4 秒、抓完立即释放离屏 video。
 const _dvCoverCache = new Map();
+const _dvCoverFailMap = new Map();  // key -> 失败时间戳（负缓存 TTL 10 分钟，上限 200，防坏视频每次渲染反复抓帧卡 4 秒）
 const _dvCoverQueue = [];
 let _dvCoverDraining = false;
+let _dvCoverEpoch = 0;
+let _dvCoverAbortActive = null;
+const DV_COVER_FAIL_TTL = 10 * 60 * 1000;
+
+// 切日期 / 切来源筛选 / 离开每日页：递增代次并立即中止当前在抓帧的离屏 video，清掉过期队列。
+function invalidateDailyVideoCovers() {
+  _dvCoverEpoch += 1;
+  if (_dvCoverAbortActive) {
+    const abortFn = _dvCoverAbortActive;
+    _dvCoverAbortActive = null;
+    try { abortFn(); } catch (_) {}
+  }
+  for (let i = _dvCoverQueue.length - 1; i >= 0; i--) {
+    if (!_dvCoverQueue[i] || _dvCoverQueue[i].epoch !== _dvCoverEpoch) _dvCoverQueue.splice(i, 1);
+  }
+}
 
 function hydrateDailyVideoCovers(videos) {
   if (!Array.isArray(videos) || !videos.length) return;
+  const now = Date.now();
   for (const v of videos) {
     const key = String(v.hash || v.rel || v.name);
     const url = dailyVideoUrl(v.rel);
     const cached = _dvCoverCache.get(key);
     if (cached) { applyDailyVideoCover(key, cached); continue; }
+    const failAt = _dvCoverFailMap.get(key);
+    if (failAt) {
+      if (now - failAt < DV_COVER_FAIL_TTL) continue; // 负缓存有效期内不再反复尝试坏视频
+      _dvCoverFailMap.delete(key);
+    }
     if (_dvCoverQueue.some((q) => q.key === key)) continue;
-    _dvCoverQueue.push({ key, url });
+    _dvCoverQueue.push({ key, url, epoch: _dvCoverEpoch });
   }
   if (!_dvCoverDraining) drainDailyVideoCovers();
 }
@@ -7369,43 +7645,73 @@ async function drainDailyVideoCovers() {
   _dvCoverDraining = true;
   try {
     while (_dvCoverQueue.length) {
-      if (typeof S !== 'undefined' && S.page !== 'daily') { _dvCoverQueue.length = 0; break; }
+      for (let i = _dvCoverQueue.length - 1; i >= 0; i--) {
+        if (!_dvCoverQueue[i] || _dvCoverQueue[i].epoch !== _dvCoverEpoch) _dvCoverQueue.splice(i, 1);
+      }
+      if (!_dvCoverQueue.length) break;
+      if (typeof S !== 'undefined' && S.page !== 'daily') {
+        if (_dvCoverAbortActive) { try { _dvCoverAbortActive(); } catch (_) {} _dvCoverAbortActive = null; }
+        _dvCoverQueue.length = 0;
+        break;
+      }
       const job = _dvCoverQueue.shift();
-      const dataUrl = await grabVideoFrameDataUrl(job.url, 4000);
+      if (!job || job.epoch !== _dvCoverEpoch) continue;
+      _dvCoverAbortActive = null;
+      let dataUrl = null;
+      try {
+        dataUrl = await grabVideoFrameDataUrl(job.url, 4000, (abortFn) => { _dvCoverAbortActive = abortFn; });
+      } catch (_) { dataUrl = null; }
+      _dvCoverAbortActive = null;
+      const stale = job.epoch !== _dvCoverEpoch || (typeof S !== 'undefined' && S.page !== 'daily');
+      if (stale) continue; // 代次过期/切页/主动中止：既不写成功缓存也不误写负缓存
       if (dataUrl) {
+        _dvCoverFailMap.delete(job.key);
         _dvCoverCache.set(job.key, dataUrl);
         if (_dvCoverCache.size > 200) {
           const firstKey = _dvCoverCache.keys().next().value;
           _dvCoverCache.delete(firstKey);
         }
         applyDailyVideoCover(job.key, dataUrl);
+      } else {
+        _dvCoverFailMap.set(job.key, Date.now());
+        if (_dvCoverFailMap.size > 200) {
+          const oldestFailKey = _dvCoverFailMap.keys().next().value;
+          _dvCoverFailMap.delete(oldestFailKey);
+        }
       }
     }
   } finally {
+    _dvCoverAbortActive = null;
     _dvCoverDraining = false;
   }
 }
 
-function grabVideoFrameDataUrl(url, timeoutMs) {
+function grabVideoFrameDataUrl(url, timeoutMs, registerAbort) {
   return new Promise((resolve) => {
     let settled = false;
+    let seekRequested = false;
+    let captureOnData = false;
     const vid = document.createElement('video');
     vid.muted = true;
     vid.playsInline = true;
-    vid.preload = 'metadata';
+    vid.preload = 'auto';
     const done = (val) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      vid.onloadedmetadata = null;
+      vid.onloadeddata = null;
+      vid.onseeked = null;
+      vid.onerror = null;
       try { vid.pause(); vid.removeAttribute('src'); vid.load(); } catch (_) {}
       resolve(val);
     };
     const timer = setTimeout(() => done(null), timeoutMs);
-    vid.onerror = () => done(null);
-    vid.onloadeddata = () => {
-      try { vid.currentTime = Math.min(0.4, Number(vid.duration) > 0 ? Number(vid.duration) * 0.1 : 0); } catch (_) {}
-    };
-    vid.onseeked = () => {
+    if (typeof registerAbort === 'function') {
+      try { registerAbort(() => done(null)); } catch (_) {}
+    }
+    const captureFrame = () => {
+      if (settled) return;
       try {
         const w = 360;
         const ratio = vid.videoWidth && vid.videoHeight ? vid.videoHeight / vid.videoWidth : 1.3;
@@ -7417,7 +7723,32 @@ function grabVideoFrameDataUrl(url, timeoutMs) {
         done(canvas.toDataURL('image/jpeg', 0.8));
       } catch (_) { done(null); }
     };
-    vid.src = url;
+    const trySeek = () => {
+      if (seekRequested || settled) return;
+      seekRequested = true;
+      let target = 0;
+      try {
+        const dur = Number(vid.duration);
+        target = (Number.isFinite(dur) && dur > 0) ? Math.min(0.4, dur * 0.1) : 0;
+      } catch (_) {}
+      try {
+        if (target === 0) {
+          // currentTime 本来就是 0 时部分内核不再触发 seeked，等 loadeddata 后直接抓当前帧
+          if (vid.readyState >= 2) captureFrame();
+          else captureOnData = true;
+          return;
+        }
+        vid.currentTime = target;
+      } catch (_) { captureFrame(); }
+    };
+    vid.onerror = () => done(null);
+    vid.onloadedmetadata = () => { trySeek(); };
+    vid.onloadeddata = () => {
+      if (!seekRequested) trySeek();
+      else if (captureOnData) captureFrame();
+    };
+    vid.onseeked = captureFrame;
+    try { vid.src = url; } catch (_) { done(null); }
   });
 }
 
@@ -7668,7 +7999,7 @@ async function renderDaily(main, renderSeq) {
       <div class="daily-days-strip" id="dhDaysStrip"><span class="muted">加载中…</span></div>
     </div>
 
-    <div class="card" style="margin-bottom:12px">
+    <div class="card" id="dhUploadCard" style="margin-bottom:12px">
       <div class="card-title">${uiIco('camera')} 每日巡检照片</div>
       <div class="daily-toolbar-row">
         <div class="daily-chip-group">
@@ -7685,7 +8016,7 @@ async function renderDaily(main, renderSeq) {
         </div>
         <input type="file" id="dhPhotoFiles" accept=".jpg,.jpeg,.png,.bmp,image/jpeg,image/png,image/bmp,.mp4,.mov,video/mp4,video/quicktime" multiple hidden>
       </div>
-      <div class="muted daily-photo-hint">粘贴（或 Ctrl+V）照片 / 点选照片与 MP4/MOV 视频上传到本页；照片自动摆正转竖版并按内容去重，视频按原文件内容去重。视频仅保存在本页（不进实测/承租/报告），可点击播放。<b>清空只清本页照片，绝不动视频。</b></div>
+      <div class="muted daily-photo-hint">粘贴（或 Ctrl+V）、点选、直接拖入照片与 MP4/MOV 视频到本页（可拖整个文件夹，隐藏/系统文件自动跳过）；照片自动摆正转竖版并按内容去重，视频按原文件内容去重。视频仅保存在本页（不进实测/承租/报告），可点击播放。<b>清空只清本页照片，绝不动视频。</b></div>
       <div id="dhPhotoGrid">${D.loaded ? '' : '<div class="loading">正在加载照片…</div>'}</div>
     </div>
 
@@ -7757,6 +8088,7 @@ async function renderDaily(main, renderSeq) {
       const k = btn.dataset.dhSrc;
       if (k === D.source) return;
       D.source = k;
+      if (typeof invalidateDailyVideoCovers === 'function') invalidateDailyVideoCovers();
       D.photoRenderLimit = 30;
       dailyRefreshPhotosDom();
     };
@@ -8904,10 +9236,17 @@ async function doRestore(input, btn) {
   if (!input || !btn) return;
   const file = input.files && input.files[0];
   if (!file) return toast('请先选择备份 zip 文件', true);
-  if (!(await askConfirm('恢复备份会覆盖当前所有项目、记录和照片。确定继续？', { okText: '恢复', danger: true }))) return;
-  const original = btn.textContent;
-  btn.disabled = true;
-  btn.textContent = '⏳ 正在恢复……';
+  return doRestoreFile(file, input, btn);
+}
+
+// 与「开始恢复数据」按钮共用的真实恢复流程：按钮点选与拖拽 #dataRestoreDrop 都走这里，保证确认弹窗、进度卡、留底逻辑完全一致。
+async function doRestoreFile(file, input, btn) {
+  if (!file) return toast('请先选择备份 zip 文件', true);
+  const pre = typeof precheckRestoreZipFiles === 'function' ? precheckRestoreZipFiles([file]) : { ok: true };
+  if (pre && !pre.ok) { toast(pre.reason, true, { duration: 5500 }); return { ok: false, reason: pre.reason }; }
+  if (!(await askConfirm('恢复备份会覆盖当前所有项目、记录和照片。确定继续？', { okText: '恢复', danger: true }))) return { ok: false, cancelled: true };
+  const original = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = '⏳ 正在恢复……'; }
   const op = beginOperation('正在恢复备份');
   const task = newTaskId('restore');
   // 上传阶段（浏览器真实字节进度 0-35%）与服务端三段（解包/校验/替换 35-100%）
@@ -8921,7 +9260,7 @@ async function doRestore(input, btn) {
       (pct) => op.set('正在上传备份包', Math.max(1, Math.min(35, Math.round(pct * 0.35)))));
     stopPoll();
     resp = { status: up.status, json: async () => JSON.parse(up.text || '{}') };
-    if (resp.status === 401) { op.done(); toast('登录状态已失效，请重启工作台', true); return; }
+    if (resp.status === 401) { op.done(); toast('登录状态已失效，请重启工作台', true); return { ok: false, reason: '登录状态已失效' }; }
     op.set('正在校验并替换数据', 90, '✓ 上传完成，正在校验 zip 并替换（旧数据会留底）…');
     const j = await resp.json().catch(() => ({ ok: false, error: '返回异常' }));
     if (j.ok) {
@@ -8935,14 +9274,16 @@ async function doRestore(input, btn) {
       await reloadProjects();
       toast('备份已恢复');
       render();
+      return { ok: true };
     } else {
       op.failManual('恢复备份未完成', j.error || '恢复失败');
+      return { ok: false, reason: j.error || '恢复失败' };
     }
   } catch (e) {
     op.failManual('恢复备份未完成', '恢复失败：' + ((e && e.message) || e));
+    return { ok: false, reason: '恢复失败：' + ((e && e.message) || e) };
   } finally {
-    btn.disabled = false;
-    btn.textContent = original;
+    if (btn) { btn.disabled = false; btn.textContent = original; }
     if (input) input.value = '';
   }
 }
@@ -9511,6 +9852,12 @@ let _modalProgress = false;
 let _modalOnClose = null;
 function showModal(html, opts) {
   const o = opts || {};
+  // 若前一个弹窗未走 closeModal 就被新弹窗替换（例如 showModal 直接覆盖 #modalBox），先落盘其草稿。
+  if (_activeDraftFlush) {
+    const prevFlush = _activeDraftFlush;
+    _activeDraftFlush = null;
+    try { prevFlush(); } catch (_) { /* 忽略 */ }
+  }
   const box = $('#modalBox');
   box.className = 'modal' + (o.cls ? ' ' + o.cls : '');
   const closeBtnHtml = o.noClose ? '' : '<button type="button" class="modal-x" data-close-modal title="关闭" aria-label="关闭弹窗">×</button>';
@@ -9549,15 +9896,17 @@ function showModal(html, opts) {
   if (first) first.focus();
 }
 function closeModal() {
+  // 先落盘草稿再隐藏遮罩（承租 isCurrentEditorModal 依赖遮罩可见判断当前弹窗归属）；幂等且内部清防抖 timer。
+  const flush = _activeDraftFlush;
+  _activeDraftFlush = null;
+  try { if (flush) flush(); } catch (_) { /* 忽略 */ }
   $('#modalMask').classList.add('hidden');
   _modalDismissable = false;
   _modalProgress = false;
   const onClose = _modalOnClose;
   _modalOnClose = null;
   stopSyncDialogTimers();
-  // 弹窗里注册的草稿落盘/粘贴落点随弹窗一起失效，避免关窗后 Ctrl+V
-  // 还往上一个承租单位传照片。
-  _activeDraftFlush = null;
+  // 弹窗里注册的粘贴落点随弹窗一起失效，避免关窗后 Ctrl+V 还往上一个承租单位传照片。
   if (photoPasteFallback && photoPasteFallback.target && photoPasteFallback.target.kind === 'tenant') {
     clearPhotoPasteFallback();
   }
@@ -10505,18 +10854,11 @@ async function boot() {
   showApp();
   $('#projectSelect').onchange = async (e) => {
     const val = e.target.value;
-    if (S.page === 'tenant' && T && T.dirty && !(await confirmTenantLeave('切换项目会丢失未保存的检查数据，确定继续？'))) {
+    if (val === S.project) { e.target.value = S.project; return; }
+    if (!(await prepareRouteLeave({ verb: '切换项目' }))) {
       e.target.value = S.project;
       return;
     }
-    // 和 go() 一致：消防页有未保存录入时先确认，别切项目把数据静默丢掉。
-    if (S.page === 'fire' && S.editing && S.editorDirty
-      && !(await askConfirm('楼栋实测还没保存，切换项目会丢弃已添加的异常项，确定继续？', { okText: '离开', danger: true }))) {
-      e.target.value = S.project;
-      return;
-    }
-    // render() 开头会把 _activeDraftFlush 清掉，切换前先把防抖草稿落盘。
-    try { if (_activeDraftFlush) _activeDraftFlush(); } catch (_) { /* 忽略 */ }
     S.project = val;
     // 切换项目时退出编辑态，避免把 A 项目的楼栋/记录带到 B 项目里保存
     S.editing = null;
@@ -12053,6 +12395,477 @@ async function connectAddrsInDialog() {
 }
 
 // 关标签页/刷新前提示未保存的承租检查数据
+// ==================== 全局拖拽上传总闸门与落点状态机 ====================
+// 铁律：凡拖入窗口一律 preventDefault，绝不漏给 WebView2 默认「打开文件 / 弹新窗口看图片 / 导航走」行为。
+// 所有落点判定、高亮胶囊、drop 分发集中在这一个状态机里完成（不用捕获 stopPropagation 截断元素监听）；
+// 入口函数在事件触发时读取 window.handleDropForZone / window.snapshotDropEntries（由后加载的 ui-task-runners.js 提供）。
+let _dropDragDepth = 0;
+let _dropDragActive = false;
+let _dropLastDragOverAt = 0;
+let _dropHighlightEls = [];
+
+function isFileDragEvent(e) {
+  const dt = e && e.dataTransfer;
+  if (!dt) return false;
+  const types = Array.from(dt.types || []);
+  if (types.indexOf('Files') >= 0) return true;
+  if (dt.files && dt.files.length > 0) return true;
+  const items = Array.from(dt.items || []);
+  return items.length > 0 && items.some((it) => it && it.kind === 'file');
+}
+window.isFileDragEvent = isFileDragEvent;
+
+function isDropOverlayVisible(el) {
+  if (!el) return false;
+  if (el.isConnected === false) return false;
+  if (el.hidden === true) return false;
+  if (el.classList && el.classList.contains('hidden')) return false;
+  if (el.style && el.style.display === 'none') return false;
+  return true;
+}
+
+function readDropAttr(el, dataKey, attrName) {
+  if (!el) return '';
+  if (el.dataset && el.dataset[dataKey] !== undefined) return String(el.dataset[dataKey]);
+  return el.getAttribute ? String(el.getAttribute(attrName) || '') : '';
+}
+
+function isModalMaskOpenForDrop() {
+  return isDropOverlayVisible(document.getElementById('modalMask'));
+}
+
+function findVisibleTenantEditorRoot() {
+  if (!isModalMaskOpenForDrop()) return null;
+  const root = document.getElementById('teEditorRoot');
+  if (!isDropOverlayVisible(root)) return null;
+  const box = document.getElementById('modalBox');
+  if (box && typeof box.contains === 'function' && !box.contains(root)) return null;
+  return root;
+}
+
+function hasBlockingTopOverlayForDrop() {
+  const confirms = document.querySelectorAll ? Array.from(document.querySelectorAll('.confirm-mask') || []) : [];
+  if (confirms.some((m) => isDropOverlayVisible(m))) return true;
+  if (isDropOverlayVisible(document.getElementById('taskDetailMask'))) return true;
+  if (isDropOverlayVisible(document.getElementById('photoLightboxMask'))) return true;
+  if (isDropOverlayVisible(document.getElementById('dailyLinkMask'))) return true;
+  if (isDropOverlayVisible(document.getElementById('wbProgressMask'))) return true;
+  return false;
+}
+
+// 拖拽目标判定纯函数：返回 { zone: 'daily'|'fire'|'tenant'|'restore'|null, reason }
+function resolveDropZone(targetEl) {
+  const closeOverlayReason = '请先关闭当前弹窗或浮层，再把文件拖到上传区（本次未上传）';
+  // 1. 上层遮挡浮层（确认框、任务中心、灯箱、每日选照片选择器、进度遮罩）优先于一切落点
+  if (hasBlockingTopOverlayForDrop()) return { zone: null, reason: closeOverlayReason };
+
+  const t = targetEl || null;
+  const closest = (sel) => (t && typeof t.closest === 'function' ? t.closest(sel) : null);
+
+  // 2. 普通业务弹窗 / 承租编辑弹窗开着时，绝不允许落到背景页面或背景恢复区
+  if (isModalMaskOpenForDrop()) {
+    const teRoot = findVisibleTenantEditorRoot();
+    if (teRoot) {
+      const hitRoot = closest('#teEditorRoot');
+      if (hitRoot && hitRoot === teRoot) return { zone: 'tenant', reason: '' };
+      return { zone: null, reason: '请把照片拖进当前承租编辑弹窗内（或先关闭弹窗），本次未上传' };
+    }
+    return { zone: null, reason: closeOverlayReason };
+  }
+
+  // 3. 备份 zip 拖入区（无遮挡、无业务弹窗盖住时才接受）
+  if (closest('#dataRestoreDrop')) return { zone: 'restore', reason: '' };
+
+  const curS = (typeof S !== 'undefined' && S) ? S : {};
+  const mainEl = document.getElementById('main');
+  const inMain = (el) => {
+    if (!el) return false;
+    if (!mainEl || typeof mainEl.contains !== 'function') return true;
+    return el === mainEl || mainEl.contains(el);
+  };
+
+  // 4. 楼栋实测编辑页：必须落在照片上传虚线框 / .photo-uploader 内
+  if (curS.page === 'fire' && curS.editing) {
+    const fireDrop = document.getElementById('firePhotoDrop');
+    if (isDropOverlayVisible(fireDrop)) {
+      const hitDrop = closest('#firePhotoDrop');
+      const hitUploader = closest('.photo-uploader');
+      if ((hitDrop && inMain(hitDrop)) || (hitUploader && inMain(hitUploader))) return { zone: 'fire', reason: '' };
+      return { zone: null, reason: '请拖到「现场照片」虚线框区域上传（本次文件未上传）' };
+    }
+  }
+
+  // 5. 每日消防巡检页：必须落在「每日巡检照片」卡片 #dhUploadCard 内（下方隐患输入区不收）
+  if (curS.page === 'daily') {
+    const dhCard = document.getElementById('dhUploadCard');
+    if (isDropOverlayVisible(dhCard)) {
+      if (closest('#dhUploadCard')) return { zone: 'daily', reason: '' };
+      return { zone: null, reason: '请把照片/视频拖到上方「每日巡检照片」卡片区域（本次未上传）' };
+    }
+  }
+
+  return { zone: null, reason: '当前页面没有照片上传位置。请进入「楼栋实测编辑页」「承租检查弹窗」或「每日消防巡检」后再拖入（文件未上传，浏览器不会打开它）' };
+}
+window.resolveDropZone = resolveDropZone;
+
+// drop 瞬间锁死的目标上下文快照（绝不读闭包旧 idx；承租按 owner project/month/tenant 快照身份）
+function snapshotDropContextForZone(zone) {
+  const curS = (typeof S !== 'undefined' && S) ? S : {};
+  if (zone === 'daily') {
+    const curD = (typeof D !== 'undefined') ? D : null;
+    const date = (curD && curD.date) || curS.dailyDate || '';
+    const project = curS.project || (curD && curD.project) || '';
+    return { zone: 'daily', kind: 'daily', project, date, label: `${project} · 每日消防巡检 · ${date}` };
+  }
+  if (zone === 'fire') {
+    const project = curS.project || '';
+    const month = curS.month || '';
+    const building = (curS.editing && curS.editing.building) || '';
+    return { zone: 'fire', kind: 'fire', project, month, building, label: `${project} · ${building} · ${month} 实测` };
+  }
+  if (zone === 'tenant') {
+    const root = findVisibleTenantEditorRoot();
+    const project = readDropAttr(root, 'ownerProject', 'data-owner-project') || curS.project || '';
+    const curT = (typeof T !== 'undefined') ? T : null;
+    const month = readDropAttr(root, 'ownerMonth', 'data-owner-month') || (curT && curT.month) || '';
+    const tenant = readDropAttr(root, 'ownerTenant', 'data-owner-tenant');
+    return {
+      zone: 'tenant', kind: 'tenant', project, month, tenant,
+      editorInstance: readDropAttr(root, 'editorInstance', 'data-editor-instance'),
+      label: `承租 ${tenant} · ${month}`,
+    };
+  }
+  return { zone: String(zone || ''), label: '' };
+}
+window.snapshotDropContextForZone = snapshotDropContextForZone;
+
+function getDropGuideBannerEl(create) {
+  let el = document.getElementById('dropGuideBanner');
+  if (!el && create && typeof document.createElement === 'function' && document.body) {
+    el = document.createElement('div');
+    el.id = 'dropGuideBanner';
+    el.className = 'drop-guide-banner hidden';
+    el.setAttribute('role', 'status');
+    el.setAttribute('aria-live', 'polite');
+    el.style.pointerEvents = 'none';
+    el.style.zIndex = '12000';
+    el.style.display = 'none';
+    document.body.appendChild(el);
+  }
+  return el || null;
+}
+
+function clearDropZoneHighlights() {
+  for (const el of _dropHighlightEls) {
+    try { if (el && el.classList) el.classList.remove('drop-zone-over'); } catch (_) {}
+  }
+  _dropHighlightEls = [];
+  if (document.querySelectorAll) {
+    try {
+      document.querySelectorAll('.drop-zone-over').forEach((el) => { if (el && el.classList) el.classList.remove('drop-zone-over'); });
+    } catch (_) {}
+  }
+  const restoreDrop = document.getElementById('dataRestoreDrop');
+  if (restoreDrop && restoreDrop.classList) restoreDrop.classList.remove('is-drag');
+}
+
+function clearDropDragVisuals() {
+  _dropDragDepth = 0;
+  _dropDragActive = false;
+  clearDropZoneHighlights();
+  const banner = getDropGuideBannerEl(false);
+  if (banner) {
+    banner.classList.remove('is-ok', 'is-warn');
+    banner.classList.add('hidden');
+    banner.style.display = 'none';
+    banner._renderKey = '';
+    banner._mode = '';
+    banner.title = '';
+  }
+}
+window.clearDropDragVisuals = clearDropDragVisuals;
+
+function buildDropBannerInfo(zone, reason) {
+  const curS = (typeof S !== 'undefined' && S) ? S : {};
+  if (zone === 'daily') {
+    const curD = (typeof D !== 'undefined') ? D : null;
+    const project = curS.project || (curD && curD.project) || '';
+    const date = (curD && curD.date) || curS.dailyDate || '';
+    return {
+      kind: 'ok', key: 'daily|' + project + '|' + date,
+      mainHtml: '松手上传到：' + esc(project) + ' · 每日消防巡检 · <strong class="drop-guide-date">' + esc(date) + '</strong>',
+      subText: '支持照片（JPG/PNG/BMP）与 MP4/MOV 视频，可拖整个文件夹',
+      highlightEls: [document.getElementById('dhUploadCard')].filter(Boolean),
+    };
+  }
+  if (zone === 'fire') {
+    const project = curS.project || '';
+    const month = curS.month || '';
+    const building = (curS.editing && curS.editing.building) || '';
+    const fd = document.getElementById('firePhotoDrop');
+    const up = fd && fd.closest ? fd.closest('.photo-uploader') : null;
+    return {
+      kind: 'ok', key: 'fire|' + project + '|' + month + '|' + building,
+      mainHtml: '松手上传到：' + esc(project) + ' · ' + esc(building) + ' · ' + esc(month) + ' 实测照片',
+      subText: '仅收照片（JPG/PNG/BMP）；视频请去「每日消防巡检」页上传',
+      highlightEls: up && up !== fd ? [fd, up] : [fd].filter(Boolean),
+    };
+  }
+  if (zone === 'tenant') {
+    const root = findVisibleTenantEditorRoot();
+    const curT = (typeof T !== 'undefined') ? T : null;
+    const tenant = readDropAttr(root, 'ownerTenant', 'data-owner-tenant');
+    const month = readDropAttr(root, 'ownerMonth', 'data-owner-month') || (curT && curT.month) || '';
+    const td = document.getElementById('teDrop');
+    const up = td && td.closest ? td.closest('.photo-uploader') : null;
+    return {
+      kind: 'ok', key: 'tenant|' + tenant + '|' + month,
+      mainHtml: '松手上传到承租：' + esc(tenant) + ' · ' + esc(month),
+      subText: '仅收照片（JPG/PNG/BMP）；视频请去「每日消防巡检」页上传',
+      highlightEls: up && up !== td ? [td, up].filter(Boolean) : [td].filter(Boolean),
+    };
+  }
+  if (zone === 'restore') {
+    return {
+      kind: 'ok', key: 'restore',
+      mainHtml: '松手恢复备份文件（仅支持 .zip 备份包）',
+      subText: '单个备份包不超过 4GB；恢复前会先弹窗请你确认，不会直接覆盖数据',
+      highlightEls: [document.getElementById('dataRestoreDrop')].filter(Boolean),
+    };
+  }
+  return {
+    kind: 'warn', key: 'warn|' + String(reason || '').slice(0, 16),
+    mainHtml: '此位置不是照片上传区',
+    subText: '拖到高亮虚线框内松手上传；当前位置松手不会上传',
+    highlightEls: [],
+  };
+}
+
+function renderDropDragVisual(targetEl) {
+  const dz = resolveDropZone(targetEl);
+  const info = buildDropBannerInfo(dz.zone, dz.reason);
+  const banner = getDropGuideBannerEl(true);
+  if (banner) {
+    if (banner._renderKey !== info.key || banner._mode !== info.kind) {
+      banner.classList.remove('is-ok', 'is-warn', 'hidden');
+      banner.classList.add('drop-guide-banner', info.kind === 'ok' ? 'is-ok' : 'is-warn');
+      banner.style.display = '';
+      banner.innerHTML = '<div class="drop-guide-main">' + info.mainHtml + '</div><div class="drop-guide-sub">' + esc(info.subText) + '</div>';
+      banner.title = dz.reason || '';
+      banner._renderKey = info.key;
+      banner._mode = info.kind;
+    } else {
+      banner.classList.remove('hidden');
+      banner.style.display = '';
+    }
+  }
+  const nextEls = info.highlightEls || [];
+  const sameSet = nextEls.length === _dropHighlightEls.length && nextEls.every((el, i) => el === _dropHighlightEls[i]);
+  if (!sameSet) {
+    clearDropZoneHighlights();
+    nextEls.forEach((el) => { if (el && el.classList) el.classList.add('drop-zone-over'); });
+    _dropHighlightEls = nextEls.slice();
+  }
+}
+
+document.addEventListener('dragenter', (e) => {
+  e.preventDefault();
+  if (!isFileDragEvent(e)) return;
+  _dropDragDepth += 1;
+  _dropDragActive = true;
+  renderDropDragVisual(e.target);
+});
+document.addEventListener('dragover', (e) => {
+  e.preventDefault();
+  if (!isFileDragEvent(e)) return;
+  _dropLastDragOverAt = Date.now();
+  if (!_dropDragActive) { _dropDragActive = true; _dropDragDepth = Math.max(1, _dropDragDepth); }
+  renderDropDragVisual(e.target);
+});
+document.addEventListener('dragleave', (e) => {
+  if (!_dropDragActive) return;
+  if (e.relatedTarget) {
+    // 仍在窗口内部子元素之间移动时不清高亮（防子元素进出闪烁与计数错乱）
+    if (typeof document.contains === 'function' && document.contains(e.relatedTarget)) return;
+    _dropDragDepth = Math.max(0, _dropDragDepth - 1);
+    if (_dropDragDepth <= 0) clearDropDragVisuals();
+    return;
+  }
+  const x = Number(e.clientX), y = Number(e.clientY);
+  const w = Number(window.innerWidth) || 0, h = Number(window.innerHeight) || 0;
+  const outside = (Number.isFinite(x) && Number.isFinite(y)) && (x <= 0 || y <= 0 || (w > 0 && x >= w) || (h > 0 && y >= h));
+  if (outside || Date.now() - _dropLastDragOverAt > 250) clearDropDragVisuals();
+});
+document.addEventListener('dragend', () => clearDropDragVisuals());
+if (typeof window.addEventListener === 'function') {
+  window.addEventListener('blur', () => clearDropDragVisuals());
+}
+document.addEventListener('visibilitychange', () => { if (document.hidden) clearDropDragVisuals(); });
+
+document.addEventListener('drop', (e) => {
+  e.preventDefault(); // 第一行永远拦截默认行为：任何分支都不允许浏览器打开文件或导航
+  const dt = e.dataTransfer;
+  const target = e.target;
+  const fileDrag = isFileDragEvent(e);
+  clearDropDragVisuals(); // drop 后计数、高亮、胶囊立即全部复位
+  if (!fileDrag) return;
+
+  const dz = resolveDropZone(target);
+  if (!dz || !dz.zone) {
+    const reason = (dz && dz.reason) || '当前位置不能上传文件（本次未上传）';
+    // 使用固定 key 原地合并连续误投提示，不刷屏不连弹
+    try { toast(reason, true, { duration: 4500, key: 'drop-zone-reject' }); } catch (_) {}
+    return;
+  }
+
+  if (dz.zone === 'restore') {
+    const filesSnap = Array.from((dt && dt.files) || []);
+    Promise.resolve(handleRestoreZipDrop(filesSnap)).catch((err) => {
+      toast('处理备份文件时出错：' + ((err && err.message) || err), true, { duration: 6000 });
+    });
+    return;
+  }
+
+  // 同步锁死目标快照与 entries 快照（在任何 await 之前！）
+  const ctxSnap = snapshotDropContextForZone(dz.zone);
+  const entriesSnapshot = (typeof window !== 'undefined' && typeof window.snapshotDropEntries === 'function')
+    ? window.snapshotDropEntries(dt)
+    : { entries: [], files: Array.from((dt && dt.files) || []), hasEntries: false };
+  const fallbackFiles = Array.from((dt && dt.files) || []);
+  const runner = (typeof window !== 'undefined') ? window.handleDropForZone : null;
+  if (typeof runner !== 'function') {
+    toast('上传组件尚未就绪，请稍后再试（本次文件未上传）', true, { duration: 5000 });
+    return;
+  }
+  Promise.resolve(runner(dz.zone, ctxSnap, entriesSnapshot, fallbackFiles)).catch((err) => {
+    toast('处理拖入文件时出错：' + ((err && err.message) || err), true, { duration: 7000 });
+  });
+});
+
+// 备份 zip 预检纯函数：恰好 1 个、.zip 后缀、0 < size <= 4GB
+function precheckRestoreZipFiles(fileList) {
+  const files = Array.from(fileList || []);
+  if (!files.length) return { ok: false, reason: '没有收到备份文件，请拖入 1 个 .zip 备份包' };
+  if (files.length > 1) return { ok: false, reason: '请一次只拖入 1 个备份 zip 文件（本次未恢复）' };
+  const f = files[0];
+  const name = String((f && f.name) || '');
+  if (!/\.zip$/i.test(name)) {
+    return { ok: false, reason: '这里只接收 .zip 备份文件（日常照片/视频请拖到对应巡检页上传）' };
+  }
+  const size = Number(f && f.size) || 0;
+  if (size <= 0) return { ok: false, reason: '备份 zip 是空文件（0 字节），可能未下载完整，本次未恢复' };
+  if (size > 4 * 1024 * 1024 * 1024) return { ok: false, reason: '备份包超过 4GB 当前恢复上限，本次未恢复' };
+  return { ok: true, file: f };
+}
+window.precheckRestoreZipFiles = precheckRestoreZipFiles;
+
+// #dataRestoreDrop 拖入 zip 统一接管：预检通过后优先赋给原生 input.files 并触发 change 更新标签，
+// 再直接调用与「开始恢复数据」按钮完全相同的 doRestoreFile（不依赖原生 input 默认 drop 行为）。
+async function handleRestoreZipDrop(fileList) {
+  const pre = precheckRestoreZipFiles(fileList);
+  if (!pre.ok) {
+    toast(pre.reason, true, { duration: 5500, key: 'restore-drop-precheck' });
+    return { ok: false, reason: pre.reason };
+  }
+  const f = pre.file;
+  const input = document.getElementById('dataRestoreFile');
+  const btn = document.getElementById('dataRestoreBtn');
+  const lbl = document.getElementById('dataRestoreFileLabel');
+  const dropBox = document.getElementById('dataRestoreDrop');
+  let assigned = false;
+  if (input) {
+    try {
+      if (typeof DataTransfer !== 'undefined') {
+        const dt = new DataTransfer();
+        dt.items.add(f);
+        input.files = dt.files;
+        assigned = !!(input.files && input.files[0] === f);
+      }
+    } catch (_) { assigned = false; }
+    try {
+      if (typeof Event !== 'undefined' && input.dispatchEvent) input.dispatchEvent(new Event('change', { bubbles: true }));
+    } catch (_) {}
+  }
+  if (dropBox && dropBox.classList) { dropBox.classList.remove('is-drag'); dropBox.classList.add('has-file'); }
+  const sizeText = (typeof s2FmtBytes === 'function') ? s2FmtBytes(f.size) : ((f.size / 1048576).toFixed(1) + ' MB');
+  if (lbl && (!assigned || String(lbl.textContent || '').indexOf(f.name) < 0)) {
+    lbl.textContent = `已选择：${f.name}（${sizeText}）`;
+  }
+  toast(`已通过预检：${f.name}（${sizeText}），请确认后开始恢复`, false, { duration: 4000 });
+  return doRestoreFile(f, input, btn);
+}
+window.handleRestoreZipDrop = handleRestoreZipDrop;
+
+// 拖拽/外部上传完成后或撤销照片后，只刷新对应落点的照片墙 DOM（绝不重绘表单输入与未保存问题项标签）。
+async function refreshDropTargetPhotosDom(zone, ctxSnap) {
+  const ctx = ctxSnap || {};
+  if (zone === 'daily') {
+    if (typeof invalidateDailyVideoCovers === 'function') { try { invalidateDailyVideoCovers(); } catch (_) {} }
+    const curS = (typeof S !== 'undefined' && S) ? S : null;
+    const curD = (typeof D !== 'undefined') ? D : null;
+    // 只有仍在同一项目同一日期的每日页才做页内刷新；跨页/跨日只弹结果汇总，不动新页面
+    if (!curS || curS.page !== 'daily' || curS.project !== ctx.project || !curD || String(curD.date) !== String(ctx.date)) return false;
+    if (typeof reloadDailyKeep === 'function') { await reloadDailyKeep(); return true; }
+    return false;
+  }
+  if (zone === 'fire') {
+    const curS = (typeof S !== 'undefined' && S) ? S : null;
+    if (!curS || curS.page !== 'fire' || curS.project !== ctx.project || curS.month !== ctx.month
+      || !curS.editing || curS.editing.building !== ctx.building) return false;
+    if (typeof _fireEditorPhotoRefresh === 'function' && _fireEditorPhotoRefresh) {
+      await _fireEditorPhotoRefresh();
+      return true;
+    }
+    return false;
+  }
+  if (zone === 'tenant') {
+    const curT = (typeof T !== 'undefined') ? T : null;
+    if (!curT || curT.project !== ctx.project || curT.month !== ctx.month) return false;
+    const idx = curT.rows ? curT.rows.findIndex((r) => r && r.name === ctx.tenant) : -1;
+    if (idx < 0) return false;
+    if (typeof syncTenantEditorPhotosFromDisk === 'function') {
+      await syncTenantEditorPhotosFromDisk(idx);
+    } else {
+      const lr = await api(`/api/tenant/photos?project=${encodeURIComponent(ctx.project)}&month=${encodeURIComponent(ctx.month)}&tenant=${encodeURIComponent(ctx.tenant)}`);
+      if (lr && lr.ok && Array.isArray(lr.data) && curT && curT.project === ctx.project && curT.month === ctx.month && curT.rows[idx]) {
+        curT.rows[idx].rec._photos = lr.data;
+      }
+    }
+    // await 之后再次核对当前项目/月与弹窗 owner，绝不把旧户照片画进新弹窗
+    if (typeof T === 'undefined' || !T || T.project !== ctx.project || T.month !== ctx.month) return false;
+    _photoCacheVersion = Date.now();
+    if (typeof updateTenantRow === 'function' && T.rows[idx]) updateTenantRow(idx);
+    const root = findVisibleTenantEditorRoot();
+    if (!root) return false;
+    if (readDropAttr(root, 'ownerProject', 'data-owner-project') !== String(ctx.project)
+      || readDropAttr(root, 'ownerMonth', 'data-owner-month') !== String(ctx.month)
+      || readDropAttr(root, 'ownerTenant', 'data-owner-tenant') !== String(ctx.tenant)) return false;
+    if (typeof _tenantEditorPhotoRefresh === 'function' && _tenantEditorPhotoRefresh) {
+      _tenantEditorPhotoRefresh(); // app.js 中已绑定为 renderPhotoWallOnly（只重绘 #tePhotoWrap）
+      return true;
+    }
+    return false;
+  }
+  return false;
+}
+window.refreshDropTargetPhotosDom = refreshDropTargetPhotosDom;
+
+// 外部（拖拽）实测照片上传完成汇总入口：安全局部刷新 #photoGrid + 带 expect_hash 的照片撤销汇总
+async function refreshAfterExternalFireUpload(r, ctxSnap) {
+  if (!r) return;
+  const ctx = ctxSnap || {};
+  _photoCacheVersion = Date.now();
+  await refreshDropTargetPhotosDom('fire', ctx);
+  notifyUploadResultSummary(r, {
+    endpoint: '/api/photo/delete',
+    isDaily: false,
+    makeBaseBody: () => ({ project: ctx.project, month: ctx.month, building: ctx.building }),
+    onAfterUndo: async () => { await refreshDropTargetPhotosDom('fire', ctx); },
+  });
+}
+window.refreshAfterExternalFireUpload = refreshAfterExternalFireUpload;
+
+
 window.addEventListener('beforeunload', (e) => {
   // 先把当前录入内容落草稿，即便用户选择离开也不白填。
   try { if (_activeDraftFlush) _activeDraftFlush(); } catch (_) { /* 忽略 */ }

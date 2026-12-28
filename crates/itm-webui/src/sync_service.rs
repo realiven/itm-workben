@@ -250,6 +250,9 @@ pub struct SyncService {
     /// 最近一次「完整成功的出站同步」在会话开始时刻覆盖到的本地 `change_seq` 水位。
     /// 只要 `change_seq > covered_change_seq`，说明本地仍有新写入没被出站同步确认带走，必须补推。
     covered_change_seq: AtomicU64,
+    /// 逐对端覆盖水位：device_hex（或 manual 地址键 `addr:<addr>`）→ 已被该对端完整出站同步覆盖的 `change_seq`。
+    /// 防止「给在线的 B 同步成功就推满全局 covered_change_seq，离线 C 被误判已推送而停止补推」。
+    peer_covered_seq: Mutex<HashMap<String, u64>>,
     /// 本地写入补推专用的排程序号：只被「新补推排程接管」推进，任何同步成功都不会碰它，
     /// 杜绝原先借用 `retry_seq` 导致「本轮成功把本轮期间新写入的补推任务误杀」的根因。
     push_seq: AtomicU64,
@@ -325,6 +328,7 @@ impl SyncService {
             peer_last_ok_ms: Mutex::new(HashMap::new()),
             change_seq: AtomicU64::new(0),
             covered_change_seq: AtomicU64::new(0),
+            peer_covered_seq: Mutex::new(HashMap::new()),
             push_seq: AtomicU64::new(0),
             push_not_before_ms: AtomicU64::new(0),
             push_retry_attempt: AtomicU64::new(0),
@@ -926,9 +930,10 @@ impl SyncService {
                         st.push_detail(&notice);
                     }
                 }
-                self.covered_change_seq.fetch_max(start_change_seq, Ordering::SeqCst);
+                // 只推进本次实际同步成功的那个对端的水位（其它离线对端水位不动，避免假覆盖）。
                 self.push_not_before_ms.store(0, Ordering::SeqCst);
                 let done_dev = self.state.lock().unwrap().peer_device.clone();
+                self.mark_session_covered(start_change_seq, &done_dev, addr);
                 if !done_dev.is_empty() {
                     self.peer_last_ok_ms.lock().unwrap().insert(done_dev, now_millis());
                 }
@@ -1419,8 +1424,66 @@ impl SyncService {
         }
     }
 
+    /// 记录一次对 `addr`（设备 ID 为 `done_dev`）在 `start_change_seq` 水位上的完整出站同步成功：
+    /// 只单调推进该对端自身的水位，并把全局兼容字段 `covered_change_seq` 同步为目标 peer 水位的最小值。
+    fn mark_session_covered(&self, start_change_seq: u64, done_dev: &str, addr: &str) {
+        let devs = self.known_device_ids();
+        {
+            let mut covered = self.peer_covered_seq.lock().unwrap_or_else(|e| e.into_inner());
+            if !done_dev.is_empty() {
+                let e = covered.entry(done_dev.to_string()).or_insert(0);
+                *e = (*e).max(start_change_seq);
+            }
+            if !addr.is_empty() {
+                let e = covered.entry(format!("addr:{addr}")).or_insert(0);
+                *e = (*e).max(start_change_seq);
+            }
+            if devs.is_empty() {
+                let cur_global = self.covered_change_seq.load(Ordering::SeqCst);
+                self.covered_change_seq.store(cur_global.max(start_change_seq), Ordering::SeqCst);
+            } else {
+                let mut min_w = u64::MAX;
+                for d in &devs {
+                    let v = covered.get(d).copied().unwrap_or(0);
+                    if v < min_w { min_w = v; }
+                }
+                if min_w != u64::MAX {
+                    self.covered_change_seq.store(min_w, Ordering::SeqCst);
+                }
+            }
+        }
+    }
+
     fn has_unpushed_local_changes(&self) -> bool {
-        self.change_seq.load(Ordering::SeqCst) > self.covered_change_seq.load(Ordering::SeqCst)
+        let cur = self.change_seq.load(Ordering::SeqCst);
+        if cur == 0 {
+            return false;
+        }
+        // 先在 peer_covered_seq 锁外收集目标 peer 集合（known_device_ids 可能开库读 peers 表，绝不持 map 锁做慢操作）。
+        let devs = self.known_device_ids();
+        let manual = self.config.lock().unwrap_or_else(|e| e.into_inner()).manual_peers.clone();
+        let route_addrs: HashSet<String> = self.peer_routes.lock().unwrap_or_else(|e| e.into_inner()).iter()
+            .filter(|(k, _)| parse_hex16(k).is_some())
+            .flat_map(|(_, r)| [r.lan.clone(), r.remote.clone()])
+            .filter(|a| !a.is_empty())
+            .collect();
+        let manual_only: Vec<String> = manual.into_iter().filter(|a| !route_addrs.contains(a)).collect();
+
+        let covered = self.peer_covered_seq.lock().unwrap_or_else(|e| e.into_inner());
+        if devs.is_empty() && manual_only.is_empty() {
+            return cur > self.covered_change_seq.load(Ordering::SeqCst);
+        }
+        for dev in &devs {
+            if covered.get(dev).copied().unwrap_or(0) < cur {
+                return true;
+            }
+        }
+        for addr in &manual_only {
+            if covered.get(&format!("addr:{addr}")).copied().unwrap_or(0) < cur {
+                return true;
+            }
+        }
+        false
     }
 
     /// 排一轮本地未推送数据的补推：`push_seq` 只用于「更新的排程接管旧排程」（防抖合并），
@@ -1483,8 +1546,19 @@ impl SyncService {
             }
             return;
         }
-        // 本地确有未覆盖写入：清掉 4 秒合并窗口豁免限制，立即尝试推给已配对设备。
-        self.peer_last_ok_ms.lock().unwrap().clear();
+        // 本地确有未覆盖写入：只对尚未覆盖到当前 change_seq 的 peer 清掉 4 秒合并窗口（已覆盖的对端不陪跑重连）。
+        let uncovered_devs: Vec<String> = {
+            let cur = self.change_seq.load(Ordering::SeqCst);
+            let devs = self.known_device_ids();
+            let covered = self.peer_covered_seq.lock().unwrap_or_else(|e| e.into_inner());
+            devs.into_iter().filter(|d| covered.get(d).copied().unwrap_or(0) < cur).collect()
+        };
+        {
+            let mut last_ok = self.peer_last_ok_ms.lock().unwrap_or_else(|e| e.into_inner());
+            for d in uncovered_devs {
+                last_ok.remove(&d);
+            }
+        }
         let _ = self.sync_all_paired_inner(false);
         if self.has_unpushed_local_changes() {
             // 仍未覆盖（对端忙/暂时连不上）：按有界退避继续补推直到覆盖或暂停关闭，绝不设 5 次硬上限抛弃数据。
@@ -2593,5 +2667,51 @@ mod progress_tail_unit_tests {
         let conn_to = "连接 192.168.1.9:7837 失败：由于连接方在一段时间后没有正确答复 (os error 10060)";
         assert_eq!(sync_error_kind(conn_to), "connect");
         assert!(friendly_sync_error(conn_to).contains("自动重试"));
+    }
+
+    #[test]
+    fn per_peer_covered_watermark_does_not_mask_offline_peer_c() {
+        unsafe { std::env::set_var("ITM_NO_AUTODISCOVER", "1"); }
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-tmp")
+            .join(format!("per-peer-watermark-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let svc = SyncService::with_ports(root.clone(), 0, 0).expect("创建测试 SyncService");
+
+        // 两台目标对端 B、C（用合法 32 位 hex device_hex 写入路由表，known_device_ids 即可识别）
+        let dev_b = "11111111111111111111111111111111".to_string();
+        let dev_c = "22222222222222222222222222222222".to_string();
+        svc.set_peer_routes(&dev_b, "127.0.0.1:39101", "");
+        svc.set_peer_routes(&dev_c, "127.0.0.1:39102", "");
+
+        svc.change_seq.store(5, Ordering::SeqCst);
+        assert!(svc.has_unpushed_local_changes(), "初始两台都未覆盖，应有未推送变更");
+
+        // B 成功同步到 seq=5：只覆盖 B，不能掩盖离线的 C！
+        svc.mark_session_covered(5, &dev_b, "127.0.0.1:39101");
+        assert!(svc.has_unpushed_local_changes(), "B 成功但 C 离线未覆盖时，仍须保留未推送状态继续补推");
+        assert_eq!(svc.covered_change_seq.load(Ordering::SeqCst), 0, "全局兼容水位也应反映最落后的目标 peer 而非最大值");
+
+        // C 随后也成功同步到 seq=5 → 两台都覆盖，停止补推。
+        svc.mark_session_covered(5, &dev_c, "127.0.0.1:39102");
+        assert!(!svc.has_unpushed_local_changes(), "B、C 均覆盖到当前 change_seq 后才算全部推完");
+        assert_eq!(svc.covered_change_seq.load(Ordering::SeqCst), 5);
+
+        // 会话进行中又发生本地写入（seq 5→6）：B 按旧水位 5 成功不能掩盖 seq=6 的新写入。
+        svc.change_seq.store(6, Ordering::SeqCst);
+        svc.mark_session_covered(5, &dev_b, "127.0.0.1:39101");
+        assert!(svc.has_unpushed_local_changes(), "会话开始后新写入 seq=6 未被覆盖，必须继续补推");
+        svc.mark_session_covered(6, &dev_b, "127.0.0.1:39101");
+        assert!(svc.has_unpushed_local_changes(), "B 覆盖到 6 但 C 仍在 5，仍未全推完");
+        svc.mark_session_covered(6, &dev_c, "127.0.0.1:39102");
+        assert!(!svc.has_unpushed_local_changes(), "B、C 都覆盖到 6 后停止补推");
+
+        // 单调性：迟到的小水位回写不得降低已覆盖水位。
+        svc.mark_session_covered(3, &dev_b, "127.0.0.1:39101");
+        assert!(!svc.has_unpushed_local_changes(), "旧会话迟到回写不得把水位倒退");
+
+        drop(svc);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -315,6 +315,8 @@ pub struct TaskRegistry {
     seq: Arc<AtomicU64>,
     /// 正在跑的任务数（用于并发上限判断）；用 Arc 以便任务线程递减。
     active: Arc<AtomicU64>,
+    /// 恢复备份等独占维护期间禁止登记新的后台任务（与 tasks map 锁内原子检查配套，杜绝「先检查后登记」TOCTOU）。
+    background_paused: Arc<AtomicBool>,
 }
 
 impl TaskRegistry {
@@ -335,6 +337,15 @@ impl TaskRegistry {
         self.active.load(Ordering::SeqCst)
     }
 
+    /// 独占维护（如恢复备份）开始前置位：此后任何后台 spawn 在 map 锁内直接拒绝，不再登记 Running 任务。
+    pub fn set_background_paused(&self, paused: bool) {
+        self.background_paused.store(paused, Ordering::SeqCst);
+    }
+
+    pub fn is_background_paused(&self) -> bool {
+        self.background_paused.load(Ordering::SeqCst)
+    }
+
     /// 前端自己带任务号登记（耗时操作在请求线程里同步执行，但进度实时可读）。
     ///
     /// 为什么不让后端生成任务号：响应要等操作跑完才返回，任务号必须在那之前就交给前端。
@@ -346,18 +357,23 @@ impl TaskRegistry {
     /// 带类型与上下文登记任务（耗时操作在请求线程同步执行时使用）。
     pub fn begin_typed(&self, id: &str, label: &str, kind: &str, context: Value) -> TaskHandle {
         self.purge_finished();
-        // 空任务号不能共用 "" 键反复覆盖，自动生成唯一内部任务号。
-        let owned_id;
-        let id: &str = if id.trim().is_empty() {
-            owned_id = self.next_id();
-            &owned_id
+        let mut map = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        // 空任务号自动生成唯一内部任务号；同号已有 Running 任务时绝不顶掉运行中任务，自动换发不冲突的新号。
+        // 已结束（非 Running）的同号允许复用原 id（前端带同一任务号轮询同步耗时操作），旧令牌 handle 不能改新任务。
+        let final_id = if id.trim().is_empty() {
+            self.next_id()
+        } else if map.get(id).map(|t| t.state == TaskState::Running).unwrap_or(false) {
+            loop {
+                let cand = self.next_id();
+                if !map.get(&cand).map(|t| t.state == TaskState::Running).unwrap_or(false) {
+                    break cand;
+                }
+            }
         } else {
-            id
+            id.to_string()
         };
-        let (task, handle) = self.make_task(id, label, kind, context);
-        if let Ok(mut map) = self.tasks.lock() {
-            map.insert(id.to_string(), task);
-        }
+        let (task, handle) = self.make_task(&final_id, label, kind, context);
+        map.insert(final_id, task);
         handle
     }
 
@@ -409,34 +425,80 @@ impl TaskRegistry {
     where
         F: FnOnce(&TaskHandle) -> Result<Value, String> + Send + 'static,
     {
+        self.spawn_internal(id, label, kind, context, &[], "", work)
+    }
+
+    /// 带单例互斥的后台启动：容量、同 id Running、`singleton_kinds` 运行中互斥与插入计数在同一次 map 锁内完成。
+    pub fn spawn_singleton_as<F>(
+        &self,
+        id: Option<&str>,
+        label: &str,
+        kind: &str,
+        context: Value,
+        singleton_kinds: &[&str],
+        singleton_err: &str,
+        work: F,
+    ) -> Result<TaskHandle, String>
+    where
+        F: FnOnce(&TaskHandle) -> Result<Value, String> + Send + 'static,
+    {
+        self.spawn_internal(id, label, kind, context, singleton_kinds, singleton_err, work)
+    }
+
+    fn spawn_internal<F>(
+        &self,
+        id: Option<&str>,
+        label: &str,
+        kind: &str,
+        context: Value,
+        singleton_kinds: &[&str],
+        singleton_err: &str,
+        work: F,
+    ) -> Result<TaskHandle, String>
+    where
+        F: FnOnce(&TaskHandle) -> Result<Value, String> + Send + 'static,
+    {
         self.purge_finished();
-        if self.active_count() >= MAX_ACTIVE_TASKS as u64 {
-            return Err("同时进行的操作太多，请等当前操作完成后再试".into());
-        }
-        let id = match id.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(s) => {
-                if let Ok(map) = self.tasks.lock() {
-                    if let Some(existing) = map.get(s) {
-                        if existing.state == TaskState::Running {
-                            return Err("该任务已在运行中，请勿重复启动".into());
-                        }
-                    }
-                }
-                s.to_string()
-            }
+        let requested_id = id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let task_id = match &requested_id {
+            Some(s) => s.clone(),
             None => self.next_id(),
         };
-        let (task, handle) = self.make_task(&id, label, kind, context);
-        if let Ok(mut map) = self.tasks.lock() {
-            map.insert(id.clone(), task);
-        } else {
-            return Err("任务注册失败".into());
+        let (task, handle) = self.make_task(&task_id, label, kind, context);
+        {
+            let mut map = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            if self.background_paused.load(Ordering::SeqCst) {
+                return Err("正在恢复备份，请稍后再试".into());
+            }
+            let running_now = map.values().filter(|t| t.state == TaskState::Running).count();
+            if running_now >= MAX_ACTIVE_TASKS {
+                return Err("同时进行的操作太多，请等当前操作完成后再试".into());
+            }
+            if requested_id.is_some()
+                && map.get(&task_id).map(|t| t.state == TaskState::Running).unwrap_or(false)
+            {
+                return Err("该任务已在运行中，请勿重复启动".into());
+            }
+            if !singleton_kinds.is_empty()
+                && map.values().any(|t| {
+                    t.state == TaskState::Running && singleton_kinds.iter().any(|k| t.kind == *k)
+                })
+            {
+                let msg = if singleton_err.is_empty() {
+                    "已有同类任务正在进行，请等它完成后再试".to_string()
+                } else {
+                    singleton_err.to_string()
+                };
+                return Err(msg);
+            }
+            map.insert(task_id.clone(), task);
+            self.active.fetch_add(1, Ordering::SeqCst);
         }
-        self.active.fetch_add(1, Ordering::SeqCst);
         let worker = handle.clone();
         let active = self.active.clone();
+        let handle_token = handle.token;
         let spawned = std::thread::Builder::new()
-            .name(format!("itm-task-{id}"))
+            .name(format!("itm-task-{task_id}"))
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&worker)));
                 match result {
@@ -452,7 +514,9 @@ impl TaskRegistry {
         if spawned.is_err() {
             self.active.fetch_sub(1, Ordering::SeqCst);
             if let Ok(mut map) = self.tasks.lock() {
-                map.remove(&id);
+                if map.get(&task_id).map(|t| t.token) == Some(handle_token) {
+                    map.remove(&task_id);
+                }
             }
             return Err("无法启动后台任务（线程创建失败）".into());
         }
@@ -746,18 +810,30 @@ mod tests {
         let reg = TaskRegistry::new();
         let h1 = reg.begin("dup-task", "第一批");
         h1.stage("旧阶段", Some(30));
+        // P1-7：同 id 仍在 Running 时 begin_typed 不顶掉运行中任务，自动换发新任务号。
         let h2 = reg.begin("dup-task", "第二批");
-        h1.stage("旧任务晚到阶段", Some(99));
-        h1.succeed(Some(json!("old")), "旧完成");
+        assert_ne!(h1.id(), h2.id(), "运行中同号 begin 必须换发新任务号");
+        h1.stage("旧任务阶段更新", Some(40));
+        let snap_old = reg.snapshot(h1.id()).expect("旧任务仍应在 map 中且独立存活");
+        assert_eq!(snap_old.label, "第一批");
+        assert_eq!(snap_old.state, TaskState::Running, "新 begin 不得顶掉仍在运行的旧任务");
+        assert_eq!(reg.snapshot(h2.id()).unwrap().label, "第二批");
+
+        h1.succeed(Some(json!("first")), "第一批完成");
+        assert_eq!(reg.snapshot(h1.id()).unwrap().state, TaskState::Done);
+        assert_eq!(reg.snapshot(h2.id()).unwrap().state, TaskState::Running, "旧任务收尾不影响新任务");
+
+        // 已结束（非 Running）的同 id 允许复用原 id（前端带同一任务号轮询同步耗时操作）；旧令牌句柄不能覆盖新任务。
+        let h3 = reg.begin("dup-task", "复用已完成号");
+        assert_eq!(h3.id(), "dup-task");
         h1.fail("旧失败");
-
         let snap = reg.snapshot("dup-task").expect("新任务应在 map 中");
-        assert_eq!(snap.label, "第二批");
-        assert_eq!(snap.state, TaskState::Running, "旧 handle 不得把新任务标完成");
+        assert_eq!(snap.label, "复用已完成号");
+        assert_eq!(snap.state, TaskState::Running, "旧 handle 不得把新任务标失败");
         assert_eq!(snap.error, None);
-        assert_ne!(snap.result, Some(json!("old")));
 
-        h2.succeed(Some(json!("new")), "已完成");
+        h3.succeed(Some(json!("new")), "已完成");
+        h2.succeed(Some(json!("second")), "第二批完成");
         let snap2 = reg.snapshot("dup-task").unwrap();
         assert_eq!(snap2.state, TaskState::Done);
         assert_eq!(snap2.result, Some(json!("new")));

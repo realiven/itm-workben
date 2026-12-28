@@ -572,18 +572,30 @@ fn main() -> wry::Result<()> {
     });
 }
 
+/// 长任务并发执行计数与 RAII 守卫（防异常 panic 漏减计数）。
+static LONG_TASKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+struct LongTaskGuard;
+impl Drop for LongTaskGuard {
+    fn drop(&mut self) {
+        LONG_TASKS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// 自定义协议固定工作线程池：普通请求（页面、静态资源、缩略图、常规 API）复用固定 12 个线程，
 /// 不再每张缩略图请求都 `thread::spawn` 新建一个 OS 线程（一页几百张图时线程创建与调度开销极大）。
-/// 耗时导出/备份/恢复等长任务走独立线程，绝不占满线程池导致进度查询排队。
+/// 队列改为有界（128）：防止高并发/恶意请求无限囤积请求体到内存；队列满立即回 503 忙，绝不阻塞 WebView2 回调。
+/// 耗时导出/备份/恢复等长任务走独立线程（并发上限 8，超出回 503），绝不占满线程池导致进度查询排队。
 fn dispatch_protocol_request(
     request: wry::http::Request<Vec<u8>>,
     state: Arc<AppState>,
     responder: wry::RequestAsyncResponder,
 ) {
     type Job = Box<dyn FnOnce() + Send + 'static>;
-    static POOL_TX: std::sync::OnceLock<std::sync::mpsc::Sender<Job>> = std::sync::OnceLock::new();
+    static POOL_TX: std::sync::OnceLock<std::sync::mpsc::SyncSender<Job>> = std::sync::OnceLock::new();
+    const QUEUE_CAP: usize = 128;
+    const MAX_LONG_TASKS: usize = 8;
     let tx = POOL_TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Job>(QUEUE_CAP);
         let rx = Arc::new(std::sync::Mutex::new(rx));
         for i in 0..12 {
             let rx = rx.clone();
@@ -610,17 +622,80 @@ fn dispatch_protocol_request(
         || uri_path == "/api/blobs/gc"
         || uri_path == "/api/pick-folder"
         || uri_path == "/api/update/apply";
+
+    // responder 共享句柄：任务成功派发时由执行线程取走并 respond；派发被拒时外层仍持有它回 503。
+    let responder_shared = Arc::new(std::sync::Mutex::new(Some(responder)));
+    let responder_in_job = responder_shared.clone();
     let task = move || {
         let resp = handle_request(request, &state);
-        responder.respond(resp);
+        if let Some(r) = responder_in_job.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            r.respond(resp);
+        }
     };
+
+    let busy_response = |msg: &str| -> wry::http::Response<std::borrow::Cow<'static, [u8]>> {
+        let bytes = serde_json::to_vec(&serde_json::json!({ "ok": false, "error": msg })).unwrap_or_default();
+        wry::http::Response::builder()
+            .status(503)
+            .header("Content-Type", "application/json; charset=utf-8")
+            .header("Cache-Control", "no-cache")
+            .header("Retry-After", "1")
+            .body(std::borrow::Cow::Owned(bytes))
+            .unwrap()
+    };
+
     if is_long_task {
-        std::thread::spawn(task);
-    } else if let Err(e) = tx.send(Box::new(task)) {
-        // 线程池异常不可用时兜底直接独立线程执行，绝不丢请求。
-        let job = e.0;
-        std::thread::spawn(job);
+        if LONG_TASKS.fetch_add(1, Ordering::SeqCst) >= MAX_LONG_TASKS {
+            LONG_TASKS.fetch_sub(1, Ordering::SeqCst);
+            if let Some(r) = responder_shared.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                r.respond(busy_response("服务繁忙（进行中的长任务较多），请稍后重试"));
+            }
+            return;
+        }
+        std::thread::spawn(move || {
+            let _guard = LongTaskGuard;
+            task();
+        });
+    } else {
+        match tx.try_send(Box::new(task)) {
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Full(job)) => {
+                // 队列满：绝不 send 阻塞协议回调线程，立即回 503 JSON。
+                drop(job);
+                if let Some(r) = responder_shared.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    r.respond(busy_response("服务繁忙，请稍后重试"));
+                }
+            }
+            Err(mpsc::TrySendError::Disconnected(job)) => {
+                // 线程池异常不可用时兜底直接独立线程执行，绝不丢请求。
+                std::thread::spawn(job);
+            }
+        }
     }
+}
+
+/// 按 API 路由给出请求体硬上限（字节）：分片 16 MiB、照片批次与普通 API 64 MiB、备份恢复 4 GiB。
+fn api_body_limit(path: &str) -> Option<u64> {
+    match path {
+        "/api/restore" => Some(4 * 1024 * 1024 * 1024),
+        "/api/daily/video/chunk" => Some(itm_webui::video_upload::MAX_SINGLE_CHUNK_BYTES as u64),
+        "/api/photo-batch/add" => Some(itm_webui::upload_batch::MAX_SINGLE_BYTES as u64),
+        _ if path.starts_with("/api/") => Some(64 * 1024 * 1024),
+        _ => None,
+    }
+}
+
+fn request_too_large_response(limit_bytes: u64) -> wry::http::Response<std::borrow::Cow<'static, [u8]>> {
+    let msg = format!("上传内容过大（超过上限 {} MB）", limit_bytes / 1024 / 1024);
+    let bytes = serde_json::to_vec(&serde_json::json!({ "ok": false, "error": msg })).unwrap_or_default();
+    let len = bytes.len();
+    wry::http::Response::builder()
+        .status(413)
+        .header("Content-Type", "application/json; charset=utf-8")
+        .header("Content-Length", len.to_string())
+        .header("Cache-Control", "no-cache")
+        .body(std::borrow::Cow::Owned(bytes))
+        .unwrap()
 }
 
 /// 是否开启每请求访问日志：默认关闭（日常运行每张图片都不写磁盘日志），
@@ -650,11 +725,29 @@ fn handle_request(
         .get("content-type")
         .map(|v| v.to_str().unwrap_or("").to_ascii_lowercase())
         .unwrap_or_default();
+    // 前置请求体上限拦截：在 JSON 解析前同时核对 Content-Length 声明值与当前请求体长度，超限直接 413 不进入 route。
+    if let Some(limit) = api_body_limit(&path) {
+        let content_len = request
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        let declared_over = content_len.map(|n| n > limit).unwrap_or(false);
+        let actual_over = (request.body().len() as u64) > limit;
+        if declared_over || actual_over {
+            return request_too_large_response(limit);
+        }
+    }
     let range_hdr = request.headers().get("range").map(|v| v.to_str().unwrap_or("").to_string());
     let is_binary_upload = path == "/api/restore"
         || (path == "/api/photo-batch/add" && content_type_hdr.starts_with("application/octet-stream"))
         || (path == "/api/daily/video/chunk" && content_type_hdr.starts_with("application/octet-stream"));
     let raw_body = request.into_body();
+    if let Some(limit) = api_body_limit(&path) {
+        if (raw_body.len() as u64) > limit {
+            return request_too_large_response(limit);
+        }
+    }
     let body: Value = if raw_body.is_empty() || is_binary_upload {
         Value::Null
     } else {
@@ -1155,4 +1248,57 @@ fn resolve_photo_path(
         return None;
     }
     Some(full)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::path::PathBuf;
+
+    static PROTO_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn proto_request(path: &str, content_type: &str, content_length: Option<u64>, body: Vec<u8>) -> wry::http::Request<Vec<u8>> {
+        let mut b = wry::http::Request::builder()
+            .method("POST")
+            .uri(format!("http://itm.local{path}"))
+            .header("content-type", content_type);
+        if let Some(cl) = content_length {
+            b = b.header("content-length", cl.to_string());
+        }
+        b.body(body).unwrap()
+    }
+
+    #[test]
+    fn protocol_rejects_oversized_bodies_with_413_before_route() {
+        let _g = PROTO_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { std::env::set_var("ITM_NO_AUTODISCOVER", "1"); }
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-tmp")
+            .join(format!("proto-413-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("data").join("import")).unwrap();
+        let state = AppState::new(base.join("data"));
+
+        // 1) 视频分片实际体超 16 MiB → 413
+        let big_chunk = vec![0u8; itm_webui::video_upload::MAX_SINGLE_CHUNK_BYTES + 1];
+        let r1 = handle_request(proto_request("/api/daily/video/chunk?batch=abc&seq=1&offset=0", "application/octet-stream", None, big_chunk), &state);
+        assert_eq!(r1.status(), 413, "超大视频分片应返回 HTTP 413");
+        let v1: Value = serde_json::from_slice(r1.body()).unwrap();
+        assert_eq!(v1["ok"], false);
+        assert!(v1["error"].as_str().unwrap_or("").contains("上传内容过大"));
+        // 2) Content-Length 声明值超限（即便实际 body 很小）也必须 413 且不进入 handler
+        let r2 = handle_request(proto_request("/api/restore", "application/zip", Some(5 * 1024 * 1024 * 1024), vec![1, 2, 3]), &state);
+        assert_eq!(r2.status(), 413, "restore 声明 Content-Length 超 4GiB 应返回 413");
+        // 3) 普通 JSON API 体超 64 MiB → 413
+        let big_json = format!("{{\"pad\":\"{}\"}}", "x".repeat(64 * 1024 * 1024 + 16));
+        let r3 = handle_request(proto_request("/api/daily/video/chunk", "application/json", None, big_json.into_bytes()), &state);
+        assert_eq!(r3.status(), 413, "超 64MiB 的普通 API body 应返回 413");
+        // 4) 正常小请求不返回 413
+        let r4 = handle_request(proto_request("/api/photo-batch/add?batch=nosuch&name=a.jpg", "application/octet-stream", None, b"tiny".to_vec()), &state);
+        assert_ne!(r4.status(), 413);
+        let v4: Value = serde_json::from_slice(r4.body()).unwrap_or_else(|_| json!({}));
+        assert_eq!(v4["ok"], false, "不存在批次应返回业务失败而非解析错误: {v4}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
