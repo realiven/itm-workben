@@ -1,5 +1,23 @@
 # 更新日志
 
+## v1.0.28（2026-12-29 发布）
+
+本版把已建好的 **Gitee 国内公开镜像仓正式接入为默认第二在线更新通道**，并把 Gitee 代码与发行版镜像、同步脚本在真实环境首跑暴露的问题一次修稳。主更新通道仍为 v1.0.27 已上线的「GitHub 官方 API→CDN 并发压缩包」（下载量减半、断点续传），Gitee 在其之后自动兜底，不改变「GitHub 为主仓库与正式发版地」的结构。
+
+**升级方式与兼容**：在软件侧边栏点「检查更新」→ 发现新版本后点「立即更新」→ 程序自动下载、验签并重启完成升级（从 `v1.0.27` 升级会自带新下载器；从 `v1.0.26` 及更早版本升级这一次若旧下载器仍慢，可用便携 zip 兜底：托盘右键「关闭」退出旧程序后，只把 zip 内 `itm-workben.exe`、`WebView2Loader.dll`、`itm-workben.ico` 覆盖到原程序目录，`data` 文件夹不动）。本版**同步协议仍为 v9、数据库格式仍为 v22，与 v1.0.27 / v1.0.26 可直接互相连接同步**（与 v1.0.25 及更早的 v8 节点仍明确拒绝握手，不会传坏数据）。全新安装/手动下载可直接从 Gitee 国内发行版页（`https://gitee.com/realiven/itm-workben/releases`）下载单一便携 zip，也可走 GitHub Release。
+
+- **内置 Gitee 国内备用更新通道默认启用（`itm-sync/src/update.rs`）**：
+  - `DEFAULT_GITEE_REPO_URL` 填入已实名公开的 `https://gitee.com/realiven/itm-workben`，默认源顺序固定为：**① GitHub 官方 API→CDN 直连** → **② Gitee 国内镜像** → **③ 可达的环境/系统代理（先过 TCP 可达预检）** → **④ GitHub 网页直连** → **⑤ 公共加速镜像**。当 GitHub 匿名 API 触发共享出口限流（60 次/小时/IP 返回 403/429）或 CDN 下载异常时，自动落到 Gitee 国内通道；保持多通道互备，绝不退化为只走 Gitee 单一源。
+  - Gitee 通道查询最新 tag 优先走公开 API（无需用户令牌），遇到匿名 API 限流自动退到网页 `/releases/latest` 跳转解析最终 `/tag/<tag>` 地址（不占 API 配额）；附件按 tag 拼 `/releases/download/<tag>/<file>` 匿名下载，支持跳转至 `attach_files` 与 `foruda.gitee.com` 的两级 302 链路。
+  - **Gitee 下载参数按真实 CDN 实测调优**：实测 `foruda.gitee.com` 对本项目 7.3MB 压缩包带宽约 190~320 KB/s 且偶有短时波动、不支持 HTTP Range（断点续传无效），原 Gitee 低速熔断线 128 KiB/s/6s 余量偏小容易误杀正常波动链路，现放宽为 **64 KiB/s 持续 10 秒判死链**（zip 单流最大 180s 不变；散文件回退单流最大时限调整为 300s，保证 15MB 主程序在 64 KiB/s 边缘速度下也能下完），失败整包有界重试后自动切下一源。
+  - 强制 Gitee 单通道真实免代理实测：查最新版本并验签约 **1.56 秒**，完整下载便携压缩包+解压逐文件 SHA-256 核对+Ed25519 签名清单总验签组装约 **22.8 秒**通过；默认 GitHub 地址（含 Gitee 第二通道同时参与清单竞速）实测约 **22.0 秒**通过。
+- **Gitee 代码与发行版双镜像落地（`scripts/sync_gitee_release.py` 实跑修复）**：
+  - Gitee 仓库已推送 `main` 与全部历史 Git 标签，本地配置独立远端 `gitee`（SSH 公钥认证，不污染 `origin`）；每次正式发版 GitHub Release 6 个资产（便携 zip + `itm-workben.exe` + `WebView2Loader.dll` + `itm-workben.ico` + `manifest.txt` + `manifest.sig`）同步上传 Gitee 同名发行版，文件命名与 GitHub 完全一致，默认只保留最近 **10** 个发行版的自定义二进制附件（只精确删除老附件，保留全部发行版说明页与 Git tag，稳态占用约 215 MB，低于免费仓 1GB 附件配额上限）。
+  - 修复 Windows 控制台/管道默认 GBK 编码下打印 `✓` 导致 `UnicodeEncodeError` 中断同步的问题：标准输出/错误流统一按 UTF-8 输出，状态标记改为 ASCII `[OK]`；`--token-file` 读取兼容 UTF-8 BOM。
+  - 匿名下载核验由一次性 `resp.read(256MB)` 整包驻留内存（遇 CDN 停滞最长干等 180s 且无重试）改为 **256 KB 分块流式写临时文件并同步计算 SHA-256**（核验完自动清理临时文件、不整包驻留内存），单段 **30 秒**无新字节判停滞、单文件总时限 **240 秒**，失败最多自动重试 **3 次**并给出明确原因。
+- **测试加固**：修复更新器 4 处非阻塞模拟 HTTP 服务器 `accept()` 循环把客户端短连接提前 RST 引发的 `ConnectionReset`/`ConnectionAborted` 误判为致命错误直接退出（导致高并发下重试请求无人受理偶发失败），现按瞬时连接事件继续循环，**全部原有测试断言保持不变**；新增默认通道顺序单测与真实 Gitee 强制通道联网测试（`#[ignore]` 手动触发）。`manifest.txt` 格式零改动（不加任何新行类型，旧版客户端解析不受影响）。
+- **验证**：`release-web.ps1 -Version 1.0.28` 构建与打包成功（release 构建 0 警告），官方发布门槛 `powershell -ExecutionPolicy Bypass -File scripts\ci-gates.ps1` 全部通过（exit 0）：全工作区 **75 个测试目标 500 通过 / 0 失败 / 6 忽略**（另第 3 步导出一致性单独重跑 `itm-docs` **11 目标 51 通过 / 0 失败**），导出 golden 字节一致通过；内存预算实测托盘稳定工作集 **12.6 MB**（≤25 MB）、开窗 `PeakWorkingSet` **48.6 MB**（≤70 MB，100ms 采样 WS 峰值 46.9 MB）。
+
 ## v1.0.27（2026-12-29 发布）
 
 本次按实际使用反馈集中解决三件大事：**在线更新慢/卡死与下载器自身缺陷修复**、**全站数据安全与稳定性集中审计修复（P0/P1 共 30 余项）**、**按拍板加回图片与视频拖拽上传（含文件夹与视频断点续传、全套中文报错）**。同时修复多处报告导出确定性与底层同步卡死隐患。

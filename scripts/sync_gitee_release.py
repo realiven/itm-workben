@@ -29,12 +29,18 @@ import hashlib
 import json
 import os
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
+
+# Windows 控制台/管道默认编码常为 GBK：统一按 UTF-8 输出，避免特殊符号导致 UnicodeEncodeError 中断同步。
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
 
 API_ROOT = "https://gitee.com/api/v5"
 UA = "itm-workben-gitee-release/1.0"
@@ -127,16 +133,57 @@ def upload_multipart(path: str, token: str, file_path: Path, timeout: int = 600)
         raise GiteeError(e.code, msg, path) from None
 
 
-def anon_download(url: str, timeout: int = 120) -> bytes:
-    """不带任何令牌的公网匿名下载（直连，绕开环境代理）。"""
+def _stream_download_once(url: str, dest: Path, stall_secs: int = 30, total_secs: int = 240) -> tuple[int, str]:
+    """单次流式下载到本地临时文件：边读边算 SHA-256 不整包驻留内存；单段 stall_secs 无新字节判停滞，总长受 total_secs 限制。"""
     req = urllib.request.Request(url, headers={"User-Agent": UA}, method="GET")
-    with OPENER.open(req, timeout=timeout) as resp:
+    hasher = hashlib.sha256()
+    total = 0
+    started = time.monotonic()
+    max_bytes = 256 * 1024 * 1024
+    with OPENER.open(req, timeout=stall_secs) as resp:
         if resp.status != 200:
-            raise RuntimeError(f"匿名下载返回 HTTP {resp.status}：{url}")
-        data = resp.read(256 * 1024 * 1024 + 1)
-        if len(data) > 256 * 1024 * 1024:
-            raise RuntimeError(f"匿名下载文件异常过大：{url}")
-        return data
+            raise RuntimeError(f"匿名下载返回 HTTP {resp.status}")
+        with open(dest, "wb") as out:
+            while True:
+                if time.monotonic() - started > total_secs:
+                    raise TimeoutError(f"匿名下载超过总时限 {total_secs}s（已收 {total} B）")
+                chunk = resp.read(256 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise RuntimeError(f"匿名下载文件超过 256MB 安全上限：{url}")
+                hasher.update(chunk)
+                out.write(chunk)
+            out.flush()
+            os.fsync(out.fileno())
+    return total, hasher.hexdigest()
+
+
+def anon_download_verify(url: str, expected_sha: str, retries: int = 3, total_secs: int = 240) -> tuple[int, str]:
+    """不带令牌的公网匿名下载核验：流式落盘算哈希，失败自动重试（默认共 3 次），不整包读入内存。"""
+    work_dir = Path(__file__).resolve().parent.parent / "target" / ".gitee-verify"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix="anon-", suffix=".part", dir=str(work_dir))
+    os.close(fd)
+    tmp = Path(tmp_name)
+    last_err: Exception | None = None
+    try:
+        for attempt in range(1, retries + 1):
+            try:
+                tmp.unlink(missing_ok=True)
+                total, sha = _stream_download_once(url, tmp, stall_secs=30, total_secs=total_secs)
+                if sha != expected_sha:
+                    raise RuntimeError(f"内容哈希不一致（本地 {expected_sha[:16]}… vs 线上 {sha[:16]}…）")
+                return total, sha
+            except Exception as e:  # noqa: BLE001 - 统一给原因并有限重试
+                last_err = e
+                print(f"  [重试] 匿名下载核验第 {attempt}/{retries} 次未过：{type(e).__name__}: {e}", flush=True)
+                if attempt < retries:
+                    time.sleep(1.5 * attempt)
+        raise RuntimeError(f"匿名公网下载核验连续 {retries} 次失败：{url}；最后错误：{last_err}")
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def sha256_bytes(b: bytes) -> str:
@@ -293,7 +340,7 @@ def main() -> int:
 
     token = ""
     if args.token_file:
-        token = Path(args.token_file).read_text(encoding="utf-8").strip()
+        token = Path(args.token_file).read_text(encoding="utf-8-sig").strip()
     elif os.environ.get("GITEE_TOKEN"):
         token = os.environ["GITEE_TOKEN"].strip()
     if not token and not args.dry_run:
@@ -391,14 +438,8 @@ def main() -> int:
             f"https://gitee.com/{args.repo}/releases/download/"
             f"{urllib.parse.quote(tag)}/{urllib.parse.quote(f.name)}"
         )
-        downloaded = anon_download(pub_url, timeout=180)
-        dl_sha = sha256_bytes(downloaded)
-        if dl_sha != local_sha:
-            raise RuntimeError(
-                f"匿名下载核验失败（内容哈希不一致！）：{f.name}\n"
-                f"本地 {local_sha}\n线上 {dl_sha}\n可能是 Gitee CDN 缓存或上传异常，请稍后重跑。"
-            )
-        print(f"  ✓ 匿名公网下载核验通过：{f.name}（{len(downloaded):,} B，SHA-256 一致）")
+        dl_len, _ = anon_download_verify(pub_url, local_sha, retries=3, total_secs=240)
+        print(f"  [OK] 匿名公网下载核验通过：{f.name}（{dl_len:,} B，SHA-256 一致）")
 
     # 6) 收尾配额整理（确保只保留最新 keep 个发行版的附件）
     if args.keep > 0:

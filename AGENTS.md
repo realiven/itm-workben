@@ -1,6 +1,6 @@
 # 联齐消防工作台 · 开发规则（v1.0.0 起）
 
-> 唯一版本：**1.0.27**。旧 1.x 代码已归档，不在本仓库演化。
+> 唯一版本：**1.0.28**。旧 1.x 代码已归档，不在本仓库演化。
 > 规则冲突时：先看本文件红线，再看 `docs/design/ITM-从零设计.md`。
 
 ## 项目身份
@@ -9,6 +9,7 @@
 - package: workspace 七个 crate：`itm-core` / `itm-import` / `itm-store` / `itm-sync` / `itm-docs` / `itm-view` / `itm-webui`
 - exe: `itm-workben.exe`（发布版）；本地开发版 `itm-workben-dev.exe`
 - repo: `realiven/itm-workben`
+- gitee_mirror: `realiven/itm-workben`（`https://gitee.com/realiven/itm-workben`，代码与 6 资产发行版镜像 + 默认第二更新通道；GitHub 仍主仓）
 - conversation: `itm-workben vX.Y.Z`
 
 ## 目录
@@ -59,6 +60,8 @@ cargo run -p itm-import --offline -- --data "<备份目录>\data" --out "<程序
 **为什么必须走 `dev_test.py` / 定期跑 `dev_gc.py`（2026-12-25 实验核实）**：Cargo 1.100 默认把每个编译单元放在 `target/<profile>/build/<包>/<metadata>/`，`<metadata>` 哈希包含包版本号与编译 profile——每次 bump 根 `Cargo.toml` 版本号再跑全量测试，7 个 crate 的所有测试目标都会另建一整套全新目录（约 30 套测试 exe），Cargo stable 从不自动删除旧哈希目录（`-Z gc` 仍为 nightly 专属）。同一配置重复跑测试本身是 Fresh 收敛的，堆积来自「多版本号/多编译配置历史留档 + 测试临时目录按 PID 命名跑完不自删」。因此：[profile.dev] 已配 `strip = "debuginfo"`（测试 exe 缩约 70%），日常测试请走 `dev_test.py` 而非裸 `cargo test`，让自动回收事件驱动执行（无需后台轮询）。测试基线目录 `.runtime/webui-write-test`、`.runtime/webui-test-data`、`baseline` 等由 `dev_gc.py` 永久保护，严禁当垃圾删除。
 
 发布门槛：`powershell -ExecutionPolicy Bypass -File scripts\ci-gates.ps1 [-Perf]`（全量测试 + 内存预算 + 导出一致性 + 可选 624 MB 吞吐）。长跑监测脚本 `scripts\soak.ps1` 保留备用，不作为发布门槛。
+
+发版双仓同步（经用户确认发版后执行）：commit/tag 同时推 `origin`（GitHub 主仓）与 `gitee`（SSH 加 `-o IPQoS=none -o ServerAliveInterval=15` 防断流）；GitHub Release 传齐 6 资产后，用 `python scripts/sync_gitee_release.py --repo realiven/itm-workben --version <ver> --pkg-dir build/release/updates/itm-update-<ver> --zip build/release/itm-workben-portable-<ver>.zip --keep 10 --include-loose --token-file "<本地令牌文件>"` 同步到 Gitee Release（同样 6 资产，自动做无令牌匿名下载 SHA-256 核验并保留最近 10 版附件）。严禁把客户端默认更新源设成只走 Gitee（保持 GitHub API→CDN 第一、Gitee 第二）。
 
 MinGW 的 `dlltool.exe` 在 `/d/tools/mingw/mingw64/bin`，windows 依赖编译需要它。
 

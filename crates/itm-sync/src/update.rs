@@ -1345,10 +1345,9 @@ fn http_error(url: &str, err: ureq::Error) -> String {
 
 // ==================== 多协议更新源规划（GitHub 官方 API→CDN / Gitee / 代理 / 镜像） ====================
 
-/// 可选的内置 Gitee 国内镜像仓库根地址（例如 `https://gitee.com/<owner>/<repo>`）。
-/// 默认为空（未建 Gitee 仓库前不请求不存在的地址）；建好后填入常量即可让所有用户默认启用。
-/// 任何时候都可用环境变量 `ITM_GITEE_URL` 指定 Gitee 仓库根地址（或把 `ITM_UPDATE_URL` 直接设为 Gitee 仓库地址）。
-pub const DEFAULT_GITEE_REPO_URL: &str = "";
+/// 内置的 Gitee 国内备用更新仓库根地址（只作第二顺位备用，GitHub API→CDN 仍为第一优先）。
+/// 任何时候都可用环境变量 `ITM_GITEE_URL` 覆盖指定其他 Gitee 仓库根地址（或把 `ITM_UPDATE_URL` 直接设为 Gitee 仓库地址仅走 Gitee）。
+pub const DEFAULT_GITEE_REPO_URL: &str = "https://gitee.com/realiven/itm-workben";
 
 /// 规划层额外兜底的公共镜像（排在 GitHub 官方 API 直连、Gitee、用户代理之后，仅作最后备选）。
 const PLAN_MIRRORS: [(&str, &str); 2] = [
@@ -2958,8 +2957,9 @@ fn try_zip_bundle_sources(
                 expected_size: known_size,
                 can_resume,
                 max_time_secs: 180,
-                speed_limit: if is_gitee { 131072 } else { 65536 },
-                speed_time: if is_gitee { 6 } else { 8 },
+                // Gitee foruda 实测约 190 KB/s 且偶有短时波动，128 KiB/s 熔断线过窄易误杀；放宽到 64 KiB/s 持续 10s 判死链。
+                speed_limit: 65536,
+                speed_time: if is_gitee { 10 } else { 8 },
             };
             let stop_s = || cancel.load(Ordering::SeqCst);
             let denom = known_size.unwrap_or(8 * 1024 * 1024).max(1);
@@ -3062,9 +3062,10 @@ fn download_one_loose_non_loopback(
         let opts = CurlStreamOpts {
             expected_size: Some(file.size),
             can_resume: !is_gitee,
-            max_time_secs: 180,
-            speed_limit: if is_gitee { 131072 } else { 65536 },
-            speed_time: if is_gitee { 6 } else { 8 },
+            // Gitee 散文件回退（exe 约 15MB）在 64 KiB/s 下最长需约 235s，给 300s 上限配合 10s 低速熔断。
+            max_time_secs: if is_gitee { 300 } else { 180 },
+            speed_limit: 65536,
+            speed_time: if is_gitee { 10 } else { 8 },
         };
         let stop_s = || cancel.load(Ordering::SeqCst) || abort_all.load(Ordering::SeqCst);
         match curl_download_stream(curl, &url, src.proxy.as_deref(), &hdrs, &part, &opts, &stop_s, &mut *on_part) {
@@ -4596,7 +4597,16 @@ mod tests {
                             }
                         }));
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock
+                                | std::io::ErrorKind::Interrupted
+                                | std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::ConnectionAborted
+                        ) =>
+                    {
+                        // 客户端短连接提前 RST 会让 Windows 下一次 accept 返回 ConnectionReset/Aborted，属瞬时事件，服务器须继续受理后续重试。
                         std::thread::sleep(Duration::from_millis(10));
                     }
                     Err(_) => break,
@@ -4724,7 +4734,16 @@ mod tests {
                             let _ = stream.shutdown(std::net::Shutdown::Write);
                         }
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock
+                                | std::io::ErrorKind::Interrupted
+                                | std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::ConnectionAborted
+                        ) =>
+                    {
+                        // 客户端短连接提前 RST 会让 Windows 下一次 accept 返回 ConnectionReset/Aborted，属瞬时事件，服务器须继续受理后续重试。
                         std::thread::sleep(Duration::from_millis(10));
                     }
                     Err(_) => break,
@@ -4835,7 +4854,16 @@ mod tests {
                             let _ = stream.shutdown(std::net::Shutdown::Write);
                         }
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock
+                                | std::io::ErrorKind::Interrupted
+                                | std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::ConnectionAborted
+                        ) =>
+                    {
+                        // 客户端短连接提前 RST 会让 Windows 下一次 accept 返回 ConnectionReset/Aborted，属瞬时事件，服务器须继续受理后续重试。
                         std::thread::sleep(Duration::from_millis(10));
                     }
                     Err(_) => break,
@@ -4890,7 +4918,16 @@ mod tests {
                             let _ = stream.shutdown(std::net::Shutdown::Write);
                         }
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock
+                                | std::io::ErrorKind::Interrupted
+                                | std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::ConnectionAborted
+                        ) =>
+                    {
+                        // 客户端短连接提前 RST 会让 Windows 下一次 accept 返回 ConnectionReset/Aborted，属瞬时事件，服务器须继续受理后续重试。
                         std::thread::sleep(Duration::from_millis(10));
                     }
                     Err(_) => break,
@@ -5097,5 +5134,80 @@ mod tests {
             "成功后 .partial 暂存目录应已原子改名为 online 目录"
         );
         assert!(elapsed < Duration::from_secs(180), "下载耗时异常过久: {elapsed:?}");
+    }
+
+    #[test]
+    fn planned_sources_default_github_puts_gitee_second() {
+        let _guard = ENV_PROXY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_gitee = std::env::var("ITM_GITEE_URL").ok();
+        unsafe { std::env::remove_var("ITM_GITEE_URL") };
+
+        let plan = plan_sources("https://github.com/realiven/itm-workben/releases/latest/download");
+        let only_gitee = plan_sources("https://gitee.com/realiven/itm-workben");
+
+        if let Some(v) = saved_gitee {
+            unsafe { std::env::set_var("ITM_GITEE_URL", v) };
+        }
+
+        assert!(plan.len() >= 2);
+        assert_eq!(plan[0].flavor, SourceFlavor::GitHubApi, "GitHub API→CDN 仍须第一优先: {plan:?}");
+        assert_eq!(plan[1].flavor, SourceFlavor::Gitee, "内置 Gitee 备用仓须紧随 GitHub 之后第二优先: {plan:?}");
+        assert_eq!(plan[1].url, "https://gitee.com/realiven/itm-workben");
+        assert!(plan[1].proxy.is_none(), "Gitee 直连备用源不应套代理");
+        assert_eq!(only_gitee.len(), 1, "显式指向 Gitee 时仍只走 Gitee 单一源");
+        assert_eq!(only_gitee[0].flavor, SourceFlavor::Gitee);
+    }
+
+    /// 真实网络下载（手动跑）：强制只走 Gitee 通道，从查版本/拉清单验签到便携 zip 下载与全量签名校验端到端验证备用仓。
+    #[test]
+    #[ignore = "需要真实网络"]
+    fn real_gitee_forced_channel_download_works() {
+        let dir = tmp();
+        let root = dir.path().join("app-gitee");
+        fs::create_dir_all(&root).unwrap();
+        let base_url = "https://gitee.com/realiven/itm-workben";
+
+        let t_check = Instant::now();
+        let latest = fetch_latest_version(base_url, &RELEASE_PUBLIC_KEY)
+            .expect("Gitee 强制通道查最新版本并验签应成功");
+        println!("Gitee 强制通道查版本耗时 {:.2} 秒，线上 v{}", t_check.elapsed().as_secs_f64(), latest);
+
+        let t0 = Instant::now();
+        let mut last_pct = u8::MAX;
+        let downloaded = download_update_with_progress(
+            &root,
+            base_url,
+            &RELEASE_PUBLIC_KEY,
+            "0.0.1",
+            &mut |phase: &str, pct: u8, detail: Option<String>| {
+                if pct != last_pct {
+                    last_pct = pct;
+                    println!("[{phase} {pct}%] {}", detail.unwrap_or_default());
+                }
+            },
+        )
+        .expect("Gitee 强制通道完整下载应成功")
+        .expect("应发现比 0.0.1 新的版本");
+        let elapsed = t0.elapsed();
+        println!(
+            "Gitee 强制通道端到端下载+验签组装总耗时: {:.2} 秒（版本 v{}）",
+            elapsed.as_secs_f64(),
+            downloaded.version
+        );
+
+        assert_eq!(downloaded.version, latest, "下载到的版本必须与查到的线上版本一致");
+        let m = load_package(&downloaded.pkg_dir, &RELEASE_PUBLIC_KEY)
+            .expect("Gitee 下载包必须通过 load_package 签名与全部文件哈希校验");
+        assert_eq!(m.version, downloaded.version);
+        let exe = downloaded.pkg_dir.join("itm-workben.exe");
+        assert!(exe.is_file(), "itm-workben.exe 必须存在");
+        let exe_len = fs::metadata(&exe).unwrap().len();
+        assert!(exe_len > 10_000_000, "itm-workben.exe 大小异常: {exe_len}");
+        assert!(!downloaded.pkg_dir.join(".bundle").exists(), "成功后 .bundle 临时目录应已清理");
+        assert!(
+            !updates_root(&root).join(format!(".partial-{}", downloaded.version)).exists(),
+            "成功后 .partial 暂存目录应已原子改名为 online 目录"
+        );
+        assert!(elapsed < Duration::from_secs(300), "Gitee 下载耗时异常过久: {elapsed:?}");
     }
 }
