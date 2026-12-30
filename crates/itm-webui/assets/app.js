@@ -9217,6 +9217,10 @@ async function doBackup(btn) {
 
 // 用 XHR 上传并显示真实进度（fetch 拿不到上传中的字节数）。
 function xhrUpload(url, file, headers, onProgress) {
+  // 磁盘 File 不能直接 xhr.send(File)（WebView2 自定义协议会发成 0 字节导致报“备份文件为空”），统一转 Blob 切片视图发送。
+  const body = (typeof window !== 'undefined' && typeof window.normalizeBinaryBody === 'function')
+    ? window.normalizeBinaryBody(file, 'application/zip')
+    : ((typeof File !== 'undefined' && file instanceof File) ? file.slice(0, file.size, 'application/zip') : file);
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', url, true);
@@ -9228,7 +9232,7 @@ function xhrUpload(url, file, headers, onProgress) {
     }
     xhr.onload = () => resolve({ status: xhr.status, text: xhr.responseText });
     xhr.onerror = () => reject(new Error('网络错误，上传中断'));
-    xhr.send(file);
+    xhr.send(body);
   });
 }
 

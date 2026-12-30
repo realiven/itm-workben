@@ -1,5 +1,20 @@
 # 更新日志
 
+## v1.0.30（2026-12-31 发布）
+
+本版集中修复上传链路中**真实磁盘文件传输丢字节**的严重体验问题：用户在「每日消防巡检」页把图片和视频一起拖进上传区（或单拖图片）时，视频能传成功，图片却全部提示「缺少批次号或照片文件名」；点选照片上传、备份 zip 上传也受同一底层缺陷影响。
+
+**升级方式与兼容**：在软件侧边栏点「检查更新」→ 发现新版本后点「立即更新」→ 程序自动下载、验签并重启完成升级（GitHub API→CDN 第一通道，Gitee 国内镜像第二通道自动兜底）。本版**同步协议仍为 v9、数据库格式仍为 v22**，与 v1.0.29 / v1.0.28 可通过局域网直接互相同步，不影响任何已有记录与照片。
+
+- **根治「拖图片提示缺少文件名 / 备份 zip 提示文件为空」（`ui-task-runners.js`、`app.js`）**：
+  - 根因：WebView2 + wry 自定义协议（`itm://` / `http://itm.localhost`）下，XHR 直接 `send(磁盘 File)`（从资源管理器拖入或 `<input type="file">` 选出的 OS 文件句柄）会把请求体发成 **0 字节**；后端 `/api/photo-batch/add` 收到空 `raw_body` 后落入 JSON 表单分支，误报「缺少批次号或照片文件名」，备份恢复 `/api/restore` 则报「备份文件为空」。
+  - 修复：新增统一的 `normalizeBinaryBody`（挂载于 `window`），二进制 XHR 发送前把 `File` 转成 `file.slice(0, file.size, ...)` 生成的普通 `Blob` 切片视图（Chromium 零拷贝视图，不整读进内存，与视频分片同一条可靠管道）。照片批次暂存（拖拽与点选共用）和备份恢复 `xhrUpload` 全部接入。
+- **后端报错不再误导（`adapter.rs`）**：`photo_batch_add` 按 `body.is_null() || !raw_body.is_empty()` 明确识别二进制通道；二进制通道收到 0 字节时如实返回「照片文件字节未送达（收到 0 字节），请重新上传」，不再误报缺少文件名；原有 JSON base64 兼容调用行为不变。
+- **补真实文件端到端回归测试（不再只靠内存假文件）**：
+  - 新增集成测试 `crates/itm-webui/tests/photo_batch_binary_test.rs`（4 项：二进制通道中文文件名暂存入库落盘可解码、0 字节如实报字节未送达、JSON base64 兼容、前端资源归一钩子守卫）。
+  - 新增独立验收脚本 `scripts/test_drag_real_files.py`：通过 CDP `Input.dispatchDragEvent` 向隔离离屏实例注入**真实磁盘** `.jpg` / `.mp4` / `.zip` 文件路径，覆盖每日混合拖拽（视频 SHA-256 逐字节一致）、纯照片、实测收图拒视频且草稿不丢、承租收图草稿不丢、备份 zip 拖拽恢复完整闭环。CDP 端口钩子 `ITM_CDP_DEBUG_PORT` 仅在 debug 构建（`cfg(debug_assertions)`）编译，正式 release 包不含该钩子。
+- **验证**：`release-web.ps1 -Version 1.0.30` 构建与打包成功（release 构建 **0 警告**，且 release 二进制确认不含 debug CDP 测试钩子）；`powershell -ExecutionPolicy Bypass -File scripts\ci-gates.ps1` 退出码 0（全部门槛通过）：全量测试 **87 个结果组 555 通过 / 0 失败 / 6 忽略**（第 1 步全工作区 76 组 504 通过、第 3 步 `itm-docs` 单独重跑 11 组 51 通过），导出 golden 字节一致性通过；内存预算实测托盘稳定工作集 **8.3 MB**（≤25 MB）、开窗 `PeakWorkingSet` **37.1 MB**（≤70 MB）。真实磁盘文件 CDP 端到端 `scripts/test_drag_real_files.py` **6/6 通过**；本地便携 zip 全新空目录离屏自检退出码 0（`/api/version` 返回 `current=1.0.30`、`data_version=22`、自建 `data/`、未写桌面快捷方式、无 PANIC）。
+
 ## v1.0.29（2026-12-30 发布）
 
 本版把同步收敛为**纯局域网模式**：同步窗口移除“跨网络连接（虚拟 IP）”入口，后端移除手动远程地址与远程回退，只保留同一局域网内的自动发现、配对与双向同步。同步协议仍为 v9、数据库格式仍为 v22，与 v1.0.28 可直接通过局域网互相同步。

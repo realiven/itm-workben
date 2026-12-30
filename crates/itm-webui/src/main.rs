@@ -357,14 +357,24 @@ fn main() -> wry::Result<()> {
     let build_webview = move |window: &tao::window::Window, st: &Arc<AppState>| -> wry::Result<WebView> {
         let state_for_bridge = st.clone();
         let mut web_context = wry::WebContext::new(Some(build_webview_data_dir.clone()));
-        WebViewBuilder::new(window)
+        let wb = WebViewBuilder::new(window)
             .with_web_context(&mut web_context)
             .with_asynchronous_custom_protocol("itm".into(), move |request, responder| {
                 let st = state_for_bridge.clone();
                 dispatch_protocol_request(request, st, responder);
-            })
-            .with_url("itm://localhost/index.html")
-            .build()
+            });
+        // 仅供 debug 自动化测试使用：打开 WebView2 CDP 调试端口以注入真实文件拖拽（正式 release 不编译此段）。
+        #[cfg(all(windows, debug_assertions))]
+        let wb = {
+            use wry::WebViewBuilderExtWindows;
+            match std::env::var("ITM_CDP_DEBUG_PORT") {
+                Ok(port) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => wb.with_additional_browser_args(format!(
+                    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --remote-debugging-port={port} --remote-allow-origins=*"
+                )),
+                _ => wb,
+            }
+        };
+        wb.with_url("itm://localhost/index.html").build()
     };
 
     let mut webview: Option<WebView> = Some(build_webview(&window, &state)?);

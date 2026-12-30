@@ -1141,7 +1141,13 @@ impl AppState {
         }
         let (batch_id, name, bytes_slice);
         let decoded_buf: Vec<u8>;
-        if !req.raw_body.is_empty() {
+        // main.rs 对 application/octet-stream 二进制请求会把 body 置为 Null、原始字节放 raw_body；
+        // 因此 body.is_null() 或 raw_body 非空都走二进制通道。0 字节是字节未送达，不能落入 JSON 分支误报“缺少文件名”。
+        let is_binary_channel = req.body.is_null() || !req.raw_body.is_empty();
+        if is_binary_channel {
+            if req.raw_body.is_empty() {
+                return err("照片文件字节未送达（收到 0 字节），请重新上传");
+            }
             if req.raw_body.len() > crate::upload_batch::MAX_SINGLE_BYTES {
                 return err(format!("上传内容过大（超过上限 {} MB）", crate::upload_batch::MAX_SINGLE_BYTES / 1024 / 1024));
             }

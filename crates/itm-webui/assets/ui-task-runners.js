@@ -286,6 +286,17 @@
     return !!(errOrRes && (errOrRes.cancelled === true || errOrRes.name === 'AbortError' || errOrRes.aborted === true));
   }
 
+  // WebView2 + wry 自定义协议下，直接 xhr.send(磁盘 File) 实测会把请求体发成 0 字节（内存 new File 不复现），
+  // 后端收到空字节后按 JSON 表单解析，误报「缺少批次号或照片文件名」。
+  // File 一律转成 slice 生成的纯 Blob 视图发送（Chromium 零拷贝切片视图，不整读进内存），与视频分片走同一可靠管道。
+  function normalizeBinaryBody(fileOrBlob, contentType) {
+    if (typeof File !== 'undefined' && fileOrBlob instanceof File && typeof fileOrBlob.slice === 'function') {
+      return fileOrBlob.slice(0, fileOrBlob.size, contentType || 'application/octet-stream');
+    }
+    return fileOrBlob;
+  }
+  window.normalizeBinaryBody = normalizeBinaryBody;
+
   // 向后兼容签名 (path, blob, onByteProgress?, signal?)：老调用方只传 2~3 参完全不受影响。
   // 非中止类失败保持原返回结构 resolve({ ok:false, error:'清晰原因' })；signal 中止 reject AbortError。
   function xhrPostBinary(path, fileOrBlob, onByteProgress, signal) {
@@ -293,6 +304,7 @@
       signal = onByteProgress;
       onByteProgress = null;
     }
+    const bodyToSend = normalizeBinaryBody(fileOrBlob, 'application/octet-stream');
     return new Promise((resolve, reject) => {
       if (signal && signal.aborted) { reject(makeAbortError('已取消上传')); return; }
       const xhr = new XMLHttpRequest();
@@ -363,7 +375,7 @@
         signal.addEventListener('abort', onSignalAbort, { once: true });
         if (signal.aborted) { onSignalAbort(); return; }
       }
-      try { xhr.send(fileOrBlob); } catch (e) { finishResolve({ ok: false, error: String((e && e.message) || e) }); }
+      try { xhr.send(bodyToSend); } catch (e) { finishResolve({ ok: false, error: String((e && e.message) || e) }); }
     });
   }
   window.xhrPostBinary = xhrPostBinary;
