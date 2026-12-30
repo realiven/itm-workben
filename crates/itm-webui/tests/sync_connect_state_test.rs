@@ -100,7 +100,7 @@ fn auto_retry_cools_down_but_manual_sync_bypasses_it() {
     drop(l);
     let dead_addr = format!("127.0.0.1:{dead_port}");
     let dev_hex = "00112233445566778899aabbccddeeff";
-    svc.set_peer_routes(dev_hex, &dead_addr, "");
+    svc.set_peer_routes(dev_hex, &dead_addr);
 
     // 第一次自动同步真实尝试并失败（连接拒绝）。
     let r1 = svc.sync_with_peer(dev_hex);

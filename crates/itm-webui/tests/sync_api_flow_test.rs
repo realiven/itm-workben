@@ -136,6 +136,22 @@ fn auto_sync_api_contract() {
     assert_eq!(r["ok"], true);
     assert_eq!(r["data"]["enabled"], true);
 
+    // 纯局域网契约：状态不再下发手动远程地址，手动远程入口已删除。
+    let status = call(&a, "GET", "/api/sync2/status", Value::Null);
+    assert!(status["data"].get("manual_peers").is_none(), "状态不应再下发 manual_peers: {status}");
+    assert!(status["data"].get("peer_list").is_none(), "状态不应再下发 peer_list: {status}");
+    assert!(status["data"]["computers"].as_array().unwrap().iter()
+        .all(|c| c.get("remoteAddr").is_none() && c.get("remoteOnline").is_none()),
+        "同步电脑列表不应再带远程地址字段: {status}");
+    let removed = Request {
+        method: "POST".into(),
+        path: "/api/sync2/direct/connect-addrs".into(),
+        query: HashMap::new(),
+        body: json!({ "addrs": "203.0.113.10:7837" }),
+        raw_body: Vec::new(),
+    };
+    assert!(a.dispatch(&removed).is_none(), "手动远程地址入口应已删除");
+
     sa.stop();
     sb.stop();
     let _ = std::fs::remove_dir_all(&root_a);

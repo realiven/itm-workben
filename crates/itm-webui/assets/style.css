@@ -1317,16 +1317,6 @@ table.tbl.rule-table { table-layout: fixed; width: 100%; }
   display: flex; align-items: center; justify-content: center;
 }
 .server-gone-inner { background: var(--card); padding: 26px 30px; border-radius: 12px; text-align: center; font-size: 14px; }
-/* ---------------- 同步连接测试 ---------------- */
-.sync-test-result { border-top: 1px dashed var(--border); padding-top: 8px; }
-.sync-test-row {
-  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
-  padding: 6px 0; border-bottom: 1px solid var(--border);
-  font-size: 13px;
-}
-.sync-test-row:last-child { border-bottom: 0; }
-.sync-test-row .muted { font-size: 12px; }
-
 /* ---------------- 通用进度遮罩：非瞬时操作锁界面 + 进度 + 明细 ---------------- */
 .progress-mask {
   /* 高于普通弹窗（9999），低于确认框（10001）：进度不能被弹窗盖住，
@@ -1721,13 +1711,6 @@ table.ledger-tbl tbody td:last-child { border-right: none; }
 .sync-summary.is-running { color: var(--primary); border-color: var(--primary-border); background: var(--primary-soft); }
 .sync-summary.is-paused { color: var(--warn); border-color: var(--warn-border); background: var(--warn-soft); }
 .sync-summary.is-bad { color: var(--danger-strong); border-color: var(--danger-border); background: var(--danger-soft); }
-.sync-fold {
-  margin-top: 10px; padding: 9px 12px;
-  border: 1px solid var(--border); border-radius: 8px; background: var(--surface);
-}
-.sync-fold > summary { cursor: pointer; color: var(--text-2); font-size: 13px; font-weight: 600; }
-.sync-fold[open] > summary { margin-bottom: 2px; }
-
 /* ================================================================
    水墨主题 · 2026-12 整体视觉调整
    - 宣纸底 + 浓墨字 + 朱砂点睛
@@ -2228,11 +2211,6 @@ table.ledger-tbl thead th { background: var(--surface); border-bottom: 1px solid
 }
 .sync-peer-row:last-child { border-bottom: none; }
 .sync-peer-side { display: flex; align-items: center; gap: 8px; flex: none; }
-
-/* 远程连接一行布局：输入框只留一个 IP 的宽度，不占满；按钮不换行 */
-.sd-remote-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.sd-remote-row .inp { min-width: 0; flex: 0 0 auto; }
-.sd-remote-row .btn { flex: 0 0 auto; white-space: nowrap; }
 
 /* 同步中心 */
 .sd-near-row {

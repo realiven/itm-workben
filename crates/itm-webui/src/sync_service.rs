@@ -8,7 +8,7 @@
 //! - 全程实时进度：阶段、百分比、条数/字节、速度、已用时间、预计剩余时间、明细日志。
 //! - 同一时刻只允许一个同步会话（本机发起或接收都算），并发请求明确报「正在同步中」，
 //!   避免两端同时发起造成互相等待或数据竞争。
-//! - 局域网优先，远程虚拟 IP 兜底；本地写入 150ms 去抖后自动推送。
+//! - 只使用局域网同步；本地写入 150ms 去抖后自动推送。
 
 use itm_sync::discover::{
     bind_responder, discover_with_port_full, machine_token, respond_step_peer, DiscoveredPeer,
@@ -62,23 +62,19 @@ pub struct SyncConfig {
     pub auto_discover: bool,
     #[serde(default = "default_true")]
     pub sync_photos: bool,
-    #[serde(default)]
-    pub manual_peers: Vec<String>,
 }
 
 impl Default for SyncConfig {
     fn default() -> Self {
-        Self { enabled: true, auto_discover: true, sync_photos: true, manual_peers: Vec::new() }
+        Self { enabled: true, auto_discover: true, sync_photos: true }
     }
 }
 
-/// 已配对设备的双路径地址簿。
+/// 已配对设备的局域网地址簿。
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PeerAddrInfo {
     #[serde(default)]
     pub lan: String,
-    #[serde(default)]
-    pub remote: String,
     #[serde(default)]
     pub name: String,
     #[serde(default)]
@@ -250,7 +246,7 @@ pub struct SyncService {
     /// 最近一次「完整成功的出站同步」在会话开始时刻覆盖到的本地 `change_seq` 水位。
     /// 只要 `change_seq > covered_change_seq`，说明本地仍有新写入没被出站同步确认带走，必须补推。
     covered_change_seq: AtomicU64,
-    /// 逐对端覆盖水位：device_hex（或 manual 地址键 `addr:<addr>`）→ 已被该对端完整出站同步覆盖的 `change_seq`。
+    /// 逐对端覆盖水位：device_hex → 已被该对端完整出站同步覆盖的 `change_seq`。
     /// 防止「给在线的 B 同步成功就推满全局 covered_change_seq，离线 C 被误判已推送而停止补推」。
     peer_covered_seq: Mutex<HashMap<String, u64>>,
     /// 本地写入补推专用的排程序号：只被「新补推排程接管」推进，任何同步成功都不会碰它，
@@ -547,11 +543,7 @@ impl SyncService {
     }
 
     fn has_known_peers(&self) -> bool {
-        if self.peer_routes.lock().unwrap().values()
-            .any(|r| !r.lan.is_empty() || !r.remote.is_empty()) {
-            return true;
-        }
-        !self.config.lock().unwrap().manual_peers.is_empty()
+        self.peer_routes.lock().unwrap().values().any(|r| !r.lan.is_empty())
     }
 
     /// 所有已知设备：已配对设备 + 已发现/已记录的地址（新设备首次连接会自动配对）。
@@ -752,8 +744,7 @@ impl SyncService {
             let ip = host_of(&conn.remote_addr);
             if ip.is_empty() { conn.remote_addr.clone() } else { format!("{ip}:{}", self.sync_port) }
         };
-        let early_forced = self.config.lock().unwrap().manual_peers.iter().any(|p| p == &early_addr);
-        self.record_peer_addr_with_kind(&device_hex, &early_addr, &peer_name, early_forced);
+        self.record_peer_addr(&device_hex, &early_addr, &peer_name);
         let blobs = itm_sync::blob::BlobStore::new(&self.root.join("blobs"))?;
         let state = &self.state;
         let mut cb = |p: &SyncProgress| {
@@ -783,8 +774,7 @@ impl SyncService {
                     format!("{remote_ip}:{listen_port}")
                 };
                 let peer_name = if stats.peer_name.is_empty() { peer_name.clone() } else { stats.peer_name.clone() };
-                let forced_remote = self.config.lock().unwrap().manual_peers.iter().any(|p| p == &peer_addr);
-                self.record_peer_addr_with_kind(&device_hex, &peer_addr, &peer_name, forced_remote);
+                self.record_peer_addr(&device_hex, &peer_addr, &peer_name);
                 self.mark_online(&peer_addr, true);
                 self.clear_peer_cooldown(&device_hex);
                 store.save_peer(
@@ -890,6 +880,9 @@ impl SyncService {
         if !self.started.load(Ordering::SeqCst) {
             return Err("同步服务未启动".into());
         }
+        if !is_lan_addr(addr) {
+            return Err("只支持局域网同步地址".into());
+        }
         if self.sync_gate.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             return Err("正在同步中".into());
         }
@@ -933,7 +926,7 @@ impl SyncService {
                 // 只推进本次实际同步成功的那个对端的水位（其它离线对端水位不动，避免假覆盖）。
                 self.push_not_before_ms.store(0, Ordering::SeqCst);
                 let done_dev = self.state.lock().unwrap().peer_device.clone();
-                self.mark_session_covered(start_change_seq, &done_dev, addr);
+                self.mark_session_covered(start_change_seq, &done_dev);
                 if !done_dev.is_empty() {
                     self.peer_last_ok_ms.lock().unwrap().insert(done_dev, now_millis());
                 }
@@ -1035,14 +1028,12 @@ impl SyncService {
         }
         // 同上（出站）：不在 client_sync_full_opts 的 TOFU 守卫执行前预写 peer 行，
         // 防止换密钥被拒绝后数据库残留僵尸配对设备；成功连接后由下方统一 save_peer。
-        let forced_remote = self.config.lock().unwrap().manual_peers.iter().any(|p| p == addr)
-            || !is_lan_addr(addr);
         // 连上就记住地址：即使首次同步中途暂停，下次自动同步也能凭地址簿继续完成。
         let early_host = host_of(addr);
         let early_port = split_host_port(addr).map(|(_, p)| p).unwrap_or(self.sync_port);
         let early_addr = if early_host.is_empty() { addr.to_string() } else { format!("{early_host}:{early_port}") };
         let early_name = self.name_for_addr(addr);
-        self.record_peer_addr_with_kind(&device_hex, &early_addr, &early_name, forced_remote);
+        self.record_peer_addr(&device_hex, &early_addr, &early_name);
         let blobs = itm_sync::blob::BlobStore::new(&self.root.join("blobs"))?;
         let photos_root = self.root.join("photos");
         let state = &self.state;
@@ -1084,7 +1075,7 @@ impl SyncService {
             if peer_name.is_empty() { &peer_addr } else { &peer_name },
         )?;
         self.invalidate_peers_cache();
-        self.record_peer_addr_with_kind(&device_hex, &peer_addr, &peer_name, forced_remote);
+        self.record_peer_addr(&device_hex, &peer_addr, &peer_name);
         let msg: String;
         {
             let mut st = self.state.lock().unwrap();
@@ -1158,7 +1149,7 @@ impl SyncService {
     fn name_for_addr(&self, addr: &str) -> String {
         let routes = self.peer_routes.lock().unwrap();
         for r in routes.values() {
-            if r.lan == addr || r.remote == addr {
+            if r.lan == addr {
                 return r.name.clone();
             }
         }
@@ -1167,6 +1158,8 @@ impl SyncService {
 
     /// 把发现到的设备合并进列表并记住地址（不自动配对/同步，由调用方决定）。
     fn remember_discovered(&self, peer: &DiscoveredPeer) {
+        // 只接收局域网地址，避免把虚拟网卡/远程地址当成局域网对端。
+        if !is_lan_addr(&peer.addr) { return; }
         {
             let mut list = self.discovered.lock().unwrap();
             if let Some(existing) = list.iter_mut().find(|p| p.device_id == peer.device_id) {
@@ -1176,42 +1169,31 @@ impl SyncService {
             }
         }
         let dev_hex = hex16(&peer.device_id);
-        let kind_remote = !is_lan_addr(&peer.addr);
         let mut routes = self.peer_routes.lock().unwrap();
         let entry = routes.entry(dev_hex.clone()).or_insert_with(|| PeerAddrInfo {
             sync: Some(true),
             ..Default::default()
         });
         entry.sync = Some(true);
-        if kind_remote {
-            entry.remote = peer.addr.clone();
-            if entry.lan.is_empty() { entry.kind = "remote".into(); }
-        } else {
-            entry.lan = peer.addr.clone();
-            entry.kind = "lan".into();
-        }
+        entry.lan = peer.addr.clone();
+        entry.kind = "lan".into();
         if !peer.name.is_empty() { entry.name = peer.name.clone(); }
         let _ = save_routes(&self.root.join("sync").join("peers.json"), &routes);
         drop(routes);
         self.peer_addrs.lock().unwrap().insert(dev_hex, peer.addr.clone());
     }
 
-    fn record_peer_addr_with_kind(&self, device_hex: &str, addr: &str, name: &str, force_remote: bool) {
+    fn record_peer_addr(&self, device_hex: &str, addr: &str, name: &str) {
         let Some(_) = split_host_port(addr) else { return };
-        let is_lan = !force_remote && is_lan_addr(addr);
+        if !is_lan_addr(addr) { return; }
         let mut routes = self.peer_routes.lock().unwrap();
         let entry = routes.entry(device_hex.to_string()).or_insert_with(|| PeerAddrInfo {
             sync: Some(true),
             ..Default::default()
         });
         entry.sync = Some(true);
-        if is_lan {
-            entry.lan = addr.to_string();
-            entry.kind = "lan".into();
-        } else {
-            entry.remote = addr.to_string();
-            if entry.lan.is_empty() { entry.kind = "remote".into(); }
-        }
+        entry.lan = addr.to_string();
+        entry.kind = "lan".into();
         if !name.is_empty() { entry.name = name.to_string(); }
         let _ = save_routes(&self.root.join("sync").join("peers.json"), &routes);
         drop(routes);
@@ -1220,12 +1202,11 @@ impl SyncService {
 
     pub fn local_machine(&self) -> &str { &self.local_machine }
 
-    pub fn set_peer_routes(&self, device_hex: &str, lan: &str, remote: &str) {
+    pub fn set_peer_routes(&self, device_hex: &str, lan: &str) {
         let mut routes = self.peer_routes.lock().unwrap();
         let entry = routes.entry(device_hex.to_string()).or_default();
         entry.lan = lan.to_string();
-        entry.remote = remote.to_string();
-        entry.kind = if lan.is_empty() { "remote".into() } else { "lan".into() };
+        entry.kind = "lan".into();
         entry.sync = Some(true);
         let _ = save_routes(&self.root.join("sync").join("peers.json"), &routes);
     }
@@ -1246,8 +1227,7 @@ impl SyncService {
             if !a.is_empty() && !out.iter().any(|x| x == a) { out.push(a.to_string()); }
         };
         if let Some(r) = routes.get(device_hex) {
-            push(&r.lan); // 局域网优先
-            push(&r.remote);
+            push(&r.lan);
         }
         if let Some(a) = self.peer_addrs.lock().unwrap().get(device_hex).cloned() {
             push(&a);
@@ -1265,7 +1245,7 @@ impl SyncService {
         }
         let candidates = self.peer_candidates(device_hex);
         if candidates.is_empty() {
-            return Err("没有该设备的连接地址，请稍后重试或填写对方虚拟 IP".into());
+            return Err("没有该设备的局域网地址，请稍后重试或等待对方上线".into());
         }
         let mut last_err = String::new();
         let mut real_attempt = false;
@@ -1380,27 +1360,6 @@ impl SyncService {
                 ok += 1;
             }
         }
-        // 手动填写的远程地址（尚未成功配对过、地址簿里没有设备 ID 的）也逐个尝试。
-        let manual = self.config.lock().unwrap().manual_peers.clone();
-        let route_addrs: HashSet<String> = self.peer_routes.lock().unwrap().iter()
-            .filter(|(k, _)| parse_hex16(k).is_some())
-            .flat_map(|(_, r)| [r.lan.clone(), r.remote.clone()])
-            .filter(|a| !a.is_empty())
-            .collect();
-        for addr in manual {
-            if self.sync_gate.load(Ordering::SeqCst)
-                || self.paused.load(Ordering::SeqCst)
-                || !self.config.lock().unwrap().enabled
-            {
-                break;
-            }
-            if route_addrs.contains(&addr) {
-                continue;
-            }
-            if self.sync_addr_mode(&addr, user_initiated).is_ok() {
-                ok += 1;
-            }
-        }
         ok
     }
 
@@ -1424,18 +1383,14 @@ impl SyncService {
         }
     }
 
-    /// 记录一次对 `addr`（设备 ID 为 `done_dev`）在 `start_change_seq` 水位上的完整出站同步成功：
+    /// 记录一次对 `done_dev` 在 `start_change_seq` 水位上的完整出站同步成功：
     /// 只单调推进该对端自身的水位，并把全局兼容字段 `covered_change_seq` 同步为目标 peer 水位的最小值。
-    fn mark_session_covered(&self, start_change_seq: u64, done_dev: &str, addr: &str) {
+    fn mark_session_covered(&self, start_change_seq: u64, done_dev: &str) {
         let devs = self.known_device_ids();
         {
             let mut covered = self.peer_covered_seq.lock().unwrap_or_else(|e| e.into_inner());
             if !done_dev.is_empty() {
                 let e = covered.entry(done_dev.to_string()).or_insert(0);
-                *e = (*e).max(start_change_seq);
-            }
-            if !addr.is_empty() {
-                let e = covered.entry(format!("addr:{addr}")).or_insert(0);
                 *e = (*e).max(start_change_seq);
             }
             if devs.is_empty() {
@@ -1461,25 +1416,12 @@ impl SyncService {
         }
         // 先在 peer_covered_seq 锁外收集目标 peer 集合（known_device_ids 可能开库读 peers 表，绝不持 map 锁做慢操作）。
         let devs = self.known_device_ids();
-        let manual = self.config.lock().unwrap_or_else(|e| e.into_inner()).manual_peers.clone();
-        let route_addrs: HashSet<String> = self.peer_routes.lock().unwrap_or_else(|e| e.into_inner()).iter()
-            .filter(|(k, _)| parse_hex16(k).is_some())
-            .flat_map(|(_, r)| [r.lan.clone(), r.remote.clone()])
-            .filter(|a| !a.is_empty())
-            .collect();
-        let manual_only: Vec<String> = manual.into_iter().filter(|a| !route_addrs.contains(a)).collect();
-
         let covered = self.peer_covered_seq.lock().unwrap_or_else(|e| e.into_inner());
-        if devs.is_empty() && manual_only.is_empty() {
+        if devs.is_empty() {
             return cur > self.covered_change_seq.load(Ordering::SeqCst);
         }
         for dev in &devs {
             if covered.get(dev).copied().unwrap_or(0) < cur {
-                return true;
-            }
-        }
-        for addr in &manual_only {
-            if covered.get(&format!("addr:{addr}")).copied().unwrap_or(0) < cur {
                 return true;
             }
         }
@@ -1665,79 +1607,18 @@ impl SyncService {
         let _ = self.sync_all_paired();
     }
 
-    /// 手动填多个远程 IP（逗号/空格/分号/换行分隔）：保存地址并逐个自动同步。
-    pub fn connect_manual_addrs(self: &Arc<Self>, input: &str) -> serde_json::Value {
-        let mut results: Vec<serde_json::Value> = Vec::new();
-        let mut saved: Vec<String> = Vec::new();
-        let mut ok_addrs: Vec<String> = Vec::new();
-        let mut self_count = 0usize;
-        for raw in input.split(|c: char| matches!(c, '，' | ',' | '；' | ';') || c.is_whitespace()) {
-            let raw = raw.trim();
-            if raw.is_empty() || saved.len() >= 32 { continue; }
-            let (host, port) = split_host_port(raw).unwrap_or_else(|| (raw.to_string(), self.sync_port));
-            let addr = if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") };
-            if !saved.iter().any(|x| x == &addr) { saved.push(addr.clone()); }
-            if host.split('%').next().and_then(|h| h.parse::<IpAddr>().ok()).is_some_and(|ip| is_self_ip(&ip)) {
-                self_count += 1;
-                results.push(json!({"addr": addr, "ok": true, "self": true, "note": "本机，已跳过"}));
-                continue;
-            }
-            if addr.parse::<SocketAddr>().is_err() {
-                results.push(json!({"addr": addr, "ok": false, "error": "地址格式不正确"}));
-                continue;
-            }
-            if !ok_addrs.contains(&addr) { ok_addrs.push(addr.clone()); }
-            results.push(json!({"addr": addr, "ok": true, "note": "已加入自动同步列表"}));
-        }
-        {
-            let mut cfg = self.config.lock().unwrap().clone();
-            cfg.manual_peers = saved.clone();
-            let _ = self.save_config(cfg);
-        }
-        for addr in &ok_addrs {
-            self.record_manual_addr(addr);
-        }
-        if !ok_addrs.is_empty() {
-            let svc = self.clone();
-            let addrs = ok_addrs.clone();
-            std::thread::spawn(move || {
-                for addr in addrs {
-                    let _ = svc.sync_addr_mode(&addr, true);
-                }
-            });
-        }
-        json!({
-            "results": results, "manual_peers": saved,
-            "ok_count": ok_addrs.len(), "self_count": self_count
-        })
-    }
-
-    fn record_manual_addr(&self, addr: &str) {
-        if let Ok(sock) = addr.parse::<SocketAddr>() {
-            // 记录到地址簿：设备 ID 未知时先放一个临时键，真正连上后按真实设备 ID 覆盖。
-            let _ = sock;
-        }
-        let mut routes = self.peer_routes.lock().unwrap();
-        let entry = routes.entry(format!("manual:{addr}")).or_default();
-        entry.remote = addr.to_string();
-        entry.kind = "remote".into();
-        entry.sync = Some(true);
-        let _ = save_routes(&self.root.join("sync").join("peers.json"), &routes);
-    }
-
+    /// 只探测已配对设备的局域网地址，用于同步窗口显示在线/离线。
     pub fn probe_addrs(&self) -> Vec<serde_json::Value> {
-        let mut addrs: Vec<(String, &str)> = Vec::new();
+        let mut addrs: Vec<String> = Vec::new();
         let routes = self.peer_routes.lock().unwrap().clone();
-        for r in routes.values() {
-            if !r.lan.is_empty() { addrs.push((r.lan.clone(), "lan")); }
-            if !r.remote.is_empty() { addrs.push((r.remote.clone(), "remote")); }
-        }
-        for a in &self.config.lock().unwrap().manual_peers {
-            if !addrs.iter().any(|(x, _)| x == a) { addrs.push((a.clone(), "remote")); }
+        for (dev, r) in &routes {
+            if parse_hex16(dev).is_some() && !r.lan.is_empty() && !addrs.contains(&r.lan) {
+                addrs.push(r.lan.clone());
+            }
         }
         let now = now_secs();
         let mut cache = self.online_cache.lock().unwrap();
-        addrs.into_iter().map(|(addr, kind)| {
+        addrs.into_iter().map(|addr| {
             let online = if let Some(&(v, ts)) = cache.get(&addr) {
                 if now.saturating_sub(ts) < 2 { v }
                 else { probe_tcp(&addr, Some(v)) }
@@ -1745,7 +1626,7 @@ impl SyncService {
                 probe_tcp(&addr, None)
             };
             cache.insert(addr.clone(), (online, now));
-            json!({"addr": addr, "kind": kind, "online": online})
+            json!({"addr": addr, "kind": "lan", "online": online})
         }).collect()
     }
 
@@ -1956,13 +1837,12 @@ impl SyncService {
                 "connected": paired && probe_of(&p.addr)
             })
         }).collect();
-        // 每台已配对设备合并为一条记录（双路径在一行内展示）。
+        // 每台已配对设备一条记录，只展示局域网地址。
         let self_lan = local_ipv4s().first().map(|ip| ip.to_string()).unwrap_or_default();
         let mut computers: Vec<serde_json::Value> = vec![json!({
             "isSelf": true, "name": self.local_name, "addr": "本机", "device": self.local_device_hex,
-            "online": true, "lanOnline": true, "remoteOnline": false,
-            "lan": self_lan, "remote": "",
-            "lanAddr": self_lan, "remoteAddr": "", "extraAddrs": [], "kind": "self", "sync": true
+            "online": true, "lanOnline": true,
+            "lan": self_lan, "lanAddr": self_lan, "kind": "self", "sync": true
         })];
         let mut online_devices = 0usize;
         for p in &peers_raw {
@@ -1971,26 +1851,20 @@ impl SyncService {
             let name = if !r.name.is_empty() { json!(r.name) } else { p.get("name").cloned().unwrap_or(json!("")) };
             let addr = p.get("addr").and_then(|v| v.as_str()).unwrap_or("");
             let lan = if r.lan.is_empty() && is_lan_addr(addr) { addr.to_string() } else { r.lan };
-            let remote = r.remote;
             let lan_online = probe_of(&lan);
-            let remote_online = probe_of(&remote);
             let active = st.running && st.direction == "out" && dev == st.peer_device;
-            let online = lan_online || remote_online || active;
+            let online = lan_online || active;
             if online { online_devices += 1; }
             computers.push(json!({
                 "isSelf": false,
                 "name": name,
                 "device": dev,
-                "addr": if lan_online { &lan } else if remote_online { &remote } else if !lan.is_empty() { &lan } else { &remote },
+                "addr": if lan.is_empty() { String::new() } else { lan.clone() },
                 "online": online,
                 "lanOnline": lan_online,
-                "remoteOnline": remote_online,
                 "lan": host_of(&lan),
-                "remote": host_of(&remote),
                 "lanAddr": lan,
-                "remoteAddr": remote,
-                "extraAddrs": [],
-                "kind": if lan_online { "lan" } else if remote_online { "remote" } else if !lan.is_empty() { "lan" } else { "remote" },
+                "kind": "lan",
                 "sync": true,
                 "syncing": active
             }));
@@ -2038,8 +1912,6 @@ impl SyncService {
             "port": self.sync_port,
             "discovery_port": self.discover_port,
             "peer": st.peer_name,
-            "peer_list": cfg.manual_peers,
-            "manual_peers": cfg.manual_peers,
             "peers": peers_raw,
             "peer_count": peer_count,
             "computers": computers,
@@ -2134,7 +2006,7 @@ impl SyncService {
             let dev = hex16(&p.device);
             let route = routes.get(&dev);
             let addr = addrs.get(&dev).cloned()
-                .or_else(|| route.map(|r| if !r.lan.is_empty() { r.lan.clone() } else { r.remote.clone() }))
+                .or_else(|| route.map(|r| r.lan.clone()))
                 .filter(|a| !a.is_empty())
                 .unwrap_or_else(|| p.name.clone());
             let route_name = route.map(|r| r.name.clone()).filter(|n| !n.is_empty());
@@ -2325,9 +2197,12 @@ fn load_routes(path: &Path) -> HashMap<String, PeerAddrInfo> {
     let mut map: HashMap<String, PeerAddrInfo> = std::fs::read_to_string(path).ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
+    // 只保留已配对设备的局域网地址；旧版手动远程地址（manual:...）和纯远程路径直接忽略。
+    map.retain(|k, r| parse_hex16(k).is_some() && !r.lan.is_empty());
     // 旧版本可能有未勾选的设备；新版本全自动同步，全部迁移为已启用。
     for r in map.values_mut() {
         r.sync = Some(true);
+        r.kind = "lan".into();
     }
     map
 }
@@ -2577,16 +2452,26 @@ fn split_host_port(addr: &str) -> Option<(String, u16)> {
     None
 }
 
+/// 只把回环/链路本地或与本机网卡同网段的地址当作局域网地址。
 fn is_lan_addr(addr: &str) -> bool {
     let Some((host, _)) = split_host_port(addr) else { return false };
     let Ok(ip) = host.parse::<IpAddr>() else { return false };
     match ip {
         IpAddr::V4(v4) => {
             if v4.is_loopback() || v4.is_link_local() { return true; }
-            let locals = local_ipv4s();
+            let nets = itm_sync::discover::local_nets();
+            if !nets.is_empty() {
+                return nets.iter().any(|n| {
+                    let (Ok(lip), Ok(mask)) = (
+                        n.ip.parse::<Ipv4Addr>(),
+                        n.mask.parse::<Ipv4Addr>(),
+                    ) else { return false };
+                    let mask = u32::from(mask);
+                    (u32::from(v4) & mask) == (u32::from(lip) & mask)
+                });
+            }
             let prefix = |a: Ipv4Addr| u32::from(a) & 0xffff_ff00;
-            if locals.iter().any(|&l| prefix(l) == prefix(v4)) { return true; }
-            v4.is_private() && locals.iter().any(|&l| l.is_private())
+            local_ipv4s().iter().any(|&l| prefix(l) == prefix(v4))
         }
         IpAddr::V6(v6) => v6.is_loopback() || v6.is_unicast_link_local(),
     }
@@ -2682,33 +2567,33 @@ mod progress_tail_unit_tests {
         // 两台目标对端 B、C（用合法 32 位 hex device_hex 写入路由表，known_device_ids 即可识别）
         let dev_b = "11111111111111111111111111111111".to_string();
         let dev_c = "22222222222222222222222222222222".to_string();
-        svc.set_peer_routes(&dev_b, "127.0.0.1:39101", "");
-        svc.set_peer_routes(&dev_c, "127.0.0.1:39102", "");
+        svc.set_peer_routes(&dev_b, "127.0.0.1:39101");
+        svc.set_peer_routes(&dev_c, "127.0.0.1:39102");
 
         svc.change_seq.store(5, Ordering::SeqCst);
         assert!(svc.has_unpushed_local_changes(), "初始两台都未覆盖，应有未推送变更");
 
         // B 成功同步到 seq=5：只覆盖 B，不能掩盖离线的 C！
-        svc.mark_session_covered(5, &dev_b, "127.0.0.1:39101");
+        svc.mark_session_covered(5, &dev_b);
         assert!(svc.has_unpushed_local_changes(), "B 成功但 C 离线未覆盖时，仍须保留未推送状态继续补推");
         assert_eq!(svc.covered_change_seq.load(Ordering::SeqCst), 0, "全局兼容水位也应反映最落后的目标 peer 而非最大值");
 
         // C 随后也成功同步到 seq=5 → 两台都覆盖，停止补推。
-        svc.mark_session_covered(5, &dev_c, "127.0.0.1:39102");
+        svc.mark_session_covered(5, &dev_c);
         assert!(!svc.has_unpushed_local_changes(), "B、C 均覆盖到当前 change_seq 后才算全部推完");
         assert_eq!(svc.covered_change_seq.load(Ordering::SeqCst), 5);
 
         // 会话进行中又发生本地写入（seq 5→6）：B 按旧水位 5 成功不能掩盖 seq=6 的新写入。
         svc.change_seq.store(6, Ordering::SeqCst);
-        svc.mark_session_covered(5, &dev_b, "127.0.0.1:39101");
+        svc.mark_session_covered(5, &dev_b);
         assert!(svc.has_unpushed_local_changes(), "会话开始后新写入 seq=6 未被覆盖，必须继续补推");
-        svc.mark_session_covered(6, &dev_b, "127.0.0.1:39101");
+        svc.mark_session_covered(6, &dev_b);
         assert!(svc.has_unpushed_local_changes(), "B 覆盖到 6 但 C 仍在 5，仍未全推完");
-        svc.mark_session_covered(6, &dev_c, "127.0.0.1:39102");
+        svc.mark_session_covered(6, &dev_c);
         assert!(!svc.has_unpushed_local_changes(), "B、C 都覆盖到 6 后停止补推");
 
         // 单调性：迟到的小水位回写不得降低已覆盖水位。
-        svc.mark_session_covered(3, &dev_b, "127.0.0.1:39101");
+        svc.mark_session_covered(3, &dev_b);
         assert!(!svc.has_unpushed_local_changes(), "旧会话迟到回写不得把水位倒退");
 
         drop(svc);

@@ -208,9 +208,6 @@ impl AppState {
         if req.method == "POST" && req.path == "/api/sync2/discover" {
             return Some(Response::json(200, &self.sync_discover()));
         }
-        if req.method == "POST" && req.path == "/api/sync2/direct/connect-addrs" {
-            return Some(Response::json(200, &self.sync_connect_addrs(req)));
-        }
         if req.method == "POST" && req.path == "/api/update/cancel" {
             // 取消必须放在请求锁外：update/apply 正在下载时锁外立即生效。
             self.update.cancel();
@@ -453,7 +450,6 @@ impl AppState {
             "/api/sync2/discover" => self.sync_discover(),
             "/api/sync2/connect" => self.sync_connect(req),
             "/api/sync2/peer/sync" => self.sync_peer_sync(req),
-            "/api/sync2/direct/connect-addrs" => self.sync_connect_addrs(req),
             "/api/sync2/run" => self.sync_run(req),
             "/api/sync2/pause" => self.sync_pause(req),
             "/api/sync2/peers/probe" => self.sync_probe(),
@@ -566,7 +562,6 @@ impl AppState {
             "/api/export/progress" | "/api/update/status" | "/api/update/apply" | "/api/sync2/peers/probe"
             | "/api/sync2/run" | "/api/sync2/config/save" | "/api/sync2/pause"
             | "/api/sync2/discover" | "/api/sync2/connect" | "/api/sync2/peer/sync"
-            | "/api/sync2/direct/connect-addrs"
             | "/api/sync2/pair/confirm" | "/api/sync2/peer/remove" | "/api/blobs/gc"
             | "/api/clipboard/prepare" | "/api/clipboard/cleanup"
             // 后台任务控制/暂存类：不改变业务数据，由后台任务自行精确通知缓存与同步
@@ -1705,9 +1700,6 @@ impl AppState {
         if let Some(v) = req.body.get("enabled").and_then(|v| v.as_bool()) { cfg.enabled = v; }
         if let Some(v) = req.body.get("auto_discover").and_then(|v| v.as_bool()) { cfg.auto_discover = v; }
         if let Some(v) = req.body.get("sync_photos").and_then(|v| v.as_bool()) { cfg.sync_photos = v; }
-        if let Some(arr) = req.body.get("manual_peers").and_then(|v| v.as_array()) {
-            cfg.manual_peers = arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect();
-        }
         match s.apply_config(cfg) {
             Ok(()) => ok_data(s.status_json()),
             Err(e) => err(format!("设置已保存，但同步服务启动失败：{e}")),
@@ -1755,11 +1747,6 @@ impl AppState {
             Ok(()) => ok_data(s.status_json()),
             Err(e) => err(e),
         }
-    }
-
-    fn sync_connect_addrs(&self, req: &Request) -> Value {
-        let s = match self.sync() { Ok(s) => s, Err(e) => return e };
-        ok_data(s.connect_manual_addrs(&req.b("addrs")))
     }
 
     fn sync_run(&self, req: &Request) -> Value {

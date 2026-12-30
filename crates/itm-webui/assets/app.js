@@ -10793,7 +10793,7 @@ function showHelp() {
       <li><b>看台账、销号</b>：隐患台账 → 填销号日期和整改人 → 可导出 Excel。</li>
       <li><b>导出报告</b>：在实测/承租页点导出，完成后可打开位置、下载副本。实测这边没录齐会先提醒缺哪几栋，可选「去补录」或「照样导出」。</li>
       <li><b>备份和换电脑</b>：备份与恢复 → 生成备份 zip；新电脑打开后 → 恢复备份。这一页还能看到数据目录在哪并一键打开；下面「② 恢复与维护」里的「🧹 数据体检」可列出历次测试留下的项目（只列不删，点了才进回收站）。</li>
-      <li><b>多台电脑同步</b>：左下角自动同步默认开启，同一 WiFi 下自动发现并同步（不用手动点）；左下角状态条和左下方进度卡可查看进度/点「重试」，电脑连不上时本机照常使用、联网后自动补同步；异地网络可在同步详情里填一次虚拟 IP。</li>
+      <li><b>多台电脑同步</b>：左下角自动同步默认开启，只支持同一局域网同步，自动发现并同步（不用手动点）；左下角状态条和左下方进度卡可查看进度/点「重试」，电脑连不上时本机照常使用、联网后自动补同步。</li>
     </ol>
     <p class="muted">详细手册见程序目录里的 USER-GUIDE.md；出问题可看「备份与恢复 → 运行日志」。</p>
     <div class="alert info" style="margin-top:10px">运行产生的下载、临时文件、窗口缓存都在程序目录里，不会写到系统下载/AppData/临时目录。需要桌面图标时，点下面按钮创建/更新。</div>
@@ -11850,7 +11850,6 @@ async function showSyncDetail() {
   const d = (await fetchSyncStatus()) || {};
   if (seq !== _syncDialogSeq) return;
   _syncStatus = d;
-  const addrs = Array.isArray(d.manual_peers) ? d.manual_peers.join(' ') : '';
   showModal(`
     <div class="card-row" style="align-items:center">
       <h3 style="margin:0">🔄 自动同步</h3>
@@ -11868,14 +11867,6 @@ async function showSyncDetail() {
         <div class="sync-hist-list" id="sdHistory"><div class="muted">加载中…</div></div>
       </div>
     </div>
-    <details class="sync-fold" style="margin-top:12px">
-      <summary>跨网络连接（虚拟 IP）</summary>
-      <div class="sd-remote-row" style="margin-top:8px">
-        <input id="sdAddrs" class="inp" type="text" style="width:240px;min-width:0" placeholder="对方虚拟 IP，多个用逗号隔开" value="${esc(addrs)}">
-        <button class="btn primary" id="sdConnect">添加并同步</button>
-      </div>
-      <div id="sdAddrResults" style="margin-top:8px"></div>
-    </details>
     <div class="toolbar" style="margin-top:12px">
       <label class="check-item"><input type="checkbox" id="sdEnableToggle" ${d.enabled ? 'checked' : ''}><span>自动同步</span></label>
       <button class="btn" id="sdSync">立即同步</button>
@@ -11885,8 +11876,6 @@ async function showSyncDetail() {
   `);
   const closeBtn = $('#sdClose');
   if (closeBtn) closeBtn.onclick = () => { stopSyncDialogTimers(); closeModal(); };
-  const connectBtn = $('#sdConnect');
-  if (connectBtn) connectBtn.onclick = () => connectAddrsInDialog();
   const syncBtn = $('#sdSync');
   if (syncBtn) syncBtn.onclick = () => triggerSyncNow();
   const toggle = $('#sdEnableToggle');
@@ -12100,11 +12089,10 @@ function syncDevicesHtml(d) {
   others.forEach((c) => {
     const syncing = !!c.syncing || (d.running && d.peer_name && (c.name || '') === d.peer_name);
     const online = !!c.online || syncing;
-    const tag = syncing ? '同步中' : (online ? (c.lanOnline ? '在线 · 局域网' : '在线 · 远程') : '离线');
+    const tag = syncing ? '同步中' : (online ? '在线 · 局域网' : '离线');
     const tagCls = syncing ? 'pill-warn' : (online ? 'pill-ok' : 'pill-bad');
     const ips = [];
     if (c.lanAddr) ips.push('局域网 ' + c.lanAddr);
-    if (c.remoteAddr) ips.push('远程 ' + c.remoteAddr);
     rows.push(`<div class="pc-row">
       <span class="pc-name" title="${esc(c.name || '')}">${esc(c.name || '未命名电脑')}</span>
       <span class="pill ${tagCls}">${tag}</span>
@@ -12354,44 +12342,6 @@ async function triggerSyncNow() {
 
 async function toggleSyncMaster(checked) {
   await applySyncEnabled(checked);
-}
-
-async function connectAddrsInDialog() {
-  const box = $('#sdAddrs');
-  const text = ((box && box.value) || '').trim();
-  if (!text) { toast('请先填对方电脑的虚拟 IP', true); return; }
-  const btn = $('#sdConnect');
-  const out = $('#sdAddrResults');
-  if (btn) { btn.disabled = true; btn.textContent = '正在添加…'; }
-  try {
-    const r = await api('/api/sync2/direct/connect-addrs', { addrs: text });
-    if (!r.ok) {
-      toast(r.error || '连接失败', true);
-      if (out) out.innerHTML = '';
-      return;
-    }
-    const d = r.data || {};
-    if (box && Array.isArray(d.manual_peers)) box.value = d.manual_peers.join(', ');
-    const rows = (d.results || []).map((x) => {
-      const label = x.self ? '本机' : (x.ok ? '已添加' : '无效');
-      const cls = x.self ? 'pill-muted' : (x.ok ? 'pill-ok' : 'pill-bad');
-      const note = x.self ? '本机地址，已跳过' : (x.ok ? (x.note || '已加入自动同步') : (x.error || ''));
-      return `<div class="sync-test-row">
-        <span class="pill ${cls}">${label}</span>
-        <b>${esc(x.addr)}</b>
-        <span class="muted">${esc(note)}</span>
-      </div>`;
-    }).join('');
-    if (out) out.innerHTML = rows || '<div class="muted">没有识别到地址</div>';
-    if (d.ok_count) toast(`已加入自动同步，正在连接…`);
-    else if (d.self_count) toast('已跳过本机地址');
-    else toast('没有有效地址，请检查格式', true);
-    syncTickNow(true);
-  } catch (e) {
-    toast('添加失败，请稍后重试', true);
-  } finally {
-    if (btn) { btn.disabled = false; btn.textContent = '添加并同步'; }
-  }
 }
 
 // 关标签页/刷新前提示未保存的承租检查数据

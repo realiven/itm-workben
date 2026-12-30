@@ -1,4 +1,4 @@
-//! 局域网自动发现/同步、远程 IP 回退、局域网优先与本地变更自动推送的隔离回归测试。
+//! 局域网自动发现/同步、纯局域网地址过滤与本地变更自动推送的隔离回归测试。
 //!
 //! 所有实例使用 target/test-tmp 下的独立数据目录与随机空闲端口，并关闭启动自动广播，
 //! 绝不占用在用版的 7837/7838，也不向真实局域网发包或读写在用版数据。
@@ -156,32 +156,55 @@ fn auto_sync_records_lan_route_and_ignores_same_machine() {
     let _ = std::fs::remove_dir_all(&root_c);
 }
 
-/// 局域网优先、远程回退：两条路径都配置时先走局域网；局域网不通时自动回退远程。
+/// 只使用局域网：旧版手动远程地址和 remote 字段加载时被忽略，已配对设备仍走局域网。
 #[test]
-fn lan_priority_and_remote_fallback() {
+fn lan_only_ignores_legacy_manual_and_remote_routes() {
     let port_b = free_tcp_port();
-    let dead_port = free_tcp_port();
-    let (a, root_a) = make_service("prio-a", free_tcp_port(), free_udp_port());
-    let (b, root_b) = make_service("prio-b", port_b, free_udp_port());
-    add_inspection(&root_b, "prio-i1");
+    let (a, root_a) = make_service("lanonly-a", free_tcp_port(), free_udp_port());
+    let (b, root_b) = make_service("lanonly-b", port_b, free_udp_port());
+    add_inspection(&root_b, "lanonly-i1");
     let identity_b = itm_sync::identity::DeviceIdentity::load_or_create(&root_b.join("sync")).unwrap();
     let dev_b = hex16(&identity_b.keys.device_id());
+    let addr_b = format!("127.0.0.1:{port_b}");
 
     // 首次自动同步（同时完成配对与双向同步）。
-    assert!(a.sync_now(&format!("127.0.0.1:{port_b}")).is_ok());
-    assert!(wait_until(Duration::from_secs(5), || has_inspection(&root_a, "prio-i1")));
-
-    // 同时配置可达的 remote 路径：局域网优先，成功地址应仍是 lan。
-    a.set_peer_routes(&dev_b, &format!("127.0.0.1:{port_b}"), &format!("127.0.0.1:{dead_port}"));
-    assert!(a.sync_with_peer(&dev_b).is_ok());
-    assert_eq!(a.last_peer_addr(&dev_b).as_deref(), Some(format!("127.0.0.1:{port_b}").as_str()));
-
-    // 局域网路径失效、远程可达：自动回退远程并成功同步。
-    a.set_peer_routes(&dev_b, &format!("127.0.0.1:{dead_port}"), &format!("127.0.0.1:{port_b}"));
-    assert!(a.sync_with_peer(&dev_b).is_ok(), "局域网不通应自动回退远程");
-    assert_eq!(a.last_peer_addr(&dev_b).as_deref(), Some(format!("127.0.0.1:{port_b}").as_str()));
-
+    assert!(a.sync_now(&addr_b).is_ok());
+    assert!(wait_until(Duration::from_secs(5), || has_inspection(&root_a, "lanonly-i1")));
+    let routes_text = std::fs::read_to_string(root_a.join("sync").join("peers.json")).unwrap();
+    let routes: serde_json::Value = serde_json::from_str(&routes_text).unwrap();
+    assert_eq!(routes[&dev_b]["lan"], addr_b);
+    assert!(routes[&dev_b].get("remote").is_none(), "新地址簿不应再写 remote 字段: {routes}");
     a.stop();
+
+    // 模拟旧版遗留：已配对设备带 remote 路径，同时还有 manual: 手动远程地址。
+    let mut legacy = routes.clone();
+    legacy[&dev_b]["remote"] = serde_json::json!(format!("127.0.0.1:{}", free_tcp_port()));
+    legacy["manual:203.0.113.10:7837"] = serde_json::json!({
+        "lan": "", "remote": "203.0.113.10:7837", "name": "", "kind": "remote", "sync": true
+    });
+    std::fs::write(
+        root_a.join("sync").join("peers.json"),
+        serde_json::to_string_pretty(&legacy).unwrap(),
+    ).unwrap();
+
+    let a2 = SyncService::with_ports(root_a.clone(), free_tcp_port(), free_udp_port()).unwrap();
+    a2.start().unwrap();
+    let computers = a2.status_json()["computers"].clone();
+    let rows = computers.as_array().unwrap();
+    assert!(rows.iter().any(|c| c["device"] == dev_b && c["kind"] == "lan" && c["lanAddr"] == addr_b),
+        "重启后应只保留局域网地址: {computers}");
+    assert!(rows.iter().all(|c| c.get("remoteAddr").is_none() && c.get("remoteOnline").is_none()),
+        "不应再输出远程地址字段: {computers}");
+    assert!(rows.iter().all(|c| c["device"] != "manual:203.0.113.10:7837"),
+        "手动远程地址不应出现在同步电脑列表: {computers}");
+    let probed = a2.probe_addrs();
+    assert_eq!(probed.len(), 1, "只应探测局域网地址: {probed:?}");
+    assert_eq!(probed[0]["addr"], addr_b);
+    assert_eq!(probed[0]["kind"], "lan");
+    let err = a2.sync_now("203.0.113.10:7837").unwrap_err();
+    assert!(err.contains("只支持局域网同步地址"), "非局域网地址必须直接拒绝: {err}");
+
+    a2.stop();
     b.stop();
     let _ = std::fs::remove_dir_all(&root_a);
     let _ = std::fs::remove_dir_all(&root_b);
