@@ -40,7 +40,7 @@ scripts/            构建、发布、校验
 9. **界面规范**：简约、协调、大方、开箱即用；颜色/间距/字号全部走设计令牌，禁止硬编码色值。
 10. **导出确定性**：同数据同模板输出字节一致；写 `.tmp` → fsync → rename，禁止直接写目标路径。
 11. **版本一致**：`Cargo.toml`、`CHANGELOG.md`、启动日志、`/api` 等任何暴露版本处必须一致。
-12. **旧数据只读**：`D:\Backup\itm-workben-archive-20261215\` 与 `D:\apps-portable\itm-workben\data`（程序已删除，仅留数据）只读，不写、不删、不移动。
+12. **旧数据与在用版只读**：`D:\Backup\itm-workben-archive-20261215\` 只读归档与在用便携版 `D:\apps-portable\itm-workben-portable\` 只读，不写、不删、不移动（旧目录 `D:\apps-portable\itm-workben\` 已按用户确认删除）。
 13. **删除先列清单**：任何 `rm`/`git reset`/重装类操作先列出将删除的路径，经确认后执行。
 14. **测试先于功能**：合并收敛、崩溃恢复、迁移对账的测试不通过，不得进入下一里程碑。
 
@@ -85,9 +85,11 @@ MinGW 的 `dlltool.exe` 在 `/d/tools/mingw/mingw64/bin`，windows 依赖编译�
 - 复杂问题直接给方案，不抛回去。
 - 版本发布后对话改名为 `itm-workben vX.Y.Z`。
 
-## 项目记忆
+## 项目记忆（ZCode 主用）
 
-- 项目记忆目录：`D:\Backup\Documents\agent-workspace\记忆总库\03-项目记忆\01-itm-workben-dev\目录.md`
-- 全局记忆目录：`D:\Backup\Documents\agent-workspace\记忆总库\02-全局记忆\目录.md`
-- 写入/检索规则：`D:\Backup\Documents\agent-workspace\记忆总库\01-规范\记忆规则.md`、`D:\Backup\Documents\agent-workspace\记忆总库\01-规范\写入与检索流程.md`
-- 本目录不再存放项目记忆正文；原 `.dsh/memory/` 已迁走。
+- 长期记忆主库在 `D:\Backup\Documents\ai-workspace\space-memory`（已由 ZCode 接管，不依赖 DSH 插件）；ZCode 全局规则在 `C:\Users\impc\.zcode\AGENTS.md`。
+- 项目记忆目录：`D:\Backup\Documents\ai-workspace\space-memory\03-项目记忆\01-dev-itm-workben\目录.md`（scope 名 `dev-itm-workben`）
+- 全局记忆目录：`D:\Backup\Documents\ai-workspace\space-memory\02-全局记忆\目录.md`
+- 查记忆优先跑：`python "D:\Backup\Documents\ai-workspace\space-memory\08-工具\02-混合检索\记忆检索.py" "问题" --scope dev-itm-workben --top 5`（查全局去掉 `--scope` 或换 `--scope 全局`），只读命中 1–3 篇正文。
+- 写入/检索规则：`D:\Backup\Documents\ai-workspace\space-memory\01-规范\记忆规则.md`、`D:\Backup\Documents\ai-workspace\space-memory\01-规范\写入与检索流程.md`（写完更新目录卡并跑 `记忆索引.py` 与 `记忆体检.py`）。
+- 本目录不再存放项目记忆正文；原 `.dsh/memory/` 已迁走。发版后会话改名用 ZCode 内置 `RenameSession`（`sessionId` 传环境变量 `ZCODE_SESSION_ID`）。
