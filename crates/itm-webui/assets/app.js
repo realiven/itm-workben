@@ -3296,7 +3296,13 @@ async function renderEditor(main, proj, buildings) {
       btn.disabled = true;
       try {
       if (!bname) { toast('没有可保存的楼栋', true); return; }
-      const list = (await api(`/api/photos?project=${encodeURIComponent(S.project)}&month=${encodeURIComponent(S.month)}&building=${encodeURIComponent(bname)}`)).data || [];
+      // 先在任何 await 之前固定快照本次保存的项目/月份/楼栋/日期；await 后不再读实时 DOM 或全局当前项目，
+      // 防止保存途中切楼栋/返回列表时串写日期、丢失保存或把新打开的编辑器强行关掉（与承租保存同一守卫标准）。
+      const saveProject = S.project, saveMonth = S.month, saveBld = bname;
+      const dateInputNow = $('#dateInput');
+      const saveDate = (dateInputNow && dateInputNow.value) || today;
+      const stillHere = () => S.project === saveProject && S.month === saveMonth && !!S.editing && S.editing.building === saveBld;
+      const list = (await api(`/api/photos?project=${encodeURIComponent(saveProject)}&month=${encodeURIComponent(saveMonth)}&building=${encodeURIComponent(saveBld)}`)).data || [];
       const sys = state.map(s => {
         // 设备层已移除：顺手清掉旧记录里可能残留的「设备」字段
         const abn = s.异常.map(a => { const b = { ...a }; delete b['设备']; delete b['_editDraft']; return b; });
@@ -3309,7 +3315,7 @@ async function renderEditor(main, proj, buildings) {
         };
       });
       const record = {
-        日期: $('#dateInput').value || today,
+        日期: saveDate,
         照片: list,
         系统: sys,
         // 「处理情况」不再在录入页填写（处理结果直接写进异常项描述）；
@@ -3317,10 +3323,10 @@ async function renderEditor(main, proj, buildings) {
         处理情况: draft['处理情况'] || '',
       };
       // 有补测日期才写这个字段；没有就不写，保持老记录的字段结构不变
-      const cleanExtra = extraDatesLive.filter(d => d && d !== ($('#dateInput').value || ''));
+      const cleanExtra = extraDatesLive.filter(d => d && d !== saveDate);
       if (cleanExtra.length) record['补测日期'] = cleanExtra.slice();
       const r = await api('/api/record/save', {
-        project: S.project, month: S.month, building: bname, record, create_only: isNew,
+        project: saveProject, month: saveMonth, building: saveBld, record, create_only: isNew,
       });
       if (r.ok) {
         // 本月/以后月份：把本楼栋的系统清单同步到基础信息，之后新建记录按新清单。
@@ -3328,12 +3334,12 @@ async function renderEditor(main, proj, buildings) {
         let syncErr = '';
         // B04：只在记录中出现了基础信息尚未登记的新系统时才合并补入；绝不拿本页旧系统列表整体覆盖
         // （否则基础信息刚新增的系统会被一次普通保存删掉）；无新增时完全不发 project/save。
-        if (S.month >= currentMonth()) {
+        if (saveMonth >= currentMonth()) {
           try {
-            const pr = await api(`/api/project?name=${encodeURIComponent(S.project)}`);
+            const pr = await api(`/api/project?name=${encodeURIComponent(saveProject)}`);
             const proj = pr && pr.ok ? pr.data : null;
             const bld = proj && Array.isArray(proj['楼栋'])
-              ? proj['楼栋'].find(x => x['名称'] === bname) : null;
+              ? proj['楼栋'].find(x => x['名称'] === saveBld) : null;
             if (bld) {
               const wantNames = state.filter(s => s.名称 !== OTHER_SYS).map(s => s.名称).filter(Boolean);
               const curSystems = Array.isArray(bld['系统']) ? bld['系统'].map(x => ({ ...x })) : [];
@@ -3344,7 +3350,7 @@ async function renderEditor(main, proj, buildings) {
               }
               if (added) {
                 bld['系统'] = curSystems;
-                const sr = await api('/api/project/save', { project: S.project, name: S.project, data: proj });
+                const sr = await api('/api/project/save', { project: saveProject, name: saveProject, data: proj });
                 if (!sr.ok) syncErr = sr.error || '保存基础信息失败';
               }
             }
@@ -3352,8 +3358,14 @@ async function renderEditor(main, proj, buildings) {
             syncErr = e.message || '保存基础信息失败';
           }
         }
+        // 用户已切走或改开其他楼栋：记录已按快照落库，绝不改动当前新页面的编辑状态、草稿定时器与渲染。
+        if (!stillHere()) {
+          if (syncErr) toast(`已保存「${saveBld}」，但基础信息同步失败：${syncErr}`, true);
+          else flash(`已保存「${saveBld}」的实测记录`);
+          return;
+        }
         if (syncErr) {
-          toast(`已保存「${bname}」，但基础信息同步失败：${syncErr}`, true);
+          toast(`已保存「${saveBld}」，但基础信息同步失败：${syncErr}`, true);
         }
         S.editorDirty = false;
         clearTimeout(fireDraftTimer);
@@ -3362,11 +3374,15 @@ async function renderEditor(main, proj, buildings) {
         S.editing = null;
         // 从台账「去实测记录修改」跳过来的：保存后回到台账原位置。
         if (await returnToLedgerIfNeeded()) return;
-        if (!syncErr) flash(`已保存「${bname}」的实测记录`);
+        if (!syncErr) flash(`已保存「${saveBld}」的实测记录`);
         render();
       } else {
-        $('#editorMsg').innerHTML = `<div class="alert err">保存失败：${esc(r.error)}</div>`;
+        const msgEl = stillHere() ? $('#editorMsg') : null;
+        if (msgEl) msgEl.innerHTML = `<div class="alert err">保存失败：${esc(r.error)}</div>`;
+        else toast(`保存「${saveBld}」失败：${r.error || '请重试'}`, true);
       }
+      } catch (e) {
+          toast('保存失败：' + ((e && e.message) || e), true);
       } finally {
           btn.disabled = false;
       }

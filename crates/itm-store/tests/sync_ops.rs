@@ -1929,3 +1929,90 @@ fn manual_ledger_fact_edit_syncs_and_converges_between_peers() {
     assert_eq!(eb.get("manual:m-sync-edit-1").map(|e| e.close_date.as_str()), Some("2026-12-22"));
     assert_eq!(eb.get("manual:m-sync-edit-1").map(|e| e.remark.as_str()), Some("新备注"));
 }
+
+
+fn push_ops_from(src: &Store, dst: &mut Store) {
+    let dev = src.device_id();
+    let ops = src.ops_after(dev, 0, 100_000).unwrap();
+    for op in &ops {
+        dst.apply_remote_op(op).unwrap();
+    }
+}
+
+#[test]
+fn chain_overwritten_early_loser_still_conflicts_with_concurrent_winner() {
+    let dir = tmp();
+    let mut a = open(dir.path(), "ca.db", 1);
+    let mut b = open(dir.path(), "cb.db", 2);
+    let mut c = open(dir.path(), "cc.db", 3);
+    let edit = |remark: &str| LedgerEdit {
+        remark: remark.into(),
+        repairer: "".into(),
+        close_date: "".into(),
+    };
+    // 1) A 写「甲」；2) B 先同步见过 A 再写「乙」（B 因果覆盖 A）；3) C 离线写「丙」且 HLC 更大。
+    a.save_ledger_edit("fire:chain", &edit("甲方案")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    push_ops_from(&a, &mut b);
+    b.save_ledger_edit("fire:chain", &edit("乙方案")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    c.save_ledger_edit("fire:chain", &edit("丙方案")).unwrap();
+
+    // B 收到并发的 C：C(HLC 更大) 胜出；对 C 而言 A 的「甲」从未见过（并发落败），B 的「乙」也落败。
+    push_ops_from(&c, &mut b);
+
+    assert_eq!(
+        b.all_ledger_edits().unwrap().get("fire:chain").unwrap().remark,
+        "丙方案",
+        "HLC 最大的丙应成为最终胜者"
+    );
+    let conflicts = b.conflicts().unwrap();
+    let losers: Vec<&str> = conflicts.iter()
+        .filter(|c| c.field == "remark")
+        .map(|c| c.loser_value.as_str())
+        .collect();
+    assert!(losers.contains(&"乙方案"), "B 的乙方案应进冲突收件箱，实际 losers={losers:?}");
+    assert!(
+        losers.contains(&"甲方案"),
+        "A 的甲方案与最终胜者丙并发且落败，必须进冲突收件箱而不得被中间因果覆盖静默丢弃；实际 losers={losers:?}"
+    );
+}
+
+#[test]
+fn causal_chain_overwritten_by_winner_not_reported_and_peer_only_loser_reported() {
+    // 对照 1：纯因果链 A→B（无第三方并发）不产生任何冲突。
+    let dir = tmp();
+    let mut a = open(dir.path(), "da.db", 11);
+    let mut b = open(dir.path(), "db.db", 12);
+    let edit = |remark: &str| LedgerEdit {
+        remark: remark.into(),
+        repairer: "".into(),
+        close_date: "".into(),
+    };
+    a.save_ledger_edit("fire:pure", &edit("初稿")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    push_ops_from(&a, &mut b);
+    b.save_ledger_edit("fire:pure", &edit("定稿")).unwrap();
+    assert!(b.conflicts().unwrap().is_empty(), "纯因果覆盖不是冲突，不得误报");
+
+    // 对照 2：C 并发写低 HLC（先写），A 写甲（中间），B 见过 A 写乙（后写，最终胜者）：
+    // 最终胜者 B 已因果覆盖 A 的「甲」→ 甲不应报冲突；B 未见过 C，C 并发落败 → 只报 C。
+    let mut a2 = open(dir.path(), "ea.db", 21);
+    let mut b2 = open(dir.path(), "eb.db", 22);
+    let mut c2 = open(dir.path(), "ec.db", 23);
+    c2.save_ledger_edit("fire:mix", &edit("丙并发")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    a2.save_ledger_edit("fire:mix", &edit("甲中间")).unwrap();
+    push_ops_from(&a2, &mut b2);
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    b2.save_ledger_edit("fire:mix", &edit("乙胜者")).unwrap();
+    push_ops_from(&c2, &mut b2);
+
+    assert_eq!(b2.all_ledger_edits().unwrap().get("fire:mix").unwrap().remark, "乙胜者");
+    let losers: Vec<String> = b2.conflicts().unwrap().into_iter()
+        .filter(|c| c.field == "remark")
+        .map(|c| c.loser_value)
+        .collect();
+    assert_eq!(losers, vec!["丙并发".to_string()], "胜者已因果覆盖的甲不报冲突、只报并发落败的丙，实际 {losers:?}");
+}
+

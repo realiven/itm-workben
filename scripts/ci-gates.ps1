@@ -37,11 +37,17 @@ Copy-Item $exe $runExe
 Copy-Item (Join-Path $ProjectRoot "crates\itm-webui\assets\WebView2Loader.dll") (Join-Path $runDir "WebView2Loader.dll")
 $dataRoot = Join-Path $runDir "data"
 $importDir = Join-Path $dataRoot "import"
-$realImport = Join-Path $ProjectRoot "dist\data\import"
-if (Test-Path $realImport) {
-  Copy-Item -Recurse $realImport $importDir
-} else {
-  New-Item -ItemType Directory -Path $importDir -Force | Out-Null
+# 用 dev_gc.py 永久保护的只读测试基线，不依赖易变的 dist 目录；缺基线直接报错，绝不静默用空库测内存预算。
+$realImport = Join-Path $ProjectRoot ".runtime\webui-test-data\import"
+if (-not (Test-Path (Join-Path $realImport "entities.ndjson"))) {
+  throw "找不到受保护的测试基线 $realImport（缺少 entities.ndjson），拒绝用空库运行内存预算门槛"
+}
+New-Item -ItemType Directory -Path $importDir -Force | Out-Null
+# 注意：先建目标目录后 Copy-Item -Recurse 整个源目录会多套一层 import\import，导致程序读不到基线而跑空库；
+# 这里直接拷贝源目录内容并复核 entities.ndjson 就位。
+Copy-Item (Join-Path $realImport '*') $importDir -Recurse -Force
+if (-not (Test-Path (Join-Path $importDir "entities.ndjson"))) {
+  throw "基线拷贝校验失败：$importDir 下未找到 entities.ndjson（禁止嵌套目录导致空库过门槛）"
 }
 # 现行界面是 itm-webui：数据目录走环境变量，离屏 + 托盘测试钩子，绝不把窗口弹到用户屏幕。
 $env:ITM_DATA_DIR = $dataRoot

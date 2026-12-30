@@ -351,15 +351,18 @@ def main() -> int:
         return 2
 
     tag = args.tag.strip() or f"v{args.version}"
-    upload_files = [manifest_path, sig_path, zip_path]
+    loose_files: list[Path] = []
     if args.include_loose:
         # manifest 中 file 行的路径即需要额外上传的散文件
         for line in manifest_text.splitlines():
             if line.startswith("file "):
                 rel = line.split(" ", 3)[-1].strip().replace("/", "\\")
                 p = (pkg_dir / rel).resolve()
-                if p.is_file() and p not in upload_files:
-                    upload_files.append(p)
+                if p.is_file() and p != zip_path and p not in loose_files:
+                    loose_files.append(p)
+    # 先数据后指针：先传 zip 与全部散文件，再传 manifest.sig，最后传 manifest.txt 作为生效开关。
+    # 避免发版窗口内客户端拉到「新版清单 + 旧签名」或「新清单已上线但 zip 仍 404」的半成品状态。
+    upload_files = [zip_path] + loose_files + [sig_path, manifest_path]
 
     print(f"目标 Gitee 仓库：{args.repo}，tag：{tag}，版本：v{args.version}，keep={args.keep}")
     for f in upload_files:
@@ -399,19 +402,15 @@ def main() -> int:
     )
     print(f"{'已创建' if is_new else '复用已有'} Gitee 发行版：id={release_id}（{tag}）")
 
-    # 4) 逐个上传（同名旧附件先删再传；遇配额错自动回收更老附件后重试一次）
+    # 4) 逐个上传：先传新附件成功，再只删「上传前快照到的旧附件 id」——上传失败绝不先删唯一旧副本。
     for f in upload_files:
         local_bytes = f.read_bytes()
         local_sha = sha256_bytes(local_bytes)
         existing = list_attachments(args.repo, release_id, token)
-        for a in existing:
-            if a.get("name") == f.name:
-                http_json(
-                    "DELETE",
-                    f"/repos/{args.repo}/releases/{release_id}/attach_files/{int(a['id'])}",
-                    token,
-                    timeout=60,
-                )
+        old_ids = [
+            int(a["id"]) for a in existing
+            if a.get("name") == f.name and a.get("id") is not None
+        ]
         attempt = 0
         while True:
             attempt += 1
@@ -432,8 +431,26 @@ def main() -> int:
                     )
                     time.sleep(2)
                     continue
+                st = e.status if isinstance(e.status, int) else 0
+                if (st in (408, 429) or st >= 500) and attempt < 4:
+                    time.sleep(2 * attempt)
+                    continue
                 raise
-        # 5) 匿名下载核验（不带令牌，证明公网用户真的能下到且字节完全一致）
+            except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+                if attempt < 4:
+                    print(f"上传网络波动（{type(e).__name__}），{2 * attempt} 秒后重试（第 {attempt + 1} 次）…", flush=True)
+                    time.sleep(2 * attempt)
+                    continue
+                raise
+        # 新附件已上传成功：只删本次上传前快照的旧 id（绝不在 old_ids 里含刚上传的新附件）。
+        for old_id in old_ids:
+            http_json(
+                "DELETE",
+                f"/repos/{args.repo}/releases/{release_id}/attach_files/{old_id}",
+                token,
+                timeout=60,
+            )
+        # 5) 匿名下载核验（此时同名旧附件已清，公开固定链接只对应刚传的新附件，证明公网可下到且字节一致）
         pub_url = (
             f"https://gitee.com/{args.repo}/releases/download/"
             f"{urllib.parse.quote(tag)}/{urllib.parse.quote(f.name)}"

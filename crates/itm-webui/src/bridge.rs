@@ -110,8 +110,11 @@ pub fn parse_uri(uri: &str) -> (String, HashMap<String, String>) {
     for pair in query_str.split('&') {
         if pair.is_empty() { continue; }
         let mut kv = pair.splitn(2, '=');
-        let k = percent_decode(kv.next().unwrap_or(""));
-        let v = percent_decode(kv.next().unwrap_or(""));
+        // query 遵循表单编码规则：'+' 代表空格（如前端 URLSearchParams），'%2B' 才是字面加号。
+        // 先替换 '+' 再 percent_decode 可保证 '%2B' 仍解为 '+'；与 encodeURIComponent 的 '%20' 完全兼容。
+        // path 部分不走此规则（路径中的 '+' 是字面加号）。
+        let k = percent_decode(&kv.next().unwrap_or("").replace('+', " "));
+        let v = percent_decode(&kv.next().unwrap_or("").replace('+', " "));
         query.insert(k, v);
     }
     // 路径同样要做百分号解码：前端对照片路径里的中文/空格用了 encodeURIComponent，
@@ -145,3 +148,24 @@ fn hex(b: u8) -> Option<u8> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::parse_uri;
+
+    #[test]
+    fn query_decodes_plus_as_space_but_path_keeps_literal_plus() {
+        let (path, q) = parse_uri(
+            "scheme://itm.local/api/daily/photos?project=%E7%A4%BA%E8%8C%83+%E5%B0%8F%E5%8C%BA&building=3+%E5%8F%B7%E6%A5%BC+%2B1&name=%E8%8C%85%E5%8F%B0%20%E5%B0%8F%E5%AD%A6&plus=%2B"
+        );
+        assert_eq!(path, "/api/daily/photos");
+        assert_eq!(q.get("project").map(|s| s.as_str()), Some("示范 小区"), "URLSearchParams 的 + 代表空格");
+        assert_eq!(q.get("building").map(|s| s.as_str()), Some("3 号楼 +1"), "%2B 必须还原为字面加号，不能被当成空格");
+        assert_eq!(q.get("name").map(|s| s.as_str()), Some("茅台 小学"), "encodeURIComponent 的 %20 仍还原为空格");
+        assert_eq!(q.get("plus").map(|s| s.as_str()), Some("+"), "单独的 %2B 仍是加号");
+
+        let (p2, _) = parse_uri("scheme://itm.local/api/a+b?x=1");
+        assert_eq!(p2, "/api/a+b", "路径里的 + 是字面加号，不得替换为空格");
+    }
+}
+

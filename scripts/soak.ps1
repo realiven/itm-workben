@@ -9,21 +9,20 @@ param(
 $ErrorActionPreference = "Stop"
 $ProjectRoot = Split-Path -Parent $PSScriptRoot
 $Root = (Resolve-Path $Root).Path
-$exe = Join-Path $Root "itm-workben-dev.exe"
+$exe = Join-Path $Root "itm-workben.exe"
 if (-not (Test-Path $exe)) { throw "找不到 $exe，先跑 cargo build --release -p itm-webui" }
 
-# 长跑在 target/test-tmp 的隔离副本里跑，避免写 dist 的真实数据、触发同步端口占用。
+# 长跑在 target/test-tmp 的隔离副本里跑，避免写用户数据目录、触发同步端口占用。
 $runDir = Join-Path $ProjectRoot "target\test-tmp\soak-run"
 if (Test-Path $runDir) { Remove-Item -Recurse -Force $runDir }
 New-Item -ItemType Directory -Path $runDir -Force | Out-Null
-$runExe = Join-Path $runDir "itm-workben-dev.exe"
+$runExe = Join-Path $runDir "itm-workben.exe"
 Copy-Item $exe $runExe
 $importDir = Join-Path $runDir "data\import"
-$realImport = Join-Path $ProjectRoot "dist\data\import"
-if (Test-Path $realImport) {
-  Copy-Item -Recurse $realImport $importDir
-} else {
-  New-Item -ItemType Directory -Path $importDir -Force | Out-Null
+$realImport = Join-Path $ProjectRoot ".runtime\webui-test-data\import"
+New-Item -ItemType Directory -Path $importDir -Force | Out-Null
+if (Test-Path (Join-Path $realImport 'entities.ndjson')) {
+  Copy-Item (Join-Path $realImport '*') $importDir -Recurse -Force
 }
 
 $stamp = Get-Date -Format "yyyyMMdd-HHmmss"

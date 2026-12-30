@@ -4615,7 +4615,41 @@ fn rebuild_entity_projection(
             .to_string()
     });
     let now = now_ms() as i64;
-    for lost in lost_all {
+    let write_conflict_row = |winner: &FieldState, l_field: &str, l_value: &Value, l_stamp: &Stamp| -> Result<(), String> {
+        let (w_tag, w_text) = encode_value(&winner.value);
+        let (l_tag, l_text) = encode_value(l_value);
+        tx.execute(
+            "INSERT OR REPLACE INTO conflict(
+                entity_id, entity_key, kind, field,
+                winner_value_tag, winner_value, winner_device, winner_seq, winner_ms, winner_counter,
+                loser_value_tag, loser_value, loser_device, loser_seq, loser_ms, loser_counter,
+                created_at
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+            params![
+                target.to_hex(),
+                entity_key,
+                kind.tag(),
+                l_field,
+                w_tag,
+                w_text,
+                winner.stamp.device.to_hex(),
+                winner.stamp.seq as i64,
+                winner.stamp.hlc.ms as i64,
+                winner.stamp.hlc.counter as i64,
+                l_tag,
+                l_text,
+                l_stamp.device.to_hex(),
+                l_stamp.seq as i64,
+                l_stamp.hlc.ms as i64,
+                l_stamp.hlc.counter as i64,
+                now
+            ],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    };
+    let mut written: std::collections::BTreeSet<(String, [u8; 16], u64)> = std::collections::BTreeSet::new();
+    for lost in &lost_all {
         let Some(winner) = state.field(&lost.field) else {
             continue;
         };
@@ -4629,36 +4663,36 @@ fn rebuild_entity_projection(
         if winner.value == lost.value {
             continue;
         }
-        let (w_tag, w_text) = encode_value(&winner.value);
-        let (l_tag, l_text) = encode_value(&lost.value);
-        tx.execute(
-            "INSERT OR REPLACE INTO conflict(
-                entity_id, entity_key, kind, field,
-                winner_value_tag, winner_value, winner_device, winner_seq, winner_ms, winner_counter,
-                loser_value_tag, loser_value, loser_device, loser_seq, loser_ms, loser_counter,
-                created_at
-             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
-            params![
-                target.to_hex(),
-                entity_key,
-                kind.tag(),
-                lost.field,
-                w_tag,
-                w_text,
-                winner.stamp.device.to_hex(),
-                winner.stamp.seq as i64,
-                winner.stamp.hlc.ms as i64,
-                winner.stamp.hlc.counter as i64,
-                l_tag,
-                l_text,
-                lost.stamp.device.to_hex(),
-                lost.stamp.seq as i64,
-                lost.stamp.hlc.ms as i64,
-                lost.stamp.hlc.counter as i64,
-                now
-            ],
-        )
-        .map_err(db_err)?;
+        write_conflict_row(winner, &lost.field, &lost.value, &lost.stamp)?;
+        written.insert((lost.field.clone(), *lost.stamp.device.as_bytes(), lost.stamp.seq));
+    }
+    // 补充候选：回放过程中被「中间因果链」覆盖而没进 lost_all 的早期写入，可能对「最终胜者」仍是因果并发落败。
+    // 典型场景：A 写甲 → B 见过 A 写乙（覆盖甲）→ 离线 C 写丙（更高 HLC，没见过甲/乙）最终胜乙；甲与丙并发落败，不能静默丢。
+    // deleted 字段仍完全由上方原分支与 record_delete_vs_business_conflict 处理，此处不扩展。
+    for op in &ops {
+        for (field, value) in &op.fields {
+            if field == "deleted" {
+                continue;
+            }
+            let stamp = Stamp { device: op.device, seq: op.seq, hlc: op.hlc };
+            if written.contains(&(field.clone(), *stamp.device.as_bytes(), stamp.seq)) {
+                continue;
+            }
+            let Some(winner) = state.field(field) else {
+                continue;
+            };
+            if causally_after(&winner.stamp, &winner.deps, &stamp) {
+                continue;
+            }
+            if winner.stamp.device == stamp.device && winner.stamp.seq == stamp.seq {
+                continue;
+            }
+            if winner.value == *value {
+                continue;
+            }
+            write_conflict_row(winner, field, value, &stamp)?;
+            written.insert((field.clone(), *stamp.device.as_bytes(), stamp.seq));
+        }
     }
     record_delete_vs_business_conflict(
         tx,

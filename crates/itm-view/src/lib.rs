@@ -2134,7 +2134,8 @@ impl Dataset {
 
     /// 业务写库前统一检查：数据库未打开走原错误；库已打开但同步签名身份异常/未启用签名时拒绝落库，
     /// 防止静默走无签名投影覆盖（不写 op_log、不参与合并与冲突记录）。
-    fn ensure_store_writable(&self) -> Result<(), String> {
+    /// 除 Dataset 自身写方法外，也供 adapter 中直接调用底层 Store 原子事务方法的业务写入口在写库前统一调用。
+    pub fn ensure_store_writable(&self) -> Result<(), String> {
         let Some(store) = self.store.as_ref() else {
             return Err(store_closed_error(&self.store_error));
         };

@@ -76,6 +76,15 @@ pub fn merge_field(
         };
     };
 
+    // 同一条 Op（同设备同序号）重复应用必须幂等忽略，不得落入并发分支把自身报为 Conflict。
+    if stamp.device == cur.stamp.device && stamp.seq == cur.stamp.seq {
+        return Merge {
+            state: None,
+            lost: None,
+            outcome: Outcome::Ignored,
+        };
+    }
+
     let incoming_after = causally_after(stamp, deps, &cur.stamp);
     let current_after = causally_after(&cur.stamp, &cur.deps, stamp);
 
@@ -139,6 +148,25 @@ mod tests {
 
     fn hlc(ms: u64, c: u16) -> Hlc {
         Hlc::new(ms, c)
+    }
+
+    #[test]
+    fn identical_stamp_apply_is_ignored_idempotent() {
+        let a = dev("A");
+        let cur = FieldState {
+            value: Value::text("同值"),
+            stamp: Stamp { device: a, seq: 3, hlc: hlc(100, 1) },
+            deps: Deps::new(),
+        };
+        let m = merge_field(
+            "remark",
+            Some(&cur),
+            &Value::text("同值"),
+            &Stamp { device: a, seq: 3, hlc: hlc(100, 1) },
+            &Deps::new(),
+        );
+        assert_eq!(m.outcome, Outcome::Ignored, "完全相同的 Op 重复应用必须幂等忽略");
+        assert!(m.lost.is_none(), "重复应用同一条 Op 不得把自己报为冲突落败值");
     }
 
     #[test]

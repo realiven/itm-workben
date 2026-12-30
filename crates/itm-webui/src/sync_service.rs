@@ -501,6 +501,10 @@ impl SyncService {
                 std::thread::sleep(Duration::from_millis(120));
                 svc.peer_last_ok_ms.lock().unwrap().clear();
                 svc.auto_sync_now();
+                // 自动同步轮部分对端成功时不会再排 schedule_retry；若仍有对端未覆盖本地变更水位，补推循环接管。
+                if svc.has_unpushed_local_changes() {
+                    svc.request_unpushed_push(0, true);
+                }
             });
         } else {
             self.retry_seq.fetch_add(1, Ordering::SeqCst);
@@ -1366,11 +1370,12 @@ impl SyncService {
     /// 本机业务数据写盘成功后调用：150ms 去抖后自动推送已配对设备，空闲时零开销。
     /// 补推是否完成以「`change_seq` 是否被完整出站同步覆盖」为准，绝不借用失败重试计数器判活。
     pub fn notify_local_change(self: &Arc<Self>) {
+        // 本地落盘变更一律先递增变更水位（暂停/关闭同步期间也记账），恢复后按逐对端覆盖水位补推。
+        self.change_seq.fetch_add(1, Ordering::SeqCst);
         if self.paused.load(Ordering::SeqCst)
             || !self.config.lock().unwrap().enabled
             || !self.started.load(Ordering::SeqCst)
         { return; }
-        self.change_seq.fetch_add(1, Ordering::SeqCst);
         self.request_unpushed_push(150, true);
     }
 
@@ -1654,6 +1659,10 @@ impl SyncService {
                 std::thread::sleep(Duration::from_millis(300));
                 svc.peer_last_ok_ms.lock().unwrap().clear();
                 svc.auto_sync_now();
+                // 暂停期间本地写入已在 change_seq 记账；若仍有离线对端未覆盖，启动逐对端补推循环直至覆盖。
+                if svc.has_unpushed_local_changes() {
+                    svc.request_unpushed_push(0, true);
+                }
             });
         } else {
             self.retry_seq.fetch_add(1, Ordering::SeqCst);
@@ -2595,6 +2604,44 @@ mod progress_tail_unit_tests {
         // 单调性：迟到的小水位回写不得降低已覆盖水位。
         svc.mark_session_covered(3, &dev_b);
         assert!(!svc.has_unpushed_local_changes(), "旧会话迟到回写不得把水位倒退");
+
+        drop(svc);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn paused_and_disabled_local_writes_still_advance_change_seq() {
+        unsafe { std::env::set_var("ITM_NO_AUTODISCOVER", "1"); }
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-tmp")
+            .join(format!("paused-change-seq-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let svc = SyncService::with_ports(root.clone(), 0, 0).expect("创建测试 SyncService");
+        svc.started.store(true, Ordering::SeqCst);
+        let dev_b = "11111111111111111111111111111111".to_string();
+        let dev_c = "22222222222222222222222222222222".to_string();
+        svc.set_peer_routes(&dev_b, "127.0.0.1:39111");
+        svc.set_peer_routes(&dev_c, "127.0.0.1:39112");
+
+        svc.change_seq.store(1, Ordering::SeqCst);
+        svc.mark_session_covered(1, &dev_b);
+        svc.mark_session_covered(1, &dev_c);
+        assert!(!svc.has_unpushed_local_changes(), "两台都已覆盖 seq=1，初始无未推送变更");
+
+        svc.set_paused(true);
+        svc.notify_local_change();
+        assert_eq!(svc.change_seq.load(Ordering::SeqCst), 2, "暂停期间本地写入必须递增 change_seq 记账");
+        assert!(svc.has_unpushed_local_changes(), "暂停期写入后两台对端均未覆盖 seq=2，应有未推送变更");
+
+        svc.paused.store(false, Ordering::SeqCst);
+        svc.config.lock().unwrap().enabled = false;
+        svc.notify_local_change();
+        assert_eq!(svc.change_seq.load(Ordering::SeqCst), 3, "关闭同步开关期间本地写入同样须递增 change_seq");
+        svc.config.lock().unwrap().enabled = true;
+
+        svc.mark_session_covered(1, &dev_b);
+        assert!(svc.has_unpushed_local_changes(), "恢复后部分对端在线也不得掩盖离线对端 C 的补推需求");
 
         drop(svc);
         let _ = std::fs::remove_dir_all(&root);

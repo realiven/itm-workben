@@ -1541,15 +1541,24 @@ fn meta_cache_key(src: &PlannedSource) -> String {
 fn meta_for(src: &PlannedSource, cache: &SourceMetaCache, cancel: &Arc<AtomicBool>) -> Result<Arc<SourceMeta>, String> {
     let key = meta_cache_key(src);
     if let Ok(guard) = cache.releases.lock() {
-        if let Some(hit) = guard.get(&key) {
-            return hit.clone();
+        // 只命中成功结果；历史遗留或并发写入的 Err 一律视为未命中重新查询，避免一次临时限流/抖动判死整轮备用通道。
+        if let Some(Ok(hit)) = guard.get(&key) {
+            return Ok(hit.clone());
         }
     }
     let computed = compute_source_meta(src, cancel);
-    if let Ok(mut guard) = cache.releases.lock() {
-        guard.insert(key, computed.clone());
+    // 只缓存成功结果，不缓存临时失败 Err。
+    if computed.is_ok() {
+        if let Ok(mut guard) = cache.releases.lock() {
+            guard.insert(key, computed.clone());
+        }
     }
     computed
+}
+
+/// 下载更新文件时要求源上的发行版 tag 与目标清单版本一致（允许 tag 带 'v' 前缀）。
+fn release_tag_matches(tag: &str, expected: &str) -> bool {
+    tag.trim().trim_start_matches('v') == expected.trim().trim_start_matches('v')
 }
 
 fn compute_source_meta(src: &PlannedSource, cancel: &Arc<AtomicBool>) -> Result<Arc<SourceMeta>, String> {
@@ -1640,6 +1649,7 @@ fn resolve_asset_url(
     rel_path: &str,
     cache: &SourceMetaCache,
     cancel: &Arc<AtomicBool>,
+    expected_version: Option<&str>,
 ) -> Result<(String, Vec<(String, String)>, Option<u64>), String> {
     match src.flavor {
         SourceFlavor::Plain => {
@@ -1652,6 +1662,11 @@ fn resolve_asset_url(
         }
         SourceFlavor::GitHubApi => {
             let meta = meta_for(src, cache, cancel)?;
+            if let Some(ev) = expected_version {
+                if !release_tag_matches(&meta.tag, ev) {
+                    return Err(format!("该线路当前发行版为 {}，与目标更新版本 {ev} 不一致，跳过该源", meta.tag));
+                }
+            }
             let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
             let asset = meta
                 .assets_by_name
@@ -1693,6 +1708,11 @@ fn resolve_asset_url(
         SourceFlavor::Gitee => {
             let (owner, repo) = parse_gitee_repo(&src.url).ok_or_else(|| "非 Gitee 仓库地址".to_string())?;
             let meta = meta_for(src, cache, cancel)?;
+            if let Some(ev) = expected_version {
+                if !release_tag_matches(&meta.tag, ev) {
+                    return Err(format!("该线路当前发行版为 {}，与目标更新版本 {ev} 不一致，跳过该源", meta.tag));
+                }
+            }
             let size = meta.assets_by_name.get(rel_path).and_then(|a| a.size);
             let url = format!(
                 "https://gitee.com/{owner}/{repo}/releases/download/{}/{}",
@@ -1716,11 +1736,11 @@ fn fetch_manifest_from_plan(
     if is_stop() {
         return Err("更新下载已取消".into());
     }
-    let (m_url, m_hdrs, _) = resolve_asset_url(source, MANIFEST_FILE, meta_cache, cancel)?;
+    let (m_url, m_hdrs, _) = resolve_asset_url(source, MANIFEST_FILE, meta_cache, cancel, None)?;
     if is_stop() {
         return Err("更新下载已取消".into());
     }
-    let (s_url, s_hdrs, _) = resolve_asset_url(source, SIGNATURE_FILE, meta_cache, cancel)?;
+    let (s_url, s_hdrs, _) = resolve_asset_url(source, SIGNATURE_FILE, meta_cache, cancel, None)?;
 
     // manifest 与 sig 并发拉取，两者都带取消检查：一方失败或用户取消时另一方立即断流退出，不留孤儿线程。
     let pair_res: Result<(Result<Vec<u8>, String>, Result<Vec<u8>, String>), String> = std::thread::scope(|s| {
@@ -1791,33 +1811,76 @@ fn fetch_manifest_race_plan(
             let tx = tx.clone();
             let done_c = done.clone();
             s.spawn(move || {
-                let res = fetch_manifest_from_plan(src, public, meta_cache, cancel, &done_c)
-                    .map(|f| (idx, f))
-                    .map_err(|e| format!("{}：{e}", src.label));
-                let _ = tx.send(res);
+                let res = fetch_manifest_from_plan(src, public, meta_cache, cancel, &done_c);
+                let _ = tx.send((idx, res));
             });
         }
         drop(tx);
         let deadline = Instant::now() + Duration::from_secs(25);
+        // 备源先到时的主源优先窗口：兑现「GitHub 第一、Gitee 第二」，防止国内更快的 Gitee 停留在旧版时顶掉新版。
+        // 主源先返回则立即胜出（零额外延迟）；备源先返回时最多再给它 2.5s 拿更高/同版本，窗口耗尽或主源失败即用当前最优。
+        const PRIMARY_WINDOW: Duration = Duration::from_millis(2500);
         let mut errors = Vec::new();
-        let result = loop {
+        let mut best: Option<(usize, FetchedManifest)> = None;
+        let mut primary_done = false;
+        let mut alt_deadline: Option<Instant> = None;
+        let result: Result<(usize, FetchedManifest), String> = loop {
             if cancel.load(Ordering::SeqCst) {
                 break Err("更新下载已取消".to_string());
             }
+            if let Some((b_idx, _)) = &best {
+                if *b_idx == 0 || primary_done {
+                    break Ok(best.take().unwrap());
+                }
+            }
             let now = Instant::now();
             if now >= deadline {
+                if let Some(b) = best.take() {
+                    break Ok(b);
+                }
                 errors.push("查询更新版本超时".into());
                 break Err(format!("无法获取线上版本（{}）", errors.join("；")));
             }
-            let slice = (deadline.saturating_duration_since(now)).min(Duration::from_millis(150));
+            let mut slice = (deadline.saturating_duration_since(now)).min(Duration::from_millis(150));
+            if let Some(ad) = alt_deadline {
+                if now >= ad {
+                    if let Some(b) = best.take() {
+                        break Ok(b);
+                    }
+                }
+                slice = slice.min(ad.saturating_duration_since(now));
+            }
             match rx.recv_timeout(slice) {
-                Ok(Ok(ok)) => break Ok(ok),
-                Ok(Err(e)) => {
-                    errors.push(e);
-                    // 若全部源都已明确失败（发送端全部 drop 且 channel 空），recv_timeout 会立即 Disconnected。
+                Ok((idx, Ok(fetched))) => {
+                    if idx == 0 {
+                        primary_done = true;
+                    }
+                    let replace = match &best {
+                        None => true,
+                        Some((b_idx, b_f)) => {
+                            version_newer(&fetched.manifest.version, &b_f.manifest.version)
+                                || (fetched.manifest.version == b_f.manifest.version && idx < *b_idx)
+                        }
+                    };
+                    if replace {
+                        best = Some((idx, fetched));
+                    }
+                    if alt_deadline.is_none() {
+                        alt_deadline = Some(Instant::now() + PRIMARY_WINDOW);
+                    }
+                }
+                Ok((idx, Err(e))) => {
+                    if idx == 0 {
+                        primary_done = true;
+                    }
+                    errors.push(format!("{}：{e}", sources[idx].label));
+                    // 若全部源都已明确失败，recv_timeout 会立即 Disconnected，下方统一返回手中最优结果或错误。
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    if let Some(b) = best.take() {
+                        break Ok(b);
+                    }
                     if errors.is_empty() {
                         errors.push("所有更新线路均无响应".into());
                     }
@@ -2878,7 +2941,7 @@ fn try_zip_bundle_sources(
         if cancel.load(Ordering::SeqCst) {
             return Err("更新下载已取消".into());
         }
-        let (url, headers, known_size) = match resolve_asset_url(src, zip_name, meta_cache, cancel) {
+        let (url, headers, known_size) = match resolve_asset_url(src, zip_name, meta_cache, cancel, Some(manifest.version.as_str())) {
             Ok(v) => v,
             Err(e) => {
                 if cancel.load(Ordering::SeqCst) {
@@ -3027,6 +3090,7 @@ fn try_zip_bundle_sources(
 
 fn download_one_loose_non_loopback(
     file: &UpdateFile,
+    expected_version: &str,
     curl: &Path,
     sources: &[PlannedSource],
     stage_dir: &Path,
@@ -3048,7 +3112,7 @@ fn download_one_loose_non_loopback(
         if abort_all.load(Ordering::SeqCst) {
             return Err("其它更新文件下载失败，已停止剩余下载".into());
         }
-        let (url, hdrs, _) = match resolve_asset_url(src, &file.path, meta_cache, cancel) {
+        let (url, hdrs, _) = match resolve_asset_url(src, &file.path, meta_cache, cancel, Some(expected_version)) {
             Ok(v) => v,
             Err(e) => {
                 if cancel.load(Ordering::SeqCst) {
@@ -3184,7 +3248,7 @@ fn download_loose_files_non_loopback(
                     );
                 };
                 match download_one_loose_non_loopback(
-                    file, curl, sources, stage_dir, meta_cache, cancel, abort_all, &mut on_part,
+                    file, manifest.version.as_str(), curl, sources, stage_dir, meta_cache, cancel, abort_all, &mut on_part,
                 ) {
                     Ok(()) => {
                         if let Ok(mut map) = inflight.lock() {
@@ -3480,6 +3544,198 @@ mod tests {
                 },
             ],
         )
+    }
+
+    fn write_plain_manifest_files(dir: &Path, version: &str, id: &StaticIdentity) {
+        fs::create_dir_all(dir).unwrap();
+        let m = UpdateManifest::new(
+            version,
+            "stable",
+            vec![UpdateFile {
+                path: "itm-workben.exe".into(),
+                size: 4,
+                sha256: Sha256::digest(b"data").into(),
+            }],
+        );
+        let bytes = m.encode();
+        let sig = m.sign(id).unwrap();
+        fs::write(dir.join(MANIFEST_FILE), &bytes).unwrap();
+        fs::write(dir.join(SIGNATURE_FILE), format!("{}\n", encode_signature(&sig))).unwrap();
+    }
+
+    fn spawn_delayed_static_server(root: std::path::PathBuf, delay_ms: u64) -> (String, Arc<AtomicBool>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = stop.clone();
+        std::thread::spawn(move || {
+            while !stop_c.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let root_c = root.clone();
+                        let stop_s = stop_c.clone();
+                        std::thread::spawn(move || {
+                            handle_delayed_conn(stream, root_c, delay_ms, stop_s);
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (format!("http://{addr}"), stop)
+    }
+
+    fn handle_delayed_conn(mut stream: std::net::TcpStream, root: std::path::PathBuf, delay_ms: u64, stop: Arc<AtomicBool>) {
+        use std::io::{Read, Write};
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 512];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(n) if n > 0 => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.windows(2).any(|w| w == b"\n\n") {
+                        break;
+                    }
+                    if buf.len() > 16384 { return; }
+                }
+                _ => return,
+            }
+        }
+        if stop.load(Ordering::SeqCst) { return; }
+        std::thread::sleep(Duration::from_millis(delay_ms));
+        let head = String::from_utf8_lossy(&buf);
+        let first = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+        let rel = first.trim_start_matches('/');
+        if rel.contains("..") { return; }
+        let fp = root.join(rel);
+        match fs::read(&fp) {
+            Ok(bytes) => {
+                let hdr = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len());
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.write_all(&bytes);
+            }
+            Err(_) => {
+                let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        }
+    }
+
+    #[test]
+    fn meta_cache_err_is_not_returned_as_cached_hit() {
+        let cache = SourceMetaCache::default();
+        let src = PlannedSource {
+            label: "普通源".into(),
+            url: "http://127.0.0.1:9/unused".into(),
+            proxy: None,
+            flavor: SourceFlavor::Plain,
+        };
+        let key = meta_cache_key(&src);
+        cache.releases.lock().unwrap().insert(key, Err("临时限流 403".to_string()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let got = meta_for(&src, &cache, &cancel);
+        let got_err = match got {
+            Err(e) => e,
+            Ok(_) => panic!("期望 Plain 源重算后返回 Err，实际返回了 Ok"),
+        };
+        assert_eq!(
+            got_err,
+            "普通目录源无需元数据",
+            "命中缓存的临时失败 Err 必须视为未命中并重新计算，不得直接返回陈旧 Err"
+        );
+    }
+
+    #[test]
+    fn race_prefers_primary_and_newer_version_over_faster_stale_alt() {
+        let id = StaticIdentity::generate().unwrap();
+        let d_main = tmp();
+        let d_alt = tmp();
+        write_plain_manifest_files(d_main.path(), "1.0.31", &id);
+        write_plain_manifest_files(d_alt.path(), "1.0.30", &id);
+
+        let (u_main, stop_main) = spawn_delayed_static_server(d_main.path().to_path_buf(), 350);
+        let (u_alt, stop_alt) = spawn_delayed_static_server(d_alt.path().to_path_buf(), 25);
+        let sources = vec![
+            PlannedSource { label: "GitHub 主源".into(), url: u_main, proxy: None, flavor: SourceFlavor::Plain },
+            PlannedSource { label: "Gitee 备源".into(), url: u_alt, proxy: None, flavor: SourceFlavor::Plain },
+        ];
+        let cache = Arc::new(SourceMetaCache::default());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let res = fetch_manifest_race_plan(&sources, &id.ed25519_public, &cache, &cancel);
+        stop_main.store(true, Ordering::SeqCst);
+        stop_alt.store(true, Ordering::SeqCst);
+        let (winner_idx, fetched) = res.expect("至少一个源应拉取成功");
+        assert_eq!(
+            fetched.manifest.version, "1.0.31",
+            "备源虽快但停留在旧版 1.0.30 时，不得抢先顶掉主源新版 1.0.31；实际胜者 idx={winner_idx} 版本={}",
+            fetched.manifest.version
+        );
+        assert_eq!(winner_idx, 0, "同窗口内应选优先级更高的主源 GitHub（GitHub 第一、Gitee 第二）");
+    }
+
+    #[test]
+    fn race_falls_back_to_alt_within_primary_window_when_primary_hangs() {
+        let id = StaticIdentity::generate().unwrap();
+        let d_alt = tmp();
+        write_plain_manifest_files(d_alt.path(), "1.0.30", &id);
+        // 主源 accept 后挂起不回数据（模拟网络黑洞）
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let main_addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop_main = Arc::new(AtomicBool::new(false));
+        let stop_main_c = stop_main.clone();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            while !stop_main_c.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((s, _)) => held.push(s),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(10)),
+                    Err(_) => break,
+                }
+            }
+        });
+        let (u_alt, stop_alt) = spawn_delayed_static_server(d_alt.path().to_path_buf(), 30);
+        let sources = vec![
+            PlannedSource { label: "主源黑洞".into(), url: format!("http://{main_addr}"), proxy: None, flavor: SourceFlavor::Plain },
+            PlannedSource { label: "备源可用".into(), url: u_alt, proxy: None, flavor: SourceFlavor::Plain },
+        ];
+        let cache = Arc::new(SourceMetaCache::default());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let t0 = Instant::now();
+        let res = fetch_manifest_race_plan(&sources, &id.ed25519_public, &cache, &cancel);
+        let elapsed = t0.elapsed();
+        stop_main.store(true, Ordering::SeqCst);
+        stop_alt.store(true, Ordering::SeqCst);
+        let (_idx, fetched) = res.expect("主源挂起时应在优先窗口后回退到备源");
+        assert_eq!(fetched.manifest.version, "1.0.30");
+        // 注：主循环在约 2.5s 窗口即选定备源，但 thread::scope 需等黑洞连接的 ureq 读超时（12s）退出才汇合，故总墙钟受底层 socket 超时约束。
+        assert!(
+            elapsed < Duration::from_secs(15),
+            "主源不可用时最终应正常回退到备源而不是报错或卡死，实际耗时 {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn asset_url_rejects_tag_mismatch_for_download() {
+        let cache = SourceMetaCache::default();
+        let src = PlannedSource {
+            label: "Gitee".into(),
+            url: "https://gitee.com/example-owner/example-repo".into(),
+            proxy: None,
+            flavor: SourceFlavor::Gitee,
+        };
+        let key = meta_cache_key(&src);
+        let meta = SourceMeta { tag: "v1.0.30".into(), assets_by_name: std::collections::HashMap::new() };
+        cache.releases.lock().unwrap().insert(key, Ok(Arc::new(meta)));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let got = resolve_asset_url(&src, "itm-workben.exe", &cache, &cancel, Some("1.0.31"));
+        assert!(got.is_err(), "源上 tag 与目标清单版本不一致时必须跳过该源，防止跨版本拉错包；实际 {got:?}");
+        let ok = resolve_asset_url(&src, "itm-workben.exe", &cache, &cancel, Some("1.0.30"));
+        assert!(ok.is_ok(), "tag v1.0.30 与目标 1.0.30 匹配时应正常放行: {ok:?}");
     }
 
     #[test]
@@ -4479,12 +4735,17 @@ mod tests {
     }
 
     fn read_http_head(stream: &mut std::net::TcpStream) -> Option<(String, Option<String>)> {
+        // Windows Winsock 下非阻塞 listener 的 accept socket 会继承非阻塞属性：必须先恢复阻塞模式，
+        // 否则 read 在后续分段未到达时会立即返回 WouldBlock（且 read_timeout 不生效），把半截请求头误判读完。
+        let _ = stream.set_nonblocking(false);
         stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
         let mut buf = Vec::new();
         let mut chunk = [0u8; 1024];
         while buf.len() < 32_768 {
             match stream.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) => continue,
+                Err(_) => break,
                 Ok(n) => {
                     buf.extend_from_slice(&chunk[..n]);
                     if buf.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -4895,6 +5156,7 @@ mod tests {
         );
     }
 
+
     #[test]
     fn curl_stream_zero_progress_stall_stops_after_bounded_retries() {
         use std::io::Write as _;
@@ -4953,7 +5215,7 @@ mod tests {
         h.join().unwrap();
         assert!(r.is_err(), "连续零进展必须返回 Err 交上层换源: {r:?}");
         let reqs = count.load(Ordering::SeqCst);
-        assert_eq!(reqs, 3, "首次尝试 + 最多 2 次零进展重试 = 恰好 3 次请求后停止，实际 {reqs} 次");
+        assert_eq!(reqs, 3, "首次尝试 + 最多 2 次零进展重试 = 恰好 3 次请求后停止，实际 {reqs} 次；函数返回={r:?}");
         assert!(elapsed < Duration::from_secs(20), "零进展止损应在几秒内完成，实际 {elapsed:?}");
     }
 

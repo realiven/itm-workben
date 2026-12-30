@@ -1,13 +1,13 @@
 # 联齐消防工作台 · 开发规则（v1.0.0 起）
 
-> 唯一版本：**1.0.30**。旧 1.x 代码已归档，不在本仓库演化。
+> 唯一版本：**1.0.31**。旧 1.x 代码已归档，不在本仓库演化。
 > 规则冲突时：先看本文件红线，再看 `docs/design/ITM-从零设计.md`。
 
 ## 项目身份
 
 - display_name: 联齐消防工作台（界面/文档使用）
 - package: workspace 七个 crate：`itm-core` / `itm-import` / `itm-store` / `itm-sync` / `itm-docs` / `itm-view` / `itm-webui`
-- exe: `itm-workben.exe`（发布版）；本地开发版 `itm-workben-dev.exe`
+- exe: `itm-workben.exe`（Cargo `[[bin]]` 名为 `itm-workben`，发布版与本地 debug/release 构建同名）
 - repo: `realiven/itm-workben`
 - gitee_mirror: `realiven/itm-workben`（`https://gitee.com/realiven/itm-workben`，代码与 6 资产发行版镜像 + 默认第二更新通道；GitHub 仍主仓）
 - conversation: `itm-workben vX.Y.Z`

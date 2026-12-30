@@ -1549,6 +1549,8 @@ impl AppState {
         if arr.len() > 500 { return err("单次最多保存 500 条隐患，请分批提交"); }
 
         let mut ds = self.ds.lock().unwrap();
+        // 写库前先做签名身份保护检查，禁止先绕过保护落物化表、再被后续刷新步骤拦截报「未写入」的假失败。
+        if let Err(e) = ds.ensure_store_writable() { return err(e); }
         let mut seen: std::collections::HashSet<(String, String)> = ds.ledger.iter()
             .filter(|r| r.source_kind == itm_view::LedgerSource::Manual)
             .map(|r| (r.building.trim().to_string(), r.desc.trim().to_string()))
@@ -2257,6 +2259,8 @@ impl AppState {
         if !project_matches_dataset(&ds, project) {
             return err("项目已切换，请重试操作");
         }
+        // 签名身份异常时直接拒绝，防止底层 Store 只写物化表不写 op_log 导致静默不同步/重投影丢失。
+        if let Err(e) = ds.ensure_store_writable() { return err(e); }
         let active_bid = ds.building_id_by_name(building);
         // D12（用户拍板方案①）：名册内的楼正常定位；已从名册移除（软删）的楼允许维护它「已存在的历史记录」，
         // 但禁止用它新建记录；优先按稳定 building_id 匹配，不拿名字当身份（红线 3）。
@@ -2402,6 +2406,8 @@ impl AppState {
         if !project_matches_dataset(&ds, project) {
             return err("项目已切换，请重试操作");
         }
+        // 整批写入前先检查签名身份保护，避免进入逐户循环后产生无签名落库记录。
+        if let Err(e) = ds.ensure_store_writable() { return err(e); }
         let mut saved = 0;
         let mut out = Map::new();
         let handle = self.tasks.begin(&req.b("task"), "保存承租单位检查记录");
@@ -3621,6 +3627,8 @@ impl AppState {
         let source_key = rec.get("id").and_then(|v| v.as_str()).unwrap_or("");
         let s = |k: &str| rec.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
         let mut ds = self.ds.lock().unwrap();
+        // 新增分支直接调底层 store，须先与 Dataset 写方法一致执行数据保护检查（编辑分支内部亦已检查，错误一致）。
+        if let Err(e) = ds.ensure_store_writable() { return err(e); }
         // 校验（对齐旧版 normalize_entry）：必填、日期格式、销号不早于发现、文本截断。
         let found = s("发现日期").trim().to_string();
         let close = s("销号日期").trim().to_string();
@@ -4023,6 +4031,8 @@ impl AppState {
             return err("项目标识非法");
         }
         let mut ds = self.ds.lock().unwrap();
+        // 恢复项目走底层 set_project_deleted 写 Op，须先检查签名身份保护，防止无 op_log 的假恢复。
+        if let Err(e) = ds.ensure_store_writable() { return err(e); }
         if !ds.deleted_projects.iter().any(|(k, _)| k == entry) {
             return err("该项目不在回收站中，未执行任何恢复写入");
         }
@@ -4576,7 +4586,9 @@ pub(crate) fn resolve_tenant_photo_dir(ds: &Dataset, project_key: &str, month: &
 }
 
 pub(crate) fn safe_photo_name(raw: &str) -> Option<String> {
-    if raw.is_empty() || raw.len() > 255 { return None; }
+    // 按 Windows 文件名限制单位 UTF-16 码元计长度（而非 UTF-8 字节数，避免中文名被误卡 3 倍字节）；
+    // 上限取 120 码元，为 36 位 UUID 目录路径前缀、重名后缀与 Windows MAX_PATH(260) 留足空间。
+    if raw.is_empty() || raw.encode_utf16().count() > 120 { return None; }
     // 拒绝路径分隔符、绝对路径、NTFS ADS、控制字符
     if raw.contains(['/', '\\', ':', '\0']) || raw.chars().any(|c| c.is_control()) { return None; }
     if raw.starts_with('.') { return None; }
@@ -5391,5 +5403,24 @@ fn settle(handle: &crate::tasks::TaskHandle, result: &Value) {
             .unwrap_or("操作失败")
             .to_string();
         handle.fail(msg);
+    }
+}
+
+
+#[cfg(test)]
+mod photo_name_length_tests {
+    use super::safe_photo_name;
+
+    #[test]
+    fn chinese_photo_name_length_uses_utf16_units_not_utf8_bytes() {
+        let name90 = format!("{}.jpg", "楼".repeat(90));
+        assert_eq!(name90.len(), 274, "90 个汉字 UTF-8 是 274 字节，但 Windows 仅 94 个 UTF-16 码元完全合法");
+        assert!(safe_photo_name(&name90).is_some(), "合法的长中文照片名不得被误判为格式不支持");
+
+        let too_long = format!("{}.jpg", "楼".repeat(300));
+        assert!(safe_photo_name(&too_long).is_none(), "超出 NTFS 长度上限的名字仍须拒绝");
+        for bad in ["../evil.jpg", "a.exe", ".jpg", "a/b.jpg", "a\\b.jpg", ""] {
+            assert!(safe_photo_name(bad).is_none(), "非法路径或扩展名仍须拒绝: {bad}");
+        }
     }
 }
